@@ -35,7 +35,7 @@ const (
 	CandidateStatusOpen          = "open"
 	CandidateStatusBlocked       = "blocked"
 	CandidateStatusSkippedInUse  = "skipped_in_use"
-	CandidateStatusSkipped       = "skipped" // M3: agent 总超时截断导致未测，绝不误判为 blocked
+	CandidateStatusSkipped       = "skipped" // agent 总超时截断导致未测，绝不误判为 blocked
 	CandidateStatusNonceMismatch = "nonce_mismatch"
 	CandidateStatusUnreachable   = "unreachable"
 	CandidateStatusNoRouteFamily = "no_route_family"
@@ -43,10 +43,10 @@ const (
 	CandidateStatusBindError     = "bind_error"
 
 	DefaultCandidateListenTimeout = 30 * time.Second
-	maxCandidateConnsPerPort      = 16 // S3: 临时监听单端口最大受理连接数上限，防止 30s 窗口内被扫描打满 goroutine
+	maxCandidateConnsPerPort      = 16 // 临时监听单端口最大受理连接数上限，防止 30s 窗口内被扫描打满 goroutine
 )
 
-// DefaultCandidatePorts 为 §4.2 默认候选入站端口列表。
+// DefaultCandidatePorts 为默认候选入站端口列表。
 var DefaultCandidatePorts = []int{443, 8443, 2053, 2083, 2087, 2096, 9443}
 
 var (
@@ -54,7 +54,7 @@ var (
 	ErrInboundInvalid = errors.New("invalid inbound probe request")
 	// ErrNoAgentAvailable 表示尚未配置可用的在线 VPS agent。
 	ErrNoAgentAvailable = errors.New("no VPS agent configured")
-	// ErrCandidateCheckInProgress 表示当前已有候选端口检查正在执行（S3）。
+	// ErrCandidateCheckInProgress 表示当前已有候选端口检查正在执行。
 	ErrCandidateCheckInProgress = errors.New("candidate port check is already in progress")
 )
 
@@ -66,7 +66,7 @@ type InboundAgentInfo struct {
 	AllowPrivateProbeTargets bool
 }
 
-// InboundAgentProber 定义 netdiag 调用 agent 模块执行外网反向探测的最小接口（design §9）。
+// InboundAgentProber 定义 netdiag 调用 agent 模块执行外网反向探测的最小接口（docs/design.md §9）。
 type InboundAgentProber interface {
 	ListProbeAgents(ctx context.Context) ([]InboundAgentInfo, error)
 	ProbeTargets(ctx context.Context, agentID string, targets []agentproto.ProbeTarget) (*agentproto.ProbeResponse, error)
@@ -100,7 +100,7 @@ type InboundFRPSProxyInspector interface {
 	ListAgentTCPProxyTargets(ctx context.Context) ([]InboundFRPSProxyTarget, error)
 }
 
-// InboundIngressCheck 记录单个 ingress 对外端口的 TLS 证书指纹核验结果（§4.2）。
+// InboundIngressCheck 记录单个 ingress 对外端口的 TLS 证书指纹核验结果。
 type InboundIngressCheck struct {
 	ListenAddr     string `json:"listen_addr"`
 	TargetIP       string `json:"target_ip"`
@@ -114,7 +114,7 @@ type InboundIngressCheck struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// InboundFRPSPortCheck 记录单个关联 agent 的 frp TCP 代理端到端端口探测结果（§4.2）。
+// InboundFRPSPortCheck 记录单个关联 agent 的 frp TCP 代理端到端端口探测结果。
 type InboundFRPSPortCheck struct {
 	AgentID    string `json:"agent_id"`
 	ServerID   string `json:"server_id"`
@@ -137,7 +137,7 @@ type CandidatePortResult struct {
 	Reason       string `json:"reason,omitempty"`
 }
 
-// CandidatePortsReport 记录一次手动触发的候选端口检查汇总结果（写入环境画像供 M3d auto 策略使用）。
+// CandidatePortsReport 记录一次手动触发的候选端口检查汇总结果（写入环境画像供暴露编排 auto 策略使用）。
 type CandidatePortsReport struct {
 	CheckedAt       time.Time             `json:"checked_at"`
 	AgentID         string                `json:"agent_id"`
@@ -148,7 +148,7 @@ type CandidatePortsReport struct {
 	OpenPorts       []int                 `json:"open_ports,omitempty"`
 }
 
-// InboundReport 汇总 netdiag 的入站可达性诊断结果（§4.2）。
+// InboundReport 汇总 netdiag 的入站可达性诊断结果。
 type InboundReport struct {
 	Status         string                 `json:"status"` // no_agent | ok | partial | failed
 	AgentID        string                 `json:"agent_id,omitempty"`
@@ -160,14 +160,14 @@ type InboundReport struct {
 	Message        string                 `json:"message,omitempty"`
 }
 
-// CandidatePortCheckInput 为手动触发候选端口检查的请求参数（Q3 #2）。
+// CandidatePortCheckInput 为手动触发候选端口检查的请求参数。
 type CandidatePortCheckInput struct {
 	AgentID  string `json:"agent_id,omitempty"`
 	TargetIP string `json:"target_ip,omitempty"` // 留空则默认选本机稳定公网 IPv6；若填写必须属于 LocalAllIPs()
 	Ports    []int  `json:"ports,omitempty"`     // 留空使用 DefaultCandidatePorts，最多 16 个
 }
 
-// InboundPortProbeInput 为手动执行单次入站探测（tcp / tls / frps_port）的请求参数（Q3 #1）。
+// InboundPortProbeInput 为手动执行单次入站探测（tcp / tls / frps_port）的请求参数。
 type InboundPortProbeInput struct {
 	AgentID    string `json:"agent_id,omitempty"`
 	TargetIP   string `json:"target_ip,omitempty"` // tcp/tls 必须属于 LocalAllIPs()；frps_port 必须为空
@@ -177,7 +177,7 @@ type InboundPortProbeInput struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
-// LocalTargetOption 描述可供候选端口检查选择的本机网卡地址（Q3 #2：私网地址在 UI 标注「仅测试环境」）。
+// LocalTargetOption 描述可供候选端口检查选择的本机网卡地址（私网地址在 UI 标注「仅测试环境」）。
 type LocalTargetOption struct {
 	IP        string `json:"ip"`
 	Family    string `json:"family"` // ipv6 | ipv4
@@ -185,7 +185,7 @@ type LocalTargetOption struct {
 	IsDefault bool   `json:"is_default"`
 }
 
-// ExposurePaths 从最新环境画像中读取各暴露路径的可用性结论与画像生成时间（M3d §3 / §5.2）。
+// ExposurePaths 从最新环境画像中读取各暴露路径的可用性结论与画像生成时间。
 func (s *Service) ExposurePaths() (paths []ExposurePath, generatedAt time.Time, ok bool) {
 	rec, err := s.LatestReport()
 	if err != nil || rec == nil || rec.Profile == nil {
@@ -202,7 +202,7 @@ func (s *Service) ExposurePaths() (paths []ExposurePath, generatedAt time.Time, 
 	return out, genAt, true
 }
 
-// InboundIPv6Port 从最新环境画像的入站探测结果（候选端口检查或 ingress 端口检查）中查询指定端口的可达状态（M3d §3 / §5.2）。
+// InboundIPv6Port 从最新环境画像的入站探测结果（候选端口检查或 ingress 端口检查）中查询指定端口的可达状态。
 // 当候选端口检查与 ingress 端口检查同时存在时，优先采纳较新的一次检查；若候选端口检查结果为 skipped_in_use（已被 ingress 占用），则回退采用 ingress 端口检查结果。
 func (s *Service) InboundIPv6Port(port int) (open bool, checkedAt time.Time, ok bool) {
 	if port < 1 || port > 65535 {
@@ -295,7 +295,7 @@ func (s *Service) getInboundDeps() (InboundAgentProber, InboundIngressInspector,
 	return s.agentProber, s.ingressInspector, s.frpsInspector, listenFn, timeout
 }
 
-// LocalProbeTargets 返回可供候选端口检查选择的本机网卡地址清单（默认选中稳定全局 IPv6，Q3 #2）。
+// LocalProbeTargets 返回可供候选端口检查选择的本机网卡地址清单（默认选中稳定全局 IPv6）。
 func (s *Service) LocalProbeTargets(_ context.Context) ([]LocalTargetOption, string) {
 	var defaultV6 string
 	if latest, err := s.LatestReport(); err == nil && latest != nil && latest.Profile != nil {
@@ -514,12 +514,12 @@ func (s *Service) buildInboundReport(ctx context.Context, profile *Profile, prev
 	return rep
 }
 
-// RunCandidatePortCheck 手动触发候选端口入站可达性检查（§4.2、Q3）：
+// RunCandidatePortCheck 手动触发候选端口入站可达性检查：
 //   - 目标地址严格限制为 ohmynet 自身网卡地址（默认稳定全局 IPv6，私网仅测试 agent 允许）；
 //   - 临时监听绑定到具体的 <target_ip>:<port>（最长 30s，探测完立即关闭，绝不抢占已占用端口）；
 //   - 常量时间比对随机 nonce，结果写入最新诊断环境画像。
 func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, in CandidatePortCheckInput) (*CandidatePortsReport, error) {
-	// S3: 全局互斥，避免并发两次检查互相把临时监听端口误判为 skipped_in_use。
+	// 全局互斥，避免并发两次检查互相把临时监听端口误判为 skipped_in_use。
 	if !s.candidateCheckMu.TryLock() {
 		return nil, ErrCandidateCheckInProgress
 	}
@@ -573,7 +573,7 @@ func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, i
 	}
 	var wg sync.WaitGroup
 
-	// 严格在函数返回时立即关闭全部临时监听，并附 30s 硬超时兜底（§4.2、§7 #6）。
+	// 严格在函数返回时立即关闭全部临时监听，并附 30s 硬超时兜底。
 	hardTimer := time.AfterFunc(listenTimeout, closeAllListeners)
 	defer func() {
 		hardTimer.Stop()
@@ -691,7 +691,7 @@ func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, i
 		OpenPorts:       openPorts,
 	}
 
-	// 将候选端口结果写回最新诊断环境画像（供 M3d auto 策略消费，§4.2）。
+	// 将候选端口结果写回最新诊断环境画像（供暴露编排 auto 策略消费）。
 	s.persistCandidatePortsToLatestReport(report)
 
 	if s.audit != nil {
@@ -713,7 +713,7 @@ func (s *Service) RunCandidatePortCheck(ctx context.Context, actor, ip string, i
 	return report, nil
 }
 
-// RunInboundPortProbe 通过 agent 执行受控单目标入站探测（tcp / tls / frps_port，Q3 #1）：
+// RunInboundPortProbe 通过 agent 执行受控单目标入站探测（tcp / tls / frps_port）：
 // tcp / tls 模式严格校验 target_ip 属于 ohmynet 自身网卡地址，杜绝任意第三方扫描。
 func (s *Service) RunInboundPortProbe(ctx context.Context, actor, ip string, in InboundPortProbeInput) (*agentproto.ProbeResult, error) {
 	prober, _, _, _, _ := s.getInboundDeps()
@@ -780,7 +780,7 @@ func (s *Service) RunInboundPortProbe(ctx context.Context, actor, ip string, in 
 	return &res, nil
 }
 
-// ClassifyCandidateProbeResult 将 agent 的 nonce 探测结果归一化为候选端口判定结果（Q3 #1：refused/timeout 判定为 blocked）。
+// ClassifyCandidateProbeResult 将 agent 的 nonce 探测结果归一化为候选端口判定结果（refused/timeout 判定为 blocked）。
 func ClassifyCandidateProbeResult(res agentproto.ProbeResult, expectedNonce string) CandidatePortResult {
 	out := CandidatePortResult{
 		Port:        res.Port,
@@ -799,7 +799,7 @@ func ClassifyCandidateProbeResult(res agentproto.ProbeResult, expectedNonce stri
 			out.Reason = "port answered TCP connection but nonce did not match (possible middlebox or different service)"
 		}
 	case agentproto.ProbeStatusSkipped:
-		// M3: 外层探测截止时间触发跳过属于「未测」，绝不判为 blocked 污染环境画像。
+		// 外层探测截止时间触发跳过属于「未测」，绝不判为 blocked 污染环境画像。
 		out.Status = CandidateStatusSkipped
 		out.Reason = "probe skipped because overall request deadline expired (untested)"
 	case agentproto.ProbeStatusRefused, agentproto.ProbeStatusTimeout:
@@ -836,7 +836,7 @@ func (s *Service) resolveAndValidateLocalTargetIP(ctx context.Context, rawTarget
 	}
 	ip = ip.Unmap()
 
-	// Q3 #2：严格校验目标地址属于 ohmynet 自己网卡上的地址（LocalAllIPs()）。
+	// 严格校验目标地址属于 ohmynet 自己网卡上的地址（LocalAllIPs()）。
 	isLocal := false
 	for _, o := range opts {
 		if o.IP == ip.String() {

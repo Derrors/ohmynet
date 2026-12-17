@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// FaviconProviderOff 默认关闭网站图标代理，绝不向第三方泄露访问过的域名（M2b §3.2）。
+	// FaviconProviderOff 默认关闭网站图标代理，绝不向第三方泄露访问过的域名。
 	FaviconProviderOff = "off"
 	// FaviconProviderFaviconIM 通过 favicon.im 后端代理获取图标。
 	FaviconProviderFaviconIM = "faviconim"
@@ -54,7 +54,7 @@ var (
 	ErrFaviconUpstream = errors.New("favicon upstream fetch failed")
 )
 
-// FaviconRateLimitError 携带按滑动窗口计算的精确退避秒数（M6）。
+// FaviconRateLimitError 携带按滑动窗口计算的精确退避秒数。
 type FaviconRateLimitError struct {
 	RetryAfterSeconds int
 }
@@ -62,7 +62,7 @@ type FaviconRateLimitError struct {
 func (e *FaviconRateLimitError) Error() string { return ErrFaviconRateLimited.Error() }
 func (e *FaviconRateLimitError) Unwrap() error { return ErrFaviconRateLimited }
 
-// allowedFaviconContentTypes 仅允许常见位图与 ico 图标类型，显式拒绝 SVG 等脚本化图片格式（S3）。
+// allowedFaviconContentTypes 仅允许常见位图与 ico 图标类型，显式拒绝 SVG 等脚本化图片格式。
 var allowedFaviconContentTypes = map[string]bool{
 	"image/png":                true,
 	"image/x-icon":             true,
@@ -91,7 +91,7 @@ type FaviconResult struct {
 	FromCache   bool
 }
 
-// FaviconProxyOptions 配置网站图标代理（零值均采用 M2b §3.2 规定的生产默认值）。
+// FaviconProxyOptions 配置网站图标代理（零值均采用安全生产默认值）。
 type FaviconProxyOptions struct {
 	CacheDir        string
 	NetMgr          *netx.Manager
@@ -209,7 +209,7 @@ func (p *faviconProxy) Stop() {
 }
 
 // normalizeFaviconDomain 严格校验域名：拒绝 IP 字面量、URL/路径、单标签主机、
-// 全数字尾标签（如 192.168.1、127.1）及局域网/基础设施保留后缀（.local/.lan/.arpa/.internal/.localhost/.localdomain）。
+// 全数字尾标签（如 192.168.1、127.1）及局域网/基础设施保留后缀。
 // IDN 需由调用方先行转为 punycode（xn--...）后再请求。
 func normalizeFaviconDomain(raw string) (string, error) {
 	d := strings.ToLower(strings.TrimSpace(raw))
@@ -247,7 +247,7 @@ func normalizeFaviconDomain(raw string) (string, error) {
 			}
 		}
 	}
-	// 拒绝最后一段全为数字的主机名（避免 192.168.1、127.1 等简写/不完整内网地址泄露给第三方，S2）。
+	// 拒绝最后一段全为数字的主机名（避免 192.168.1、127.1 等简写/不完整内网地址泄露给第三方）。
 	lastLabel := labels[len(labels)-1]
 	allDigits := true
 	for i := 0; i < len(lastLabel); i++ {
@@ -262,7 +262,7 @@ func normalizeFaviconDomain(raw string) (string, error) {
 	return d, nil
 }
 
-// ClearCache 清空磁盘缓存目录与内存失败冷却表（关闭 favicon 代理时调用，S1）。
+// ClearCache 清空磁盘缓存目录与内存失败冷却表（关闭 favicon 代理时调用）。
 func (p *faviconProxy) ClearCache() {
 	p.mu.Lock()
 	clear(p.failed)
@@ -387,7 +387,7 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 func (p *faviconProxy) allowUpstreamRateLocked() (retryAfterSec int, allowed bool) {
 	now := p.now()
-	// 顺带清理过期的失败冷却表，避免长期运行堆积旧域名条目（S4）。
+	// 顺带清理过期的失败冷却表，避免长期运行堆积旧域名条目。
 	for k, until := range p.failed {
 		if !now.Before(until) {
 			delete(p.failed, k)
@@ -434,7 +434,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	}
 	req.Header.Set("Accept", "image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg,image/gif,image/avif,*/*;q=0.1")
 
-	// 严格经由 netx 客户端出网且禁用重定向（M2b §3.2）
+	// 严格经由 netx 客户端出网且禁用重定向
 	client := p.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:         faviconHTTPTimeout,
 		DisableRedirect: true,
@@ -464,7 +464,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	if len(body) > faviconMaxBodyBytes {
 		return nil, fmt.Errorf("%w: favicon exceeds %d bytes limit", ErrFaviconUpstream, faviconMaxBodyBytes)
 	}
-	// 防止恶意/错误上游以位图头返回 HTML 或 XML/SVG 文档（S3）
+	// 防止恶意/错误上游以位图头返回 HTML 或 XML/SVG 文档
 	sniffed := strings.ToLower(http.DetectContentType(body))
 	if strings.HasPrefix(sniffed, "text/html") || strings.HasPrefix(sniffed, "text/xml") || strings.HasPrefix(sniffed, "application/xml") {
 		return nil, fmt.Errorf("%w: response body sniffed as %s", ErrFaviconUpstream, sniffed)

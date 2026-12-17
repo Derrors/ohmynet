@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-// LicenseRecord 表示一条第三方组件许可证记录（M8 §2 #6 与 qa Q3）。
+// LicenseRecord 表示一条第三方组件许可证记录。
 type LicenseRecord struct {
 	Ecosystem string
 	Name      string
@@ -37,7 +37,7 @@ type pnpmLicenseItem struct {
 }
 
 // GenerateThirdPartyLicenses 依据已构建的 Go 二进制（debug/buildinfo）与前端生产依赖树（pnpm licenses）
-// 生成完整的 THIRD_PARTY_LICENSES 清单（含 Go 标准库与非 npm 静态资源，M8 §2 #6、qa Q3）。
+// 生成完整的 THIRD_PARTY_LICENSES 清单（含 Go 标准库与非 npm 静态资源）。
 // 任何无法识别许可证的依赖都会直接返回错误并中止发布物构建。
 func GenerateThirdPartyLicenses(repoRoot, binaryPath string) ([]byte, error) {
 	goRecs, goVersion, err := collectGoLicenses(repoRoot, binaryPath)
@@ -240,7 +240,7 @@ func collectWebProdLicenses(webDir string) ([]LicenseRecord, error) {
 }
 
 func collectStaticAssetLicenses(repoRoot string) ([]LicenseRecord, error) {
-	// 检查 web/public 下的静态资源，确保所有非项目自研资源均有明确许可说明（qa Q3）。
+	// 检查 web/public 下的静态资源，确保所有非项目自研资源均有明确许可说明。
 	topoPath := filepath.Join(repoRoot, "web", "public", "topojson", "countries-110m.json")
 	if _, err := os.Stat(topoPath); err != nil {
 		return nil, fmt.Errorf("expected bundled map asset %q: %w", topoPath, err)

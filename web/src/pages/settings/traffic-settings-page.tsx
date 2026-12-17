@@ -124,7 +124,7 @@ export function TrafficSettingsPage() {
   const [initialized, setInitialized] = React.useState(false);
   const [saveError, setSaveError] = React.useState("");
 
-  // 开启网站图标代理前的明确隐私确认弹窗（Spec §3.2 / §5.4）
+  // 开启网站图标代理前的明确隐私确认弹窗
   const [pendingFaviconProvider, setPendingFaviconProvider] =
     React.useState<FaviconProvider | null>(null);
 
@@ -255,7 +255,7 @@ export function TrafficSettingsPage() {
         </Button>
       </div>
 
-      {/* Section 1: Collector & Writer Status (Spec §5.2) */}
+      {/* Section 1: Collector & Writer Status */}
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
@@ -460,7 +460,7 @@ export function TrafficSettingsPage() {
             </CardContent>
           </Card>
 
-          {/* Section 3: GeoIP (Spec §5.3) */}
+          {/* Section 3: GeoIP */}
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-base flex items-center gap-2">
@@ -731,7 +731,7 @@ export function TrafficSettingsPage() {
             </CardContent>
           </Card>
 
-          {/* Section 4: Website Favicon Proxy (Spec §3.2 & §5.4) */}
+          {/* Section 4: Website Favicon Proxy */}
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-base flex items-center gap-2">
@@ -811,7 +811,7 @@ export function TrafficSettingsPage() {
         </form>
       )}
 
-      {/* Explicit privacy confirmation before enabling Favicon proxy (Spec §3.2) */}
+      {/* Explicit privacy confirmation before enabling Favicon proxy */}
       <AlertDialog
         open={Boolean(pendingFaviconProvider)}
         onOpenChange={(open) => {

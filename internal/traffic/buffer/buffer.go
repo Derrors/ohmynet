@@ -47,7 +47,7 @@ type TrafficWriter interface {
 	WriteCountryBatch(ctx context.Context, instanceID string, updates []writer.CountryUpdate) error
 }
 
-// CommitAwareWriter 为支持自定义提交临界区的写落库器扩展接口（M1：使事务提交与内存实时清空原子化）。
+// CommitAwareWriter 为支持自定义提交临界区的写落库器扩展接口（使事务提交与内存实时清空原子化）。
 type CommitAwareWriter interface {
 	WriteTrafficBatchWithCommit(ctx context.Context, instanceID string, updates []writer.TrafficUpdate, commitFn func(commit func() error) error) error
 	WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []writer.CountryUpdate, commitFn func(commit func() error) error) error
@@ -452,7 +452,7 @@ func (b *BatchBuffer) Clear() {
 // 回调内禁止再次调用 BatchBuffer 方法。
 type FlushHooks struct {
 	// CommitLock 在提交 DB 事务与清理实时增量期间持有（通常为按实例的写锁），
-	// 使并发查询在「读 DB + 读实时增量」时绝不会观测到半提交状态（M1）。
+	// 使并发查询在「读 DB + 读实时增量」时绝不会观测到半提交状态。
 	CommitLock         func() (unlock func())
 	OnTrafficCommitted func(remaining []writer.TrafficUpdate)
 	OnCountryCommitted func(remaining []GeoResult)

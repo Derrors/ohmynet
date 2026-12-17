@@ -394,14 +394,14 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		return out, fmt.Errorf("%w: remote_port must be 0-65535", ErrInvalidInput)
 	}
 
-	// Q1 #4：API 校验时始终拒绝域名 local_ip；导入遇域名时已设为 enabled=false（由导入层标记禁用并提示）
+	// API 校验时始终拒绝域名 local_ip；导入遇域名时已设为 enabled=false（由导入层标记禁用并提示）
 	if out.LocalIP != "" && (!fromImport || enabled) {
 		if err := frpengine.ValidateLocalTargetHost(out.LocalIP); err != nil {
 			return out, fmt.Errorf("%w: local_ip: %v", ErrInvalidInput, err)
 		}
 	}
 
-	// M1：在凭据/字段校验前统一按去下划线/连字符并转小写规整键名，防止大小写变体绕过 localAddr/crtPath 等校验。
+	// 在凭据/字段校验前统一按去下划线/连字符并转小写规整键名，防止大小写变体绕过 localAddr/crtPath 等校验。
 	var err error
 	if len(out.Transport) > 0 {
 		out.Transport, err = frpengine.CanonicalizeTransportMap(out.Transport)
@@ -428,7 +428,7 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		}
 	}
 
-	// Q3：严禁 JSON 字段携带明文凭据（不回显哨兵值，API 与导入共享同一校验，review-1 B4）
+	// 严禁 JSON 字段携带明文凭据（不回显哨兵值，API 与导入共享同一校验）
 	if err := checkNoPlaintextSecretsInJSON("transport", out.Transport); err != nil {
 		return out, err
 	}
@@ -442,7 +442,7 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		return out, err
 	}
 
-	// 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径；crtPath 只接受 CERTIFICATE PEM（B5/M1）
+	// 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径；crtPath 只接受 CERTIFICATE PEM
 	if len(out.Plugin) > 0 {
 		if rawType, ok := out.Plugin["type"].(string); ok && strings.TrimSpace(rawType) != "" {
 			pt := strings.ToLower(strings.TrimSpace(rawType))
@@ -476,7 +476,7 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		}
 	}
 
-	// 校验全部 4 个代理凭据引用（Q3）
+	// 校验全部 4 个代理凭据引用
 	if out.SecretKey, err = s.validateFRPSecretRef(ctx, "secret_key", out.SecretKey); err != nil {
 		return out, err
 	}
@@ -490,7 +490,7 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		return out, err
 	}
 
-	// 若未启用（或属于 Q1 禁用但保留模型的类型），跳过运行期 frp 校验；否则用 BuildProxyConfig 做完整结构校验
+	// 若未启用（或属于运行期禁用但保留模型的类型），跳过运行期 frp 校验；否则用 BuildProxyConfig 做完整结构校验
 	if enabled {
 		spec := frpengine.ProxySpec{
 			ID:             "validate",

@@ -69,14 +69,14 @@ type ProbeResult struct {
 	RemoteIPFamily int       `json:"remote_ip_family"` // 0 / 4 / 6
 }
 
-// Prober 对外暴露链路诊断探测接口，便于在单测中替换为假实现（§3 #1）。
+// Prober 对外暴露链路诊断探测接口，便于在单测中替换为假实现。
 type Prober interface {
 	Probe(ctx context.Context, req ProbeRequest) ProbeResult
 	ICMPCapability() netx.ICMPCapability
 }
 
 // NetxProberConfig 配置基于 netx 的真实探测器。
-// 生产配置不提供任何跳过 CheckTargetIP 的选项（§7 #1）。
+// 生产配置不提供任何跳过 CheckTargetIP 的选项。
 type NetxProberConfig struct {
 	NetMgr      *netx.Manager
 	Now         func() time.Time
@@ -120,7 +120,7 @@ func NewNetxProber(cfg NetxProberConfig) *NetxProber {
 		now:         nowFn,
 		icmpCheckFn: checkFn,
 	}
-	// 启动时即检测内核非特权 ICMP 支持状态（D6），不修改 sysctl。
+	// 启动时即检测内核非特权 ICMP 支持状态，不修改 sysctl。
 	_ = p.ICMPCapability()
 	return p
 }
@@ -195,7 +195,7 @@ func (p *NetxProber) Probe(ctx context.Context, req ProbeRequest) ProbeResult {
 
 	kind := strings.ToLower(strings.TrimSpace(req.Target.Kind))
 	if res.Path == PathProxy {
-		// M1（预审修订）：proxy 路径仅支持 https；mihomo 的 HTTP/SOCKS5 入站会在连上游前先回复成功，
+		// proxy 路径仅支持 https；mihomo 的 HTTP/SOCKS5 入站会在连上游前先回复成功，
 		// 经代理的 tcp 探测无意义。
 		if kind != KindHTTPS {
 			res.ErrorCategory = ErrCatOther
@@ -237,7 +237,7 @@ func (p *NetxProber) probeDNS(ctx context.Context, req ProbeRequest, res ProbeRe
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Prober 内部兼容纯 IP（默认 53）与 IP:port（供本地假 DNS 单测使用，A3 #3）。
+	// Prober 内部兼容纯 IP（默认 53）与 IP:port（供本地假 DNS 单测使用）。
 	normServer, srvIP, err := netx.NormalizeDNSUpstream(req.Target.Address)
 	if err != nil {
 		res.ErrorCategory = ErrCatOther
@@ -413,7 +413,7 @@ func (p *NetxProber) probeHTTPS(ctx context.Context, req ProbeRequest, res Probe
 	resp, err := client.Do(httpReq)
 	elapsed := time.Since(start)
 	if resp != nil && resp.Body != nil {
-		// §3 #4：响应体一个字节都不读，读完响应头立即关闭。
+		// 响应体一个字节都不读，读完响应头立即关闭。
 		_ = resp.Body.Close()
 	}
 

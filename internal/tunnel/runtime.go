@@ -18,10 +18,10 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// 生命周期管理（M3b §4 #7、§3 #4）
+// 生命周期管理
 // -----------------------------------------------------------------------------
 
-// updateServerColsTx 仅更新 frp_servers 指定的列（用于运行时列或配置列分别更新，互不覆写，M3b review-2 §2 #1）。
+// updateServerColsTx 仅更新 frp_servers 指定的列（用于运行时列或配置列分别更新，互不覆写）。
 func updateServerColsTx(dbApp core.App, serverID string, cols map[string]any) error {
 	if strings.TrimSpace(serverID) == "" || len(cols) == 0 {
 		return nil
@@ -65,7 +65,7 @@ func updateProxyColsTx(dbApp core.App, proxyID string, cols map[string]any) erro
 	return err
 }
 
-// updateProxyRuntimeCols 仅更新 frp_proxies 的运行时列（boot_status / last_error），绝不覆盖配置列（review-1 B2）。
+// updateProxyRuntimeCols 仅更新 frp_proxies 的运行时列（boot_status / last_error），绝不覆盖配置列。
 func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) error {
 	return updateProxyColsTx(s.app, proxyID, cols)
 }
@@ -183,7 +183,7 @@ func (s *Service) autoStartServers(ctx context.Context) {
 // frpengine.Observer 实现（写回 DB 状态、写审计与日志）
 // -----------------------------------------------------------------------------
 
-// OnServerState 在 frpc 状态迁移时仅写回运行时列（不覆写用户并发编辑的配置列，review-1 B2）。
+// OnServerState 在 frpc 状态迁移时仅写回运行时列（不覆写用户并发编辑的配置列）。
 func (s *Service) OnServerState(serverID string, state frpengine.ServerState, boundLocalIP string, lastErr string) {
 	s.serverStateMu.Lock()
 	if s.serverLastState == nil {
@@ -210,7 +210,7 @@ func (s *Service) OnServerState(serverID string, state frpengine.ServerState, bo
 	}
 }
 
-// OnProxiesObserved 在代理在线/离线/错误状态变化时仅写回运行时列并写入审计日志（M3b §4 #5、review-1 B2）。
+// OnProxiesObserved 在代理在线/离线/错误状态变化时仅写回运行时列并写入审计日志。
 func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRuntimeState) {
 	for _, st := range states {
 		if st.ID == "" {
@@ -264,7 +264,7 @@ func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRun
 	}
 }
 
-// OnUnexpectedExit 记录 frpc 意外退出日志与审计（M3b §4 #5）。
+// OnUnexpectedExit 记录 frpc 意外退出日志与审计。
 func (s *Service) OnUnexpectedExit(serverID string, exitErr error) {
 	errMsg := ""
 	if exitErr != nil {
@@ -288,7 +288,7 @@ func (s *Service) OnStopped(serverID string) {
 }
 
 // -----------------------------------------------------------------------------
-// frpengine.ConfigLoader（运行期组装：netx 解析、物理源 IP、密钥库解密、Q1/Q5 校验）
+// frpengine.ConfigLoader（运行期组装：netx 解析、物理源 IP、密钥库解密、能力与 TLS CA 校验）
 // -----------------------------------------------------------------------------
 
 func isServerTLSEnabled(tr frpengine.TransportSpec) bool {
@@ -574,7 +574,7 @@ func (s *Service) markProxyRuntimeError(p *core.Record, reason string) {
 }
 
 // -----------------------------------------------------------------------------
-// 导出 frpc.toml & 日志查询/SSE 票据（M3b §4 #3、#6、Q2、Q3）
+// 导出 frpc.toml & 日志查询/SSE 票据
 // -----------------------------------------------------------------------------
 
 // ExportServerToml 导出指定服务器的 frpc.toml；默认脱敏（includeSecrets=false），
@@ -665,7 +665,7 @@ func (s *Service) ExportServerToml(ctx context.Context, actor, ip, serverID stri
 		return nil, err
 	}
 
-	// 导出带凭据时强制记录审计日志（M3b §4 #6）
+	// 导出带凭据时强制记录审计日志
 	if includeSecrets {
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,

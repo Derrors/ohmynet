@@ -41,7 +41,7 @@ type InstanceProvider interface {
 	RegisterHooks(hooks mihomo.InstanceHooks)
 }
 
-// OwnDomainSource 定义 traffic 查询已启用自有服务域名集合的最小接口（M3d §3，遵循 design §9 模块边界）。
+// OwnDomainSource 定义 traffic 查询已启用自有服务域名集合的最小接口（遵循 docs/design.md §9 模块边界）。
 type OwnDomainSource interface {
 	EnabledHostnames(ctx context.Context) (map[string]struct{}, error)
 }
@@ -164,7 +164,7 @@ type Service struct {
 	afterRealtimePinHook  func(instanceID string, attempt int)
 	consistentReadRetries atomic.Int64
 
-	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合（M3d §3 / M6），
+	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合，
 	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
 	ownDomainsMu        sync.RWMutex
 	ownDomainSrc        OwnDomainSource
@@ -247,7 +247,7 @@ func (s *Service) nowTime() time.Time {
 	return time.Now()
 }
 
-// SetOwnDomainSource 注入自有服务域名数据源（由 exposure.Service 提供）并清空旧缓存（M3d §3 / M6）。
+// SetOwnDomainSource 注入自有服务域名数据源（由 exposure.Service 提供）并清空旧缓存。
 func (s *Service) SetOwnDomainSource(src OwnDomainSource) {
 	s.ownDomainsMu.Lock()
 	s.ownDomainSrc = src
@@ -258,7 +258,7 @@ func (s *Service) SetOwnDomainSource(src OwnDomainSource) {
 	s.ownDomainsMu.Unlock()
 }
 
-// InvalidateOwnDomains 在 Exposure 启用/禁用/删除/改域名后失效自有域名内存缓存（M3d §3 / M6）。
+// InvalidateOwnDomains 在 Exposure 启用/禁用/删除/改域名后失效自有域名内存缓存。
 func (s *Service) InvalidateOwnDomains() {
 	s.ownDomainsMu.Lock()
 	s.ownDomainsCache = nil
@@ -296,7 +296,7 @@ func (s *Service) getOwnDomains(ctx context.Context) map[string]struct{} {
 		}
 	}
 	s.ownDomainsMu.Lock()
-	// M6：仅当数据源未切换且代计数未变化（期间无并发失效）时才回填缓存，防止回填旧值。
+	// 仅当数据源未切换且代计数未变化（期间无并发失效）时才回填缓存，防止回填旧值。
 	if s.ownDomainSrc == src && s.ownDomainsGen == gen {
 		s.ownDomainsCache = norm
 		s.ownDomainsLoaded = true
@@ -844,7 +844,7 @@ func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResu
 	return s.favicon.Fetch(ctx, cfg.Provider, domain)
 }
 
-// GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码，R2 S2）。
+// GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码）。
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
 	cfg := s.settings
@@ -1484,7 +1484,7 @@ func (s *Service) GetDeviceStats(ctx context.Context, instanceID string, tr quer
 	return out, nil
 }
 
-// RecentSourceIPs 返回最近 window 时间窗口内所有已启用 mihomo 实例上观测到的去重源 IP 列表（M5 D10 / §3.1 #4）。
+// RecentSourceIPs 返回最近 window 时间窗口内所有已启用 mihomo 实例上观测到的去重源 IP 列表。
 // 仅暴露源 IP 字符串，不包含任何连接明细、域名或流量计数；供 device 模块经最小接口只读消费。
 func (s *Service) RecentSourceIPs(ctx context.Context, window time.Duration) ([]string, error) {
 	if window <= 0 {

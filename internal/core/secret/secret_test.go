@@ -579,7 +579,7 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 		t.Fatalf("expected new plaintext, got %q err=%v", got, err)
 	}
 
-	// S7：跨模块作用域隔离——ddns/geoip 不得解密 mihomo 密钥，mihomo 不得解密 cloudflare 密钥。
+	// 跨模块作用域隔离——ddns/geoip 不得解密 mihomo 密钥，mihomo 不得解密 cloudflare 密钥。
 	if _, err := secSvc.Resolve(secret.WithCaller(ctx, "ddns"), s.ID); !errors.Is(err, secret.ErrScopeMismatch) {
 		t.Fatalf("expected ErrScopeMismatch for ddns resolving mihomo secret, got %v", err)
 	}
@@ -667,7 +667,7 @@ func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
 	}
 }
 
-// TestSecretKindEnumValidationAndAllowedKindsAPI 验证 R2：
+// TestSecretKindEnumValidationAndAllowedKindsAPI 验证：
 // 1. GET /api/secrets 返回完整的 allowed_kinds 枚举清单；
 // 2. 新建支持全部 7 个枚举值（大小写归一），空值默认 "generic"，非法值返回 400 并列出允许值；
 // 3. 更新修改 kind 时拒绝空值与非法值；
@@ -705,7 +705,7 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 		t.Fatalf("expected 400 with allowed kinds hint, got %d %s", recBad.Code, recBad.Body.String())
 	}
 
-	// 2b. R4/S2/M3c: HTTP POST /api/secrets 禁止用户手动新建 tls_key、acme_account 与 agent（含大写），返回 403
+	// 2b. HTTP POST /api/secrets 禁止用户手动新建 tls_key、acme_account 与 agent（含大写），返回 403
 	for _, sysKind := range []string{secret.KindTLSKey, "TLS_KEY", secret.KindACMEAccount, "ACME_ACCOUNT", secret.KindAgent, "AGENT"} {
 		body := fmt.Sprintf(`{"name":"api-block-%s","kind":%q,"value":"dummy-pem"}`, strings.ToLower(sysKind), sysKind)
 		reqSys := httptest.NewRequest(http.MethodPost, "/api/secrets", strings.NewReader(body))
@@ -714,11 +714,11 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 		recSys := httptest.NewRecorder()
 		mux.ServeHTTP(recSys, reqSys)
 		if recSys.Code != http.StatusForbidden {
-			t.Fatalf("R4/M3c: expected 403 creating system-managed kind %q via POST /api/secrets, got %d %s", sysKind, recSys.Code, recSys.Body.String())
+			t.Fatalf("expected 403 creating system-managed kind %q via POST /api/secrets, got %d %s", sysKind, recSys.Code, recSys.Body.String())
 		}
 	}
 
-	// M3c §3: kind=agent 仅允许 agent 模块使用，所有其他模块与 default 分支均拒绝。
+	// kind=agent 仅允许 agent 模块使用，所有其他模块与 default 分支均拒绝。
 	if !secret.IsKindAllowedForModule("agent", secret.KindAgent) {
 		t.Fatalf("expected agent module to be allowed to use kind=agent")
 	}
@@ -796,7 +796,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 	_, _, secSvc, _, _ := setupSecretTestEnv(t)
 	ctx := context.Background()
 
-	// 1. 作用域矩阵（M3a §3.1）
+	// 1. 作用域矩阵
 	cases := []struct {
 		module  string
 		kind    string
@@ -831,7 +831,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"mihomo_config", secret.KindMihomo, true},
 		{"mihomo_config", secret.KindTLSKey, false},
 
-		// S1 / M3b D5: 未知模块（含未设置 caller 时的 "unknown"）禁止解密高敏密钥与 frp 凭据；
+		// 未知模块（含未设置 caller 时的 "unknown"）禁止解密高敏密钥与 frp 凭据；
 		// frp 仅允许 tunnel 模块解密，且 tunnel 不得解密其他 kind。
 		{"tunnel", secret.KindFRP, true},
 		{"tunnel", secret.KindGeneric, false},
@@ -852,7 +852,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"some_unknown_mod", secret.KindBasicAuth, false},
 		{"some_unknown_mod", secret.KindFRP, false},
 
-		// M4a D7: proxy kind 仅允许 proxy 模块解密，其他模块及未知模块一律拒绝。
+		// proxy kind 仅允许 proxy 模块解密，其他模块及未知模块一律拒绝。
 		{"proxy", secret.KindProxy, true},
 		{"proxy", secret.KindGeneric, false},
 		{"proxy", secret.KindMihomo, false},
@@ -868,7 +868,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		{"unknown", secret.KindProxy, false},
 		{"some_unknown_mod", secret.KindProxy, false},
 
-		// M5 D8: device kind 仅允许 device 模块解密，其他模块及未知模块一律拒绝。
+		// device kind 仅允许 device 模块解密，其他模块及未知模块一律拒绝。
 		{"device", secret.KindDevice, true},
 		{"device", secret.KindGeneric, false},
 		{"device", secret.KindMihomo, false},
@@ -891,7 +891,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		}
 	}
 
-	// 2. basic_auth 仅存 bcrypt 哈希，永不存明文密码（M3a §4.6 / C3）
+	// 2. basic_auth 仅存 bcrypt 哈希，永不存明文密码
 	sentinelPlain := "SENTINEL-BASIC-AUTH-PASS-9942"
 	created, err := secSvc.Create(ctx, "admin1", "192.0.2.1", secret.CreateInput{
 		Name:  "ingress-admin-auth",
@@ -947,7 +947,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput switching generic->basic_auth without new credential, got %v", err)
 	}
 
-	// S2: 系统托管私钥（tls_key / acme_account）禁止修改 kind 或 value，且普通密钥禁止改 kind 为系统托管类型
+	// 系统托管私钥（tls_key / acme_account）禁止修改 kind 或 value，且普通密钥禁止改 kind 为系统托管类型
 	for _, sysKind := range []string{secret.KindTLSKey, secret.KindACMEAccount} {
 		sysSec, err := secSvc.Create(ctx, "system:acme", "", secret.CreateInput{
 			Name:  "sys-" + sysKind,
@@ -957,7 +957,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create %s: %v", sysKind, err)
 		}
-		// S1: 未知 caller 不得解密
+		// 未知 caller 不得解密
 		if _, err := secSvc.Resolve(ctx, sysSec.ID); !errors.Is(err, secret.ErrScopeMismatch) {
 			t.Fatalf("expected ErrScopeMismatch for unknown caller resolving %s, got %v", sysKind, err)
 		}
@@ -983,7 +983,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 		}
 	}
 
-	// S13: 删除被业务模块引用的密钥必须返回 ErrInUse
+	// 删除被业务模块引用的密钥必须返回 ErrInUse
 	secSvc.RegisterRefCheckerForTest(func(_ context.Context, secretID string) ([]string, error) {
 		if secretID == created.ID {
 			return []string{"ingress_route:portal.example.com"}, nil

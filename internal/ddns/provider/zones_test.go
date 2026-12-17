@@ -104,7 +104,7 @@ func TestProviderListZonesAndLongestMatch(t *testing.T) {
 		t.Fatalf("expected notexample.org not to match example.org")
 	}
 
-	// 4. B1 #4: 所有服务商（fake / cloudflare / aliyun）对空 Record ID 的 Delete 均统一拒绝，禁止按名称盲删。
+	// 4. 所有服务商（fake / cloudflare / aliyun）对空 Record ID 的 Delete 均统一拒绝，禁止按名称盲删。
 	emptyRec := provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A"}
 	fakeStore := provider.NewFakeStore()
 	seeded := fakeStore.Seed("p-fake", provider.Record{Zone: "example.com", Name: "app.example.com", Type: "A", Value: "203.0.113.9"})

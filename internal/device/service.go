@@ -160,7 +160,7 @@ func (s *Service) setUnmatchedTrafficIPs(ips []string) {
 	s.trafficHintMu.Unlock()
 }
 
-// UnmatchedTrafficIPs 返回最近一轮发现中「有流量但邻居表与设备清单中不存在」的源 IP 提示列表（§3.1 #4）。
+// UnmatchedTrafficIPs 返回最近一轮发现中「有流量但邻居表与设备清单中不存在」的源 IP 提示列表。
 func (s *Service) UnmatchedTrafficIPs() []string {
 	s.trafficHintMu.RLock()
 	defer s.trafficHintMu.RUnlock()
@@ -586,7 +586,7 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	return nil
 }
 
-// checkUniquenessLocked 按 B2 要求校验主 MAC、全部 alias_macs 与手动 IP 的全局唯一性（冲突返回 ErrConflict / 409）。
+// checkUniquenessLocked 校验主 MAC、全部 alias_macs 与手动 IP 的全局唯一性（冲突返回 ErrConflict / 409）。
 func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac string, aliasMACs, ips []string) error {
 	wantMACs := make(map[string]struct{}, 1+len(aliasMACs))
 	if mac != "" {

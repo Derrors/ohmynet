@@ -85,13 +85,13 @@ func TestDeviceSubUpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testi
 		t.Fatal(err)
 	}
 	if rec.GetString("template") != wantTemplate {
-		t.Fatalf("B2: template overwritten by concurrent rotate: got %q", rec.GetString("template"))
+		t.Fatalf("template overwritten by concurrent rotate: got %q", rec.GetString("template"))
 	}
 	if code, _ := fetchDeviceSubFromIP(t, h, sub.Token, "192.168.1.71:40000"); code != http.StatusNotFound {
-		t.Fatalf("B2: old token expected 404, got %d", code)
+		t.Fatalf("old token expected 404, got %d", code)
 	}
 	if code, body := fetchDeviceSubFromIP(t, h, rotRes.Token, "192.168.1.72:40000"); code != http.StatusOK || !strings.Contains(body, "mixed-port: 17890") {
-		t.Fatalf("B2: new token expected 200 with updated template, got code=%d", code)
+		t.Fatalf("new token expected 200 with updated template, got code=%d", code)
 	}
 
 	// 2. 并发拉取在定向 UPDATE 前被轮换 -> 返回 404 且不写 proxy.device_sub.fetch 审计。
@@ -112,7 +112,7 @@ func TestDeviceSubUpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testi
 	}
 	afterAudits := countAuditByAction(t, e.svcs, "proxy.device_sub.fetch")
 	if afterAudits != beforeAudits {
-		t.Fatalf("B2: rejected racing fetch must NOT record proxy.device_sub.fetch audit (before=%d after=%d)", beforeAudits, afterAudits)
+		t.Fatalf("rejected racing fetch must NOT record proxy.device_sub.fetch audit (before=%d after=%d)", beforeAudits, afterAudits)
 	}
 }
 
@@ -363,7 +363,7 @@ func TestDeployedArtifactInterleavingCASGuard(t *testing.T) {
 		t.Fatalf("fetch after CAS mismatch expected 200 (backfill C2), got %d", code)
 	}
 	if !strings.Contains(body, markerC2) || strings.Contains(body, markerC1) {
-		t.Fatalf("M3 violated: expected C2 (%q) without stale C1 (%q)", markerC2, markerC1)
+		t.Fatalf("expected C2 (%q) without stale C1 (%q)", markerC2, markerC1)
 	}
 }
 
@@ -379,7 +379,7 @@ func TestDeployedSecretCountMatchesInstancesAndReimportNoopApply(t *testing.T) {
 	sub1 := createTestDeviceSub(t, e, "m9-inst1")
 
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
-		t.Fatalf("M9: expected 1 deployed secret for 1 instance, got %d", got)
+		t.Fatalf("expected 1 deployed secret for 1 instance, got %d", got)
 	}
 
 	// 创建第二个 full 模式实例，验证密钥数 == 2。
@@ -427,15 +427,15 @@ rules:
 		t.Fatal(err)
 	}
 	if got := countDeployedSecrets(t, e.svcs); got != 2 {
-		t.Fatalf("M9: expected 2 deployed secrets for 2 instances, got %d", got)
+		t.Fatalf("expected 2 deployed secrets for 2 instances, got %d", got)
 	}
 
-	// M10：inst1 切 off（密钥立刻减少到 1）-> 编辑磁盘 -> 重新导入 -> 切回 full（不 Apply）-> /sub 404 且 Preview 提示需先 Apply。
+	// inst1 切 off（密钥立刻减少到 1）-> 编辑磁盘 -> 重新导入 -> 切回 full（不 Apply）-> /sub 404 且 Preview 提示需先 Apply。
 	if _, err := e.svcs.Proxy.SwitchProxyMode(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.ProxyModeOff); err != nil {
 		t.Fatal(err)
 	}
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
-		t.Fatalf("M9/M10: expected 1 deployed secret after inst1 switched off, got %d", got)
+		t.Fatalf("expected 1 deployed secret after inst1 switched off, got %d", got)
 	}
 	const m10Marker = "m10-noop-apply-marker.example.com"
 	rawCfg, _ := os.ReadFile(e.cfgPath)
@@ -453,42 +453,42 @@ rules:
 		t.Fatal(err)
 	}
 	if code, _ := fetchDeviceSubFromIP(t, h, sub1.Token, "192.168.1.91:40000"); code != http.StatusNotFound {
-		t.Fatalf("M10: expected 404 after reimport+full before Apply, got %d", code)
+		t.Fatalf("expected 404 after reimport+full before Apply, got %d", code)
 	}
 	if _, pErr := e.svcs.Proxy.PreviewDeviceSubscription(e.ctx, sub1.ID, nil); !errors.Is(pErr, proxy.ErrDeployedArtifactMissing) {
-		t.Fatalf("M10: expected ErrDeployedArtifactMissing on preview before Apply, got %v", pErr)
+		t.Fatalf("expected ErrDeployedArtifactMissing on preview before Apply, got %v", pErr)
 	}
 
-	// M10：导入后第一次 Preview 为 noop，执行 noop Apply 必须能写出新记录，且 /sub 立即返回含 m10Marker 的 200！
+	// 导入后第一次 Preview 为 noop，执行 noop Apply 必须能写出新记录，且 /sub 立即返回含 m10Marker 的 200！
 	noopPrev, err := e.svcs.Proxy.PreviewApply(e.ctx, e.instID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !noopPrev.Noop {
-		t.Fatalf("M10: expected first preview after reimport to be noop; summary=%+v diff:\n%s", noopPrev.Summary, noopPrev.RedactedConfigDiff)
+		t.Fatalf("expected first preview after reimport to be noop; summary=%+v diff:\n%s", noopPrev.Summary, noopPrev.RedactedConfigDiff)
 	}
 	if _, err := e.svcs.Proxy.ApplyPlan(e.ctx, "admin1", "192.0.2.1", e.instID, noopPrev.PlanID); err != nil {
-		t.Fatalf("M10: noop ApplyPlan failed: %v", err)
+		t.Fatalf("noop ApplyPlan failed: %v", err)
 	}
 	if got := countDeployedSecrets(t, e.svcs); got != 2 {
-		t.Fatalf("M9: expected 2 deployed secrets after inst1 noop apply, got %d", got)
+		t.Fatalf("expected 2 deployed secrets after inst1 noop apply, got %d", got)
 	}
 	if code, body := fetchDeviceSubFromIP(t, h, sub1.Token, "192.168.1.92:40000"); code != http.StatusOK || !strings.Contains(body, m10Marker) {
-		t.Fatalf("M10: expected 200 with %q after noop apply, got code=%d hasMarker=%v", m10Marker, code, strings.Contains(body, m10Marker))
+		t.Fatalf("expected 200 with %q after noop apply, got code=%d hasMarker=%v", m10Marker, code, strings.Contains(body, m10Marker))
 	}
 
-	// M9：依次删除两台实例，密钥库中 proxy-deployed-* 数量严格降至 1 -> 0。
+	// 依次删除两台实例，密钥库中 proxy-deployed-* 数量严格降至 1 -> 0。
 	if err := e.svcs.Mihomo.DeleteInstance(e.ctx, "admin1", "192.0.2.1", e.instID, false); err != nil {
 		t.Fatalf("delete inst1: %v", err)
 	}
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
-		t.Fatalf("M9: expected 1 deployed secret after deleting inst1, got %d", got)
+		t.Fatalf("expected 1 deployed secret after deleting inst1, got %d", got)
 	}
 	if err := e.svcs.Mihomo.DeleteInstance(e.ctx, "admin1", "192.0.2.1", inst2.Id, false); err != nil {
 		t.Fatalf("delete inst2: %v", err)
 	}
 	if got := countDeployedSecrets(t, e.svcs); got != 0 {
-		t.Fatalf("M9: expected 0 deployed secrets after deleting both instances, got %d", got)
+		t.Fatalf("expected 0 deployed secrets after deleting both instances, got %d", got)
 	}
 }
 
@@ -522,10 +522,10 @@ func TestDeviceSubRateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing
 		hit(fmt.Sprintf("fd00:db8:%x::1", i))
 	}
 	if keys := e.svcs.Proxy.SubRateLimiterKeyCount(); keys > 4096 {
-		t.Fatalf("S5: rate limiter exceeded 4096 key cap: %d", keys)
+		t.Fatalf("rate limiter exceeded 4096 key cap: %d", keys)
 	}
 	if c := hit("192.168.1.66"); c != http.StatusTooManyRequests {
-		t.Fatalf("S5: banned IPv4 was evicted by 4100 distinct /64 keys; got %d", c)
+		t.Fatalf("banned IPv4 was evicted by 4100 distinct /64 keys; got %d", c)
 	}
 
 	// 2. 同一 IPv6 /64 子网内 11 个不同主机地址共享一个桶，第 11 次触发 429。
@@ -535,6 +535,6 @@ func TestDeviceSubRateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing
 		}
 	}
 	if c := hit("fd00:db8:cafe::ffff"); c != http.StatusTooManyRequests {
-		t.Fatalf("S5: 11th failure in same IPv6 /64 expected 429, got %d", c)
+		t.Fatalf("11th failure in same IPv6 /64 expected 429, got %d", c)
 	}
 }

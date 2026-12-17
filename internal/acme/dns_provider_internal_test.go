@@ -61,7 +61,7 @@ func startLocalUDPServer(t *testing.T, handler dns.HandlerFunc) (addr string, po
 	return pc.LocalAddr().String(), p
 }
 
-// TestPreCheckTwoAuthoritativeNSAndCancel 覆盖 M7 与 M10 核心要求：
+// TestPreCheckTwoAuthoritativeNSAndCancel 覆盖权威 NS 预检与上下文取消的核心要求：
 // - 使用两个本地权威 NS 验证 discoverZoneAndNS 与「所有 NS 均返回该值才通过」；
 // - 仅一个 NS 有值返回 (false, nil)；
 // - 两个 NS 都有值返回 (true, nil)；
@@ -230,7 +230,7 @@ func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 		t.Fatalf("case 4 (NS lookup failure): want (false, nil), got (%v, %v)", ok, err)
 	}
 
-	// 5. M7: ctx 已取消时必须返回 (true, context.Canceled) 立即终止 lego wait.For 轮询
+	// 5. ctx 已取消时必须返回 (true, context.Canceled) 立即终止 lego wait.For 轮询
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	pCanceled := makeProvider(canceledCtx)
@@ -240,7 +240,7 @@ func TestPreCheckTwoAuthoritativeNSAndCancel(t *testing.T) {
 	}
 }
 
-// TestPresentPersistsPendingTXTBeforeAddTXT 验证 M10：
+// TestPresentPersistsPendingTXTBeforeAddTXT 验证：
 // Present 必须先持久化 acme_pending_txt 再调用 AddTXT；当 AddTXT 失败且即时回滚也失败时，待清理表必须保留该记录供后续补清。
 func TestPresentPersistsPendingTXTBeforeAddTXT(t *testing.T) {
 	app := pbtest.NewApp(t)

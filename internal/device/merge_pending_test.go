@@ -11,7 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 )
 
-// TestDiscoveryNeverOverwritesUserMaintainedFields 覆盖 M5 D1 / §7 #4 表格测试：
+// TestDiscoveryNeverOverwritesUserMaintainedFields 覆盖设备发现不覆盖手动维护字段的表格测试：
 // 先由用户手动编辑 name、kind、notes、ips、vendor，再执行各类来源发现，断言用户维护字段 100% 不变。
 func TestDiscoveryNeverOverwritesUserMaintainedFields(t *testing.T) {
 	t.Parallel()
@@ -89,11 +89,11 @@ func TestDiscoveryNeverOverwritesUserMaintainedFields(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Get: %v", err)
 			}
-			// D1 断言：用户字段纹丝不动
+			// 断言：用户手动维护字段纹丝不动
 			if got.Name != "My Custom Host" || got.Kind != device.KindHost ||
 				got.Notes != "Do not touch my notes" || got.Vendor != "User Custom Vendor" ||
 				len(got.IPs) != 1 || got.IPs[0] != "192.168.1.10" {
-				t.Fatalf("D1 violated: user-maintained fields altered: %+v", got)
+				t.Fatalf("user-maintained fields altered: %+v", got)
 			}
 			if !got.Confirmed || got.Source != device.SourceManual {
 				t.Fatalf("expected manual confirmed device preserved, got source=%q confirmed=%v", got.Source, got.Confirmed)
@@ -108,7 +108,7 @@ func TestDiscoveryNeverOverwritesUserMaintainedFields(t *testing.T) {
 	}
 }
 
-// TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC 覆盖 D2/D3/D4/§3.2 全部核心合并规则。
+// TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC 覆盖设备发现核心合并规则（TTL、IP 漂移与随机 MAC）。
 func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
@@ -230,7 +230,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 
 	devA := byMAC["00:00:5e:00:53:aa"]
 	if devA.Confirmed || devA.Source != device.SourceDiscovered {
-		t.Fatalf("D3: expected pending discovered device A, got %+v", devA)
+		t.Fatalf("expected pending discovered device A, got %+v", devA)
 	}
 	if devA.MACRandomized || devA.Vendor != "Example Corp" || devA.VendorSource != device.VendorSourceOUI {
 		t.Fatalf("expected non-randomized MAC with OUI vendor, got %+v", devA)
@@ -247,12 +247,12 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 
 	devRand := byMAC["02:00:00:00:00:11"]
 	if !devRand.MACRandomized || devRand.Vendor != "" {
-		t.Fatalf("D4: randomized MAC must set mac_randomized=true and skip OUI, got %+v", devRand)
+		t.Fatalf("randomized MAC must set mac_randomized=true and skip OUI, got %+v", devRand)
 	}
 	// 冲突 IP 192.168.1.50 绝不能写入 devRand.DiscoveredIPs，但应出现在 IPConflicts 中提示 UI
 	for _, dip := range devRand.DiscoveredIPs {
 		if dip.IP == "192.168.1.50" {
-			t.Fatalf("§3.2 violated: conflicting manual IP written to discovered_ips")
+			t.Fatalf("conflicting manual IP written to discovered_ips")
 		}
 	}
 	if len(devRand.IPConflicts) != 1 || devRand.IPConflicts[0].IP != "192.168.1.50" {
@@ -275,7 +275,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 	}
 	devA2, _ := env.svc.Get(ctx, devA.ID)
 	if devA2.Hostname != "MDNS-Host" {
-		t.Fatalf("§3.2: mDNS hostname must take precedence over SSDP, got %q", devA2.Hostname)
+		t.Fatalf("mDNS hostname must take precedence over SSDP, got %q", devA2.Hostname)
 	}
 
 	// 验证 IP 换 MAC（192.168.1.102 从 devRand 迁移到 devA）
@@ -320,7 +320,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 	}
 	manualAfter, _ := env.svc.Get(ctx, manualDev.ID)
 	if len(manualAfter.IPs) != 1 || manualAfter.IPs[0] != "192.168.1.50" {
-		t.Fatalf("D2: manual IPs must never expire, got %+v", manualAfter.IPs)
+		t.Fatalf("manual IPs must never expire, got %+v", manualAfter.IPs)
 	}
 	// 确认之前仅对非随机 MAC 查过 OUI
 	if ouiCalls.Load() == 0 {
@@ -328,7 +328,7 @@ func TestDiscoveryMergeRulesTTLConflictIPMoveAndRandomizedMAC(t *testing.T) {
 	}
 }
 
-// TestPendingConfirmMergeIgnoreAndRBAC 覆盖 D3 待确认流转（确认、合并、忽略、取消忽略）与 HTTP RBAC。
+// TestPendingConfirmMergeIgnoreAndRBAC 覆盖待确认设备流转（确认、合并、忽略、取消忽略）与 HTTP RBAC。
 func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
@@ -442,10 +442,10 @@ func TestPendingConfirmMergeIgnoreAndRBAC(t *testing.T) {
 	}
 }
 
-// TestSmartPendingNamingModelExtractionKindInferenceAndD1Protection 验证：
+// TestSmartPendingNamingModelExtractionKindInferenceAndManualProtection 验证：
 //  1. 先 neighbor 建出 Device-XXXXXX 后，mDNS/SSDP/PTR 自动升级待确认设备的名称、型号与类型（router/host）；
 //  2. 随机 MAC 的 Apple 终端通过 mDNS TXT 获取型号与 Apple 厂商，且不因 _smb._tcp 误判为 host；
-//  3. 用户手动编辑待确认/已确认设备的名称、类型或型号后，后续发现绝不覆盖（D1）；
+//  3. 用户手动编辑待确认/已确认设备的名称、类型或型号后，后续发现绝不覆盖；
 //  4. reset_model_auto 恢复从观测记录中识别的型号；
 //  5. 主机名优先级严格满足 mDNS > SSDP > PTR。
 func TestSmartPendingNamingModelExtractionKindInferenceAndManualProtection(t *testing.T) {
@@ -564,7 +564,7 @@ func TestSmartPendingNamingModelExtractionKindInferenceAndManualProtection(t *te
 		t.Fatalf("expected mDNS to override PTR and stay protected from later PTR, got %+v", printerAfter)
 	}
 
-	// 验证用户手动编辑待确认设备的名称和型号后，发现流程绝不覆盖（D1）
+	// 验证用户手动编辑待确认设备的名称和型号后，发现流程绝不覆盖
 	customName := "My Living Room NAS"
 	customModel := "Custom NAS Box"
 	edited, err := env.svc.Update(ctx, "admin1", "192.0.2.1", nas.ID, device.UpdateInput{

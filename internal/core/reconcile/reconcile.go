@@ -12,13 +12,13 @@ import (
 // Executor 将该步骤标记为 StatusSkipped（不会记为 StatusApplied，也不会触发失败或回滚）。
 var ErrStepSkipped = errors.New("reconcile step skipped")
 
-// StepWarning 表示结构化的单步执行告警（告警码 + 插值参数），供前端按语言翻译（R3 / C11）。
+// StepWarning 表示结构化的单步执行告警（告警码 + 插值参数），供前端按语言翻译。
 type StepWarning struct {
 	Code   string         `json:"code"`
 	Params map[string]any `json:"params,omitempty"`
 }
 
-// CodedError 由模块返回，用于为步骤错误或 ManualAction 附加可供前端翻译的结构化错误码与参数（R3）。
+// CodedError 由模块返回，用于为步骤错误或 ManualAction 附加可供前端翻译的结构化错误码与参数。
 type CodedError interface {
 	error
 	ErrorCode() string
@@ -184,7 +184,7 @@ func AddStepWarning(ctx context.Context, warning string) {
 	}
 }
 
-// AddStepWarningCode 在 ApplyChange 执行期间向当前 StepResult 追加一条结构化非致命告警（R3 / C11，参数自动脱敏）。
+// AddStepWarningCode 在 ApplyChange 执行期间向当前 StepResult 追加一条结构化非致命告警（参数自动脱敏）。
 func AddStepWarningCode(ctx context.Context, code string, params map[string]any) {
 	if ctx == nil || code == "" {
 		return

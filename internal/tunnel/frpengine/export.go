@@ -32,7 +32,7 @@ type ExportOutput struct {
 	CertFiles []ExportedCertFile
 }
 
-// ExportToml 将服务器与已启用代理/访问者渲染为原生 frpc 可直接加载的 frpc.toml（裸 name，遵循 Q2）：
+// ExportToml 将服务器与已启用代理/访问者渲染为原生 frpc 可直接加载的 frpc.toml（裸 name）：
 //   - 默认（IncludeSecrets=false）将所有 token、secretKey、httpPassword、私钥替换为 "<redacted>"；
 //   - TLS 与插件证书替换为 certs/... 相对路径，并在顶部注释与 CertFiles 中列出。
 func ExportToml(in ExportInput) (*ExportOutput, error) {

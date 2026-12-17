@@ -28,12 +28,12 @@ import (
 	"github.com/miekg/dns"
 )
 
-// TestPebbleDNS01ZeroLegoDNSQueries 验证 M3a §3.2 / C5 / §7.6：
+// TestPebbleDNS01ZeroLegoDNSQueries 验证：
 // 对 Pebble + pebble-challtestsrv 签发 test.example.com 与 *.test.example.com 证书，
 // 将本地 127.0.0.1 计数 UDP DNS 服务器注入 lego（dns01.AddRecursiveNameservers），
 // 签发成功后断言该计数 DNS 服务器收到的查询数为 0（证明 lego 自身未发起任何未绑定 DNS 查询）。
 //
-// 运行方式（需先启动 Pebble 与 pebble-challtestsrv，详见 .local/stages/M3a/report.md）：
+// 运行方式（需先启动 Pebble 与 pebble-challtestsrv）：
 //
 //	PEBBLE_DIR_URL=https://127.0.0.1:14000/dir \
 //	PEBBLE_CA_FILE=/path/to/pebble.minica.pem \
@@ -81,7 +81,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	go func() { _ = countingSrv.ActivateAndServe() }()
 	defer func() { _ = countingSrv.Shutdown() }()
 
-	// S3 自检 1：直接向计数 DNS 发一次查询，确认计数器确实能统计到
+	// 自检 1：直接向计数 DNS 发一次查询，确认计数器确实能统计到
 	probeMsg := new(dns.Msg)
 	probeMsg.SetQuestion("selfcheck.example.com.", dns.TypeTXT)
 	probeClient := &dns.Client{Net: "udp4", Timeout: 2 * time.Second}
@@ -93,7 +93,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 	}
 	legoDNSQueries.Store(0)
 
-	// S3 自检 2（反向对照）：打开 CNAME 跟随时，lego 的 GetChallengeInfo 确实会向计数 DNS 发起未绑定查询（计数 > 0）
+	// 自检 2（反向对照）：打开 CNAME 跟随时，lego 的 GetChallengeInfo 确实会向计数 DNS 发起未绑定查询（计数 > 0）
 	if err := dns01.AddRecursiveNameservers([]string{countingAddr})(nil); err != nil {
 		t.Fatalf("configure lego recursive nameserver for reverse control: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestPebbleDNS01ZeroLegoDNSQueries(t *testing.T) {
 		t.Fatalf("ApplyIssue against Pebble failed: err=%v rep=%+v", err, rep)
 	}
 
-	// 核心断言 C5：计数 DNS 服务收到的查询数必须严格为 0！
+	// 核心断言：计数 DNS 服务收到的查询数必须严格为 0！
 	if gotQueries := legoDNSQueries.Load(); gotQueries != 0 {
 		t.Fatalf("expected 0 unbound DNS queries to lego recursive nameserver %s, got %d", countingAddr, gotQueries)
 	}

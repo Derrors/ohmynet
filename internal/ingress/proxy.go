@@ -628,7 +628,7 @@ type compiledRoute struct {
 	basicAuthSecretID     string
 	proxy                 *httputil.ReverseProxy
 	// directCounter / frpCounter 指向 InboundStatsRegistry 中按 (route_id, listener_type) 持久保存的计数器，
-	// 路由重建后复用同一指针，热路径无需查 map 或加锁（M7 D2）。
+	// 路由重建后复用同一指针，热路径无需查 map 或加锁。
 	directCounter *RouteCounter
 	frpCounter    *RouteCounter
 }
@@ -839,7 +839,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			if ctr != nil && !rw.hijacked.Load() {
 				ctr.recordResponse(status, false)
 			}
-			// M7 R1 S1：在 recordResponse（或 Hijack 内 activeWS.Add(1)）之后才递减 inflight，
+			// 在 recordResponse（或 Hijack 内 activeWS.Add(1)）之后才递减 inflight，
 			// 确保已删除路由上的慢响应或延迟 Hijack 在途请求不会被 SwapDeltas 提前回收。
 			if matchedCtr != nil {
 				matchedCtr.inflight.Add(-1)
@@ -858,7 +858,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			)
 		}()
 
-		// 1. Host 与 SNI 必须严格一致（忽略端口、不区分大小写），否则返回 421 Misdirected Request（M3a §4.3）
+		// 1. Host 与 SNI 必须严格一致（忽略端口、不区分大小写），否则返回 421 Misdirected Request
 		if r.TLS == nil {
 			http.Error(rw, "TLS required", http.StatusMisdirectedRequest)
 			return
@@ -902,7 +902,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			return
 		}
 
-		// 4. 包装请求体并反向代理转发（M7 D2：仅在非空请求体时套入无锁计数包装器）
+		// 4. 包装请求体并反向代理转发（仅在非空请求体时套入无锁计数包装器）
 		if ctr != nil && r.Body != nil && r.Body != http.NoBody {
 			r.Body = &countingReadCloser{ReadCloser: r.Body, bytesIn: &ctr.bytesIn}
 		}
@@ -1236,7 +1236,7 @@ func extractClientIPString(remoteAddr string) string {
 
 // accessLogResponseWriter 以无锁原子方式记录状态码与响应体字节数，
 // 同时完整透传 Flusher、Hijacker 与 Unwrap，保证 SSE 流式响应与 WebSocket 升级不受影响，
-// 并在 Hijack() 成功后即时记入 ws_upgrades 并用 wsCountingConn 边传边计双向载荷（M7 D2）。
+// 并在 Hijack() 成功后即时记入 ws_upgrades 并用 wsCountingConn 边传边计双向载荷。
 type accessLogResponseWriter struct {
 	http.ResponseWriter
 	counter     *RouteCounter

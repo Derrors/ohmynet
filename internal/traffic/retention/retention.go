@@ -25,7 +25,7 @@ const (
 	DefaultHourlyRetentionDays = 30
 	// DefaultCleanupInterval 默认自动清理检查周期（6 小时）。
 	DefaultCleanupInterval = 6 * time.Hour
-	// defaultDeleteBatchSize 每批按 rowid 删除的最大行数，批间释放写锁以免阻塞并发流量刷盘（S6）。
+	// defaultDeleteBatchSize 每批按 rowid 删除的最大行数，批间释放写锁以免阻塞并发流量刷盘。
 	defaultDeleteBatchSize = 5000
 	// checkpointThresholdRows 单轮清理删除超过该行数时执行 incremental_vacuum(200) 与非阻塞被动 WAL checkpoint。
 	checkpointThresholdRows = 10000
@@ -192,7 +192,7 @@ func (s *Service) RunCleanupForce(ctx context.Context, minuteDays, hourlyDays in
 	return res, nil
 }
 
-// deleteTableInBatches 按 rowid 分批删除过期记录，批间释放写锁以让并发流量刷盘及时完成（S6）。
+// deleteTableInBatches 按 rowid 分批删除过期记录，批间释放写锁以让并发流量刷盘及时完成。
 func (s *Service) deleteTableInBatches(ctx context.Context, table, timeCol, cutoff string) (int64, error) {
 	batchSize := s.batchSize
 	if batchSize <= 0 {
@@ -224,7 +224,7 @@ func (s *Service) deleteTableInBatches(ctx context.Context, table, timeCol, cuto
 	return total, nil
 }
 
-// DeleteOldMinuteStats 仅清理分钟级事实表（出站与 M7 入站分钟表），
+// DeleteOldMinuteStats 仅清理分钟级事实表（出站与入站分钟表），
 // 绝不触碰小时级事实表（与 neko-master retention.test.ts 一致）。
 func (s *Service) DeleteOldMinuteStats(ctx context.Context, cutoffISO string, out *CleanupResult) error {
 	minuteCutoff := cutoffISO
@@ -261,7 +261,7 @@ func (s *Service) DeleteOldMinuteStats(ctx context.Context, cutoffISO string, ou
 	return nil
 }
 
-// DeleteOldHourlyStats 清理小时级事实表（出站与 M7 入站小时表）。
+// DeleteOldHourlyStats 清理小时级事实表（出站与入站小时表）。
 func (s *Service) DeleteOldHourlyStats(ctx context.Context, cutoffHour string, out *CleanupResult) error {
 	hourCutoff := cutoffHour
 	if len(cutoffHour) >= 13 {

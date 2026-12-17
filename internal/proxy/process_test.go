@@ -9,7 +9,7 @@ import (
 )
 
 func TestIsPlaceholderServerHostTable(t *testing.T) {
-	// A2：只判断 IP 字面量与 localhost/*.local/*.localhost，放行 RFC 5737/3849 文档测试段与普通域名。
+	// 只判断 IP 字面量与 localhost/*.local/*.localhost，放行 RFC 5737/3849 文档测试段与普通域名。
 	cases := []struct {
 		host string
 		want bool
@@ -166,7 +166,7 @@ func TestProcessNodesWhitelistStripPlaceholderDedupAndRename(t *testing.T) {
 }
 
 func TestRegionKeywordWordBoundary(t *testing.T) {
-	// §9 #2：地域关键字匹配按词边界，Russia 和 Australia 绝不能被当成 US（neko-cube 已知缺陷）。
+	// 地域关键字匹配按词边界，Russia 和 Australia 绝不能被当成 US（neko-cube 已知缺陷）。
 	cases := []struct {
 		name   string
 		region string

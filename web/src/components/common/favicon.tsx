@@ -1,7 +1,7 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/common/favicon.tsx
- * Adapted (M2b §3.2): default off shows initial-letter gradient avatar and makes
+ * Adapted: default off shows initial-letter gradient avatar and makes
  * ZERO third-party or /api/traffic/favicon requests; when enabled by admin,
  * fetches via authenticated backend proxy -> data: URI with bounded LRU cache & dedupe.
  */

@@ -30,7 +30,7 @@ type OwnerConflictError struct {
 func (e *OwnerConflictError) Error() string { return e.Detail }
 func (e *OwnerConflictError) Unwrap() error { return ErrOwnerConflict }
 
-// OwnedProxySpec 描述外部所有者（如 exposure:<id>）声明的一条 frp 代理期望状态（M3d §3）。
+// OwnedProxySpec 描述外部所有者（如 exposure:<id>）声明的一条 frp 代理期望状态。
 type OwnedProxySpec struct {
 	Name                 string   `json:"name"`
 	ProxyType            string   `json:"proxy_type"` // https | http
@@ -56,7 +56,7 @@ type OwnedProxyChangeState struct {
 	Enabled              bool     `json:"enabled"`
 }
 
-// RegisterServerRefChecker 注册删除 frp_server 前的跨模块引用检查器（供 exposure 注册，M3d）。
+// RegisterServerRefChecker 注册删除 frp_server 前的跨模块引用检查器（供 exposure 注册）。
 func (s *Service) RegisterServerRefChecker(fn func(ctx context.Context, serverID string) ([]string, error)) {
 	if fn == nil {
 		return
@@ -103,7 +103,7 @@ func (s *Service) EngineReconcileCount(serverID string) int64 {
 
 var _ reconcile.StepApplier = (*Service)(nil)
 
-// Name 实现 reconcile.StepApplier（M3d D2）。
+// Name 实现 reconcile.StepApplier。
 func (s *Service) Name() string {
 	return ModuleName
 }
@@ -651,7 +651,7 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 	return nil
 }
 
-// ListOwned 列出属于指定所有者的全部 frp 代理（M3d §3）。
+// ListOwned 列出属于指定所有者的全部 frp 代理。
 func (s *Service) ListOwned(_ context.Context, owner string) ([]ProxyDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {

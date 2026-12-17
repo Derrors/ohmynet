@@ -38,7 +38,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		return ""
 	})
 
-	// 1. B2：合并随机 MAC 待确认设备到已有主 MAC 设备
+	// 1. 合并随机 MAC 待确认设备到已有主 MAC 设备
 	target, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
 		Name: "User Phone",
 		Kind: device.KindClient,
@@ -75,7 +75,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatalf("MergeInto: %v", err)
 	}
 	if len(merged.AliasMACs) != 1 || merged.AliasMACs[0] != aliasMAC {
-		t.Fatalf("B2: expected alias_macs=[%s], got %v", aliasMAC, merged.AliasMACs)
+		t.Fatalf("expected alias_macs=[%s], got %v", aliasMAC, merged.AliasMACs)
 	}
 
 	// 再跑两轮发现：0 新建待确认设备，IP 留在目标设备上，且目标主 MAC 不被误标为随机 MAC
@@ -96,14 +96,14 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotTarget.MACRandomized {
-		t.Fatalf("B2: primary MAC randomized flag should stay false when matched by randomized alias MAC")
+		t.Fatalf("primary MAC randomized flag should stay false when matched by randomized alias MAC")
 	}
 	if len(gotTarget.DiscoveredIPs) != 1 || gotTarget.DiscoveredIPs[0].IP != "192.168.1.50" {
-		t.Fatalf("B2: IP 192.168.1.50 must remain on target device, got %+v", gotTarget.DiscoveredIPs)
+		t.Fatalf("IP 192.168.1.50 must remain on target device, got %+v", gotTarget.DiscoveredIPs)
 	}
 	obsList, err := env.svc.ListObservations(ctx, target.ID, 20)
 	if err != nil || len(obsList) == 0 {
-		t.Fatalf("B2: expected observations for alias MAC visible on target, got %d err=%v", len(obsList), err)
+		t.Fatalf("expected observations for alias MAC visible on target, got %d err=%v", len(obsList), err)
 	}
 
 	// 全局 MAC 唯一性：其他设备试图使用 aliasMAC（作为主 MAC 或 alias_macs）均须返回 409
@@ -111,7 +111,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		Name: "Other",
 		MAC:  aliasMAC,
 	}); !errors.Is(err, device.ErrConflict) {
-		t.Fatalf("B2: expected ErrConflict when creating device with another device's alias MAC, got %v", err)
+		t.Fatalf("expected ErrConflict when creating device with another device's alias MAC, got %v", err)
 	}
 	other, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{Name: "Other2"})
 	if err != nil {
@@ -119,7 +119,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 	}
 	conflictAliases := []string{aliasMAC}
 	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", other.ID, device.UpdateInput{AliasMACs: &conflictAliases}); !errors.Is(err, device.ErrConflict) {
-		t.Fatalf("B2: expected ErrConflict when assigning duplicate alias MAC via Update, got %v", err)
+		t.Fatalf("expected ErrConflict when assigning duplicate alias MAC via Update, got %v", err)
 	}
 
 	// M11：确认设备不得作为 MergeInto 源，返回 ErrConflict (409)
@@ -131,7 +131,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 	emptyAliases := []string{}
 	cleared, err := env.svc.Update(ctx, "admin1", "192.0.2.1", target.ID, device.UpdateInput{AliasMACs: &emptyAliases})
 	if err != nil || len(cleared.AliasMACs) != 0 {
-		t.Fatalf("B2: expected alias_macs removed via Update, got %v err=%v", cleared, err)
+		t.Fatalf("expected alias_macs removed via Update, got %v err=%v", cleared, err)
 	}
 
 	// 2. M12：用户清空 vendor 后保持 manual 不被 OUI 回填；ResetVendorAuto=true 后恢复 oui 并重新填充
@@ -153,7 +153,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatalf("M12: ResetVendorAuto must restore OUI vendor, got %+v err=%v", restored, err)
 	}
 
-	// 3. S3：IgnoreMAC 删除同 MAC 的待确认设备，不删除已确认设备
+	// 3. IgnoreMAC 删除同 MAC 的待确认设备，不删除已确认设备
 	pendMAC := "02:00:00:00:00:cc"
 	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
 		{MAC: pendMAC, IP: "192.168.1.90", Source: device.ObsSourceNeighbor, ObservedAt: t0.Add(6 * time.Minute)},
@@ -167,7 +167,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 	afterIgn, _ := env.svc.List(ctx)
 	for _, d := range afterIgn {
 		if d.MAC == pendMAC {
-			t.Fatalf("S3: pending device with ignored MAC %s should have been deleted", pendMAC)
+			t.Fatalf("pending device with ignored MAC %s should have been deleted", pendMAC)
 		}
 	}
 	// 已确认设备即使 MAC 加入忽略表也不应被删除
@@ -175,7 +175,7 @@ func TestAliasMACsMergeVendorResetAndIgnoreMAC(t *testing.T) {
 		t.Fatalf("IgnoreMAC confirmed: %v", err)
 	}
 	if _, err := env.svc.Get(ctx, target.ID); err != nil {
-		t.Fatalf("S3: confirmed device must not be deleted by IgnoreMAC: %v", err)
+		t.Fatalf("confirmed device must not be deleted by IgnoreMAC: %v", err)
 	}
 }
 
@@ -186,7 +186,7 @@ func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 	ctx := context.Background()
 	svc := env.newSvc(t)
 
-	// 构造 HTTP 路由以测试 admin vs viewer 的 S9 响应脱敏
+	// 构造 HTTP 路由以测试 admin vs viewer 的响应脱敏
 	usersCol, err := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 		return rec
 	}
 
-	// 先测试 S9：viewer 调 GET /api/devices 与 GET /api/devices/{id} 看不到光猫管理地址与账号，admin 可以看到
+	// 先测试：viewer 调 GET /api/devices 与 GET /api/devices/{id} 看不到光猫管理地址与账号，admin 可以看到
 	ontDev, err := svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
 		Name: "ONT-S9",
 		Kind: device.KindONT,
@@ -256,22 +256,22 @@ func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	if viewDTO.AdapterConfig == nil || viewDTO.AdapterConfig.Address != "" || viewDTO.AdapterConfig.Username != "" {
-		t.Fatalf("S9: viewer must not see ONT address/username, got %+v", viewDTO.AdapterConfig)
+		t.Fatalf("viewer must not see ONT address/username, got %+v", viewDTO.AdapterConfig)
 	}
 	// viewer GET /api/devices 列表同样隐藏
 	rvList := doReq(http.MethodGet, "/api/devices", viewerTok)
 	if strings.Contains(rvList.Body.String(), "ont_admin_user") || strings.Contains(rvList.Body.String(), "http://192.168.1.1") {
-		t.Fatalf("S9: viewer device list leaked ONT username/address: %s", rvList.Body.String())
+		t.Fatalf("viewer device list leaked ONT username/address: %s", rvList.Body.String())
 	}
 	// admin GET /api/devices/{id} 保留管理地址与账号
 	ra := doReq(http.MethodGet, "/api/devices/"+ontDev.ID, adminTok)
 	var adminDTO device.DeviceDTO
 	_ = json.Unmarshal(ra.Body.Bytes(), &adminDTO)
 	if adminDTO.AdapterConfig == nil || adminDTO.AdapterConfig.Username != "ont_admin_user" || adminDTO.AdapterConfig.Address != "http://192.168.1.1" {
-		t.Fatalf("S9: admin should still see ONT address/username, got %+v", adminDTO.AdapterConfig)
+		t.Fatalf("admin should still see ONT address/username, got %+v", adminDTO.AdapterConfig)
 	}
 
-	// M3：ConfigureONTAdapter 在 Save 失败时必须回滚刚刚创建的 kind=device 密钥
+	// ConfigureONTAdapter 在 Save 失败时必须回滚刚刚创建的 kind=device 密钥
 	ontFail, err := svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
 		Name: "ONT-FailSave",
 		Kind: device.KindONT,
@@ -313,7 +313,7 @@ func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 		t.Fatal("expected ConfigureONTAdapter to fail when Save fails")
 	}
 	if afterCount := countDeviceSecrets(); afterCount != beforeCount {
-		t.Fatalf("M3: expected orphaned device secret rolled back (before=%d after=%d)", beforeCount, afterCount)
+		t.Fatalf("expected orphaned device secret rolled back (before=%d after=%d)", beforeCount, afterCount)
 	}
 
 	// 删除 ONT-S9 后 kind=device 密钥数量降为 0
@@ -321,7 +321,7 @@ func TestONTSecretRollbackAndViewerRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	if finalCount := countDeviceSecrets(); finalCount != 0 {
-		t.Fatalf("M3: expected 0 device secrets after deleting ONT device, got %d", finalCount)
+		t.Fatalf("expected 0 device secrets after deleting ONT device, got %d", finalCount)
 	}
 }
 
@@ -357,7 +357,7 @@ func TestONTPersistedFirmwareAndAuthFailedAutoPollPause(t *testing.T) {
 	}
 	cfgJSON := rec.GetString("adapter_config")
 	if !strings.Contains(cfgJSON, `"firmware_family":"lua_xml"`) || !strings.Contains(cfgJSON, `optical_info`) {
-		t.Fatalf("qa.md A1 #1-#2: expected firmware_family and resolved_endpoints persisted in adapter_config, got %s", cfgJSON)
+		t.Fatalf("expected firmware_family and resolved_endpoints persisted in adapter_config, got %s", cfgJSON)
 	}
 
 	// auth_failed 立即暂停自动轮询，重启后 PollONTAdaptersOnce 零请求
@@ -365,14 +365,14 @@ func TestONTPersistedFirmwareAndAuthFailedAutoPollPause(t *testing.T) {
 	env.setErr(adapter.ErrCategoryAuthFailed)
 	st, cached, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", id, false)
 	if err != nil || cached || st == nil || !st.AutoPollPaused || st.State != adapter.ErrCategoryAuthFailed {
-		t.Fatalf("B1: expected auth_failed + auto_poll_paused=true, got st=%+v cached=%v err=%v", st, cached, err)
+		t.Fatalf("expected auth_failed + auto_poll_paused=true, got st=%+v cached=%v err=%v", st, cached, err)
 	}
 	callsBefore := env.stub.calls.Load()
 	svcRestarted := env.newSvc(t)
 	env.advance(2 * time.Hour)
 	svcRestarted.PollONTAdaptersOnce(ctx)
 	if env.stub.calls.Load() != callsBefore {
-		t.Fatalf("B1: auto-poll must stay paused after auth_failed across restart")
+		t.Fatalf("auto-poll must stay paused after auth_failed across restart")
 	}
 }
 
@@ -440,7 +440,7 @@ func TestONTAccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
 		t.Fatalf("expected login_path persisted in adapter_config, got %s", rec.GetString("adapter_config"))
 	}
 
-	// unsupported_firmware 同样必须暂停自动轮询（review-ont-1 #2）
+	// unsupported_firmware 同样必须暂停自动轮询
 	env.advance(6 * time.Minute)
 	env.setErr(adapter.ErrCategoryUnsupportedFirmware)
 	st, cached, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ont.ID, false)
@@ -471,7 +471,7 @@ func TestONTAccountTypeLoginPathAndUnsupportedFirmwarePause(t *testing.T) {
 		t.Fatalf("expected auto_poll_paused cleared after updating account_type, got %+v", dtoAdmin.AdapterStatus)
 	}
 
-	// S9 + review-ont-1 #4：viewer 隐藏 account_type
+	// 非管理员视图隐藏 account_type
 	usersCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	vu := core.NewRecord(usersCol)
 	vu.SetEmail("viewer-ont1@example.com")

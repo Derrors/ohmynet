@@ -199,7 +199,7 @@ func TestAliyunTXTCoexistenceAndExactValueRemoval(t *testing.T) {
 					}
 				}
 			}
-			// M8：模拟阿里云真实校验，低于 600 的 TTL 返回 InvalidTTL.ValueOutOfRange 错误
+			// 模拟阿里云真实校验，低于 600 的 TTL 返回 InvalidTTL.ValueOutOfRange 错误
 			if ttlVal < 600 || ttlVal > 86400 {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -259,7 +259,7 @@ func TestAliyunTXTCoexistenceAndExactValueRemoval(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	// M8：传入 ACME 默认的 ttl=60，AliyunProvider 必须自动钳位到 600 秒，否则上面的模拟服务会返回 400 InvalidTTL.ValueOutOfRange
+	// 传入 ACME 默认的 ttl=60，AliyunProvider 必须自动钳位到 600 秒，否则上面的模拟服务会返回 400 InvalidTTL.ValueOutOfRange
 	if err := ali.AddTXT(ctx, "example.com", "_acme-challenge.example.com", "ali-token-A", 60); err != nil {
 		t.Fatalf("AddTXT A with ttl=60 (should clamp to 600): %v", err)
 	}

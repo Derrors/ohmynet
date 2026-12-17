@@ -59,7 +59,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/traffic/trend", s.handleTrend).Bind(userAuth)
 	se.Router.GET("/api/traffic/trend/aggregated", s.handleTrendAggregated).Bind(userAuth)
 
-	// M7 D5：入站流量只读查询接口（仅 GET，RequireUser 与现有 /api/traffic/* 只读查询一致；无任何写方法）
+	// 入站流量只读查询接口（仅 GET，RequireUser 与现有 /api/traffic/* 只读查询一致；无任何写方法）
 	se.Router.GET("/api/traffic/inbound/summary", s.handleInboundSummary).Bind(userAuth)
 	se.Router.GET("/api/traffic/inbound/trend", s.handleInboundTrend).Bind(userAuth)
 	se.Router.GET("/api/traffic/inbound/routes", s.handleInboundRoutes).Bind(userAuth)

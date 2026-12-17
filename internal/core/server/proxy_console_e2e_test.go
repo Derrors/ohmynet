@@ -414,7 +414,7 @@ rules:
 
 	base := fmt.Sprintf("/api/proxy/instances/%s/console", inst.Id)
 
-	// 1. 响应字段白名单哨兵测试（§6 #6）+ Viewer 只读放行（§6 #11）
+	// 1. 响应字段白名单哨兵测试+ Viewer 只读放行
 	sentinels := []string{sentinelCtrlSecret, sentinelNodeServer, sentinelNodePass, sentinelNodeUUID, sentinelUpstreamTok}
 	for _, readPath := range []string{base + "/proxies", base + "/providers", base + "/connections"} {
 		resp, raw := doJSONReq(t, apiSrv.URL, http.MethodGet, readPath, viewerTok, nil)
@@ -428,7 +428,7 @@ rules:
 		}
 	}
 
-	// 2. RBAC：Viewer 调用所有控制台写操作及设置接口一律 403（§6 #11）
+	// 2. RBAC：Viewer 调用所有控制台写操作及设置接口一律 403
 	viewerWriteCases := []struct {
 		method string
 		path   string
@@ -450,7 +450,7 @@ rules:
 		}
 	}
 
-	// 3. 导入配置并切到 full 模式 -> 控制台切换 PROXY -> Node-B -> 新增一条规则并 Apply -> 切换结果保持为 Node-B（§6 #2）
+	// 3. 导入配置并切到 full 模式 -> 控制台切换 PROXY -> Node-B -> 新增一条规则并 Apply -> 切换结果保持为 Node-B
 	if _, err := svcs.Proxy.ImportInstanceConfig(ctx, "admin", "192.0.2.1", inst.Id, proxy.ImportOptions{}); err != nil {
 		t.Fatalf("ImportInstanceConfig: %v", err)
 	}
@@ -525,7 +525,7 @@ rules:
 	}
 	mu.Unlock()
 
-	// 5. 实时日志 WebSocket：同源校验、禁 ?token=、级别校验、URL 脱敏哨兵、一次性票据与用户会话吊销（§6 #5）
+	// 5. 实时日志 WebSocket：同源校验、禁 ?token=、级别校验、URL 脱敏哨兵、一次性票据与用户会话吊销
 	wsBase := "ws" + strings.TrimPrefix(apiSrv.URL, "http") + base + "/logs/ws"
 
 	// 5a. 禁止 ?token=

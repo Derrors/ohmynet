@@ -34,7 +34,7 @@ const (
 	maxMDNSNameLen = 255
 	maxMDNSJumps   = 16
 
-	// DefaultMDNSCollectWindow 为一次性 mDNS 查询的响应收集窗口（M5 §3.1 #2：2–3 秒）。
+	// DefaultMDNSCollectWindow 为一次性 mDNS 查询的响应收集窗口（2–3 秒）。
 	DefaultMDNSCollectWindow = 2500 * time.Millisecond
 	// DefaultMDNSMaxPacketBytes 为单条 mDNS UDP 报文读取上限（防止畸形大包耗尽内存）。
 	DefaultMDNSMaxPacketBytes = 4096
@@ -43,7 +43,7 @@ const (
 	maxMDNSRecordsPerPacket = 128
 )
 
-// DefaultMDNSServiceTypes 列出 M5 §3.1 #2 一次性 mDNS 查询使用的服务类型清单（同步记录在 report 中）。
+// DefaultMDNSServiceTypes 列出一次性 mDNS 查询使用的服务类型清单。
 var DefaultMDNSServiceTypes = []string{
 	"_services._dns-sd._udp.local.",
 	"_device-info._tcp.local.",
@@ -270,7 +270,7 @@ func (c *MDNSClient) queryFamily(
 		dst = &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: mdnsPort, Zone: egress.Interface}
 	}
 	defer func() { _ = conn.Close() }()
-	// S2：ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
+	// ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})

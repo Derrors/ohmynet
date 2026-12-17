@@ -45,9 +45,9 @@ var (
 	ErrInvalidInput = errors.New("invalid ddns input")
 	// ErrConflict 表示存在唯一性冲突或资源正在被引用。
 	ErrConflict = errors.New("ddns resource conflict")
-	// ErrOwnerConflict 表示目标记录已被手动管理或其他所有者占用（M3d §3）。
+	// ErrOwnerConflict 表示目标记录已被手动管理或其他所有者占用。
 	ErrOwnerConflict = errors.New("ddns record owned by another owner or managed manually")
-	// ErrOwnedByReadOnly 表示受外部所有者托管的记录或 IP 来源禁止手动修改、启停、同步或删除（M3d D4）。
+	// ErrOwnedByReadOnly 表示受外部所有者托管的记录或 IP 来源禁止手动修改、启停、同步或删除。
 	ErrOwnedByReadOnly = errors.New("ddns resource is managed by another module and is read-only")
 	// ErrPlanForbidden 表示当前用户不是该 Plan 的创建者，无权执行。
 	ErrPlanForbidden = errors.New("plan belongs to another user")
@@ -85,7 +85,7 @@ type RefRecord struct {
 	Type string `json:"type"`
 }
 
-// OwnerConflictError 携带同名冲突的既有对象 ID 与所有者信息，供 Exposure 预检返回 409（M3d §3 / §4.2）。
+// OwnerConflictError 携带同名冲突的既有对象 ID 与所有者信息，供 Exposure 预检返回 409。
 type OwnerConflictError struct {
 	ConflictID    string `json:"conflict_id"`
 	ConflictOwner string `json:"conflict_owner,omitempty"`
@@ -108,7 +108,7 @@ type ProviderDTO struct {
 	Type           string   `json:"type"`
 	Credential     string   `json:"credential"`                // secrets 记录 ID
 	CredentialName string   `json:"credential_name,omitempty"` // 关联密钥名称（仅元数据）
-	Zones          []string `json:"zones"`                     // 显式配置的托管域名列表（M3d A1）
+	Zones          []string `json:"zones"`                     // 显式配置的托管域名列表
 	Enabled        bool     `json:"enabled"`
 	Created        string   `json:"created"`
 	Updated        string   `json:"updated"`
@@ -226,7 +226,7 @@ type SyncResponse struct {
 	NSVerified *bool             `json:"ns_verified,omitempty"`
 }
 
-// OwnedRecordKey 唯一标识一条受外部所有者托管的 DNS 记录（M3d §3）。
+// OwnedRecordKey 唯一标识一条受外部所有者托管的 DNS 记录。
 type OwnedRecordKey struct {
 	ProviderID string `json:"provider_id"`
 	Zone       string `json:"zone"`
@@ -234,7 +234,7 @@ type OwnedRecordKey struct {
 	Type       string `json:"type"`
 }
 
-// OwnedRecordSpec 描述外部所有者（如 exposure:<id>）声明的一条期望 DNS 记录（M3d §3 / A2）。
+// OwnedRecordSpec 描述外部所有者（如 exposure:<id>）声明的一条期望 DNS 记录。
 type OwnedRecordSpec struct {
 	ProviderID       string `json:"provider_id"`
 	Zone             string `json:"zone"`
@@ -266,5 +266,5 @@ type ChangeState struct {
 	ExistingSourceID string           `json:"existing_source_id,omitempty"`
 	VerifyNS         bool             `json:"verify_ns,omitempty"`
 	LocalRecordID    string           `json:"local_record_id,omitempty"`
-	ExistingRemote   *provider.Record `json:"existing_remote,omitempty"` // M3d B1: 用户显式确认覆盖的远端未纳管记录快照
+	ExistingRemote   *provider.Record `json:"existing_remote,omitempty"` // 用户显式确认覆盖的远端未纳管记录快照
 }

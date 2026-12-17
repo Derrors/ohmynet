@@ -71,7 +71,7 @@ func downM4aProxyCollections(app core.App) error {
 		}
 	}
 
-	// S4：回滚 M4a 迁移时同步清理不再被任何模块使用的 kind="proxy" 孤儿密钥。
+	// 回滚代理接管迁移时同步清理不再被任何模块使用的 kind="proxy" 孤儿密钥。
 	if secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err == nil {
 		var proxySecs []*core.Record
 		if err := app.RecordQuery(secCol).
@@ -92,7 +92,7 @@ func upgradeMihomoInstancesForProxy(app core.App) error {
 	}
 	changed := false
 	if col.Fields.GetByName("proxy_mode") == nil {
-		// M11 #3：与 report §2.1 保持一致，使用单选 SelectField 严格约束 off / full 枚举值。
+		// 使用单选 SelectField 严格约束 off / full 枚举值。
 		col.Fields.Add(&core.SelectField{
 			Name:      "proxy_mode",
 			Values:    []string{"off", "full"},
@@ -114,7 +114,7 @@ func upgradeMihomoInstancesForProxy(app core.App) error {
 		changed = true
 	}
 	if col.Fields.GetByName("last_proxy_apply_state") == nil {
-		// B4 / M9：记录上次成功 Apply 写入的托管 provider 文件清单与各文件节点数基线。
+		// 记录上次成功 Apply 写入的托管 provider 文件清单与各文件节点数基线。
 		col.Fields.Add(&core.JSONField{
 			Name:    "last_proxy_apply_state",
 			MaxSize: 262144,

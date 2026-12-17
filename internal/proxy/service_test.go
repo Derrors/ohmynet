@@ -411,7 +411,7 @@ func (h *testProxyHarness) advanceTime(d time.Duration) {
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
 
-// TestProxyImportGatingAndModeSwitch 验证 D3：未通过往返等价导入禁止切换 full 模式，通过后允许切换，关闭时重置自动应用。
+// TestProxyImportGatingAndModeSwitch 验证：未通过往返等价导入禁止切换 full 模式，通过后允许切换，关闭时重置自动应用。
 func TestProxyImportGatingAndModeSwitch(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -462,14 +462,14 @@ rules:
 		t.Fatalf("unexpected status after switch to full: %+v", st)
 	}
 	if st.AutoApplySubscriptions {
-		t.Fatalf("auto_apply_subscriptions must default to false (D6)")
+		t.Fatalf("auto_apply_subscriptions must default to false")
 	}
 	st, err = h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoTrue})
 	if err != nil || !st.AutoApplySubscriptions {
 		t.Fatalf("expected auto_apply_subscriptions=true, got err=%v st=%+v", err, st)
 	}
 
-	// 4. 切回 off 时自动关闭 auto_apply_subscriptions（D3）
+	// 4. 切回 off 时自动关闭 auto_apply_subscriptions
 	st, err = h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeOff)
 	if err != nil {
 		t.Fatalf("SwitchProxyMode(off) failed: %v", err)
@@ -479,7 +479,7 @@ rules:
 	}
 }
 
-// TestProxyRefreshFailureRetentionNotifyAndRecovery 验证 §3 #7 与 A1：
+// TestProxyRefreshFailureRetentionNotifyAndRecovery 验证：
 //   - 失败保留上一份快照不变；
 //   - 仅在第 3 次连续失败时触发一次 Notifier，第 4 次不重复通知；
 //   - 恢复成功清零连续失败数、写 proxy.source.recovered 审计、不发恢复通知；
@@ -561,9 +561,9 @@ rules:
 		t.Fatalf("recovery refresh failed: err=%v res=%+v", err, recRes)
 	}
 	if h.notifier.Count() != 1 {
-		t.Fatalf("A1 violation: recovery must NOT send notification, count=%d", h.notifier.Count())
+		t.Fatalf("recovery must NOT send notification, count=%d", h.notifier.Count())
 	}
-	// 验证写入了 proxy.source.fetch_recovered 审计日志（A1 / M11 #2）
+	// 验证写入了 proxy.source.fetch_recovered 审计日志
 	auditPage, err := h.auditSvc.Query(ctx, audit.QueryFilter{Action: "proxy.source.fetch_recovered"})
 	if err != nil || auditPage.TotalItems != 1 {
 		t.Fatalf("expected 1 proxy.source.fetch_recovered audit log, got total=%d err=%v", auditPage.TotalItems, err)
@@ -792,7 +792,7 @@ rules:
 	}
 }
 
-// TestProxySecretsSentinelZeroLeakage 哨兵测试（§7 / C5）：
+// TestProxySecretsSentinelZeroLeakage 哨兵测试：
 // 验证订阅 URL、Header、透传 URL/Header、手动节点密码、订阅节点 UUID 与 private-key
 // 绝不出现在任何 API DTO、脱敏预览全文 diff、导入报告、审计日志或 slog 输出中。
 func TestProxySecretsSentinelZeroLeakage(t *testing.T) {
@@ -973,7 +973,7 @@ rules:
 		}
 	}
 
-	// 额外确认 raw_options 拒绝敏感键（A4 #1）
+	// 额外确认 raw_options 拒绝敏感键
 	_, err = h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
 		Name:       "bad-raw",
 		Kind:       proxy.SourceKindPassthroughHTTP,

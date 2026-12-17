@@ -329,7 +329,7 @@ func TestEditorSpecialCases(t *testing.T) {
 		}
 	})
 
-	t.Run("M1 whitelist mode removes previously written managed fake_ip_filter entries", func(t *testing.T) {
+	t.Run("whitelist mode removes previously written managed fake_ip_filter entries", func(t *testing.T) {
 		orig := "dns:\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter:\n    - '*.lan'\n    - '+.svc.example.com' # ohmynet:managed\n"
 		res, err := managed.EditConfig([]byte(orig), []managed.Entry{
 			{Kind: managed.KindFakeIPFilter, Value: "+.svc.example.com", Enabled: true},
@@ -393,7 +393,7 @@ func TestEditorSpecialCases(t *testing.T) {
 		}
 	})
 
-	t.Run("B1 non-standard line breaks rejected (standalone CR, NEL, LS, PS)", func(t *testing.T) {
+	t.Run("non-standard line breaks rejected (standalone CR, NEL, LS, PS)", func(t *testing.T) {
 		chars := []struct {
 			name string
 			ch   string
@@ -416,7 +416,7 @@ func TestEditorSpecialCases(t *testing.T) {
 		}
 	})
 
-	t.Run("B1 multiline quoted and plain last items append after closing line and restore byte-for-byte", func(t *testing.T) {
+	t.Run("multiline quoted and plain last items append after closing line and restore byte-for-byte", func(t *testing.T) {
 		cases := []struct {
 			name string
 			orig string
@@ -561,7 +561,7 @@ func hasWarningCode(list []managed.WarningItem, code string) bool {
 	return false
 }
 
-// TestEditorRandomizedSpecialCharsAndMultilineInvariant 实现 B1 要求 5 的随机模糊测试：
+// TestEditorRandomizedSpecialCharsAndMultilineInvariant 实现特殊字符与多行标量不变量的随机模糊测试：
 // 在 7 份基准 fixture 上随机注入 CR / NEL / LS / PS 与跨行双引号/单引号/plain 标量，
 // 断言 EditConfig 要么报错拒绝，要么严格满足双重不变量（去掉托管行后非托管字节逐字节相等，且删除后逐字节还原）。
 func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
@@ -617,7 +617,7 @@ func TestEditorRandomizedSpecialCharsAndMultilineInvariant(t *testing.T) {
 			// 在文件顶部注入含跨行双引号标量的自定义注释/字段
 			mutated = "custom-note: \"line1\n  line2\"\n" + strings.TrimPrefix(fx, string([]byte{0xEF, 0xBB, 0xBF}))
 		case 3:
-			// R5：去掉文件末尾换行符，且让末尾段可能是 route-exclude-address 或 rules
+			// 去掉文件末尾换行符，且让末尾段可能是 route-exclude-address 或 rules
 			mutated = strings.TrimRight(fx, "\r\n")
 		}
 
@@ -745,7 +745,7 @@ func TestEditorNoTrailingNewlineRoundTrip(t *testing.T) {
 	}
 }
 
-// TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline 回归 M3a review-3 建议 1：
+// TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline 回归：
 // 当原文件以不带尾换行的 literal (|) 或 folded (>) 块标量结尾时，新增顶级托管段或父段子键
 // 不得在块标量后补换行而改变其 YAML 解码值（如 "a\nb" 变为 "a\nb\n"），且应幂等并可逐字节删除还原。
 func TestEditConfigPreservesEOFBlockScalarValueWithoutTrailingNewline(t *testing.T) {

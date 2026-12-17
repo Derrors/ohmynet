@@ -75,11 +75,11 @@ const (
 	maxDiscoveredIPsPerDev = 64
 	maxObsDetailBytes      = 8 * 1024
 
-	// DefaultIPv4TTL 为发现到的 IPv4 地址默认存活期（M5 D2：24 小时）。
+	// DefaultIPv4TTL 为发现到的 IPv4 地址默认存活期（24 小时）。
 	DefaultIPv4TTL = 24 * time.Hour
-	// DefaultIPv6TTL 为发现到的 IPv6 地址默认存活期（M5 D2：2 小时，适配隐私地址轮换）。
+	// DefaultIPv6TTL 为发现到的 IPv6 地址默认存活期（2 小时，适配隐私地址轮换）。
 	DefaultIPv6TTL = 2 * time.Hour
-	// DefaultObservationRetentionDays 为 device_observations 默认保留天数（M5 §2：30 天）。
+	// DefaultObservationRetentionDays 为 device_observations 默认保留天数（30 天）。
 	DefaultObservationRetentionDays = 30
 )
 
@@ -117,7 +117,7 @@ var (
 // OUILookupFunc 根据规范化 MAC 查询 IEEE OUI 厂商名称；未命中返回空串。
 type OUILookupFunc func(mac string) string
 
-// DiscoveredIP 表示由发现流程观测并按 MAC 归并到设备的单条 IP 记录（M5 §2）。
+// DiscoveredIP 表示由发现流程观测并按 MAC 归并到设备的单条 IP 记录。
 type DiscoveredIP struct {
 	IP       string   `json:"ip"`
 	Family   int      `json:"family"` // 4 or 6
@@ -125,7 +125,7 @@ type DiscoveredIP struct {
 	Sources  []string `json:"sources"`
 }
 
-// IPConflict 描述自动发现到的 IP 与另一设备手动维护 IP 冲突的只读提示（M5 §3.2）。
+// IPConflict 描述自动发现到的 IP 与另一设备手动维护 IP 冲突的只读提示。
 type IPConflict struct {
 	IP                 string `json:"ip"`
 	ManualDeviceID     string `json:"manual_device_id"`
@@ -134,7 +134,7 @@ type IPConflict struct {
 	DiscoveredMAC      string `json:"discovered_mac,omitempty"`
 }
 
-// AdapterConfigView 是对外返回的设备适配器配置视图，永不包含明文密码（M5 §4.2 / review-ont-1 #4）。
+// AdapterConfigView 是对外返回的设备适配器配置视图，永不包含明文密码。
 type AdapterConfigView struct {
 	Adapter                string  `json:"adapter"`
 	Address                string  `json:"address"`
@@ -353,7 +353,7 @@ func NormalizeMAC(raw string) (string, error) {
 	), nil
 }
 
-// NormalizeAliasMACs 规范化并去重附属 MAC 列表（B2：剔除空串与主 MAC 自身，上限 maxAliasMACsPerDev）。
+// NormalizeAliasMACs 规范化并去重附属 MAC 列表（剔除空串与主 MAC 自身，上限 maxAliasMACsPerDev）。
 func NormalizeAliasMACs(primaryMAC string, raw []string) ([]string, error) {
 	if len(raw) > maxAliasMACsPerDev {
 		return nil, fmt.Errorf("%w: too many alias MACs (%d > max %d)", ErrInvalidInput, len(raw), maxAliasMACsPerDev)
@@ -387,7 +387,7 @@ func NormalizeAliasMACs(primaryMAC string, raw []string) ([]string, error) {
 	return out, nil
 }
 
-// IsRandomizedMAC 判断 MAC 地址是否为本地管理（locally administered）随机单播 MAC（M5 D4）。
+// IsRandomizedMAC 判断 MAC 地址是否为本地管理（locally administered）随机单播 MAC。
 // IEEE 802 规范：首字节 bit 1（0x02）为 1 表示 locally administered，bit 0（0x01）为 0 表示单播。
 func IsRandomizedMAC(raw string) bool {
 	norm, err := NormalizeMAC(raw)

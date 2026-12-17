@@ -749,7 +749,7 @@ type parsedPkgFile struct {
 	file    *ast.File
 }
 
-// TestModuleCollectionBoundaryASTGuard 强制执行 design §9 模块边界：
+// TestModuleCollectionBoundaryASTGuard 强制执行 docs/design.md §9 模块边界：
 //  1. 借助 go/types 对集合名参数求常量值（涵盖局部/包级常量、拼接与括号），非属主模块中无法求值的参数一律报错；
 //  2. 原生 SQL（NewQuery、From/Delete/Update/Insert）不得出现非本模块集合名，且不得写死表名字面量；
 //  3. Collection().Name 与集合名比较必须使用本模块所属 collections 常量；

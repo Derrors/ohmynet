@@ -42,8 +42,8 @@ func TestValidateLoopbackProxyURL(t *testing.T) {
 
 	bad := []string{
 		"",
-		"http://localhost:7890",     // A3 #2：拒绝 localhost
-		"socks5://localhost:7890",   // A3 #2：拒绝 localhost
+		"http://localhost:7890",     // 拒绝 localhost
+		"socks5://localhost:7890",   // 拒绝 localhost
 		"http://192.168.1.2:7890",   // 非回环私网 IP
 		"http://198.51.100.10:7890", // 公网 IP
 		"http://example.com:7890",   // 域名
@@ -440,7 +440,7 @@ func TestResolverQueryUDPOnlyNoTCPFallback(t *testing.T) {
 		t.Fatalf("unexpected QueryUDPOnly result: resp=%v fam=%d elapsed=%v", resp, fam, elapsed)
 	}
 	if tcpHits.Load() != 0 {
-		t.Fatalf("D1 violation: QueryUDPOnly fell back to TCP (%d hits) on TC=1", tcpHits.Load())
+		t.Fatalf("QueryUDPOnly fell back to TCP (%d hits) on TC=1", tcpHits.Load())
 	}
 }
 

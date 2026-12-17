@@ -1,7 +1,7 @@
-// Package linkprobe 实现 M6a 链路诊断的主动探测与目标地址安全校验：
+// Package linkprobe 实现链路诊断的主动探测与目标地址安全校验：
 //   - 仅支持 dns / tcp / https 及可选的非特权 icmp；
 //   - 所有网络出站统一经由 internal/netx（direct 绑定物理网卡源地址，proxy 经回环代理）；
-//   - 强制拒绝局域网、回环、CGNAT、链路本地、ULA、组播与 IANA 保留/测试段目标（D4 / A3）。
+//   - 强制拒绝局域网、回环、CGNAT、链路本地、ULA、组播与 IANA 保留/测试段目标。
 package linkprobe
 
 import (
@@ -19,52 +19,52 @@ import (
 )
 
 const (
-	// KindDNS 表示向指定 DNS 服务器发送单次 UDP 查询（D1）。
+	// KindDNS 表示向指定 DNS 服务器发送单次 UDP 查询。
 	KindDNS = "dns"
-	// KindTCP 表示 TCP 建连探测（D1）。
+	// KindTCP 表示 TCP 建连探测。
 	KindTCP = "tcp"
-	// KindHTTPS 表示 HTTPS HEAD 探测（D1）。
+	// KindHTTPS 表示 HTTPS HEAD 探测。
 	KindHTTPS = "https"
-	// KindICMP 表示非特权 ICMP datagram ping 探测（D6）。
+	// KindICMP 表示非特权 ICMP datagram ping 探测。
 	KindICMP = "icmp"
 
-	// PathDirect 表示经 netx 绑定物理网卡源地址直连（D2）。
+	// PathDirect 表示经 netx 绑定物理网卡源地址直连。
 	PathDirect = "direct"
-	// PathProxy 表示经本机回环代理（http:// 或 socks5://）出站（D2）。
+	// PathProxy 表示经本机回环代理（http:// 或 socks5://）出站。
 	PathProxy = "proxy"
 
-	// RegionCN 表示中国大陆目标（供 D8 规则判定）。
+	// RegionCN 表示中国大陆目标（供综合定位规则判定）。
 	RegionCN = "cn"
-	// RegionIntl 表示海外/国际目标（供 D8 规则判定）。
+	// RegionIntl 表示海外/国际目标（供综合定位规则判定）。
 	RegionIntl = "intl"
-	// RegionVPS 表示用户自有 VPS 目标（供 D8 规则 ④ 判定）。
+	// RegionVPS 表示用户自有 VPS 目标（供综合定位规则 ④ 判定）。
 	RegionVPS = "vps"
 	// RegionOther 表示其他区域目标。
 	RegionOther = "other"
 
-	// DefaultDNSQueryName 为 DNS 探测默认查询域名（D1）。
+	// DefaultDNSQueryName 为 DNS 探测默认查询域名。
 	DefaultDNSQueryName = "example.com"
 
-	// DefaultIntervalSec 为目标默认探测周期（5 分钟，D3）。
+	// DefaultIntervalSec 为目标默认探测周期（5 分钟）。
 	DefaultIntervalSec = 300
-	// MinIntervalSec 为单目标允许的最短探测周期（60 秒，D3）。
+	// MinIntervalSec 为单目标允许的最短探测周期（60 秒）。
 	MinIntervalSec = 60
 	// MaxIntervalSec 为单目标允许的最长探测周期（24 小时）。
 	MaxIntervalSec = 86400
 
-	// TimeoutDNS 为 DNS 探测单次超时（§3 #4）。
+	// TimeoutDNS 为 DNS 探测单次超时。
 	TimeoutDNS = 3 * time.Second
-	// TimeoutTCP 为 TCP 探测单次超时（§3 #4）。
+	// TimeoutTCP 为 TCP 探测单次超时。
 	TimeoutTCP = 5 * time.Second
-	// TimeoutHTTPS 为 HTTPS 探测单次超时（§3 #4）。
+	// TimeoutHTTPS 为 HTTPS 探测单次超时。
 	TimeoutHTTPS = 10 * time.Second
-	// TimeoutICMP 为 ICMP 探测单次超时（§3 #4）。
+	// TimeoutICMP 为 ICMP 探测单次超时。
 	TimeoutICMP = 3 * time.Second
 
-	// MaxHTTPSResponseHeaderBytes 限制 HTTPS 响应头读取上限为 64 KiB（§3 #4）。
+	// MaxHTTPSResponseHeaderBytes 限制 HTTPS 响应头读取上限为 64 KiB。
 	MaxHTTPSResponseHeaderBytes = 64 << 10
 
-	// UserAgent 为链路诊断 HTTPS 请求固定 User-Agent（§3 #4）。
+	// UserAgent 为链路诊断 HTTPS 请求固定 User-Agent。
 	UserAgent = "ohmynet-linkprobe/1"
 
 	maxTargetNameRunes = 128
@@ -73,9 +73,9 @@ const (
 )
 
 var (
-	// ErrBlockedTarget 表示目标 IP 或主机名违反公网白名单策略（D4 / A3）。
+	// ErrBlockedTarget 表示目标 IP 或主机名违反公网白名单策略。
 	ErrBlockedTarget = errors.New("blocked link probe target")
-	// ErrSSHPortDisallowed 表示未显式确认 allow_ssh_port 时拒绝探测 22 端口（D4）。
+	// ErrSSHPortDisallowed 表示未显式确认 allow_ssh_port 时拒绝探测 22 端口。
 	ErrSSHPortDisallowed = errors.New("port 22 requires explicit allow_ssh_port confirmation")
 	// ErrInvalidTarget 表示探测目标参数校验失败。
 	ErrInvalidTarget = errors.New("invalid link probe target")
@@ -109,8 +109,8 @@ func CheckTargetIP(ip netip.Addr) error {
 	return nil
 }
 
-// ValidateTargetSpec 执行 API 层严格目标校验与规范化（D1/D2/D3/D4/D6/A3）：
-//   - dns 与 icmp 的 address 仅接受纯公网 IP 字面量（拒绝 ip:port 与域名，A3 #3）；
+// ValidateTargetSpec 执行 API 层严格目标校验与规范化：
+//   - dns 与 icmp 的 address 仅接受纯公网 IP 字面量（拒绝 ip:port 与域名）；
 //   - tcp 的 address 须为 host:port（1–65535），port 22 在 allow_ssh_port=false 时拒绝；
 //   - https 的 address 须为不含 userinfo 的 https:// URL；
 //   - 所有路径校验非空且 dns/icmp 仅允许 direct。
@@ -206,7 +206,7 @@ func ValidateTargetSpec(in TargetSpec) (TargetSpec, error) {
 	return out, nil
 }
 
-// SanitizeAddressForLog 按 §3 #5 脱敏日志和审计中的目标地址：
+// SanitizeAddressForLog 脱敏日志和审计中的目标地址：
 // https 目标去掉 userinfo、query 与 fragment，仅保留 scheme://host/path。
 func SanitizeAddressForLog(kind, raw string) string {
 	trimmed := strings.TrimSpace(raw)

@@ -352,12 +352,12 @@ func (b *inboundPendingBuffer) enforceCapLocked() {
 	}
 }
 
-// InboundRouteDrainSource 抽象 ingress 模块的原子计数交换来源（遵守 design §9 模块边界）。
+// InboundRouteDrainSource 抽象 ingress 模块的原子计数交换来源（遵守 docs/design.md §9 模块边界）。
 type InboundRouteDrainSource interface {
 	DrainInboundStats() []writer.InboundRouteDelta
 }
 
-// InboundTunnelDrainSource 抽象 tunnel 模块的原子计数交换来源（遵守 design §9 模块边界）。
+// InboundTunnelDrainSource 抽象 tunnel 模块的原子计数交换来源（遵守 docs/design.md §9 模块边界）。
 type InboundTunnelDrainSource interface {
 	DrainInboundStats() []writer.InboundTunnelDelta
 }
@@ -391,7 +391,7 @@ type InboundLabelSnapshot struct {
 	AllProxies []InboundTunnelLabel          // 含 XTCP，确保无 workConn 计数时仍可展示 p2p_not_counted=true
 }
 
-// InboundLabelResolver 抽象查询期只读解析展示标签的窄接口（遵守 design §9 模块边界）。
+// InboundLabelResolver 抽象查询期只读解析展示标签的窄接口（遵守 docs/design.md §9 模块边界）。
 type InboundLabelResolver interface {
 	ResolveInboundLabels(ctx context.Context) InboundLabelSnapshot
 }
@@ -581,7 +581,7 @@ func (s *Service) startInboundFlusher(ctx context.Context) {
 
 func (s *Service) stopInboundFlusher() {
 	s.inboundRunner.Stop()
-	// M7 D4：退出前强制刷盘一次，确保已停止的 ingress/tunnel 残留计数落盘。
+	// 退出前强制刷盘一次，确保已停止的 ingress/tunnel 残留计数落盘。
 	flushCtx, fCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer fCancel()
 	if err := s.FlushInboundNow(flushCtx); err != nil {
@@ -1025,7 +1025,7 @@ func (s *Service) GetInboundTunnels(ctx context.Context, serverID, proxyName, st
 		items = append(items, item)
 	}
 
-	// 补齐已配置但无 workConn 计数行的 XTCP 代理，确保 API 与页面始终带 p2p_not_counted=true 标注（M7 D5）。
+	// 补齐已配置但无 workConn 计数行的 XTCP 代理，确保 API 与页面始终带 p2p_not_counted=true 标注。
 	for _, p := range labels.AllProxies {
 		if !strings.EqualFold(p.ProxyType, "xtcp") {
 			continue

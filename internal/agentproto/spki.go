@@ -17,7 +17,7 @@ var (
 	ErrSPKIMismatch = errors.New("peer SPKI SHA-256 fingerprint mismatch")
 )
 
-// SPKIMismatchError 携带实际与期望的公开指纹，便于上层区分「指纹不符」与普通网络离线（M3c §5.3）。
+// SPKIMismatchError 携带实际与期望的公开指纹，便于上层区分「指纹不符」与普通网络离线。
 type SPKIMismatchError struct {
 	Expected string
 	Actual   string
@@ -52,7 +52,7 @@ func ComputeSPKISHA256FromDER(rawCert []byte) (string, error) {
 	return ComputeSPKISHA256(cert), nil
 }
 
-// CertSHA256 计算 x509 证书整体 DER 的 SHA-256 指纹（用于 ingress TLS 探针比对证书身份，§4.2）。
+// CertSHA256 计算 x509 证书整体 DER 的 SHA-256 指纹（用于 ingress TLS 探针比对证书身份）。
 func CertSHA256(cert *x509.Certificate) string {
 	if cert == nil {
 		return ""
@@ -91,7 +91,7 @@ func NormalizeSPKISHA256(raw string) (string, error) {
 }
 
 // NewSPKIVerifier 返回供 tls.Config.VerifyPeerCertificate 使用的 SPKI 固定校验回调。
-// 握手阶段即强制比对对端叶子证书公钥指纹（常量时间），不匹配时在任何 HTTP 字节发出前终止连接（§3 #2）。
+// 握手阶段即强制比对对端叶子证书公钥指纹（常量时间），不匹配时在任何 HTTP 字节发出前终止连接。
 func NewSPKIVerifier(expectedFingerprint string) (func(rawCerts [][]byte, _ [][]*x509.Certificate) error, error) {
 	norm, err := NormalizeSPKISHA256(expectedFingerprint)
 	if err != nil {

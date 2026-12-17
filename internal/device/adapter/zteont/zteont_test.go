@@ -44,7 +44,7 @@ func newZTEStubServer(h http.Handler) *httptest.Server {
 	}))
 }
 
-// TestZTEONTEndpointWhitelistAndAddressValidation 覆盖 M5 D7 / §4.2 / §7 #7 表格测试。
+// TestZTEONTEndpointWhitelistAndAddressValidation 覆盖端点白名单与管理地址校验表格测试。
 func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 	// 1. 管理地址校验：仅接受私网 IP 字面量或 http(s)://<私网 IP>[:端口]
 	validAddrs := []string{
@@ -139,7 +139,7 @@ func TestZTEONTEndpointWhitelistAndAddressValidation(t *testing.T) {
 	}
 }
 
-// TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel 覆盖 M5 §7 #7：
+// TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel 覆盖：
 // 基于脱敏 fixture 的假光猫完成登录 → 读取光功率/设备/WAN → 登出全流程，并验证哨兵凭据/Cookie/令牌零泄露。
 func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 	const (
@@ -192,7 +192,7 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			// review-ont-5 #3：已登录状态下的 GET 必须携带同源 Referer。
+			// 已登录状态下的 GET 必须携带同源 Referer。
 			if gotRef := r.Header.Get("Referer"); gotRef == "" || !strings.HasPrefix(gotRef, "http://"+r.Host+"/") {
 				t.Errorf("authenticated Lua GET %s missing same-origin Referer: got %q (host=%q)", r.URL.RequestURI(), gotRef, r.Host)
 				w.WriteHeader(http.StatusBadRequest)
@@ -275,7 +275,7 @@ func TestZTEONTLuaXMLFullFlowLoginReadLogoutAndZeroLeakSentinel(t *testing.T) {
 	callsAfterFail := loginCalls
 	mu.Unlock()
 	if callsAfterFail != 2 {
-		t.Fatalf("D8: must attempt login strictly once per poll (no brute-force retries), got total=%d", callsAfterFail)
+		t.Fatalf("must attempt login strictly once per poll (no brute-force retries), got total=%d", callsAfterFail)
 	}
 	for _, secretVal := range []string{sentinelPass, sentinelCookie, sentinelToken, "SANDBOX_LOGIN_SALT_123456"} {
 		if strings.Contains(err.Error(), secretVal) {
@@ -342,7 +342,7 @@ func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 		t.Fatalf("expected GCH uptime %d, got %+v", wantSecs, snap.Uptime)
 	}
 
-	// 2. 跨主机重定向拦截（D7）
+	// 2. 跨主机重定向拦截
 	evilHit := atomic.Bool{}
 	evilSrv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		evilHit.Store(true)
@@ -363,13 +363,13 @@ func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 		allowLoopbackForTest: true,
 	})
 	if _, err := redirAdp.ReadSnapshot(context.Background()); !errors.Is(err, ErrCrossHostRedirect) {
-		t.Fatalf("D7: expected ErrCrossHostRedirect, got %v", err)
+		t.Fatalf("expected ErrCrossHostRedirect, got %v", err)
 	}
 	if evilHit.Load() {
-		t.Fatalf("D7: cross-host redirect target must NEVER be contacted")
+		t.Fatalf("cross-host redirect target must NEVER be contacted")
 	}
 
-	// 3. 光功率/温度范围校验（§4.3 #3）：超出范围的字段置空并告警，不报错
+	// 3. 光功率/温度范围校验：超出范围的字段置空并告警，不报错
 	opt, warnings := ParseOpticalFromParams(map[string]string{
 		"RegStatus": "O5",
 		"RxPower":   "-99.9 dBm", // 超出 [-40, +10]
@@ -387,7 +387,7 @@ func TestZTEONTGCHFlowCrossHostRedirectAndOpticalRangeValidation(t *testing.T) {
 	}
 }
 
-// TestZTEONTFailClosedLoginMatrix 覆盖 B1 #4：
+// TestZTEONTFailClosedLoginMatrix 覆盖：
 // 登录响应为 JSON、HTML、空体、错误 XML，以及登录后状态页重定向、登录页特征、会话超时、readOK==0 全部归为 auth_failed。
 func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 	cases := []struct {
@@ -618,9 +618,9 @@ func TestZTEONTFailClosedLoginMatrix(t *testing.T) {
 	})
 }
 
-// TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError 覆盖 M4/M7/M10/S8 与 qa.md A1 #1-#5。
+// TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError 覆盖光功率单位换算、字符串清洗、多 WAN 筛选、抓包脱敏与传输异常登出。
 func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) {
-	// 1. M4：uW / mW / dBm 换算与未知单位置空告警
+	// 1. uW / mW / dBm 换算与未知单位置空告警
 	opt, warns := ParseOpticalFromParams(map[string]string{
 		"RegStatus": "O5\x1b[31m\n" + strings.Repeat("X", 100),
 		"RxPower":   "0.0158 mW",
@@ -633,7 +633,7 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 		t.Fatalf("expected TxPower ~1.99 dBm, got %+v", opt)
 	}
 	if len([]rune(opt.PONStatus)) > 64 || strings.ContainsAny(opt.PONStatus, "\x1b\n") {
-		t.Fatalf("M7/S1: PONStatus not capped or sanitized: %q", opt.PONStatus)
+		t.Fatalf("PONStatus not capped or sanitized: %q", opt.PONStatus)
 	}
 	if len(warns) != 0 {
 		t.Fatalf("unexpected warnings for valid units: %v", warns)
@@ -644,16 +644,16 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 		"RxPower":   "0.5 W",
 	})
 	if optUnk == nil || optUnk.RxPowerDBm != nil || len(warnsUnk) == 0 {
-		t.Fatalf("M4: unrecognized unit must be nil with warning, got opt=%+v warns=%v", optUnk, warnsUnk)
+		t.Fatalf("unrecognized unit must be nil with warning, got opt=%+v warns=%v", optUnk, warnsUnk)
 	}
 
-	// 2. M7：ConnectionState 不得退化到通用键 Status
+	// 2. ConnectionState 不得退化到通用键 Status
 	wanNoStatus := ParseWANStatusFromParams(map[string]string{"Status": "Up"})
 	if wanNoStatus != nil {
-		t.Fatalf("M7: generic Status key must not populate ConnectionState: %+v", wanNoStatus)
+		t.Fatalf("generic Status key must not populate ConnectionState: %+v", wanNoStatus)
 	}
 
-	// 3. M10：多 WAN 实例（TR069 + INTERNET）必须挑选 INTERNET 实例；仅非 INTERNET 或无 INTERNET 必须置空并告警
+	// 3. 多 WAN 实例（TR069 + INTERNET）必须挑选 INTERNET 实例；仅非 INTERNET 或无 INTERNET 必须置空并告警
 	multiWAN := []byte(`<ajax_response_xml_root><ID_WAN_STATUS>
 		<Instance>
 			<ParaName>WANCName</ParaName><ParaValue>1_TR069_R_VID_46</ParaValue>
@@ -670,7 +670,7 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 	</ID_WAN_STATUS></ajax_response_xml_root>`)
 	wan, wWarns, err := ParseWANStatusFromLuaXML(multiWAN)
 	if err != nil || len(wWarns) != 0 || wan == nil || wan.IPv4 != "198.51.100.88" {
-		t.Fatalf("M10: expected INTERNET WAN 198.51.100.88, got wan=%+v warns=%v err=%v", wan, wWarns, err)
+		t.Fatalf("expected INTERNET WAN 198.51.100.88, got wan=%+v warns=%v err=%v", wan, wWarns, err)
 	}
 
 	tr069Only := []byte(`<ajax_response_xml_root><ID_WAN_STATUS>
@@ -685,10 +685,10 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 	</ID_WAN_STATUS></ajax_response_xml_root>`)
 	wanNone, noneWarns, err := ParseWANStatusFromLuaXML(tr069Only)
 	if err != nil || wanNone != nil || len(noneWarns) == 0 {
-		t.Fatalf("M10: expected nil WAN + warning when no INTERNET instance exists, got wan=%+v warns=%v err=%v", wanNone, noneWarns, err)
+		t.Fatalf("expected nil WAN + warning when no INTERNET instance exists, got wan=%+v warns=%v err=%v", wanNone, noneWarns, err)
 	}
 
-	// 4. qa.md A1 #3：落盘前脱敏 ScrubCaptureBytes 覆盖所有敏感字段名
+	// 4. 落盘前脱敏 ScrubCaptureBytes 覆盖所有敏感字段名
 	rawCapture := []byte(`<ajax_response_xml_root>
 		<ParaName>Username</ParaName><ParaValue>real_pppoe_user</ParaValue>
 		<ParaName>Password</ParaName><ParaValue>real_pppoe_pwd</ParaValue>
@@ -702,14 +702,14 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 	scrubbed := string(ScrubCaptureBytes(rawCapture))
 	for _, secret := range []string{"real_pppoe_user", "real_pppoe_pwd", "REAL_LOID_1234", "ZTEG12345678", "SN998877", "wifi_secret", "TOK_SECRET"} {
 		if strings.Contains(scrubbed, secret) {
-			t.Fatalf("A1 #3: ScrubCaptureBytes leaked %q in %s", secret, scrubbed)
+			t.Fatalf("ScrubCaptureBytes leaked %q in %s", secret, scrubbed)
 		}
 	}
 	if !strings.Contains(scrubbed, "ZXHN F7607P") {
-		t.Fatalf("A1 #3: ScrubCaptureBytes over-scrubbed non-sensitive ModelName: %s", scrubbed)
+		t.Fatalf("ScrubCaptureBytes over-scrubbed non-sensitive ModelName: %s", scrubbed)
 	}
 
-	// 5. S8：登录 POST 传输断开时依然触发登出 POST
+	// 5. 登录 POST 传输断开时依然触发登出 POST
 	var logoutHit atomic.Bool
 	srv := newZTEStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -752,7 +752,7 @@ func TestZTEONTParsingUnitsMultiWANScrubAndLogoutOnTransportError(t *testing.T) 
 		t.Fatal("expected transport error when login connection drops")
 	}
 	if !logoutHit.Load() {
-		t.Fatal("S8: expected logout POST even when login POST encountered transport error")
+		t.Fatal("expected logout POST even when login POST encountered transport error")
 	}
 }
 
@@ -805,7 +805,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 		t.Fatalf("ReadSnapshot failed: %v", err)
 	}
 
-	// 验证目录权限 0700、文件权限 0600，且敏感哨兵均已在落盘前脱敏（qa.md A1 #3 / A2-A3）
+	// 验证目录权限 0700、文件权限 0600，且敏感哨兵均已在落盘前脱敏
 	dirInfo, err := os.Stat(capDir)
 	if err != nil {
 		t.Fatalf("stat capture dir: %v", err)
@@ -928,7 +928,7 @@ func TestZTEONTCaptureDirScrubbingAndEndpointStatsLog(t *testing.T) {
 	}
 }
 
-// TestZTEONTReviewONT1GCHRootSHA256AndPersistence 完整覆盖 review-ont-1 #1–#5 全部要求：
+// TestZTEONTGCHRootSHA256LoginAndPersistence 覆盖经典 .gch 根路径动态 SHA-256 登录、固件路径持久化与脱敏：
 //  1. /login.gch 返回 404、/ 返回登录表单时，POST 目标必须是 /（绝不发给 /login.gch），并持久化 firmware_family+login_path；
 //     所有入口都识别不出登录表单时返回 unsupported_firmware 且 POST 请求数严格为 0；
 //  2. 登录端点返回 404/405 时归类为 unsupported_firmware 而非 auth_failed；
@@ -986,7 +986,7 @@ func TestZTEONTGCHRootSHA256LoginAndPersistence(t *testing.T) {
 
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "":
-					// review-ont-3 #2：模拟光猫 GET / 下发登录前 Cookie，必须被 POST / 携带。
+					// 模拟光猫 GET / 下发登录前 Cookie，必须被 POST / 携带。
 					http.SetCookie(w, &http.Cookie{Name: "_TESTCOOKIESUPPORT", Value: "1", Path: "/"})
 					http.SetCookie(w, &http.Cookie{Name: "PRELOGIN_SID", Value: "SANDBOX_PRE_COOKIE", Path: "/"})
 					w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1028,7 +1028,7 @@ func TestZTEONTGCHRootSHA256LoginAndPersistence(t *testing.T) {
 						w.WriteHeader(http.StatusUnauthorized)
 						return
 					}
-					// review-ont-5 #3：已登录状态下的 GET 必须附带同源 Referer。
+					// 已登录状态下的 GET 必须附带同源 Referer。
 					if r.Header.Get("Referer") != wantReferer {
 						w.WriteHeader(http.StatusBadRequest)
 						_, _ = w.Write([]byte(`<HTML><HEAD><TITLE>400 Bad Reuqest</TITLE></HEAD></HTML>`))
@@ -1093,7 +1093,7 @@ func TestZTEONTGCHRootSHA256LoginAndPersistence(t *testing.T) {
 					t.Fatalf("must never POST /login.gch when login form was served on '/': %v", gotPosts)
 				}
 			}
-			// review-ont-3 #1/#3：断言同源 Origin、Referer、非 chunked Content-Length 以及登出请求头
+			// 断言同源 Origin、Referer、非 chunked Content-Length 以及登出请求头
 			if gotOrigin != srv.URL {
 				t.Fatalf("POST / Origin mismatch: got %q want %q", gotOrigin, srv.URL)
 			}
@@ -1106,11 +1106,11 @@ func TestZTEONTGCHRootSHA256LoginAndPersistence(t *testing.T) {
 			if gotLogoutOrigin != srv.URL || gotLogoutReferer != srv.URL+"/" {
 				t.Fatalf("POST / [logout] Origin/Referer mismatch: got (%q, %q) want (%q, %q)", gotLogoutOrigin, gotLogoutReferer, srv.URL, srv.URL+"/")
 			}
-			// review-ont-3 #2：断言 GET / 下发的 Cookie 完整带到 POST /
+			// 断言 GET / 下发的 Cookie 完整带到 POST /
 			if !strings.Contains(gotCookie, "_TESTCOOKIESUPPORT=1") || !strings.Contains(gotCookie, "PRELOGIN_SID=SANDBOX_PRE_COOKIE") {
 				t.Fatalf("POST / missing cookies from GET /: got Cookie=%q", gotCookie)
 			}
-			// review-ont-3 #1：逐字节断言 POST 表单字段顺序与每个字段的值（与页面 allInputsAttrs DOM 顺序一致），且不含明文密码
+			// 逐字节断言 POST 表单字段顺序与每个字段的值（与页面 allInputsAttrs DOM 顺序一致），且不含明文密码
 			wantPairs := []string{
 				"Frm_Logintoken=1",
 				"Frm_Loginchecktoken=SANDBOX_GCH_CHECKTOKEN_01",
@@ -1405,9 +1405,9 @@ var Code = "305";
 	})
 }
 
-// TestZTEONTReviewONT5RootLogoutStatusMenuAndAuthGetReferer 完整覆盖 review-ont-5 #1–#4：
+// TestZTEONTRootLogoutStatusMenuAndAuthGetReferer 覆盖根路径登出、状态菜单白名单与已认证 GET 同源 Referer：
 //  1. 白名单 ValidatePostForm 按表单内容区分 POST / 登录与登出（logout=1&menuSucc=），拒绝一切其他 POST / 表单；
-//     S8 登出注册同步改用 POST /，登录传输中断时依然触发 POST / 登出；
+//     登出注册同步改用 POST /，登录传输中断时依然触发 POST / 登出；
 //  2. POST /menu.gch 表单严格锁定为 logout=&menuSucc=status，任何其他菜单/字段/方法一律拒绝且零网络发出；
 //  3. 已登录状态下的 GET 请求必须携带同源 Referer（/menu.gch 导航后携带 http://<host>/menu.gch）；
 //  4. MaxSessionRequests=4 时完整执行「GET / → POST / → POST /menu.gch(status) → POST /(logout=1)」精确 4 个请求并验证登出。
@@ -1504,7 +1504,7 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 		}
 	})
 
-	// 2. review-ont-5 #4：MaxSessionRequests=4 时严格执行 4 步序列：
+	// 2. MaxSessionRequests=4 时严格执行 4 步序列：
 	//    GET / -> POST / (login) -> POST /menu.gch (logout=&menuSucc=status) -> POST / (logout=1&menuSucc=)
 	t.Run("exact_four_request_portal_menu_and_root_logout", func(t *testing.T) {
 		var (
@@ -1603,7 +1603,7 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 		}
 	})
 
-	// 3. review-ont-5 #3：完整门户导航后，已登录 GET /getpage.gch 必须带同源 Referer (http://<host>/menu.gch)
+	// 3. 完整门户导航后，已登录 GET /getpage.gch 必须带同源 Referer (http://<host>/menu.gch)
 	t.Run("portal_menu_then_authenticated_get_carries_same_origin_referer", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
@@ -1692,7 +1692,7 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 		}
 	})
 
-	// 4. S8：根路径 POST / 登录传输中断时，依然触发 POST / (logout=1&menuSucc=) 登出
+	// 4. 根路径 POST / 登录传输中断时，依然触发 POST / (logout=1&menuSucc=) 登出
 	t.Run("s8_root_login_transport_error_still_calls_root_logout", func(t *testing.T) {
 		var (
 			loginAttempted atomic.Bool
@@ -1741,11 +1741,11 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 			t.Fatal("expected login POST / to be attempted")
 		}
 		if got, _ := logoutBody.Load().(string); got != gchRootLogoutFormEncoded {
-			t.Fatalf("S8: expected POST / logout body %q after transport error, got %q", gchRootLogoutFormEncoded, got)
+			t.Fatalf("expected POST / logout body %q after transport error, got %q", gchRootLogoutFormEncoded, got)
 		}
 	})
 
-	// 5. qa.md A1 #6：若 POST /menu.gch 返回 302 重定向到白名单外同源路径，拒绝跟随、记录无值路径/参数名，且仍执行登出
+	// 5. 若 POST /menu.gch 返回 302 重定向到白名单外同源路径，拒绝跟随、记录无值路径/参数名，且仍执行登出
 	t.Run("blocked_menu_redirect_records_path_only_and_still_logs_out", func(t *testing.T) {
 		var (
 			targetHit atomic.Bool
@@ -1791,13 +1791,13 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 		}
 		_, err = adp.ReadSnapshot(context.Background())
 		if !errors.Is(err, ErrDisallowedSameOriginRedirect) {
-			t.Fatalf("qa.md A4 #2: expected ErrDisallowedSameOriginRedirect for non-whitelisted same-origin redirect, got %v", err)
+			t.Fatalf("expected ErrDisallowedSameOriginRedirect for non-whitelisted same-origin redirect, got %v", err)
 		}
 		if errors.Is(err, ErrCrossHostRedirect) {
-			t.Fatalf("qa.md A4 #2: same-origin redirect must not be ErrCrossHostRedirect, got %v", err)
+			t.Fatalf("same-origin redirect must not be ErrCrossHostRedirect, got %v", err)
 		}
 		if got := adapter.ErrorCategory(err); got != adapter.ErrCategoryUnsupportedFirmware {
-			t.Fatalf("qa.md A4 #2: expected unsupported_firmware for disallowed same-origin redirect, got %q (err=%v)", got, err)
+			t.Fatalf("expected unsupported_firmware for disallowed same-origin redirect, got %q (err=%v)", got, err)
 		}
 		if targetHit.Load() {
 			t.Fatal("must never follow non-whitelisted redirect")
@@ -1829,7 +1829,7 @@ func TestZTEONTRootLogoutStatusMenuAndAuthGetReferer(t *testing.T) {
 	})
 }
 
-// TestZTEONTReviewA4UnicomRedirectAndCaptureScrubbing 完整覆盖 qa.md A4 #1–#5：
+// TestZTEONTUnicomRedirectAndCaptureScrubbing 完整覆盖：
 //  1. GET /unicom.html 禁止直接调用，仅允许 POST /menu.gch 返回同源 302 且 Location 恰好为 /unicom.html（无 query）时跟进；
 //  2. 拒绝同源重定向返回独立错误 ErrDisallowedSameOriginRedirect 并归类为 unsupported_firmware（非 ErrCrossHostRedirect / unreachable）；
 //  3. MaxSessionRequests=5 精确执行 5 步：GET / -> POST / -> POST /menu.gch -> 302 GET /unicom.html -> POST / [logout]；
@@ -2108,7 +2108,7 @@ var link = "getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch";
 	})
 }
 
-// TestZTEONTReviewA5TemplateFrameAndRedirectDiagnostics 完整覆盖 qa.md A5 #1–#5：
+// TestZTEONTTemplateFrameAndRedirectDiagnostics 完整覆盖：
 //  1. 拒绝直接请求 GET /template.gch（无论静态白名单或新会话，即使带 Referer /unicom.html）；
 //  2. 拒绝在完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 之前、menu 未 302、unicom 非 200 或登出后请求 GET /template.gch；
 //  3. 即使会话已满足前提，仍拒绝带 query/fragment/非 GET/缺失或错误 Referer，以及重定向到 /template.gch；
@@ -2530,13 +2530,13 @@ func TestZTEONTTemplateFrameAndRedirectDiagnostics(t *testing.T) {
 	})
 }
 
-// TestZTEONTReviewA6TemplateStatusPagesAndWANWhitelist 完整覆盖 qa.md A6 #1–#4：
-//  1. 静态白名单与未登录直接请求拒绝 3 个 A6 状态页及非白名单 nextpage/额外参数/重复 pid/非 GET；
+// TestZTEONTTemplateStatusPagesAndWANWhitelist 完整覆盖：
+//  1. 静态白名单与未登录直接请求拒绝 3 个只读状态子页及非白名单 nextpage/额外参数/重复 pid/非 GET；
 //  2. 顺序不对（门户登录后未走 menu.gch、已到 unicom.html 但未进入 template.gch、登出后）一律拒绝任何 /getpage.gch；
-//  3. 已进入 template.gch 后仅放行 A6 确认的 3 个 nextpage（拒绝 status_dev_info_t.gch 及配置页），且强制 Referer == <origin>/template.gch；
+//  3. 已进入 template.gch 后仅放行已确认的 3 个只读 nextpage（拒绝 status_dev_info_t.gch 及配置页），且强制 Referer == <origin>/template.gch；
 //  4. 精确 9 步端到端读取（MaxSessionRequests=9）：复用了 template.gch 的 TABLE_DEV（仅型号/软硬件版本/PON 模式，不解析 Frm_SerialNumber，uptime 为空），
 //     合并 IPv4/IPv6 WAN 白名单字段（过滤 TR069，不读取/存储 PPPoE 用户名、MAC、DNS，且抓包落盘全部脱敏），登出 302 不跟进；
-//  5. 任意子页出错立即停止（不再发后续子页），且 S8 defer 登出照常执行。
+//  5. 任意子页出错立即停止（不再发后续子页），且 defer 登出照常执行。
 func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 	const (
 		epOpt   = "/getpage.gch?pid=1002&nextpage=pon_status_link_info_t.gch"
@@ -2551,7 +2551,7 @@ func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 
 	// 1. 静态白名单 + 直接请求 + 顺序不对 + 错误 Referer + 禁用 nextpage 反向测试
 	t.Run("negative_direct_wrong_order_bad_nextpage_and_bad_referer", func(t *testing.T) {
-		// A6 专属 WAN 页禁止出现在静态 ValidateRequestTarget 中
+		// 模板内专属 WAN 状态子页禁止出现在静态 ValidateRequestTarget 中
 		for _, target := range []string{epWAN4, epWAN6, epWLAN, epExtra, epBadID, epDupID} {
 			if err := ValidateRequestTarget(http.MethodGet, target); !errors.Is(err, ErrEndpointNotAllowed) {
 				t.Fatalf("ValidateRequestTarget(GET, %q): expected ErrEndpointNotAllowed, got %v", target, err)
@@ -2596,7 +2596,7 @@ func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 		}
 		tplRef := map[string]string{"Referer": srv.URL + "/template.gch"}
 
-		// 阶段 0：未登录直接请求 3 个 A6 页面全部拒绝
+		// 阶段 0：未登录直接请求 3 个状态子页全部拒绝
 		for _, ep := range []string{epOpt, epWAN4, epWAN6} {
 			if _, err := cli.do(ctx, http.MethodGet, ep, nil, tplRef); !errors.Is(err, ErrEndpointNotAllowed) {
 				t.Fatalf("unauthenticated direct %q: expected ErrEndpointNotAllowed, got %v", ep, err)
@@ -2648,7 +2648,7 @@ func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 			}
 		}
 
-		// 阶段 4：登出后会话状态全部清空 -> 3 个 A6 页面再次被拒绝
+		// 阶段 4：登出后会话状态全部清空 -> 3 个状态子页再次被拒绝
 		if _, err := cli.do(ctx, http.MethodPost, "/", gchRootLogoutForm(), nil); err != nil {
 			t.Fatalf("logout failed: %v", err)
 		}
@@ -2908,7 +2908,7 @@ func TestZTEONTTemplateStatusPagesAndWANWhitelist(t *testing.T) {
 		}
 	})
 
-	// 3. 任一状态子页出错立即停止，不再访问后续子页，但登出照常执行（qa.md A6 #4）
+	// 3. 任一状态子页出错立即停止，不再访问后续子页，但登出照常执行
 	t.Run("stop_immediately_on_subpage_error_and_still_logout", func(t *testing.T) {
 		var (
 			wanHits   atomic.Int32

@@ -62,7 +62,7 @@ func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T
 		t.Fatalf("expected idempotent upsert, got %+v err=%v", recV6Again, err)
 	}
 
-	// 2. D4 所有者保护：手动启停、预览更新、预览删除、预览同步、手动立即同步全部拒绝
+	// 2. 所有者保护：手动启停、预览更新、预览删除、预览同步、手动立即同步全部拒绝
 	if _, err := env.ddnsSvc.SetRecordEnabled(ctx, env.adminID, "127.0.0.1", recV6.ID, false); !errors.Is(err, ddns.ErrOwnedByReadOnly) {
 		t.Fatalf("expected ErrOwnedByReadOnly on SetRecordEnabled, got %v", err)
 	}
@@ -75,7 +75,7 @@ func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T
 		t.Fatalf("expected ErrOwnedByReadOnly on manual SyncRecord, got %v", err)
 	}
 
-	// 3. A2：owned ip_source 禁止手动修改/删除，且手动 DDNS 记录不得引用 owned ip_source
+	// 3. owned ip_source 禁止手动修改/删除，且手动 DDNS 记录不得引用 owned ip_source
 	if _, err := env.ddnsSvc.UpdateIPSource(ctx, env.adminID, "127.0.0.1", recV6.Source, ddns.IPSourceInput{
 		Name:   "hijack",
 		Kind:   ipsource.KindInterface,
@@ -96,7 +96,7 @@ func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T
 		t.Fatalf("expected ErrOwnedByReadOnly when manual DDNS references owned ip_source, got %v", err)
 	}
 
-	// 4. §5.3 & D4 例外：IPv6 前缀变化后，DDNS 定时调度器仍能自动刷新 owned AAAA 记录
+	// 4. 定时续刷例外：IPv6 前缀变化后，DDNS 定时调度器仍能自动刷新 owned AAAA 记录
 	env.sys.SetAddrs([]netx.IPAddrInfo{
 		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.10"), PrefixLen: 24, Scope: netx.ScopeGlobal},
 		{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("2001:db8:2::10"), PrefixLen: 64, Scope: netx.ScopeGlobal, ValidLft: 7200},
@@ -209,7 +209,7 @@ func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T
 func TestProviderZonesLongestMatchAndFakeDebugRoutes(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. 默认配置（EnableFakeDNS=false）：/api/ddns/fake/* 必须不存在（返回 404，A1）
+	// 1. 默认配置（EnableFakeDNS=false）：/api/ddns/fake/* 必须不存在（返回 404）
 	prodEnv := setupDDNSTestEnv(t, false, "")
 	for _, tc := range []struct {
 		method string
@@ -238,7 +238,7 @@ func TestProviderZonesLongestMatchAndFakeDebugRoutes(t *testing.T) {
 		t.Fatalf("CreateProvider no-zones: %v", err)
 	}
 	if _, _, err := devEnv.ddnsSvc.ResolveZoneForHostname(ctx, noZoneProv.ID, "app.example.com"); err == nil {
-		t.Fatalf("expected error when fake provider has no explicit zones configured (A1)")
+		t.Fatalf("expected error when fake provider has no explicit zones configured")
 	}
 
 	zones := []string{"example.com", "corp.example.com"}

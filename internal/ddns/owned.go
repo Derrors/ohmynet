@@ -74,7 +74,7 @@ func (s *Service) GetProvider(ctx context.Context, providerID string) (*Provider
 	return &dto, nil
 }
 
-// GetIPSource 返回单个 IP 来源配置（供 exposure 校验 ipv6_ip_source，M3d A2 / C2）。
+// GetIPSource 返回单个 IP 来源配置（供 exposure 校验 ipv6_ip_source）。
 func (s *Service) GetIPSource(id string) (*IPSourceDTO, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionIPSources, strings.TrimSpace(id))
 	if err != nil {
@@ -84,7 +84,7 @@ func (s *Service) GetIPSource(id string) (*IPSourceDTO, error) {
 	return &dto, nil
 }
 
-// ListProviderZones 读取指定 DNS 服务商托管的 zone 列表（供服务商表单「从服务商读取」按钮与 hostname 校验使用，M3d A1）：
+// ListProviderZones 读取指定 DNS 服务商托管的 zone 列表（供服务商表单「从服务商读取」按钮与 hostname 校验使用）：
 // - fake 服务商仅返回显式配置的 zones，未配置时报错拒绝；
 // - Cloudflare / 阿里云调用 provider.ListZones（带 5 分钟短时缓存，forceRefresh=true 时强制穿透缓存）。
 func (s *Service) ListProviderZones(ctx context.Context, providerID string, forceRefresh bool) ([]string, error) {
@@ -141,7 +141,7 @@ func (s *Service) ListProviderZones(ctx context.Context, providerID string, forc
 	return zones, nil
 }
 
-// ResolveZoneForHostname 按最长后缀匹配校验 hostname 是否属于指定 dns_provider 管理的 zone（M3d §2.2 / A1）：
+// ResolveZoneForHostname 按最长后缀匹配校验 hostname 是否属于指定 dns_provider 管理的 zone：
 // - dns_providers.zones 非空时以它为准，越界拒绝；
 // - dns_providers.zones 为空时：fake 拒绝并要求显式配置；真实服务商调用 ListZones（带缓存），失败返回可操作错误，绝不回退放行。
 func (s *Service) ResolveZoneForHostname(ctx context.Context, providerID, hostname string) (zone string, provType string, err error) {
@@ -178,7 +178,7 @@ func (s *Service) ResolveZoneForHostname(ctx context.Context, providerID, hostna
 	return matched, pType, nil
 }
 
-// CheckManualRecordConflict 检查 (provider, zone, name, type) 是否与手动 DDNS 记录或其他所有者冲突（M3d §3 / §4.2）。
+// CheckManualRecordConflict 检查 (provider, zone, name, type) 是否与手动 DDNS 记录或其他所有者冲突。
 func (s *Service) CheckManualRecordConflict(providerID, zone, name, recType, owner string) (*OwnerConflictError, error) {
 	normZone, fqdn, _, err := provider.NormalizeZoneAndName(zone, name)
 	if err != nil {
@@ -208,7 +208,7 @@ func (s *Service) CheckManualRecordConflict(providerID, zone, name, recType, own
 	}, nil
 }
 
-// ListOwned 列出属于指定所有者（如 "exposure:<id>"）的全部本地 DNS 记录（M3d §3）。
+// ListOwned 列出属于指定所有者（如 "exposure:<id>"）的全部本地 DNS 记录。
 func (s *Service) ListOwned(owner string) ([]RecordDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -232,7 +232,7 @@ func (s *Service) ListOwned(owner string) ([]RecordDTO, error) {
 	return out, nil
 }
 
-// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 DNS 记录，供孤儿扫描使用（M3d §3）。
+// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的 DNS 记录，供孤儿扫描使用。
 func (s *Service) ListAllOwnedByPrefix(prefix string) ([]RecordDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
@@ -252,7 +252,7 @@ func (s *Service) ListAllOwnedByPrefix(prefix string) ([]RecordDTO, error) {
 	return out, nil
 }
 
-// InspectRemoteRecord 查询远端服务商当前匹配的同名同类型记录（供 Exposure 预览与 Apply 时 confirm_overwrite 重检，M3d A3）。
+// InspectRemoteRecord 查询远端服务商当前匹配的同名同类型记录（供 Exposure 预览与 Apply 时 confirm_overwrite 重检）。
 func (s *Service) InspectRemoteRecord(ctx context.Context, providerID, zone, name, recType, knownRemoteID string) (*provider.Record, error) {
 	normZone, fqdn, _, err := provider.NormalizeZoneAndName(zone, name)
 	if err != nil {
@@ -291,7 +291,7 @@ func (s *Service) ResolveOwnedSpecIP(ctx context.Context, spec OwnedRecordSpec) 
 	return resolved.String(), nil
 }
 
-// UpsertOwnedRecord 按所有者幂等创建或更新一条受管 DNS 记录及其远端解析值（M3d §3）。
+// UpsertOwnedRecord 按所有者幂等创建或更新一条受管 DNS 记录及其远端解析值。
 func (s *Service) UpsertOwnedRecord(ctx context.Context, owner string, spec OwnedRecordSpec) (*RecordDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -327,7 +327,7 @@ func (s *Service) UpsertOwnedRecord(ctx context.Context, owner string, spec Owne
 	return &dto, nil
 }
 
-// DeleteOwnedRecord 按所有者幂等删除一条受管 DNS 记录（远端 + 本地 + 仅属于同 owner 且无引用的 owned ip_source，M3d §3 / A2）。
+// DeleteOwnedRecord 按所有者幂等删除一条受管 DNS 记录（远端 + 本地 + 仅属于同 owner 且无引用的 owned ip_source）。
 func (s *Service) DeleteOwnedRecord(ctx context.Context, owner string, key OwnedRecordKey) error {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -492,7 +492,7 @@ func (s *Service) findLocalRecordByTuple(providerID, normZone, fqdn, recType str
 	return recs[0], nil
 }
 
-// ownedStepMutation 记录单次 owned ApplyChange 实际对远端与本地执行的变更，确保 RevertChange 只回滚本步修改的内容（M3d B1）。
+// ownedStepMutation 记录单次 owned ApplyChange 实际对远端与本地执行的变更，确保 RevertChange 只回滚本步修改的内容。
 type ownedStepMutation struct {
 	applied         bool
 	createdRemoteID string
@@ -524,7 +524,7 @@ func (s *Service) popOwnedStepMutation(key string) (ownedStepMutation, bool) {
 	return m, ok
 }
 
-// ensureOwnedIPSourceForRecord 为每条受管 DNS 记录维护独占的 owned ip_source（M3d A2 / M1：粒度为每条记录独立，不跨记录共享）。
+// ensureOwnedIPSourceForRecord 为每条受管 DNS 记录维护独占的 owned ip_source（粒度为每条记录独立，不跨记录共享）。
 func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family int, staticIP, existingSourceID, fqdn, recType string, existingLocal *core.Record) (string, error) {
 	if sourceKind == "existing" {
 		srcID := strings.TrimSpace(existingSourceID)
@@ -562,7 +562,7 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 		return "", err
 	}
 
-	// 若当前本地记录已有同 owner 且仅被本条记录独占引用的 owned ip_source，原地更新；否则为本条记录新建独立 ip_source（M1）。
+	// 若当前本地记录已有同 owner 且仅被本条记录独占引用的 owned ip_source，原地更新；否则为本条记录新建独立 ip_source。
 	var rec *core.Record
 	if existingLocal != nil {
 		curSrcID := strings.TrimSpace(existingLocal.GetString("source"))
@@ -605,7 +605,7 @@ func (s *Service) ensureOwnedIPSourceForRecord(owner, sourceKind string, family 
 	return rec.Id, nil
 }
 
-// cleanupUnreferencedOwnedIPSources 仅清理 owned_by == owner 且不再被任何 dns_records 引用的 ip_sources（M3d A2）。
+// cleanupUnreferencedOwnedIPSources 仅清理 owned_by == owner 且不再被任何 dns_records 引用的 ip_sources。
 func (s *Service) cleanupUnreferencedOwnedIPSources(owner string) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -659,7 +659,7 @@ func (s *Service) applyOwnedUpsert(ctx context.Context, after *ChangeState, op s
 
 	stepKey := ownedStepTrackKey(after.Owner, after.ProviderID, after.Zone, after.Name, after.Type)
 	if trackStep {
-		// 先清除旧记录，避免失败回滚时误读前一次执行留下的记录（M3d B1）。
+		// 先清除旧记录，避免失败回滚时误读前一次执行留下的记录。
 		s.clearOwnedStepMutation(stepKey)
 	}
 
@@ -679,7 +679,7 @@ func (s *Service) applyOwnedUpsert(ctx context.Context, after *ChangeState, op s
 		return err
 	}
 
-	// B1 核心守卫：写入前检查远端真实状态，严禁静默覆盖不归 ohmynet 管理的记录！
+	// 核心安全守卫：写入前检查远端真实状态，严禁静默覆盖不归 ohmynet 管理的记录！
 	existingList, err := p.List(ctx, after.Zone, after.Name, after.Type)
 	if err != nil {
 		return fmt.Errorf("list remote DNS records before owned write: %w", err)
@@ -858,7 +858,7 @@ func (s *Service) applyOwnedDelete(ctx context.Context, before *ChangeState, tra
 	if err != nil {
 		return err
 	}
-	// B1 #3：本地没有属于该 owner 的托管行时，绝不触碰远端（禁止按名称盲删非 ohmynet 管理的记录）！
+	// 本地没有属于该 owner 的托管行时，绝不触碰远端（禁止按名称盲删非 ohmynet 管理的记录）！
 	if localRec == nil {
 		s.cleanupUnreferencedOwnedIPSources(before.Owner)
 		return nil
@@ -873,7 +873,7 @@ func (s *Service) applyOwnedDelete(ctx context.Context, before *ChangeState, tra
 		}
 	}
 
-	// B1 #3 & #4：仅删除本地 owned 行明确记载的 remote_id；为空时禁止调用 provider.Delete。
+	// 仅删除本地 owned 行明确记载的 remote_id；为空时禁止调用 provider.Delete。
 	remoteID := strings.TrimSpace(localRec.GetString("remote_id"))
 	if remoteID != "" {
 		p, err := s.buildProvider(ctx, before.ProviderID)
@@ -912,7 +912,7 @@ func (s *Service) revertOwnedChange(ctx context.Context, c reconcile.Change) err
 		}
 		stepKey := ownedStepTrackKey(after.Owner, after.ProviderID, after.Zone, after.Name, after.Type)
 		mut, ok := s.popOwnedStepMutation(stepKey)
-		// B1 #2：若本步未写入过远端（例如失败在 List/漂移校验/Upsert 故障），绝不碰远端！
+		// 若本步未写入过远端（例如失败在 List/漂移校验/Upsert 故障），绝不碰远端！
 		if !ok || !mut.applied {
 			return nil
 		}
@@ -960,7 +960,7 @@ func (s *Service) revertOwnedChange(ctx context.Context, c reconcile.Change) err
 		}
 		stepKey := ownedStepTrackKey(owner, before.ProviderID, before.Zone, before.Name, before.Type)
 		mut, ok := s.popOwnedStepMutation(stepKey)
-		// B1：若本步 OpUpdate 未曾修改远端（例如漂移校验或 Upsert 失败），直接返回不做破坏性回滚。
+		// 若本步 OpUpdate 未曾修改远端（例如漂移校验或 Upsert 失败），直接返回不做破坏性回滚。
 		if !ok || !mut.applied {
 			return nil
 		}

@@ -205,7 +205,7 @@ describe("MihomoManagedPanel", () => {
     );
   });
 
-  it("warns explicitly on full-file rollback when managed changes are empty but !noop (M2)", async () => {
+  it("warns explicitly on full-file rollback when managed changes are empty but !noop", async () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
@@ -293,7 +293,7 @@ describe("MihomoManagedPanel", () => {
     expect(previewBtn).toBeDisabled();
   });
 
-  it("translates apply step warning_codes and verify/manual-action error_codes in English UI (R3)", async () => {
+  it("translates apply step warning_codes and verify/manual-action error_codes in English UI", async () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 

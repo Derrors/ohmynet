@@ -101,7 +101,7 @@ type Options struct {
 	Logger      *slog.Logger
 	ReloadDelay time.Duration
 	StopTimeout time.Duration
-	// ObserverDrainTimeout 为 StopAll() 等待在途 observer 回调结束的上限（默认 5s，M4c R1）。
+	// ObserverDrainTimeout 为 StopAll() 等待在途 observer 回调结束的上限（默认 5s）。
 	ObserverDrainTimeout time.Duration
 	StartupStableWindow  time.Duration
 	ProxyCheckInterval   time.Duration
@@ -351,7 +351,7 @@ func (e *Engine) InboundRegistry() *InboundTunnelRegistry {
 	return e.inboundRegistry
 }
 
-// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶，M7 D3/D4）。
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶）。
 func (e *Engine) DrainInboundStats() []InboundTunnelDelta {
 	if e == nil || e.inboundRegistry == nil {
 		return nil
@@ -724,7 +724,7 @@ func computeRetryBackoff(attempt int, initial, max time.Duration, jitter float64
 	return delay
 }
 
-// invokeObserver 在不持有任何内部锁的前提下安全调用 observer 回调，并在 Engine 关闭后拒绝新的回调启动（M4c R1）。
+// invokeObserver 在不持有任何内部锁的前提下安全调用 observer 回调，并在 Engine 关闭后拒绝新的回调启动。
 // 每次已开始的回调都通过 observerWG 跟踪，供 StopAll() 在返回前等待结束（上限 observerDrainTimeout）。
 func (e *Engine) invokeObserver(serverID string, fn func(Observer)) {
 	if e.observer == nil || fn == nil {

@@ -166,7 +166,7 @@ function formatCanonicalIPv6(groups: number[]): string {
   return `${left}::${right}`;
 }
 
-/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表（M5 §2：同时纳入手动 ips 与 discovered_ips，手动优先；同一 IP 冲突时保留首个设备并输出警告，S7）。 */
+/** 根据受管设备清单构建 规范化IP -> DeviceDTO 映射表（同时纳入手动 ips 与 discovered_ips，手动优先；同一 IP 冲突时保留首个设备并输出警告）。 */
 export function buildDeviceIPMap(
   devices: readonly DeviceDTO[] | undefined,
 ): Map<string, DeviceDTO> {

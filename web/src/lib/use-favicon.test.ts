@@ -15,7 +15,7 @@ function makeImageResponse(payload: string, status = 200, contentType = "image/p
   });
 }
 
-describe("use-favicon bounded LRU cache & failure TTL (M7)", () => {
+describe("use-favicon bounded LRU cache & failure TTL", () => {
   beforeEach(() => {
     clearFaviconMemoryCache();
     vi.useFakeTimers({ toFake: ["Date"] });

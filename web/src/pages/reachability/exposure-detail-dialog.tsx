@@ -584,7 +584,7 @@ export function ExposureDetailDialog({
               </div>
             )}
 
-            {/* Mihomo pending link & M3 Retry Mihomo Sync action */}
+            {/* Mihomo pending link & Retry Mihomo Sync action */}
             {exp.mihomo_link && (
               <div className="rounded-lg border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                 <div className="space-y-0.5">
@@ -671,7 +671,7 @@ export function ExposureDetailDialog({
                 </div>
               ))}
 
-              {/* M6b §5：port_mapping 详情组件（含租期、剩余时间、最近续租、D4 永久租期告警） */}
+              {/* port_mapping 详情组件（含租期、剩余时间、最近续租、永久租期告警） */}
               {(detail?.port_mapping ||
                 exp.strategy === "port_forward" ||
                 exp.resolved_strategy === "port_forward") && (
@@ -747,7 +747,7 @@ export function ExposureDetailDialog({
               )}
             </div>
 
-            {/* M7 D6: Inbound Traffic card (24h / 7d, status distribution, direct / frp split) */}
+            {/* Inbound Traffic card (24h / 7d, status distribution, direct / frp split) */}
             <div
               className="rounded-lg border p-3.5 space-y-3 text-xs"
               data-testid="exposure-detail-inbound"

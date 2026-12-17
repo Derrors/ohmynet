@@ -14,7 +14,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// Confirm 将待确认设备标记为已确认，并可选更新名称与设备类型（M5 D3）。
+// Confirm 将待确认设备标记为已确认，并可选更新名称与设备类型。
 func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmInput) (*DeviceDTO, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -80,10 +80,10 @@ func (s *Service) Confirm(ctx context.Context, actor, ip, id string, in ConfirmI
 	return &dto, nil
 }
 
-// MergeInto 将待确认源设备合并到目标已有设备并删除源记录（M5 D3 / B2 / M11）：
+// MergeInto 将待确认源设备合并到目标已有设备并删除源记录：
 //   - M11：仅允许 confirmed=false 的待确认设备作为合并源，已确认设备返回 409 ErrConflict；
-//   - D1：绝不覆写目标设备用户已维护的 name、kind、notes、手动 ips 与手动 vendor（含用户主动清空的 vendor）；
-//   - B2：目标 MAC 为空时迁移源 MAC，目标已有 MAC 时把源 MAC 及源 alias_macs 并入目标 alias_macs（去重、上限 16、全局唯一冲突返回 409）；
+//   - 绝不覆写目标设备用户已维护的 name、kind、notes、手动 ips 与手动 vendor（含用户主动清空的 vendor）；
+//   - 目标 MAC 为空时迁移源 MAC，目标已有 MAC 时把源 MAC 及源 alias_macs 并入目标 alias_macs（去重、上限 16、全局唯一冲突返回 409）；
 //   - 合并非冲突的 discovered_ips、空的 hostname/vendor 及时间边界。
 func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID string) (*DeviceDTO, error) {
 	sourceID = strings.TrimSpace(sourceID)
@@ -137,7 +137,7 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 		return nil, fmt.Errorf("%w: %v", ErrConflict, aErr)
 	}
 
-	// B2：校验合并后的全部 MAC（主 MAC + alias_macs）不与任何第三台设备冲突（返回 409）。
+	// 校验合并后的全部 MAC（主 MAC + alias_macs）不与任何第三台设备冲突（返回 409）。
 	wantMACs := make(map[string]struct{}, 1+len(finalAliases))
 	if finalPrimaryMAC != "" {
 		wantMACs[finalPrimaryMAC] = struct{}{}
@@ -258,7 +258,7 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 	return &dto, nil
 }
 
-// IgnoreDevice 将待确认设备的 MAC 加入忽略列表并删除该待确认记录（M5 D3）。
+// IgnoreDevice 将待确认设备的 MAC 加入忽略列表并删除该待确认记录。
 func (s *Service) IgnoreDevice(ctx context.Context, actor, ip, id, note string) (*IgnoredMACDTO, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -371,7 +371,7 @@ func (s *Service) IgnoreMAC(ctx context.Context, actor, ip string, in IgnoreMACI
 		}
 		saved = rec
 
-		// S3：若已存在同 MAC 的待确认设备（confirmed=false），一并清理；绝不删除已确认设备。
+		// 若已存在同 MAC 的待确认设备（confirmed=false），一并清理；绝不删除已确认设备。
 		if devCol, dErr := txApp.FindCollectionByNameOrId(collections.CollectionDevices); dErr == nil {
 			var pending []*core.Record
 			if qErr := txApp.RecordQuery(devCol).

@@ -155,7 +155,7 @@ func (s *Service) Plan(ctx context.Context, desired any) (*reconcile.Plan, error
 		return plan, nil
 	}
 
-	// M1 无法区分远端已存在同名记录是否为本系统创建：凡远端已存在不同值的记录均在预览中显式提示覆盖。
+	// 远端已存在不同值的同名记录在预览中一律显式提示覆盖，避免静默篡改外部记录。
 	if d.KnownRemoteID == "" || d.KnownRemoteID != existing.ID {
 		plan.Warns = append(plan.Warns, fmt.Sprintf("将覆盖现有记录 %s → %s", existing.Value, after.Value))
 	}

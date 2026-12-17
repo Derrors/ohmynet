@@ -16,7 +16,7 @@ import (
 )
 
 // RegisterRoutes 注册 DDNS 全部 HTTP 接口（读需登录，写需 admin）。
-// 严格遵循 Q2 约定：dns_records 不提供直接 POST/PUT/DELETE，全部变更走 plan → apply；
+// 遵循 Reconciler 约定：dns_records 不提供直接 POST/PUT/DELETE，全部变更走 plan → apply；
 // 仅保留 PATCH /api/ddns/records/{id} 且只允许修改 enabled 字段。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/ddns/meta", s.handleMeta).Bind(auth.RequireUser())
@@ -29,7 +29,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.POST("/api/ddns/providers/{id}/validate", s.handleValidateProvider).Bind(auth.RequireRole(auth.RoleAdmin))
 	se.Router.GET("/api/ddns/providers/{id}/zones", s.handleListProviderZones).Bind(auth.RequireRole(auth.RoleAdmin))
 
-	// 仅在显式开启 fake DNS（--dev 或 OHMYNET_ENABLE_FAKE_DNS=1）时注册 admin 调试接口（M3d A1）。
+	// 仅在显式开启 fake DNS（--dev 或 OHMYNET_ENABLE_FAKE_DNS=1）时注册 admin 调试接口。
 	if s.FakeProviderEnabled() {
 		s.logger.Warn("FAKE DNS DEBUG ENDPOINTS ENABLED (/api/ddns/fake/*) — for dev/test environments only; do NOT enable in production")
 		se.Router.GET("/api/ddns/fake/records", s.handleFakeListRecords).Bind(auth.RequireRole(auth.RoleAdmin))

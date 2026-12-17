@@ -39,7 +39,7 @@ const (
 	pendingInstanceCleanupsSettingsKey = "ohmynet.proxy.pending_instance_cleanups"
 )
 
-// SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"，D7）。
+// SecretStore 定义 proxy 模块依赖的最小密钥库接口（所有密钥限定 kind="proxy"）。
 type SecretStore interface {
 	Create(ctx context.Context, actor, ip string, in secret.CreateInput) (*secret.Metadata, error)
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
@@ -69,7 +69,7 @@ type ConfigSnapshotBundle struct {
 	ProviderFiles map[string]string
 }
 
-// ConfigApplySpec 表示 proxy 模块提交给 mihomo_config 模块执行的写入规范（D2）。
+// ConfigApplySpec 表示 proxy 模块提交给 mihomo_config 模块执行的写入规范。
 type ConfigApplySpec struct {
 	PlanID                 string
 	InstanceID             string
@@ -86,7 +86,7 @@ type ConfigApplySpec struct {
 }
 
 // MihomoConfigBridge 定义 proxy 模块访问 mihomo_config 写能力、加密快照与托管 rule_direct 的最小接口。
-// 通过该接口由 core/server 注入 managed.Service 适配器，使 internal/proxy 完全不导入 internal/mihomo/managed（D2、A4 #3）。
+// 通过该接口由 core/server 注入 managed.Service 适配器，使 internal/proxy 完全不导入 internal/mihomo/managed。
 type MihomoConfigBridge interface {
 	ReadConfigAndProviders(ctx context.Context, instanceID string) (configBytes []byte, configSHA string, providerFiles map[string][]byte, providerSHAs map[string]string, err error)
 	ReadConfigAndProviderSHAs(ctx context.Context, instanceID string) (configSHA string, providerSHAs map[string]string, err error)
@@ -1107,7 +1107,7 @@ func (s *Service) validateProxySecretRef(ctx context.Context, secretID string) e
 	return nil
 }
 
-// createOrUpdateManagedSecret 将订阅 URL 或 Header JSON 写入 kind="proxy" 密钥库，永不落明文到业务表（D7）。
+// createOrUpdateManagedSecret 将订阅 URL 或 Header JSON 写入 kind="proxy" 密钥库，永不落明文到业务表。
 func (s *Service) createOrUpdateManagedSecret(ctx context.Context, actor, ip, existingID, namePrefix, plainVal string) (string, error) {
 	if s.secrets == nil {
 		return "", errors.New("secret store unavailable")
@@ -1152,7 +1152,7 @@ func decodeJSONField[T any](rec *core.Record, field string) T {
 	if len(strings.TrimSpace(string(b))) == 0 || strings.TrimSpace(string(b)) == "null" {
 		return zero
 	}
-	// M10：对于动态 map[string]any 字段，使用 json.Decoder.UseNumber() 保留 64 位整数（如 > 2^53）的完整精度，
+	// 对于动态 map[string]any 字段，使用 json.Decoder.UseNumber() 保留 64 位整数（如 > 2^53）的完整精度，
 	// 防止 JSON 反序列化为 float64 造成落库重编译与原文件失真。
 	var out T
 	if _, isAnyMap := any(out).(map[string]any); isAnyMap {

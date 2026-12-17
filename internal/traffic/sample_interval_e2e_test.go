@@ -23,7 +23,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// TestD1SampleIntervalSwitchNoDoubleCountNoLoss 验证 M7 D1 §2.3 / C1：
+// TestSampleIntervalSwitchNoDoubleCountNoLoss 验证：
 // 模拟假 mihomo 在「1000ms → 500ms → 1000ms」动态切换期间持续推送连接字节增量，
 // 断言：
 //  1. 采集前已存在的连接建立基线，其历史字节不重复计入；

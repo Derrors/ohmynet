@@ -232,7 +232,7 @@ func TestMihomoOwnerSyncFailureMarksDegradedAndRecoversOnRetry(t *testing.T) {
 	}
 	j := waitExposureJob(t, svc, acc.JobID)
 	if j.Status != exposure.JobStatusSucceeded {
-		t.Fatalf("D3: OwnerSync failure must not fail/rollback Exposure apply job, got %+v", j)
+		t.Fatalf("OwnerSync failure must not fail/rollback Exposure apply job, got %+v", j)
 	}
 	dto, err := svc.RefreshExposureStatus(ctx, exp.ID)
 	if err != nil {

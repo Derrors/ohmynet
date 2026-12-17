@@ -1,5 +1,5 @@
 // Package exposure 实现 Service 与 Exposure（frp / ipv6 / hybrid / auto）编排层。
-// 严格遵循 design §9 模块边界（M3d D1 / C2）：
+// 严格遵循 docs/design.md §9 模块边界：
 //   - exposure 只读写 services、exposures、exposure_jobs 三张自有表；
 //   - 所有跨模块读写一律经由依赖接口（ddns / acme / ingress / tunnel / agent / netdiag / mihomo/managed / device / secret 元数据），
 //     绝不直接读写其他模块的 PocketBase 集合，且绝不解析任何密钥明文（仅持有 secret ID）。
@@ -133,7 +133,7 @@ func (e *ReferenceError) Error() string {
 
 func (e *ReferenceError) Unwrap() error { return ErrConflict }
 
-// ConflictItem 描述 §4.2 预检发现的一条同名冲突对象。
+// ConflictItem 描述预检发现的一条同名冲突对象。
 type ConflictItem struct {
 	Resource      string `json:"resource"`
 	ConflictID    string `json:"conflict_id"`
@@ -141,7 +141,7 @@ type ConflictItem struct {
 	Detail        string `json:"detail"`
 }
 
-// ConflictError 汇总 §4.2 预检命中的全部同名冲突（HTTP 409，不自动接管）。
+// ConflictError 汇总预检命中的全部同名冲突（HTTP 409，不自动接管）。
 type ConflictError struct {
 	Conflicts []ConflictItem `json:"conflicts"`
 }
@@ -166,7 +166,7 @@ type OverwriteRecordSummary struct {
 	RemoteID   string `json:"remote_id,omitempty"`
 }
 
-// ConfirmOverwriteError 表示远端存在非 ohmynet 管理的同名记录且未传 confirm_overwrite=true（M3d A3）。
+// ConfirmOverwriteError 表示远端存在非 ohmynet 管理的同名记录且未传 confirm_overwrite=true。
 type ConfirmOverwriteError struct {
 	Records []OverwriteRecordSummary `json:"overwrite_records"`
 }
@@ -178,10 +178,10 @@ func (e *ConfirmOverwriteError) Error() string {
 func (e *ConfirmOverwriteError) Unwrap() error { return ErrConfirmOverwriteRequired }
 
 // -----------------------------------------------------------------------------
-// 跨模块依赖接口（遵循 design §9 / C2，exposure 绝不直接查其他模块的表）
+// 跨模块依赖接口（遵循 docs/design.md §9，exposure 绝不直接查其他模块的表）
 // -----------------------------------------------------------------------------
 
-// SecretMetaReader 仅提供密钥元数据查询（不提供 Resolve），从接口层面杜绝 exposure 读取明文（C6）。
+// SecretMetaReader 仅提供密钥元数据查询（不提供 Resolve），从接口层面杜绝 exposure 读取明文。
 type SecretMetaReader interface {
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
 }
@@ -192,7 +192,7 @@ type DeviceReader interface {
 	List(ctx context.Context) ([]device.DeviceDTO, error)
 }
 
-// DDNSManager 定义 exposure 依赖的 ddns 模块所有者接口与只读查询（§3）。
+// DDNSManager 定义 exposure 依赖的 ddns 模块所有者接口与只读查询。
 type DDNSManager interface {
 	GetProvider(ctx context.Context, providerID string) (*ddns.ProviderDTO, error)
 	GetIPSource(id string) (*ddns.IPSourceDTO, error)
@@ -204,7 +204,7 @@ type DDNSManager interface {
 	InspectRemoteRecord(ctx context.Context, providerID, zone, name, recType, knownRemoteID string) (*provider.Record, error)
 }
 
-// ACMEManager 定义 exposure 依赖的 acme 模块所有者接口与证书覆盖查询（§3）。
+// ACMEManager 定义 exposure 依赖的 acme 模块所有者接口与证书覆盖查询。
 type ACMEManager interface {
 	GetAccount(ctx context.Context, id string) (*acme.AccountDTO, error)
 	FindCoveringCertificate(ctx context.Context, hostname string) (*acme.CertificateDTO, error)
@@ -213,7 +213,7 @@ type ACMEManager interface {
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]acme.CertificateDTO, error)
 }
 
-// IngressManager 定义 exposure 依赖的 ingress 模块所有者接口、管理界面检查与监听查询（§3 / M6b D5）。
+// IngressManager 定义 exposure 依赖的 ingress 模块所有者接口、管理界面检查与监听查询。
 type IngressManager interface {
 	CheckAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error
 	DirectListenPorts(ctx context.Context) []int
@@ -226,7 +226,7 @@ type IngressManager interface {
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]ingress.RouteDTO, error)
 }
 
-// PortMappingManager 定义 exposure 使用 device 模块 UPnP 端口映射能力的最小接口（M6b §6，禁止直读 port_mappings 表）。
+// PortMappingManager 定义 exposure 使用 device 模块 UPnP 端口映射能力的最小接口（禁止直读 port_mappings 表）。
 type PortMappingManager interface {
 	EvaluatePortForwardAvailability(ctx context.Context) device.PortForwardAvailability
 	PlanPortMapping(ctx context.Context, owner string, externalPort, internalPort int) (*device.PortMappingPlanResult, error)
@@ -246,18 +246,18 @@ type TunnelManager interface {
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]tunnel.ProxyDTO, error)
 }
 
-// AgentManager 定义 exposure 读取关联 agent 已生效配置与公网 IP 的只读接口（§3）。
+// AgentManager 定义 exposure 读取关联 agent 已生效配置与公网 IP 的只读接口。
 type AgentManager interface {
 	ResolveLinkedServerConfig(ctx context.Context, agentID string) (*agent.LinkedFRPSServerConfig, error)
 }
 
-// NetdiagInspector 定义 exposure 读取最新网络环境画像与入站端口结果的只读接口（§3）。
+// NetdiagInspector 定义 exposure 读取最新网络环境画像与入站端口结果的只读接口。
 type NetdiagInspector interface {
 	ExposurePaths() (paths []netdiag.ExposurePath, generatedAt time.Time, ok bool)
 	InboundIPv6Port(port int) (open bool, checkedAt time.Time, ok bool)
 }
 
-// MihomoManagedSyncer 定义 exposure 同步 mihomo DIRECT/fake-ip-filter 托管条目与只读状态的接口（D3 / §6 / M3）。
+// MihomoManagedSyncer 定义 exposure 同步 mihomo DIRECT/fake-ip-filter 托管条目与只读状态的接口。
 type MihomoManagedSyncer interface {
 	OwnerSync(ctx context.Context, actor, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncResult, error)
 	OwnerSyncInstance(ctx context.Context, actor, instanceID, owner string, entries []managedspec.OwnerEntrySpec) (*managedspec.OwnerSyncInstanceResult, error)
@@ -297,7 +297,7 @@ type ServiceInput struct {
 	Note                  string `json:"note"`
 }
 
-// ComponentHealth 描述单个联动组件（证书、ingress、frp、DNS、mihomo）的只读健康状态（§6）。
+// ComponentHealth 描述单个联动组件（证书、ingress、frp、DNS、mihomo）的只读健康状态。
 type ComponentHealth struct {
 	Status       string `json:"status"` // ok | degraded | pending | skipped | not_applicable
 	Message      string `json:"message,omitempty"`
@@ -309,7 +309,7 @@ type ComponentHealth struct {
 	PendingCount int    `json:"pending_count,omitempty"`
 }
 
-// PortMappingHealth 描述 Exposure 详情中 port_mapping 组件的健康与租期视图（M6b §3 #5 / §5）。
+// PortMappingHealth 描述 Exposure 详情中 port_mapping 组件的健康与租期视图。
 type PortMappingHealth struct {
 	Status           string `json:"status"` // ok | degraded | not_applicable
 	Message          string `json:"message,omitempty"`
@@ -326,7 +326,7 @@ type PortMappingHealth struct {
 	ExpiresAt        string `json:"expires_at,omitempty"`
 }
 
-// PortMappingPreviewInfo 展示预览计划中的 UPnP 端口映射目标（M6b §4 / §5）。
+// PortMappingPreviewInfo 展示预览计划中的 UPnP 端口映射目标。
 type PortMappingPreviewInfo struct {
 	Op              string `json:"op"`
 	IGDLocationHost string `json:"igd_location_host,omitempty"`
@@ -339,7 +339,7 @@ type PortMappingPreviewInfo struct {
 	Description     string `json:"description,omitempty"`
 }
 
-// ExposureStatusDetail 按联动项分别记录 Exposure 的最新状态与提示（§6）。
+// ExposureStatusDetail 按联动项分别记录 Exposure 的最新状态与提示。
 type ExposureStatusDetail struct {
 	CheckedAt         string             `json:"checked_at,omitempty"`
 	AppliedHostname   string             `json:"applied_hostname,omitempty"`
@@ -434,13 +434,13 @@ type PlanRequest struct {
 	Action string `json:"action"` // apply | enable | disable | delete
 }
 
-// ModulePlanGroup 将聚合 Plan 按模块分组展示（§4.5）。
+// ModulePlanGroup 将聚合 Plan 按模块分组展示。
 type ModulePlanGroup struct {
 	Module  string             `json:"module"`
 	Changes []reconcile.Change `json:"changes"`
 }
 
-// DNSPreviewItem 展示单条 DNS 记录的目标值与远端覆盖提示（§4.5）。
+// DNSPreviewItem 展示单条 DNS 记录的目标值与远端覆盖提示。
 type DNSPreviewItem struct {
 	Op                string `json:"op"`
 	ProviderID        string `json:"provider_id"`
@@ -454,7 +454,7 @@ type DNSPreviewItem struct {
 	OverwriteExisting bool   `json:"overwrite_existing"`
 }
 
-// CertPreviewInfo 展示证书复用或新签结论（§4.5）。
+// CertPreviewInfo 展示证书复用或新签结论。
 type CertPreviewInfo struct {
 	Mode          string   `json:"mode"` // reuse | issue | keep | delete | none
 	CertificateID string   `json:"certificate_id,omitempty"`
@@ -463,7 +463,7 @@ type CertPreviewInfo struct {
 	NotAfter      string   `json:"not_after,omitempty"`
 }
 
-// FRPProxyPreviewInfo 展示 frp 代理类型与目标（§4.5）。
+// FRPProxyPreviewInfo 展示 frp 代理类型与目标。
 type FRPProxyPreviewInfo struct {
 	Op                   string `json:"op"`
 	ServerID             string `json:"server_id"`
@@ -473,7 +473,7 @@ type FRPProxyPreviewInfo struct {
 	ProxyProtocolVersion string `json:"proxy_protocol_version,omitempty"`
 }
 
-// MihomoPreviewInfo 展示 Apply 成功后将通过 OwnerSync 生成的 mihomo 条目与生效模式（D3 / §4.5）。
+// MihomoPreviewInfo 展示 Apply 成功后将通过 OwnerSync 生成的 mihomo 条目与生效模式。
 type MihomoPreviewInfo struct {
 	Enabled            bool     `json:"enabled"`
 	Action             string   `json:"action"` // sync | clear | skipped
@@ -485,7 +485,7 @@ type MihomoPreviewInfo struct {
 	Note               string   `json:"note"`
 }
 
-// PlanPreviewDTO 为 Exposure 聚合变更计划预览响应（§4.5，绝不含凭据）。
+// PlanPreviewDTO 为 Exposure 聚合变更计划预览响应（绝不含凭据）。
 type PlanPreviewDTO struct {
 	PlanID            string                   `json:"plan_id"`
 	ExposureID        string                   `json:"exposure_id"`
@@ -516,7 +516,7 @@ type ApplyRequest struct {
 	ConfirmOverwrite bool `json:"confirm_overwrite"`
 }
 
-// ApplyAcceptedResponse 为异步 Apply 的 202 Accepted 响应（D7）。
+// ApplyAcceptedResponse 为异步 Apply 的 202 Accepted 响应。
 type ApplyAcceptedResponse struct {
 	JobID      string `json:"job_id"`
 	ExposureID string `json:"exposure_id"`
@@ -525,7 +525,7 @@ type ApplyAcceptedResponse struct {
 	Status     string `json:"status"`
 }
 
-// JobDTO 为异步 Apply 任务状态与执行结果视图（D7）。
+// JobDTO 为异步 Apply 任务状态与执行结果视图。
 type JobDTO struct {
 	ID            string            `json:"id"`
 	ExposureID    string            `json:"exposure_id"`
@@ -542,7 +542,7 @@ type JobDTO struct {
 	Updated       string            `json:"updated"`
 }
 
-// OrphanItem 描述单个已不存在对应 Exposure 的孤儿受管对象（§3）。
+// OrphanItem 描述单个已不存在对应 Exposure 的孤儿受管对象。
 type OrphanItem struct {
 	Module  string `json:"module"`
 	Owner   string `json:"owner"`
@@ -557,7 +557,7 @@ type OrphanSummaryDTO struct {
 	Items     []OrphanItem `json:"items"`
 }
 
-// OrphanPlanPreviewDTO 为孤儿清理计划预览响应（确认后才执行，绝不自动删除 DNS，§3）。
+// OrphanPlanPreviewDTO 为孤儿清理计划预览响应（确认后才执行，绝不自动删除 DNS）。
 type OrphanPlanPreviewDTO struct {
 	PlanID    string          `json:"plan_id"`
 	ExpiresAt time.Time       `json:"expires_at"`

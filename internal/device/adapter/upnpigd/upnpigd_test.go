@@ -30,7 +30,7 @@ func newTestClient(mock *igdmock.Server, loc upnpigd.IGDLocator, enabled *atomic
 	})
 }
 
-// TestWhitelistRejectsUnlistedActionsAndServicesWithoutSendingRequests 验证 M6b D2 / §7 #1：
+// TestWhitelistRejectsUnlistedActionsAndServicesWithoutSendingRequests 验证：
 // 不在白名单内的动作与不支持的服务类型在发包前直接被拒绝，mock 收到的请求数为 0。
 func TestWhitelistRejectsUnlistedActionsAndServicesWithoutSendingRequests(t *testing.T) {
 	mock := igdmock.New(igdmock.Config{WANIPv4: "203.0.113.10"})
@@ -52,7 +52,7 @@ func TestWhitelistRejectsUnlistedActionsAndServicesWithoutSendingRequests(t *tes
 		"MutateRouterConfig",
 		"OpenIPv6Pinhole",
 		"DeleteAllEntries",
-		"GetStatusInfo", // 仅允许在 netdiag 只读客户端使用，不在写客户端 D2 白名单内
+		"GetStatusInfo", // 仅允许在 netdiag 只读客户端使用，不在写客户端白名单内
 	} {
 		if upnpigd.IsAllowedAction(badAction) {
 			t.Fatalf("expected action %q to NOT be in D2 whitelist", badAction)
@@ -80,7 +80,7 @@ func TestWhitelistRejectsUnlistedActionsAndServicesWithoutSendingRequests(t *tes
 	}
 }
 
-// TestGlobalSwitchSecondLineBlocksWritesWithZeroRequests 验证 M6b D6 第二道防线：
+// TestGlobalSwitchSecondLineBlocksWritesWithZeroRequests 验证全局开关第二道防线：
 // 全局开关关闭时，写客户端在发包前即拒绝写操作，mock 收到的写请求数与总请求数均为 0。
 func TestGlobalSwitchSecondLineBlocksWritesWithZeroRequests(t *testing.T) {
 	mock := igdmock.New(igdmock.Config{WANIPv4: "203.0.113.10"})
@@ -197,7 +197,7 @@ func TestFixedParametersAndPortValidation(t *testing.T) {
 		t.Fatalf("ListMappings mismatch: %+v", list)
 	}
 
-	// DeleteMapping 成功删除；再次删除返回 714 但仍视为成功（D8 / §3 #3）。
+	// DeleteMapping 成功删除；再次删除返回 714 但仍视为成功。
 	if err := client.DeleteMapping(context.Background(), 18443); err != nil {
 		t.Fatalf("DeleteMapping first: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestFixedParametersAndPortValidation(t *testing.T) {
 	}
 }
 
-// TestSOAPFaultCodeMappingAndNoRawHTMLOrXML 验证 M6b §3 #3 / §7 #1：
+// TestSOAPFaultCodeMappingAndNoRawHTMLOrXML 验证：
 // 718 / 724 / 725 / 714 / 606 / 401 / 501 错误码映射准确，且错误信息绝不含原始 HTML/XML。
 func TestSOAPFaultCodeMappingAndNoRawHTMLOrXML(t *testing.T) {
 	cases := []struct {
@@ -261,8 +261,8 @@ func TestSOAPFaultCodeMappingAndNoRawHTMLOrXML(t *testing.T) {
 	}
 }
 
-// TestRedirectRejectedAndResponseSizeLimitAndTimeout 验证 M6b §7 #1：
-// 禁止重定向、响应体超过 64 KiB 上限报错、超时返回错误，并验证 D13 同 IGD 串行最小间隔。
+// TestRedirectRejectedAndResponseSizeLimitAndTimeout 验证：
+// 禁止重定向、响应体超过 64 KiB 上限报错、超时返回错误，并验证同 IGD 串行最小间隔。
 func TestRedirectRejectedAndResponseSizeLimitAndTimeout(t *testing.T) {
 	mock := igdmock.New(igdmock.Config{WANIPv4: "203.0.113.10"})
 	defer mock.Close()
@@ -299,7 +299,7 @@ func TestRedirectRejectedAndResponseSizeLimitAndTimeout(t *testing.T) {
 	}
 	mock.SetActionDelay(upnpigd.ActionGetExternalIPAddress, 0)
 
-	// 4. D13 同 IGD 串行与 200ms 最小间隔 + SOAP Call Hook 观测
+	// 4. 同 IGD 串行与 200ms 最小间隔 + SOAP Call Hook 观测
 	var hookMu sync.Mutex
 	var hooked []upnpigd.SOAPCallRecord
 	serialClient := upnpigd.NewClient(upnpigd.ClientConfig{
@@ -332,7 +332,7 @@ func TestRedirectRejectedAndResponseSizeLimitAndTimeout(t *testing.T) {
 	hookMu.Unlock()
 }
 
-// TestListMappingsStopsAtMax128Entries 验证 M6b D13：遍历 GetGenericPortMappingEntry 最多 128 条。
+// TestListMappingsStopsAtMax128Entries 验证：遍历 GetGenericPortMappingEntry 最多 128 条。
 func TestListMappingsStopsAtMax128Entries(t *testing.T) {
 	mock := igdmock.New(igdmock.Config{WANIPv4: "203.0.113.10"})
 	defer mock.Close()

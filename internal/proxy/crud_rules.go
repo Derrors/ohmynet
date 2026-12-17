@@ -238,7 +238,7 @@ func (s *Service) DeleteRuleProvider(ctx context.Context, actor, ip, id string) 
 	return nil
 }
 
-// ListManagedDirectRules 经由 MihomoConfigBridge 只读返回该实例的托管 rule_direct 列表（供规则页展示“由 X 管理”，不直接查询 mihomo_managed_entries，A4 #3 / §8）。
+// ListManagedDirectRules 经由 MihomoConfigBridge 只读返回该实例的托管 rule_direct 列表（供规则页展示“由 X 管理”，不直接查询 mihomo_managed_entries）。
 func (s *Service) ListManagedDirectRules(ctx context.Context, instanceID string) ([]ManagedDirectRule, error) {
 	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
@@ -318,7 +318,7 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 				}
 			}
 			if matchIdx >= 0 {
-				// M4c R4：未指定 order 且存在 MATCH 时，默认插到第一条 MATCH 规则之前，后续规则依次后移。
+				// 未指定 order 且存在 MATCH 时，默认插到第一条 MATCH 规则之前，后续规则依次后移。
 				insertOrder := existing[matchIdx].GetInt("order")
 				if insertOrder <= 0 {
 					insertOrder = matchIdx + 1

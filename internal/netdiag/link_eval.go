@@ -13,7 +13,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/netdiag/linkprobe"
 )
 
-// LinkPathTransition 描述单次去抖状态机推进产生的状态迁移事件（用于 D11 通知判定）。
+// LinkPathTransition 描述单次去抖状态机推进产生的状态迁移事件（用于去重通知判定）。
 type LinkPathTransition struct {
 	TargetID   string
 	TargetName string
@@ -79,7 +79,7 @@ func round4(v float64) float64 {
 	return math.Round(v*10000) / 10000
 }
 
-// EvaluateRawPathWindow 按 D7 + A2 规则计算单个「目标 × 路径」在最近窗口内的原始候选状态与统计指标。
+// EvaluateRawPathWindow 计算单个「目标 × 路径」在最近窗口内的原始候选状态与统计指标。
 // windowSamples 须按时间正序（旧 → 新）排列，长度不超过 windowRounds。
 func EvaluateRawPathWindow(
 	path string,
@@ -135,7 +135,7 @@ func EvaluateRawPathWindow(
 		out.WindowJitterMs = &jitter
 	}
 
-	// D7 + A2 状态判定：
+	// 原始窗口状态判定：
 	// - 全部失败：若全部失败均属 error_category="proxy" 则为 proxy_error，否则为 down；
 	// - 丢失率 >= 34%：若全部失败均属 error_category="proxy" 则为 proxy_error，否则为 degraded；
 	// - p95 超过基线 3 倍且 > 300ms：degraded；
@@ -167,11 +167,11 @@ func EvaluateRawPathWindow(
 	return out
 }
 
-// AdvanceDebounceState 按 A2 执行 D7 状态去抖迁移：
+// AdvanceDebounceState 执行路径状态去抖迁移：
 //   - 无样本 → unknown；proxy 未配置 → unconfigured；
 //   - unknown 首次收到 ok → 立即生效为 ok，不发通知；
 //   - unknown → degraded/down/proxy_error 及一切已确认状态间迁移，均须连续 2 轮满足才迁移；
-//   - proxy_error 不触发单目标通知，仅计入 D8 规则 ⑤（由综合定位变更通知）。
+//   - proxy_error 不触发单目标通知，仅计入综合定位规则 ⑤（由综合定位变更通知）。
 func AdvanceDebounceState(prev PathDebounceState, rawState string, now time.Time) (PathDebounceState, string, string, string) {
 	ts := now.UTC().Format(time.RFC3339)
 	if rawState == LinkPathStateUnconfigured || rawState == LinkPathStateUnknown {
@@ -201,7 +201,7 @@ func AdvanceDebounceState(prev PathDebounceState, rawState string, now time.Time
 		return next, cur, cur, ""
 	}
 
-	// A2 冷启动快路径：unknown 首次判定为 ok 时立即生效，不发恢复通知。
+	// 冷启动快路径：unknown 首次判定为 ok 时立即生效，不发恢复通知。
 	if cur == LinkPathStateUnknown && rawState == LinkPathStateOK {
 		next.ConfirmedState = LinkPathStateOK
 		next.ConfirmedSince = ts
@@ -241,7 +241,7 @@ func AdvanceDebounceState(prev PathDebounceState, rawState string, now time.Time
 			notifyKind = "recovered"
 		}
 	case LinkPathStateProxyError:
-		// A2：proxy_error 不发单目标通知，只计入 D8 规则 ⑤。
+		// proxy_error 不发单目标通知，只计入综合定位规则 ⑤。
 		notifyKind = ""
 	}
 
@@ -254,7 +254,7 @@ type evalPathEntry struct {
 	frpStatus *FrpServerStatus
 }
 
-// EvaluateDiagnosis 按 qa.md A1 定稿的规则顺序（① → ② → ④ → ⑤ → ③ → ⑥）生成可解释的综合定位结论。
+// EvaluateDiagnosis 按固定优先级规则顺序（① → ② → ④ → ⑤ → ③ → ⑥）生成可解释的综合定位结论。
 func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 	var (
 		directAll       []evalPathEntry
@@ -316,7 +316,7 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 		}
 	}
 
-	// A1 基准正常：所有 cn direct 都不是 down；若未配置 cn 目标，退而要求至少一个 direct 不是 down。
+	// 基准正常：所有 cn direct 都不是 down；若未配置 cn 目标，退而要求至少一个 direct 不是 down。
 	baselineOK := false
 	if len(cnDirect) > 0 {
 		baselineOK = true
@@ -378,7 +378,7 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 		}
 	}
 
-	// 规则 ④（A1 置于 ⑤/③ 之前）：存在 vps 目标 direct 为 down + 基准正常 + 非 vps proxy 若有配置则至少一个未失败（intl direct 不参与）
+	// 规则 ④（优先级高于 ⑤/③）：存在 vps 目标 direct 为 down + 基准正常 + 非 vps proxy 若有配置则至少一个未失败（intl direct 不参与）
 	if anyVPSDown && baselineOK {
 		nonVPSProxyOK := true
 		if len(nonVPSProxy) > 0 {
@@ -430,7 +430,7 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 		}
 	}
 
-	// 规则 ③（A1 置于 ④/⑤ 之后，且显式要求 !anyVPSDown；M3：无任何 proxy 路径参与评估时若其余条件满足同样命中 ③）：
+	// 规则 ③（优先级低于 ④/⑤，且显式要求 !anyVPSDown；无任何 proxy 路径参与评估时若其余条件满足同样命中 ③）：
 	// 国内目标正常、无 vps/other/proxy 异常、国外 direct 失败，且（全部 proxy 正常 或 未配置代理/无 proxy 路径参与评估）-> 正常（国外直连受限），不告警。
 	if !anyVPSDown &&
 		len(cnDirect) > 0 && allMatchState(cnDirect, LinkPathStateOK) &&

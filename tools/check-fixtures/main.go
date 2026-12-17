@@ -1,5 +1,5 @@
 // Command check-fixtures 扫描仓库内全部 testdata / fixtures 目录与 *_test.go 内联字面量，
-// 强制拦截任何非保留 IPv4/IPv6 地址与非占位 MAC，纳入 make lint（M5 §4.4 / §7 #11 / review M9）。
+// 强制拦截任何非保留 IPv4/IPv6 地址与非占位 MAC，纳入 make lint。
 package main
 
 import (
@@ -20,14 +20,14 @@ import (
 )
 
 var (
-	// M9：IPv4 前边界仅排除数字与点号（从而捕获 <td>IP10.20.30.40</td>），
+	// IPv4 前边界仅排除数字与点号（从而捕获 <td>IP10.20.30.40</td>），
 	// 尾边界在代码中显式检查，仅排除紧跟数字或「点后面跟数字」（从而捕获句末 10.20.30.40.）。
 	ipv4LeadPattern = regexp.MustCompile(`(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})`)
 
 	// IPv6 形态（优先匹配 IPv4-mapped 如 ::ffff:192.168.1.50，再匹配常规压缩/完整 IPv6）。
 	ipv6Pattern = regexp.MustCompile(`(?:^|[^0-9A-Fa-f:])((?:[0-9A-Fa-f]{0,4}:){2,6}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?:$|[^0-9A-Fa-f:])`)
 
-	// M9：覆盖冒号/短横线 MAC、Cisco 点分 MAC（a4b1.c2d3.e4f5）与无分隔 12 位大写十六进制 MAC（A4B1C2D3E4F5）。
+	// 覆盖冒号/短横线 MAC、Cisco 点分 MAC（a4b1.c2d3.e4f5）与无分隔 12 位大写十六进制 MAC（A4B1C2D3E4F5）。
 	macSepPattern   = regexp.MustCompile(`(?i)(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})(?:$|[^0-9A-Fa-f])`)
 	macNoSepPattern = regexp.MustCompile(`(?:^|[^0-9A-Za-z])([0-9A-F]{12})(?:$|[^0-9A-Za-z])`)
 	uuidPrefixRe    = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-$`)
@@ -35,7 +35,7 @@ var (
 	// 匹配纯时间 HH:MM:SS（如 12:34:56），避免被误判为 IPv6。
 	clockTimePattern = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2}$`)
 
-	// M8 D1：拦截任何 PEM / OpenSSH / PGP 私钥头（使用 -{5} 避免源码自身触发）。
+	// 拦截任何 PEM / OpenSSH / PGP 私钥头（使用 -{5} 避免源码自身触发）。
 	privateKeyHeaderPattern = regexp.MustCompile(`(?i)-{5}BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-{5}`)
 	// 强类型私钥头在测试文件中同样无条件拦截。
 	typedPrivateKeyHeaderPattern = regexp.MustCompile(`(?i)-{5}BEGIN (?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) PRIVATE KEY(?: BLOCK)?-{5}`)
@@ -238,7 +238,7 @@ func scanContentWithPolicy(path, content string, baseLine int, relaxedTestVector
 			checkMAC(val)
 		}
 
-		// 2. IPv4 匹配：尾边界仅排除紧跟数字或「点后面跟数字」（M9）。
+		// 2. IPv4 匹配：尾边界仅排除紧跟数字或「点后面跟数字」。
 		for _, idx := range ipv4LeadPattern.FindAllStringSubmatchIndex(line, -1) {
 			start, end := idx[2], idx[3]
 			if end < len(line) && isASCIIDigit(line[end]) {
@@ -317,7 +317,7 @@ func hasDigitAndHexLetter(s string) bool {
 	return hasDig && hasHex
 }
 
-// ScanGoTestFile 解析单个 *_test.go 中的字符串字面量（M9）：
+// ScanGoTestFile 解析单个 *_test.go 中的字符串字面量：
 //   - 原始反引号字面量、多行字面量或含 XML/HTML/JSON/HTTP 载荷的内联 fixture 使用与 testdata/ 相同的严格允许名单；
 //   - 其余单行字面量扫描拦截任何公网非保留 IP 与真实厂商 MAC；
 //   - 带 `// check-fixtures:ignore` 注释的行豁免（用于明确测试 Clash fake-ip-range 等固定协议段）。
@@ -376,7 +376,7 @@ func isInlineFixtureLiteral(rawToken, unquoted string) bool {
 	return false
 }
 
-// ScanPrivateKeys 检查文件内容是否包含 PEM / OpenSSH / PGP 私钥头（M8 D1 / C1）。
+// ScanPrivateKeys 检查文件内容是否包含 PEM / OpenSSH / PGP 私钥头。
 // 非测试文件（含源码、脚本、配置、文档、testdata/fixtures）对任意私钥头零容忍；
 // Go 测试文件对强类型私钥头（RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP）零容忍，
 // 对通用 BEGIN PRIVATE KEY 则拦截携带真实 base64 密钥体（≥20 base64 字符或解码 ≥16B）的字面量，
@@ -473,7 +473,7 @@ func isLikelyBinary(raw []byte) bool {
 	return bytes.IndexByte(raw[:checkLen], 0) >= 0
 }
 
-// ScanRoots 递归扫描给定根目录下的所有 testdata / fixtures 文件、*_test.go 内联字面量（M9）以及全仓私钥头（M8 D1）。
+// ScanRoots 递归扫描给定根目录下的所有 testdata / fixtures 文件、*_test.go 内联字面量以及全仓私钥头。
 func ScanRoots(roots []string) ([]Violation, int, error) {
 	var violations []Violation
 	filesChecked := 0

@@ -42,7 +42,7 @@ var forbiddenWritePrefixes = []string{
 	"Observe",
 }
 
-// TestMCPReadOnlyASTGuard 静态守卫 M6c D3(b) 与 §6 模块边界：
+// TestMCPReadOnlyASTGuard 静态守卫 MCP 只读模块与 stdio 桥接边界：
 //  1. internal/mcp 生产代码禁止导入任何业务模块写路径包（exposure/device/ddns/tunnel/proxy/mihomo/netdiag/traffic/ingress/acme/agent/secret/reconcile）；
 //  2. internal/mcp 中所有 *Reader 接口的方法名必须以 Get/List/Query 开头，且严禁出现 Apply/Plan/Create/Update/Delete/Set/Run/Rotate/Refresh/Scan/Observe 前缀；
 //  3. internal/mcp/tools.go 等工具执行路径严禁调用上述写前缀方法；
@@ -54,14 +54,14 @@ func TestMCPReadOnlyASTGuard(t *testing.T) {
 	}
 
 	if violations := inspectMCPDir(t, pkgDir); len(violations) > 0 {
-		t.Fatalf("M6c D3(b) AST guard violations:\n- %s", strings.Join(violations, "\n- "))
+		t.Fatalf("MCP read-only AST guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 
-	// 若存在 internal/mcp/stdio 子包，额外检查其禁止导入 PocketBase/dbx 及全部业务包（§6）。
+	// 若存在 internal/mcp/stdio 子包，额外检查其禁止导入 PocketBase/dbx 及全部业务包。
 	stdioDir := filepath.Join(pkgDir, "stdio")
 	if info, statErr := os.Stat(stdioDir); statErr == nil && info.IsDir() {
 		if violations := inspectStdioDir(t, stdioDir); len(violations) > 0 {
-			t.Fatalf("M6c §6 stdio boundary AST guard violations:\n- %s", strings.Join(violations, "\n- "))
+			t.Fatalf("MCP stdio boundary AST guard violations:\n- %s", strings.Join(violations, "\n- "))
 		}
 	}
 }
@@ -208,7 +208,7 @@ func hasForbiddenWritePrefix(methodName string) bool {
 	return false
 }
 
-// TestMCPASTGuardCatchesViolations 反例自检：确保 D3(b) 与 §6 守卫能准确捕获违规导入与写方法调用。
+// TestMCPASTGuardCatchesViolations 反例自检：确保只读与 stdio 边界守卫能准确捕获违规导入与写方法调用。
 func TestMCPASTGuardCatchesViolations(t *testing.T) {
 	fset := token.NewFileSet()
 

@@ -23,8 +23,8 @@ import (
 
 const (
 	defaultAuthFailLimitPerMin = 20
-	defaultAuthFailMaxKeys     = 4096 // M4: 认证失败限速表上限
-	defaultProbeLimitPerMin    = 6    // §4.1：每个 token 每分钟最多 6 次探测请求
+	defaultAuthFailMaxKeys     = 4096 // 认证失败限速表上限
+	defaultProbeLimitPerMin    = 6    // 每个 token 每分钟最多 6 次探测请求
 	defaultHandlerTimeout      = 15 * time.Second
 )
 
@@ -35,9 +35,9 @@ type ServerConfig struct {
 	FRPSBindAddr        string
 	Version             string
 	AllowPrivateTargets bool
-	SelfAddrs           []netip.Addr // M2: 通过 --self-addr 声明的宿主机自身地址
-	InContainerFn       func() bool  // M2: 检测是否运行在容器内（可测试注入）
-	MaxProbeConcurrency int          // M3: 并发探测上限（默认 8）
+	SelfAddrs           []netip.Addr // 通过 --self-addr 声明的宿主机自身地址
+	InContainerFn       func() bool  // 检测是否运行在容器内（可测试注入）
+	MaxProbeConcurrency int          // 并发探测上限（默认 8）
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	AuthFailLimitPerMin int
@@ -70,7 +70,7 @@ type Server struct {
 
 	initialPairCode string
 
-	// B1: 仅追踪本进程签发/确认过的客户端凭据，换发或吊销后及时移出擦除列表。
+	// 仅追踪本进程签发/确认过的客户端凭据，换发或吊销后及时移出擦除列表。
 	scrubTrackMu         sync.Mutex
 	activeTokenByClient  map[string]string
 	pendingTokenByClient map[string]string
@@ -165,7 +165,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		TLSConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS13, // §2.1：强制 TLS 1.3，不提供明文 HTTP
+			MinVersion:   tls.VersionTLS13, // 强制 TLS 1.3，不提供明文 HTTP
 			Certificates: []tls.Certificate{store.APITLSCertificate()},
 		},
 	}
@@ -192,12 +192,12 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// InContainer 返回 agent 当前是否运行在容器环境中（M2）。
+// InContainer 返回 agent 当前是否运行在容器环境中。
 func (s *Server) InContainer() bool {
 	return s.inContainerFn()
 }
 
-// SelfAddrConfigured 返回是否通过 --self-addr 配置了自身地址（M2）。
+// SelfAddrConfigured 返回是否通过 --self-addr 配置了自身地址。
 func (s *Server) SelfAddrConfigured() bool {
 	return len(s.cfg.SelfAddrs) > 0
 }
@@ -269,8 +269,8 @@ func (s *Server) wrapCommon(next http.Handler) http.Handler {
 
 func (s *Server) requireAuth(next func(w http.ResponseWriter, r *http.Request, clientID string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// M4: 先校验 token；持有有效 token 的请求不受认证失败限速影响（避免共享 NAT/docker-proxy 下被攻击者连带锁死）。
-		// B1: 绝不在校验前把未认证请求头加入 logScrubWords。
+		// 先校验 token；持有有效 token 的请求不受认证失败限速影响（避免共享 NAT/docker-proxy 下被攻击者连带锁死）。
+		// 绝不在校验前把未认证请求头加入 logScrubWords。
 		tok := extractBearerToken(r.Header.Get("Authorization"))
 		clientID, err := s.store.AuthenticateActive(tok)
 		if err != nil {
@@ -510,9 +510,9 @@ func (s *Server) handleTokenRotate(w http.ResponseWriter, _ *http.Request, clien
 	})
 }
 
-// handleTokenConfirm 必须使用待确认的新 token 进行 Bearer 认证（Q4 #3、B1、M4、M7）。
+// handleTokenConfirm 必须使用待确认的新 token 进行 Bearer 认证。
 func (s *Server) handleTokenConfirm(w http.ResponseWriter, r *http.Request) {
-	// M4 / B1: 先校验 pending token，不在校验前登记擦除列表，也不让失败限速误伤有效待确认 token。
+	// 先校验 pending token，不在校验前登记擦除列表，也不让失败限速误伤有效待确认 token。
 	tok := extractBearerToken(r.Header.Get("Authorization"))
 	clientID, err := s.store.ConfirmToken(tok)
 	if err != nil {
@@ -533,7 +533,7 @@ func (s *Server) handleTokenConfirm(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		// M7: 写盘失败等内部错误返回 500，绝不映射为 invalid_pending_token，防止控制面误删待确认密钥。
+		// 写盘失败等内部错误返回 500，绝不映射为 invalid_pending_token，防止控制面误删待确认密钥。
 		s.logger.Error("agent token confirm internal error", "error", ScrubLogText(err.Error()))
 		writeJSON(w, http.StatusInternalServerError, agentproto.ErrorResponse{
 			Code:    "internal_error",
@@ -542,7 +542,7 @@ func (s *Server) handleTokenConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// B1: 确认成功后移除旧活跃 token 并保留新活跃 token。
+	// 确认成功后移除旧活跃 token 并保留新活跃 token。
 	s.scrubTrackMu.Lock()
 	if oldActive := s.activeTokenByClient[clientID]; oldActive != "" && oldActive != tok {
 		UnregisterLogScrubSecret(oldActive)
@@ -572,7 +572,7 @@ func (s *Server) handleTokenRevoke(w http.ResponseWriter, _ *http.Request, clien
 		})
 		return
 	}
-	// B1: 吊销后从擦除列表中移除该客户端的活跃与待确认 token。
+	// 吊销后从擦除列表中移除该客户端的活跃与待确认 token。
 	s.scrubTrackMu.Lock()
 	if oldActive := s.activeTokenByClient[clientID]; oldActive != "" {
 		UnregisterLogScrubSecret(oldActive)
@@ -632,7 +632,7 @@ func clientIPFromRemoteAddr(remote string) string {
 	return host
 }
 
-// rateLimitIPKey 对来源 IP 归一化：IPv6 按 /64 前缀聚合，防止通过切换子网内地址绕过限速或撑爆内存（M4）。
+// rateLimitIPKey 对来源 IP 归一化：IPv6 按 /64 前缀聚合，防止通过切换子网内地址绕过限速或撑爆内存。
 func rateLimitIPKey(rawIP string) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
@@ -645,7 +645,7 @@ func rateLimitIPKey(rawIP string) string {
 	return clean.String()
 }
 
-// defaultInContainer 检测进程是否运行在容器环境中（M2）。
+// defaultInContainer 检测进程是否运行在容器环境中。
 func defaultInContainer() bool {
 	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
 		if _, err := os.Stat(marker); err == nil {
@@ -708,7 +708,7 @@ func (l *slidingWindowLimiter) pruneLocked(key string, cutoff time.Time) []time.
 	return keep
 }
 
-// sweepLocked 定期清理全部已过期键；若仍超过 maxKeys 上限，则淘汰最久未活跃的键（M4）。
+// sweepLocked 定期清理全部已过期键；若仍超过 maxKeys 上限，则淘汰最久未活跃的键。
 func (l *slidingWindowLimiter) sweepLocked(now time.Time, cutoff time.Time, needRoomFor string) {
 	if now.Sub(l.lastSweep) >= l.window || len(l.events) >= l.maxKeys {
 		for k := range l.events {

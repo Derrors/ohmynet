@@ -69,7 +69,7 @@ func TestCalculateBackoffDelayPortedFromNekoMaster(t *testing.T) {
 	})
 }
 
-// TestReadOnlyClientWhitelistAndHeaderAuth 验证 C6：
+// TestReadOnlyClientWhitelistAndHeaderAuth 验证：
 // 1. 只允许 GET 方法，POST/PUT/PATCH/DELETE 均被方法白名单拒绝；
 // 2. secret 必须经由 Authorization: Bearer 头传递，绝不写入 URL 查询串；
 // 3. ValidateControllerURL 拒绝内嵌 userinfo 或 ?token=/secret=。
@@ -158,7 +158,7 @@ func TestReadOnlyClientWhitelistAndHeaderAuth(t *testing.T) {
 		}
 	}
 
-	// 5. M4：WS /connections 禁止跟随 HTTP 302 重定向，防止 Authorization: Bearer 泄露到目标端口/明文地址。
+	// 5. WS /connections 禁止跟随 HTTP 302 重定向，防止 Authorization: Bearer 泄露到目标端口/明文地址。
 	var redirectTargetHits atomic.Int32
 	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		redirectTargetHits.Add(1)
@@ -233,7 +233,7 @@ func (r *staticConfigResolver) Set(id string, c *mihomo.ConnectionConfig) {
 	r.mu.Unlock()
 }
 
-// TestHubSharedSubscriptionSlowConsumerDropAndReload 验证 Q2 全部要求：
+// TestHubSharedSubscriptionSlowConsumerDropAndReload 验证共享订阅、慢消费者丢帧与重载行为：
 // 1. 多订阅者复用同一条 WS 连接；
 // 2. 慢消费者只保留最新一份快照并记录覆盖次数，绝不阻塞快消费者与 WS 读取；
 // 3. 无订阅者时自动断开 WS 连接；
@@ -648,7 +648,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 		t.Fatalf("unexpected test result: %+v", testRes)
 	}
 
-	// M6：PUT 更新实例名称时不传 secret 字段，必须保留原有 secret 引用且 /test 仍成功。
+	// PUT 更新实例名称时不传 secret 字段，必须保留原有 secret 引用且 /test 仍成功。
 	wUpdKeep := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token,
 		`{"name":"active-home-renamed"}`)
 	if wUpdKeep.Code != http.StatusOK {
@@ -666,7 +666,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 		t.Fatalf("expected /test still OK after secret-omitted PUT, got %+v", testResAfter)
 	}
 
-	// M6：显式传 "secret": "" 清除 secret；重新绑定后，显式传 "secret": null 也清除 secret。
+	// 显式传 "secret": "" 清除 secret；重新绑定后，显式传 "secret": null 也清除 secret。
 	wClearEmpty := doReq(http.MethodPut, "/api/mihomo/instances/"+inst2.ID, adminRes.Token, `{"secret":""}`)
 	if wClearEmpty.Code != http.StatusOK {
 		t.Fatalf("clear secret with empty string failed: %d %s", wClearEmpty.Code, wClearEmpty.Body.String())
@@ -690,7 +690,7 @@ func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
 		t.Fatalf("expected secret cleared on explicit null, got %q", inst2ClearedNull.Secret)
 	}
 
-	// S7：禁止将 DDNS（cloudflare）类型的密钥绑定到 mihomo 实例（防止凭据以 Bearer 头发往任意主机）。
+	// 禁止将 DDNS（cloudflare）类型的密钥绑定到 mihomo 实例（防止凭据以 Bearer 头发往任意主机）。
 	cfSec, err := secSvc.Create(ctx, adminRes.User.ID, "127.0.0.1", secret.CreateInput{
 		Name:  "cf-ddns-token",
 		Kind:  "cloudflare",
@@ -721,7 +721,7 @@ func newLoopbackNetMgr() *netx.Manager {
 	})
 }
 
-// TestReadOnlyClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// TestReadOnlyClientRejectsControllerURLQueryAndFragment 覆盖：
 // ValidateControllerURL 与 ReadOnlyClient 对含 ?x=、?、#x、# 的 controller_url 一律拒绝且不发出任何网络请求，
 // 同时允许带反向代理子路径前缀并规范化去掉尾斜杠。
 func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
@@ -775,7 +775,7 @@ func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	}
 }
 
-// TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests 覆盖 B1 #3：
+// TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests 覆盖：
 // 若数据库中已有历史保存的带 query controller_url，GetInstance/ListInstances 标记 controller_url_needs_resave=true，
 // TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
 func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
@@ -805,7 +805,7 @@ func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *
 	var hits atomic.Int32
 	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 忽略宿主机外部进程（如本地 IDE 端口转发自动发现守护进程）对新监听回环端口发起的
-		// 无认证 HTML `GET /` 探测，仅统计来自 controller 客户端的请求（M4b review-1 S2）。
+		// 无认证 HTML `GET /` 探测，仅统计来自 controller 客户端的请求。
 		if r.URL.Path != "/" || r.URL.RawQuery != "" || strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("Authorization") != "" {
 			hits.Add(1)
 		}

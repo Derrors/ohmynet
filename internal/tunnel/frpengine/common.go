@@ -24,30 +24,30 @@ var (
 	ErrInvalidConfig = errors.New("invalid frp configuration")
 	// ErrFakeIPRejected 表示解析出的服务端 IP 落在 fake-ip 网段（198.18.0.0/15），拒绝启动。
 	ErrFakeIPRejected = errors.New("resolved server IP is in fake-ip range")
-	// ErrUnsupportedProtocol 表示传输协议不在出站绑定白名单内（kcp/quic 忽略 connectServerLocalIP，M3b §3/Q1）。
+	// ErrUnsupportedProtocol 表示传输协议不在出站绑定白名单内（kcp/quic 忽略 connectServerLocalIP）。
 	ErrUnsupportedProtocol = errors.New("transport protocol is disabled because frp cannot bind connectServerLocalIP")
-	// ErrUnsupportedAuthMethod 表示认证方式在运行期禁用（oidc 使用写死的未绑定 http.DefaultClient，M3b Q1）。
+	// ErrUnsupportedAuthMethod 表示认证方式在运行期禁用（oidc 使用写死的未绑定 http.DefaultClient）。
 	ErrUnsupportedAuthMethod = errors.New("auth method is disabled because frp cannot bind outbound HTTP client")
-	// ErrUnsupportedProxyType 表示代理或访问者类型在运行期禁用（xtcp 依赖未绑定 STUN UDP，M3b §3/Q1）。
+	// ErrUnsupportedProxyType 表示代理或访问者类型在运行期禁用（xtcp 依赖未绑定 STUN UDP）。
 	ErrUnsupportedProxyType = errors.New("proxy/visitor type is disabled because STUN NAT hole punching cannot be bound")
-	// ErrUnsupportedPlugin 表示客户端插件在运行期禁用（http_proxy/socks5 允许未绑定出站代理，M3b Q1）。
+	// ErrUnsupportedPlugin 表示客户端插件在运行期禁用（http_proxy/socks5 允许未绑定出站代理）。
 	ErrUnsupportedPlugin = errors.New("client plugin type is disabled for outbound binding safety")
-	// ErrLocalHostNotLiteral 表示代理 local_ip 或插件 localAddr 使用了域名而非 IP 字面量或 localhost（M3b Q1 #4）。
+	// ErrLocalHostNotLiteral 表示代理 local_ip 或插件 localAddr 使用了域名而非 IP 字面量或 localhost。
 	ErrLocalHostNotLiteral = errors.New("local target host must be an IP literal or localhost (domains are forbidden)")
-	// ErrProxyURLForbidden 表示配置包含被禁止的 transport.proxyURL（M3b §3 #3）。
+	// ErrProxyURLForbidden 表示配置包含被禁止的 transport.proxyURL。
 	ErrProxyURLForbidden = errors.New("transport.proxyURL is forbidden")
-	// ErrTLSCAUnverified 表示启用 TLS（含 wss）但未提供 CA 证书且未显式开启 tls_insecure_skip_verify（M3b Q5 / review-1 B1）。
+	// ErrTLSCAUnverified 表示启用 TLS（含 wss）但未提供 CA 证书且未显式开启 tls_insecure_skip_verify。
 	ErrTLSCAUnverified = errors.New("未提供 frps CA，无法校验证书；请填写 CA，或显式选择不校验")
 )
 
-// AllowedRuntimeProtocols 为经绑定测试验证确实遵循 ConnectServerLocalIP 的传输协议白名单（§3 #3、Q1 #1）。
+// AllowedRuntimeProtocols 为经绑定测试验证确实遵循 ConnectServerLocalIP 的传输协议白名单。
 var AllowedRuntimeProtocols = map[string]bool{
 	"tcp":       true,
 	"websocket": true,
 	"wss":       true,
 }
 
-// AllowedRuntimeProxyTypes 为本阶段运行期允许的代理类型白名单（xtcp 禁用，Q1 #1）。
+// AllowedRuntimeProxyTypes 为本阶段运行期允许的代理类型白名单（xtcp 禁用）。
 var AllowedRuntimeProxyTypes = map[string]bool{
 	"tcp":    true,
 	"udp":    true,
@@ -58,13 +58,13 @@ var AllowedRuntimeProxyTypes = map[string]bool{
 	"sudp":   true,
 }
 
-// AllowedRuntimeVisitorTypes 为本阶段运行期允许的访问者类型白名单（xtcp 禁用，Q1 #1）。
+// AllowedRuntimeVisitorTypes 为本阶段运行期允许的访问者类型白名单（xtcp 禁用）。
 var AllowedRuntimeVisitorTypes = map[string]bool{
 	"stcp": true,
 	"sudp": true,
 }
 
-// AllowedRuntimePlugins 为本阶段运行期允许的 7 个本地服务类客户端插件白名单（Q1 #3）。
+// AllowedRuntimePlugins 为本阶段运行期允许的 7 个本地服务类客户端插件白名单。
 var AllowedRuntimePlugins = map[string]bool{
 	v1.PluginHTTPS2HTTP:       true,
 	v1.PluginHTTPS2HTTPS:      true,
@@ -75,7 +75,7 @@ var AllowedRuntimePlugins = map[string]bool{
 	v1.PluginUnixDomainSocket: true,
 }
 
-// AllowedRuntimeAuthMethods 为本阶段运行期允许的认证方式白名单（oidc 禁用，Q1 #2）。
+// AllowedRuntimeAuthMethods 为本阶段运行期允许的认证方式白名单（oidc 禁用）。
 var AllowedRuntimeAuthMethods = map[string]bool{
 	"token": true,
 	"none":  true,
@@ -173,7 +173,7 @@ type ServerSpec struct {
 	TLSClientCert         string
 	TLSClientKey          string // 仅内存中由密钥库解密注入
 	TLSTrustedCA          string
-	TLSInsecureSkipVerify bool // Q5：仅在未提供 CA 时生效；若同时提供 CA 则以 CA 校验为准
+	TLSInsecureSkipVerify bool // 仅在未提供 CA 时生效；若同时提供 CA 则以 CA 校验为准
 	ForExport             bool
 }
 
@@ -189,7 +189,7 @@ func FormatConnectServerLocalIP(ip netip.Addr) string {
 }
 
 // BuildClientCommonConfig 是 internal/tunnel 及 internal/tunnel/frpengine 中唯一允许构造
-// v1.ClientCommonConfig 的函数（由 §3 #6 AST 守卫强制检查）。
+// v1.ClientCommonConfig 的函数（由 AST 守卫强制检查）。
 // 它统一强约束：
 //  1. ServerAddr 使用经 netx.Resolver 解析并拒绝 fake-ip 的 IP 字面量（非导出模式）；
 //  2. Transport.ConnectServerLocalIP 绑定物理出口同族源地址（IPv6 自动补方括号）；
@@ -324,7 +324,7 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 	// Transport
 	c.Transport.Protocol = proto
 	c.Transport.ConnectServerLocalIP = connectLocalIP
-	c.Transport.ProxyURL = "" // §3 #3：严禁设置 proxyURL
+	c.Transport.ProxyURL = "" // 严禁设置 proxyURL
 	c.Transport.TCPMux = spec.Transport.TCPMux
 	c.Transport.TCPMuxKeepaliveInterval = spec.Transport.TCPMuxKeepaliveInterval
 	c.Transport.DialServerTimeout = spec.Transport.DialServerTimeout
@@ -342,7 +342,7 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 		trustedCA := strings.TrimSpace(spec.TLSTrustedCA)
 		clientCert := strings.TrimSpace(spec.TLSClientCert)
 		if !spec.ForExport {
-			// Q5 / review-1 B1：frp 在 TrustedCaFile 为空时默认 InsecureSkipVerify=true；
+			// frp 在 TrustedCaFile 为空时默认 InsecureSkipVerify=true；
 			// 必须在运行期拒绝无 CA 且未显式勾选 tls_insecure_skip_verify 的连接。
 			if trustedCA == "" && !spec.TLSInsecureSkipVerify {
 				return nil, ErrTLSCAUnverified
@@ -363,7 +363,7 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 			c.Transport.TLS.CertFile = clientCert
 			c.Transport.TLS.KeyFile = spec.TLSClientKey
 		}
-		// Q5 #3：当 CA 与 tls_insecure_skip_verify 同时设置时，仍传入 TrustedCaFile，以 CA 严格校验为准。
+		// 当 CA 与 tls_insecure_skip_verify 同时设置时，仍传入 TrustedCaFile，以 CA 严格校验为准。
 		if trustedCA != "" {
 			c.Transport.TLS.TrustedCaFile = trustedCA
 		}
@@ -397,7 +397,7 @@ func CommonConfigHash(c *v1.ClientCommonConfig) [32]byte {
 	return sha256.Sum256(b)
 }
 
-// ValidateLocalTargetHost 检查代理 local_ip 或插件 localAddr 中的主机部分是否仅为 IP 字面量或 localhost（M3b Q1 #4）。
+// ValidateLocalTargetHost 检查代理 local_ip 或插件 localAddr 中的主机部分是否仅为 IP 字面量或 localhost。
 // 禁止域名，避免 frpc 用系统 DNS 解析落入 mihomo fake-ip 网段。
 func ValidateLocalTargetHost(host string) error {
 	h := strings.TrimSpace(host)
@@ -515,7 +515,7 @@ func canonicalizeMapKeys(in map[string]any, canonical map[string]string) (map[st
 	return out, nil
 }
 
-// CanonicalizePluginMap 将插件配置键按去下划线/连字符并转小写规则统一规整为 frp 规范 camelCase 键（review-1 M1），
+// CanonicalizePluginMap 将插件配置键按去下划线/连字符并转小写规则统一规整为 frp 规范 camelCase 键，
 // 防止通过大小写变体（如 LocalAddr）绕过 localAddr/localPath/crtPath 校验。
 func CanonicalizePluginMap(in map[string]any) (map[string]any, error) {
 	return canonicalizeMapKeys(in, canonicalPluginKeys)
@@ -539,7 +539,7 @@ func CanonicalizeHealthCheckMap(in map[string]any) (map[string]any, error) {
 // ProxySpec 描述一条待组装为 frp ProxyConfigurer 的代理输入（凭据已由上层从密钥库解密注入）。
 type ProxySpec struct {
 	ID             string
-	Name           string // 裸 name，不再拼 -<id>（Q2）
+	Name           string // 裸 name，不再拼 -<id>
 	ProxyType      string
 	LocalIP        string
 	LocalPort      int
@@ -549,16 +549,16 @@ type ProxySpec struct {
 	Transport      map[string]any
 	Plugin         map[string]any
 	SecretKey      string // 仅内存注入（stcp/xtcp/sudp）
-	HTTPPassword   string // 仅内存注入（http/tcpmux options.httpPassword，Q3）
-	PluginPassword string // 仅内存注入（static_file 等插件 httpPassword，Q3）
-	PluginTLSKey   string // 仅内存注入（https2http/https2https/tls2raw 私钥 PEM，Q3）
+	HTTPPassword   string // 仅内存注入（http/tcpmux options.httpPassword）
+	PluginPassword string // 仅内存注入（static_file 等插件 httpPassword）
+	PluginTLSKey   string // 仅内存注入（https2http/https2https/tls2raw 私钥 PEM）
 	AllowUsers     []string
 	HealthCheck    map[string]any
 	Options        map[string]any
 	ForExport      bool
 }
 
-// BuildProxyConfig 将 ProxySpec 组装并校验为 frp v1.ProxyConfigurer（使用裸 Name，遵循 Q1/Q2/Q3）。
+// BuildProxyConfig 将 ProxySpec 组装并校验为 frp v1.ProxyConfigurer（使用裸 Name）。
 func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 	pType := strings.ToLower(strings.TrimSpace(spec.ProxyType))
 	if pType == "" {
@@ -607,7 +607,7 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		proxyData["allowUsers"] = spec.AllowUsers
 	}
 
-	// 规范化 transport（不区分大小写及 snake_case -> camelCase，拒绝冲突键，M1）
+	// 规范化 transport（不区分大小写及 snake_case -> camelCase，拒绝冲突键）
 	if len(spec.Transport) > 0 {
 		tr, err := CanonicalizeTransportMap(spec.Transport)
 		if err != nil {
@@ -618,7 +618,7 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		}
 	}
 
-	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword（Q3）
+	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword
 	opts, err := CanonicalizeOptionsMap(spec.Options)
 	if err != nil {
 		return nil, fmt.Errorf("proxy %s options: %w", name, err)
@@ -657,7 +657,7 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		delete(proxyData, "allowUsers")
 	}
 
-	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码（Q1/Q3/M1）
+	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码
 	if len(spec.Plugin) > 0 {
 		plug, err := CanonicalizePluginMap(spec.Plugin)
 		if err != nil {
@@ -722,7 +722,7 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 	}
 	cfg.Complete()
 	if !spec.ForExport {
-		// M1 纵深防御：在 json.Unmarshal 到 frp 具体类型后再直接校验结构体字段，彻底阻断键名大小写绕过。
+		// 纵深防御：在 json.Unmarshal 到 frp 具体类型后再直接校验结构体字段，彻底阻断键名大小写绕过。
 		if err := validateBuiltProxyTargets(name, cfg); err != nil {
 			return nil, err
 		}
@@ -775,7 +775,7 @@ func validateBuiltProxyTargets(name string, cfg v1.ProxyConfigurer) error {
 // VisitorSpec 描述一条待组装为 frp VisitorConfigurer 的访问者输入。
 type VisitorSpec struct {
 	ID                string
-	Name              string // 裸 name（Q2）
+	Name              string // 裸 name
 	VisitorType       string
 	ServerName        string
 	ServerUser        string
@@ -789,7 +789,7 @@ type VisitorSpec struct {
 	ForExport         bool
 }
 
-// BuildVisitorConfig 将 VisitorSpec 组装并校验为 frp v1.VisitorConfigurer（使用裸 Name，遵循 Q1/Q2）。
+// BuildVisitorConfig 将 VisitorSpec 组装并校验为 frp v1.VisitorConfigurer（使用裸 Name）。
 func BuildVisitorConfig(spec VisitorSpec) (v1.VisitorConfigurer, error) {
 	vType := strings.ToLower(strings.TrimSpace(spec.VisitorType))
 	if !AllStoredVisitorTypes[vType] {

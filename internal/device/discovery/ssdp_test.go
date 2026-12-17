@@ -18,7 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
-// TestValidateSSDPLocationStrict 覆盖 M5 §7 #3 安全校验矩阵。
+// TestValidateSSDPLocationStrict 覆盖 SSDP LOCATION 安全校验矩阵。
 func TestValidateSSDPLocationStrict(t *testing.T) {
 	sender := netip.MustParseAddr("192.168.1.40")
 	validCases := []string{
@@ -53,7 +53,7 @@ func TestValidateSSDPLocationStrict(t *testing.T) {
 	}
 }
 
-// TestSSDPFetchRedirectOversizeMalformedAndCache 覆盖 M5 §7 #3：
+// TestSSDPFetchRedirectOversizeMalformedAndCache 覆盖：
 // 重定向拒绝、>64 KiB 响应体拒绝、畸形 XML 安全处理、1 小时缓存生效。
 func TestSSDPFetchRedirectOversizeMalformedAndCache(t *testing.T) {
 	var okHits atomic.Int32
@@ -200,16 +200,16 @@ func TestSSDPDiscoverRejectsUntrustedLocations(t *testing.T) {
 // TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel 覆盖 S1（SSDP friendlyName 控制字符过滤）、
 // M13（每轮总预算）与 S2（ctx 取消立刻退出）。
 func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
-	// 1. S1：friendlyName 中的 C0（\n/\t）、DEL（0x7F）与 C1（U+0085/U+009B）控制字符必须被过滤
+	// 1. friendlyName 中的 C0（\n/\t）、DEL（0x7F）与 C1（U+0085/U+009B）控制字符必须被过滤
 	desc, err := discovery.ParseSSDPDeviceXML([]byte("<root><device><friendlyName>TV\n\t\x7f\u0085\u009bRoom</friendlyName><modelName>M1</modelName></device></root>"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.ContainsAny(desc.FriendlyName, "\n\t\x7f\u0085\u009b") || desc.FriendlyName != "TVRoom" {
-		t.Fatalf("S1: SSDP friendlyName still contains control chars: %q", desc.FriendlyName)
+		t.Fatalf("SSDP friendlyName still contains control chars: %q", desc.FriendlyName)
 	}
 
-	// 2. S2：ctx 取消立即唤醒 ReadFrom
+	// 2. ctx 取消立即唤醒 ReadFrom
 	sys := &fakeSysNet{
 		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
 		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
@@ -229,7 +229,7 @@ func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
 	start := time.Now()
 	_, _, _ = cli.Discover(ctx, "", time.Now())
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
-		t.Fatalf("S2: SSDP Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
+		t.Fatalf("SSDP Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
 	}
 }
 

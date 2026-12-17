@@ -20,7 +20,7 @@ func upM7MihomoSampleInterval(app core.App) error {
 	if col.Fields.GetByName("sample_interval_ms") != nil {
 		return nil
 	}
-	// 不设置非零下限以兼容存量记录（存量记录默认值为 0，由应用层按 1000ms 处理，M7 D1）。
+	// 不设置非零下限以兼容存量记录（存量记录默认值为 0，由应用层按 1000ms 处理）。
 	col.Fields.Add(&core.NumberField{
 		Name:    "sample_interval_ms",
 		OnlyInt: true,

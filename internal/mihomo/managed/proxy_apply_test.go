@@ -25,7 +25,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// recordingFS 包装真实文件系统，记录每次原子写入与目录 fsync 调用顺序，并支持按文件名精准注入故障（§9 #8）。
+// recordingFS 包装真实文件系统，记录每次原子写入与目录 fsync 调用顺序，并支持按文件名精准注入故障。
 type recordingFS struct {
 	mu            sync.Mutex
 	ops           []string
@@ -422,12 +422,12 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 	if rfs.ops[writeSrc1+1] != "syncdir:ohmynet-providers" || rfs.ops[writeCfg+1] != "syncdir:mihomo" {
 		t.Fatalf("expected dir fsync immediately after atomic rename: %v", rfs.ops)
 	}
-	// obsolete.yaml（曾由 ohmynet 写入）已被清理，而用户自行放入的 user-custom.yaml 必须保留不动（M9）！
+	// obsolete.yaml（曾由 ohmynet 写入）已被清理，而用户自行放入的 user-custom.yaml 必须保留不动！
 	if _, err := os.Stat(obsoletePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete.yaml deleted after success")
 	}
 	if _, err := os.Stat(userCustomPath); err != nil {
-		t.Fatalf("M9 violation: user-custom.yaml must NOT be deleted, stat err=%v", err)
+		t.Fatalf("user-custom.yaml must NOT be deleted, stat err=%v", err)
 	}
 	snaps, _ := svc.ListSnapshots(ctx, instID)
 	if len(snaps) == 0 {
@@ -574,7 +574,7 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 		t.Fatalf("expected ErrConfigModifiedExternally, got: %v", err)
 	}
 
-	// 6. 路径逃逸与符号链接一律拒绝（§5 #4、§9 #8）。
+	// 6. 路径逃逸与符号链接一律拒绝。
 	for _, badName := range []string{"../escape.yaml", "sub/a.yaml", ".hidden.yaml", "bad.txt", ""} {
 		if err := managed.ValidateProviderFilename(badName); err == nil {
 			t.Errorf("expected ValidateProviderFilename(%q) rejected", badName)
@@ -591,7 +591,7 @@ func TestProxyFullMultiFileOrderFsyncObsoleteCleanupAndRollbackFaults(t *testing
 }
 
 func TestOwnerManagedStatusInFullModePendingBeforeAndSyncedAfterApply(t *testing.T) {
-	// A5 #3：proxy_mode=full 模式下，Exposure 的 mihomo 健康状态在 proxy Apply 前为 pending，Apply 后为 synced！
+	// proxy_mode=full 模式下，Exposure 的 mihomo 健康状态在 proxy Apply 前为 pending，Apply 后为 synced！
 	ctx := context.Background()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

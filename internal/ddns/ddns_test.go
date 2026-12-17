@@ -631,7 +631,7 @@ func TestDDNSConcurrentSyncMutexAndFakeHiddenByDefault(t *testing.T) {
 	}
 }
 
-// TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled 验证 M1：
+// TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled 验证：
 // 1. 定时同步列出记录后、加锁之前若记录被改名，必须释放旧键锁并用新键重试，写入远端时严格持有新键的锁；
 // 2. 加锁后重新检查 enabled 与 next_retry_at，刚停用或刚进入退避冷却的记录不得再被同步。
 func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
@@ -775,7 +775,7 @@ func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
 	}
 }
 
-// TestApplyPlanDetectsLocalConfigDrift 验证 S1：同一记录存在两份并发更新预览时，
+// TestApplyPlanDetectsLocalConfigDrift 验证：同一记录存在两份并发更新预览时，
 // 先执行第一份（哪怕仅变更本地字段而不改远端），第二份执行时必须返回 409 Conflict 且不覆盖前一次修改。
 func TestApplyPlanDetectsLocalConfigDrift(t *testing.T) {
 	env := setupDDNSTestEnv(t, true, "")

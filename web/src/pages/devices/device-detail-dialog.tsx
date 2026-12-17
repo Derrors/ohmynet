@@ -309,7 +309,7 @@ export function DeviceDetailDialog({
         </DialogHeader>
 
         <div className="space-y-5 text-sm">
-          {/* 随机 MAC 提示（M5 D4） */}
+          {/* 随机 MAC 提示 */}
           {device.mac_randomized && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -317,7 +317,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* B2：附属 MAC 列表（支持管理员移除） */}
+          {/* 附属 MAC 列表（支持管理员移除） */}
           {aliasMacs.length > 0 && (
             <div className="rounded-lg border border-border/60 p-3 space-y-2">
               <div className="text-xs font-medium text-muted-foreground">
@@ -408,7 +408,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* 主机名建议与一键采用（M5 §6） */}
+          {/* 主机名建议与一键采用 */}
           {device.hostname && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2">
               <div className="text-xs">
@@ -437,7 +437,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* 手动 IP 与自动发现 IP 分开显示（M5 §6） */}
+          {/* 手动 IP 与自动发现 IP 分开显示 */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="rounded-lg border border-border/60 p-3 space-y-2">
               <div className="text-xs font-medium text-muted-foreground">
@@ -495,7 +495,7 @@ export function DeviceDetailDialog({
             </div>
           </div>
 
-          {/* 手动 IP 冲突提示（M5 §3.2） */}
+          {/* 手动 IP 冲突提示 */}
           {conflicts.length > 0 && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs space-y-1">
               <div className="font-medium flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
@@ -513,7 +513,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* 光猫专属：最新状态卡片 + 适配器配置表单（M5 §6） */}
+          {/* 光猫专属：最新状态卡片 + 适配器配置表单 */}
           {device.kind === "ont" && (
             <div className="space-y-4 rounded-xl border border-primary/25 bg-primary/5 p-4">
               <div className="flex items-center justify-between gap-2">
@@ -818,7 +818,7 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* 关联订阅（M5 §6 / M4b §5） */}
+          {/* 关联订阅 */}
           <div className="space-y-2">
             <div className="text-xs font-medium text-muted-foreground">
               {t("devicesPage.linkedSubscriptions")} (
@@ -876,7 +876,7 @@ export function DeviceDetailDialog({
             )}
           </div>
 
-          {/* 最近观测记录（M5 §6） */}
+          {/* 最近观测记录 */}
           <div className="space-y-2">
             <div className="text-xs font-medium text-muted-foreground">
               {t("devicesPage.detail.observations")} ({observations.length})

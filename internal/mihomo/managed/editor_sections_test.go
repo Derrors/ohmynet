@@ -37,7 +37,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 	}{
 		{
 			name: "comments_blank_lines_dns_profile_preserved_verbatim",
-			// 对齐 neko-cube compile.test.ts:398/443 的 M4a D1 语义（A3）：dns/profile 等非接管键字节原样保留。
+			// 对齐 neko-cube compile.test.ts:398/443 语义：dns/profile 等非接管键字节原样保留。
 			raw: "# top header comment\n" +
 				"mixed-port: 7890 # inline port comment\n" +
 				"\n" +
@@ -97,7 +97,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 		},
 		{
 			name: "unterminated_eof_block_scalar_m3a_review3_s1",
-			// M3a review-3 建议 1：文件以无尾换行的块标量结尾，追加缺失接管键时绝不能给块标量多加一个换行！
+			// 文件以无尾换行的块标量结尾，追加缺失接管键时绝不能给块标量多加一个换行！
 			raw: "mixed-port: 7890\nscript: |\n  line-a\n  line-b",
 			wantCheck: func(t *testing.T, out []byte) {
 				var parsed map[string]any
@@ -146,7 +146,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 }
 
 func TestReplaceTopLevelSectionsRandomizedPermutations(t *testing.T) {
-	// 随机化位置测试（§9 #7）：将 5 个受管键与非受管键（含块标量、注释、空行、CRLF）随机排列，
+	// 随机化位置测试：将 5 个受管键与非受管键（含块标量、注释、空行、CRLF）随机排列，
 	// 每次随机子集缺失/存在/替换，验证双重不变量 100% 成立。
 	rng := rand.New(rand.NewSource(42))
 	nonManagedBlocks := []string{
@@ -231,7 +231,7 @@ rules:
 }
 
 func TestExtractTopLevelSectionsForHistoryFiveKeyRollback(t *testing.T) {
-	// A4 #2：历史快照按 5 键回滚时，只恢复 5 个接管键，保留当前文件的 dns/tun 修改。
+	// 历史快照按 5 键回滚时，只恢复 5 个接管键，保留当前文件的 dns/tun 修改。
 	snapCfg := "mixed-port: 7890\ndns:\n  enable: true\n  listen: 127.0.0.1:5353\nrules:\n  - MATCH,OLD_GROUP\n"
 	curCfg := "mixed-port: 7890\ndns:\n  enable: true\n  listen: 127.0.0.1:1053\ntun:\n  enable: true\nrules:\n  - MATCH,NEW_GROUP\n"
 
@@ -253,7 +253,7 @@ func TestExtractTopLevelSectionsForHistoryFiveKeyRollback(t *testing.T) {
 }
 
 func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
-	// A5 #1：full 模式编译输出的 rule_direct 行与 M3a EditConfig 逐字节一致，
+	// full 模式编译输出的 rule_direct 行与局部托管 EditConfig 逐字节一致，
 	// 双向切换 full <-> off 不产生任何多余 diff！
 	entries := []managed.Entry{
 		{Kind: managed.KindRuleDirect, Value: "nas.example.com", OwnedBy: "exposure:e2", Enabled: true},
@@ -273,7 +273,7 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 		t.Fatalf("ReplaceTopLevelSections: %v", err)
 	}
 
-	// 2. 切回 off 模式：运行 M3a EditConfig，断言零 diff（BeforeSHA256 == AfterSHA256）！
+	// 2. 切回 off 模式：运行局部托管 EditConfig，断言零 diff（BeforeSHA256 == AfterSHA256）！
 	offRes, err := managed.EditConfig(fullRes.NewBytes, entries)
 	if err != nil {
 		t.Fatalf("EditConfig after full->off: %v", err)
@@ -283,7 +283,7 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 			len(offRes.Changes), string(fullRes.NewBytes), string(offRes.NewBytes))
 	}
 
-	// 3. 反向：先由 M3a EditConfig（off 模式）写入，再用 full 模式替换同等 rules，断言逐字节相同！
+	// 3. 反向：先由局部托管 EditConfig（off 模式）写入，再用 full 模式替换同等 rules，断言逐字节相同！
 	offFirst, err := managed.EditConfig([]byte(baseCfg), entries)
 	if err != nil {
 		t.Fatalf("EditConfig off first: %v", err)

@@ -668,7 +668,7 @@ export function MCPSettingsPage() {
         </CardContent>
       </Card>
 
-      {/* 创建 Token 对话框（含 D10 强制数据外发提示与一次性明文展示） */}
+      {/* 创建 Token 对话框（含强制数据外发提示与一次性明文展示） */}
       <Dialog
         open={createOpen}
         onOpenChange={(open) => {
@@ -784,7 +784,7 @@ export function MCPSettingsPage() {
                   </p>
                 </div>
 
-                {/* D10：强制数据外发提示与确认勾选框 */}
+                {/* 强制数据外发提示与确认勾选框 */}
                 <div
                   data-testid="mcp-data-sharing-notice"
                   className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5 text-xs text-amber-900 dark:text-amber-200"

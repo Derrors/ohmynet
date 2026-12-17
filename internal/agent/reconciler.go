@@ -28,7 +28,7 @@ type cachedFRPSPlan struct {
 	RevertToken string // 仅 revert 模式使用（已解密快照中的明文 token，仅存内存不落 API/日志）
 	ExpiresAt   time.Time
 
-	// B3: 精确追踪本步骤是否真正向 agent 发起过修改请求以及修改前版本，避免失败回滚误回推到更旧快照。
+	// 精确追踪本步骤是否真正向 agent 发起过修改请求以及修改前版本，避免失败回滚误回推到更旧快照。
 	execMu               sync.Mutex
 	putAttempted         bool
 	putRejectedUnchanged bool
@@ -61,7 +61,7 @@ func extractCachedFRPSPlan(c reconcile.Change) *cachedFRPSPlan {
 	return p
 }
 
-// Name 实现 reconcile.Module（§5.2）。
+// Name 实现 reconcile.Module。
 func (s *Service) Name() string {
 	return ReconcilerModuleName
 }
@@ -103,7 +103,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return err
 	}
 
-	// 读取推送前的 agent 配置和已知的前一版 token，加密保存快照（§5.2）。
+	// 读取推送前的 agent 配置和已知的前一版 token，加密保存快照。
 	liveBefore, err := s.getFRPSConfigWithRecovery(ctx, rec)
 	if err != nil {
 		return err
@@ -113,7 +113,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			ErrVersionConflict, activePlan.ExpectedVer, liveBefore.Version)
 	}
 
-	// M1: 「推送前」的配置与 token 一律以 applied_*（当前版本基线）为准，绝不使用期望值 auth_token。
+	// 「推送前」的配置与 token 一律以 applied_*（当前版本基线）为准，绝不使用期望值 auth_token。
 	prevTokenPlain, prevSecID := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, liveBefore.Version)
 	snapPayload, err := json.Marshal(encryptedFRPSSnapshotPayload{
 		Configured:   liveBefore.Configured,
@@ -176,7 +176,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		AuthToken: &tokenToPush,
 	})
 	if err != nil {
-		// B3: 412 If-Match 冲突 / 400 参数校验失败 / 401 认证失败 / SPKI 不符均代表 agent 未发生任何配置变更。
+		// 412 If-Match 冲突 / 400 参数校验失败 / 401 认证失败 / SPKI 不符均代表 agent 未发生任何配置变更。
 		if errors.Is(err, ErrVersionConflict) || errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrAuthFailed) || errors.Is(err, agentproto.ErrSPKIMismatch) {
 			activePlan.execMu.Lock()
 			activePlan.putRejectedUnchanged = true
@@ -265,12 +265,12 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	reconcile.SetStepDetail(ctx, "applied_version", putResp.Version)
 	reconcile.SetStepDetail(ctx, "bind_port", putResp.Config.BindPort)
 
-	// §5.2：agent 配置先 Apply 成功，再通知 tunnel 热加载关联的 frp_server（失败时不触发）。
+	// agent 配置先 Apply 成功，再通知 tunnel 热加载关联的 frp_server（失败时不触发）。
 	s.notifyFRPSConfigApplied(ctx, agentID)
 	return nil
 }
 
-// RevertChange 实现 reconcile.Module（B3、M1）：
+// RevertChange 实现 reconcile.Module：
 // 只有确认 agent 确实被本步骤改过（发起过 PUT 且未明确拒改，且 agent 当前版本 != c.Before.Version）时才回滚，
 // 并且只恢复版本号精确等于 c.Before.Version 的那份加密快照；否则不改动 agent 与 frpc，直接返回 nil（无需回滚）。
 func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
@@ -288,7 +288,7 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 		planBeforeVer := activePlan.beforeVer
 		activePlan.execMu.Unlock()
 
-		// B3: 未调用 PUT（如前置 If-Match 检查失败）或 agent 明确返回 412/400/401/SPKI 拒绝时，agent 未被本步改动，禁止回滚。
+		// 未调用 PUT（如前置 If-Match 检查失败）或 agent 明确返回 412/400/401/SPKI 拒绝时，agent 未被本步改动，禁止回滚。
 		if !attempted || rejectedUnchanged {
 			s.logger.Info("agent frps revert skipped: agent was not modified by failed step",
 				"agent_id", agentID, "put_attempted", attempted, "rejected_unchanged", rejectedUnchanged)
@@ -307,14 +307,14 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return err
 	}
-	// B3: 核验 agent 当前实际版本；若与修改前版本一致（如 agent 新配置启动失败自行回退，或超时前未落盘），无需回滚。
+	// 核验 agent 当前实际版本；若与修改前版本一致（如 agent 新配置启动失败自行回退，或超时前未落盘），无需回滚。
 	if beforeVer == "" || live.Version == beforeVer {
 		s.logger.Info("agent frps revert skipped: live version matches pre-change version",
 			"agent_id", agentID, "version", live.Version)
 		return nil
 	}
 
-	// B3: 只允许恢复版本号精确等于 beforeVer（c.Before.Version）的那份加密快照，绝不回推更旧版本。
+	// 只允许恢复版本号精确等于 beforeVer（c.Before.Version）的那份加密快照，绝不回推更旧版本。
 	if beforeVer == "0" {
 		return fmt.Errorf("agent transitioned from unconfigured (v0) to v%s during failed apply; manual review required", live.Version)
 	}
@@ -352,7 +352,7 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 		return err
 	}
 
-	// M1: 执行器回滚成功后，同步更新 applied_*、恢复匹配的 frp 密钥引用并写入新版本的加密快照，保持基线完全一致。
+	// 执行器回滚成功后，同步更新 applied_*、恢复匹配的 frp 密钥引用并写入新版本的加密快照，保持基线完全一致。
 	cfgRec, cfgErr := s.findOrInitFRPSConfigRecord(agentID)
 	resolvedSecID := ""
 	if cfgErr == nil && cfgRec != nil {
@@ -451,7 +451,7 @@ func (s *Service) PreviewFRPSConfig(ctx context.Context, agentID string) (*FRPSP
 }
 
 func (s *Service) buildApplyPlan(ctx context.Context, agentID string) (*FRPSPlanPreview, *reconcile.Plan, error) {
-	// S1: 预览路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁避免与 Poll/Rotate 竞态。
+	// 预览路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁避免与 Poll/Rotate 竞态。
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
@@ -565,7 +565,7 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 	if s.snapshots == nil {
 		return nil, errors.New("snapshot service is unavailable")
 	}
-	// S1: 预览回滚路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁。
+	// 预览回滚路径可能触发 pending_token 自动恢复，必须持有 per-agent 锁。
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
@@ -669,7 +669,7 @@ func (s *Service) PreviewRevertFRPSConfig(ctx context.Context, agentID, snapshot
 	return &preview, nil
 }
 
-// ApplyFRPSPlan 经由 reconcile.Executor 执行已预览确认的 apply 或 revert 计划（§5.2）。
+// ApplyFRPSPlan 经由 reconcile.Executor 执行已预览确认的 apply 或 revert 计划。
 func (s *Service) ApplyFRPSPlan(ctx context.Context, actor, ip, agentID, planID string) (*reconcile.Result, error) {
 	if strings.TrimSpace(planID) == "" {
 		return nil, fmt.Errorf("%w: plan_id is required; preview changes first", ErrInvalidInput)
@@ -720,7 +720,7 @@ func (s *Service) ListFRPSSnapshots(ctx context.Context, agentID string) ([]snap
 	return s.snapshots.List(ctx, frpsSnapshotTarget(agentID))
 }
 
-// loadPreviousAppliedToken 优先按 applied_auth_token 读取当前已生效版本的 token 与密钥 ID（M1），
+// loadPreviousAppliedToken 优先按 applied_auth_token 读取当前已生效版本的 token 与密钥 ID，
 // 仅当 applied_auth_token 为空或版本不一致时才按精确版本号匹配历史加密快照。
 func (s *Service) loadPreviousAppliedToken(ctx context.Context, agentID string, cfgRec *coreRecordAlias, liveVersion string) (string, string) {
 	if cfgRec != nil {

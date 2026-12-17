@@ -20,7 +20,7 @@ import (
 )
 
 func TestValidateSubscriptionTargetIPSSRFTable(t *testing.T) {
-	// §9 #3：覆盖每类被拒的 SSRF 地址，以及 allow_private 放行范围。
+	// 覆盖每类被拒的 SSRF 地址，以及 allow_private 放行范围。
 	strictDenied := []string{
 		"127.0.0.1",
 		"127.255.255.254",
@@ -239,7 +239,7 @@ func TestSubscriptionFetcherSSRFRedirectsTimeoutLimitAndUserInfo(t *testing.T) {
 		t.Fatalf("expected timeout error")
 	}
 
-	// 7. HTTPS -> HTTP 降级重定向被拒绝（§3 #1）。
+	// 7. HTTPS -> HTTP 降级重定向被拒绝。
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, srv.URL+"/ok", http.StatusFound)
 	}))

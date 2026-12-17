@@ -1,4 +1,4 @@
-// Package adapter 定义家庭网络设备适配器能力接口与只读状态模型（docs/design.md §5.11 / M5 §4.1）。
+// Package adapter 定义家庭网络设备适配器能力接口与只读状态模型（docs/design.md §5.11）。
 package adapter
 
 import (
@@ -18,7 +18,7 @@ const (
 	CapOpticalStatus Capability = "optical_status"
 	// CapUptime 表示只读设备在线时长能力。
 	CapUptime Capability = "uptime"
-	// CapPortMapping 表示 UPnP IGD 端口映射能力（docs/design.md §5.11 / M6b D1）。
+	// CapPortMapping 表示 UPnP IGD 端口映射能力（docs/design.md §5.11）。
 	CapPortMapping Capability = "port_mapping"
 )
 
@@ -96,7 +96,7 @@ type UptimeStatus struct {
 	UptimeSeconds *uint64 `json:"uptime_seconds,omitempty"`
 }
 
-// EndpointCallStat 记录单次光猫会话中某个只读端点的访问次数与最近 HTTP 状态码（qa.md A1 #2，不含任何响应体或凭据）。
+// EndpointCallStat 记录单次光猫会话中某个只读端点的访问次数与最近 HTTP 状态码（不含任何响应体或凭据）。
 type EndpointCallStat struct {
 	Method     string `json:"method"`
 	Target     string `json:"target"`
@@ -118,29 +118,29 @@ type ONTSnapshot struct {
 	EndpointStats     []EndpointCallStat `json:"endpoint_stats,omitempty"`
 }
 
-// Adapter 定义设计文档 §5.11 的基础设备适配器接口。
+// Adapter 定义 docs/design.md §5.11 的基础设备适配器接口。
 type Adapter interface {
 	Name() string
 	Capabilities() []Capability
 	Probe(ctx context.Context) (*DeviceInfo, error)
 }
 
-// WANStatusReader 定义只读 WAN 状态能力接口（M5 §4.1）。
+// WANStatusReader 定义只读 WAN 状态能力接口。
 type WANStatusReader interface {
 	ReadWANStatus(ctx context.Context) (*WANStatus, error)
 }
 
-// OpticalStatusReader 定义只读光模块与 PON 状态能力接口（M5 §4.1）。
+// OpticalStatusReader 定义只读光模块与 PON 状态能力接口。
 type OpticalStatusReader interface {
 	ReadOpticalStatus(ctx context.Context) (*OpticalStatus, error)
 }
 
-// UptimeReader 定义只读在线时长能力接口（M5 §4.1）。
+// UptimeReader 定义只读在线时长能力接口。
 type UptimeReader interface {
 	ReadUptime(ctx context.Context) (*UptimeStatus, error)
 }
 
-// ONTSnapshotReader 在单次无状态会话中读取全部只读状态并在返回前登出（M5 D8）。
+// ONTSnapshotReader 在单次无状态会话中读取全部只读状态并在返回前登出。
 type ONTSnapshotReader interface {
 	Adapter
 	WANStatusReader
@@ -149,7 +149,7 @@ type ONTSnapshotReader interface {
 	ReadSnapshot(ctx context.Context) (*ONTSnapshot, error)
 }
 
-// PortMappingEntry 表示路由器上的一条 UPnP IGD 端口映射条目（M6b D1/D2/D8）。
+// PortMappingEntry 表示路由器上的一条 UPnP IGD 端口映射条目。
 type PortMappingEntry struct {
 	RemoteHost     string `json:"remote_host"`
 	ExternalPort   int    `json:"external_port"`
@@ -161,7 +161,7 @@ type PortMappingEntry struct {
 	LeaseDuration  int    `json:"lease_duration"`
 }
 
-// PortMappingAddRequest 描述通过 UPnP IGD 添加或续租端口映射的调用入参（M6b D3/D4）。
+// PortMappingAddRequest 描述通过 UPnP IGD 添加或续租端口映射的调用入参。
 // 注意：NewInternalClient 由写客户端固定取与 IGD 通信的物理出口 IPv4 源地址，不由调用方传入。
 type PortMappingAddRequest struct {
 	ExternalPort  int
@@ -170,7 +170,7 @@ type PortMappingAddRequest struct {
 	Description   string
 }
 
-// PortMapper 定义 docs/design.md §5.11 的可选端口映射能力接口（M6b D1）。
+// PortMapper 定义 docs/design.md §5.11 的可选端口映射能力接口。
 type PortMapper interface {
 	Adapter
 	GetExternalIPv4(ctx context.Context) (string, error)
@@ -180,7 +180,7 @@ type PortMapper interface {
 	DeleteMapping(ctx context.Context, externalPort int) error
 }
 
-// ValidateOpticalRanges 按 M5 §4.3 #3 校验光模块读数范围：
+// ValidateOpticalRanges 校验光模块读数的物理合理范围：
 // 超出合理物理范围的字段置为 nil 并返回告警列表，不视为失败错误。
 func ValidateOpticalRanges(st *OpticalStatus) []string {
 	if st == nil {

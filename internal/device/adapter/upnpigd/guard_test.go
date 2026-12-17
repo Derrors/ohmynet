@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// TestSingleProductionIGDLocatorASTGuard 验证 M6b §3 #2 守卫：
+// TestSingleProductionIGDLocatorASTGuard 验证 IGD 定位逻辑单一来源守卫：
 //  1. 生产代码（cmd/、internal/ 中除 *_test.go 与 igdmock 外）中仅 NetdiagIGDLocator 实现 IGDLocator；
 //  2. NewNetdiagIGDLocator / NetdiagIGDLocator 仅允许在 internal/core/server/ 中构造，且全生产代码至多一处；
 //  3. 严禁在生产配置/设置结构体中暴露用户手工填写 IGD 地址或 controlURL 的 JSON 字段。
@@ -147,9 +147,9 @@ func isIdentOrSel(expr ast.Expr, name string) bool {
 	return false
 }
 
-// TestNoDirectSOAPConstructionOutsideUPnPIGDGuard 验证 M6b §3 #6 守卫：
+// TestNoDirectSOAPConstructionOutsideUPnPIGDGuard 验证 UPnP SOAP 写动作隔离守卫：
 // upnpigd 之外的生产代码（排除只读 internal/upnp/upnp.go 与 internal/netdiag/upnp.go）不得直接构造 SOAP 写请求或端口映射 SOAP 头/信封；
-// 且只读 UPnP 文件本身也不得包含任何 D2 端口映射动作名称。
+// 且只读 UPnP 文件本身也不得包含任何端口映射写动作名称。
 func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 

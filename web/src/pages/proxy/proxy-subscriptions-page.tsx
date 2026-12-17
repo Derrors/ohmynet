@@ -397,7 +397,7 @@ export function ProxySubscriptionsPage() {
         </div>
       )}
 
-      {/* 状态提示条：非 full / 尚未 Apply / A3 漂移 */}
+      {/* 状态提示条：非 full / 尚未 Apply / 模板或已部署配置漂移 */}
       {data && data.proxy_mode !== "full" && (
         <Card className="border-amber-500/50 bg-amber-500/5">
           <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
@@ -734,7 +734,7 @@ export function ProxySubscriptionsPage() {
               </div>
             </div>
 
-            {/* D5: include_upstream_urls 开关与明确安全提示 */}
+            {/* include_upstream_urls 开关与明确安全提示 */}
             <div className="rounded-lg border p-3 space-y-2">
               <div className="flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
@@ -899,7 +899,7 @@ export function ProxySubscriptionsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 一次性 Token + 纯前端二维码弹窗（§5 / D7） */}
+      {/* 一次性 Token + 纯前端二维码弹窗 */}
       <Dialog
         open={Boolean(revealed)}
         onOpenChange={(open) => {
@@ -1001,7 +1001,7 @@ export function ProxySubscriptionsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 生成预览弹窗（脱敏 YAML + D5/§3.3/A3 告警） */}
+      {/* 生成预览弹窗（脱敏 YAML + 上游 URL / 空组 / 漂移告警） */}
       <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
         <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>

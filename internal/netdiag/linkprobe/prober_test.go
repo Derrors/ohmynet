@@ -51,7 +51,7 @@ func newTestProber(t *testing.T, mgr *netx.Manager, rootCAs *x509.CertPool) *Net
 	return p
 }
 
-// TestCheckTargetIPTable 覆盖 M6a §7 #2 / D4 / A3 #1 的全部禁止与放行地址类别。
+// TestCheckTargetIPTable 覆盖链路探测目标 IP 校验的全部禁止与放行地址类别。
 func TestCheckTargetIPTable(t *testing.T) {
 	blocked := []struct {
 		name string
@@ -146,9 +146,9 @@ func TestCheckTargetIPTable(t *testing.T) {
 	}
 }
 
-// TestValidateTargetSpecAndPort22AndDNSPortRejection 覆盖 D4 / §7 #3 / A3 #3。
+// TestValidateTargetSpecAndPort22AndDNSPortRejection 覆盖目标参数校验、22 端口确认与 DNS 禁带端口。
 func TestValidateTargetSpecAndPort22AndDNSPortRejection(t *testing.T) {
-	// A3 #3 反向用例：API 校验层必须拒绝 dns 目标的 ip:port 写法。
+	// 反向用例：API 校验层必须拒绝 dns 目标的 ip:port 写法。
 	for _, badDNS := range []string{"223.5.5.5:53", "1.1.1.1:5353", "[2001:db8::1]:53", "dns.example.com", "192.168.1.1"} {
 		_, err := ValidateTargetSpec(TargetSpec{
 			Name:    "DNS",
@@ -177,7 +177,7 @@ func TestValidateTargetSpecAndPort22AndDNSPortRejection(t *testing.T) {
 		t.Fatalf("unexpected normalized dns target: %+v", gotDNS)
 	}
 
-	// M1（预审修订）：proxy 路径仅允许 https；dns / tcp / icmp 均禁止走 proxy 路径。
+	// proxy 路径仅允许 https；dns / tcp / icmp 均禁止走 proxy 路径。
 	for _, tc := range []struct {
 		kind string
 		addr string
@@ -197,7 +197,7 @@ func TestValidateTargetSpecAndPort22AndDNSPortRejection(t *testing.T) {
 		}
 	}
 
-	// §7 #3：tcp 22 端口在 allow_ssh_port=false 时创建和探测均被拒绝。
+	// tcp 22 端口在 allow_ssh_port=false 时创建和探测均被拒绝。
 	sshTarget := TargetSpec{
 		Name:         "VPS SSH",
 		Kind:         KindTCP,
@@ -255,7 +255,7 @@ func TestValidateTargetSpecAndPort22AndDNSPortRejection(t *testing.T) {
 		}
 	}
 
-	// §3 #5：HTTPS URL 脱敏去掉 userinfo / query / fragment。
+	// HTTPS URL 脱敏去掉 userinfo / query / fragment。
 	san := SanitizeAddressForLog(KindHTTPS, "https://user:secret@example.com/path?token=abc#frag")
 	if san != "https://example.com/path" {
 		t.Fatalf("SanitizeAddressForLog = %q, want https://example.com/path", san)
@@ -528,7 +528,7 @@ func pipeBoth(client net.Conn, clientReader io.Reader, upstream net.Conn) {
 	<-done
 }
 
-// TestProberTCPHTTPSAndDualProxy 覆盖 §7 #1：
+// TestProberTCPHTTPSAndDualProxy 覆盖：
 // TCP、HTTPS（四段耗时 / HEAD / UA / 不跟随重定向 / 0 字节响应体 / TLS 失败 / 非 2xx-3xx / 超时）、
 // 双协议代理（HTTP CONNECT + SOCKS5 原样传域名）与代理不可达归类。
 func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
@@ -687,7 +687,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 	}
 
 	// 4. 双协议代理（HTTP CONNECT + SOCKS5）：
-	//    M1 反向用例：Prober 遇到 tcp+proxy 必须直接按 other 拒绝且不连接代理；
+	//    反向用例：Prober 遇到 tcp+proxy 必须直接按 other 拒绝且不连接代理；
 	//    HTTPS 经代理验证完整 TLS + HEAD 与主机名原样转发（ATYP=0x03 / HTTP CONNECT）。
 	var proxyMode atomic.Int32
 	tlsHostPort := strings.TrimPrefix(tlsSrv.URL, "https://")
@@ -695,17 +695,17 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 
 	for _, scheme := range []string{"http", "socks5"} {
 		proxyURL := scheme + "://" + proxyAddr
-		// M1 反向用例：tcp + proxy 必须拒绝（error_category == "other"），且不向代理发任何请求。
+		// 反向用例：tcp + proxy 必须拒绝（error_category == "other"），且不向代理发任何请求。
 		pTCP := p.Probe(context.Background(), ProbeRequest{
 			Target:   TargetSpec{ID: "t-ptcp-denied", Kind: KindTCP, Address: "remote.example.com:443"},
 			Path:     PathProxy,
 			ProxyURL: proxyURL,
 		})
 		if pTCP.OK || pTCP.ErrorCategory != ErrCatOther {
-			t.Fatalf("M1: tcp via %s proxy must be rejected with other, got %+v", scheme, pTCP)
+			t.Fatalf("tcp via %s proxy must be rejected with other, got %+v", scheme, pTCP)
 		}
 		if len(seenTargets()) != 0 {
-			t.Fatalf("M1: rejected tcp+proxy must not contact proxy, got seen=%v", seenTargets())
+			t.Fatalf("rejected tcp+proxy must not contact proxy, got seen=%v", seenTargets())
 		}
 	}
 
@@ -769,7 +769,7 @@ func TestProberTCPHTTPSAndDualProxy(t *testing.T) {
 		}
 	}
 
-	// 代理路径上若目标为私网 IP 字面量，依然在拨号前被拦截（D4）
+	// 代理路径上若目标为私网 IP 字面量，依然在拨号前被拦截
 	privOverProxy := p.Probe(context.Background(), ProbeRequest{
 		Target:   TargetSpec{ID: "t-priv-proxy", Kind: KindHTTPS, Address: "https://192.168.1.1/"},
 		Path:     PathProxy,

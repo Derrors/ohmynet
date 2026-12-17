@@ -293,7 +293,7 @@ func TestUpdaterPrivilegesContainerAndEmbeddedKeyGuards(t *testing.T) {
 		t.Fatalf("expected ErrRunningInContainer, got %v", err)
 	}
 
-	// 3. OHMYNET_IN_CONTAINER=1 reports container=true (no production bypass env exists, R1 S1)
+	// 3. OHMYNET_IN_CONTAINER=1 reports container=true (no production bypass env exists)
 	t.Setenv("OHMYNET_IN_CONTAINER", "1")
 	if !IsRunningInContainer() {
 		t.Fatal("OHMYNET_IN_CONTAINER=1 must report container=true")
@@ -803,7 +803,7 @@ func TestUpdaterFailurePreservesStoppedServiceState(t *testing.T) {
 	_ = os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755)
 	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
 
-	// Case A: Service initially stopped -> snapshot space failure must NOT start service (R1 S4)
+	// Case A: Service initially stopped -> snapshot space failure must NOT start service
 	mgr1 := &fakeServiceManager{inactive: true}
 	u1 := newTestUpdater(t, pub, dataDir, binPath, mgr1)
 	u1.FreeSpaceFn = func(string) (uint64, error) { return 512, nil }
@@ -1011,7 +1011,7 @@ func TestRestoreSnapshotProtectedFromPruneAndAtomicOnFailure(t *testing.T) {
 	}
 
 	// Downgrade from v0.3.0 -> v0.1.0 explicitly requesting the OLDEST snapshot (snap1).
-	// Before M9 P0 fix, CreateSnapshot inside Apply pruned snap1 before RestoreSnapshot ran!
+	// Previously, CreateSnapshot inside Apply could prune snap1 before RestoreSnapshot ran!
 	v1Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.1.0", "linux_amd64", 1, "1700000015", "", []byte("ohmynet-v0.1.0"))
 	mgr := &fakeServiceManager{}
 	u := newTestUpdater(t, pub, dataDir, binPath, mgr)

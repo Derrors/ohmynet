@@ -44,7 +44,7 @@ func IsSecretKey(k string) bool {
 }
 
 // FindPlaintextSecretField 递归扫描 JSON 对象或切片，检查是否包含任何非空明文凭据键、私钥 PEM 或带 userinfo/凭据查询串的 URL。
-// 若命中返回命中的键名（绝不返回凭据值本身，避免错误信息泄露哨兵，M3b Q3 #1）。
+// 若命中返回命中的键名（绝不返回凭据值本身，避免错误信息泄露哨兵）。
 func FindPlaintextSecretField(v any) (string, bool) {
 	return findPlaintextSecret(v, "")
 }
@@ -141,12 +141,12 @@ func ContainsPrivateKeyPEM(s string) bool {
 	return isPrivateKeyPEM(s)
 }
 
-// ValidatePublicCertificatePEM 校验公开证书/CA PEM 字段（委托 core/tlsutil 唯一实现，M3b review-1 B5）。
+// ValidatePublicCertificatePEM 校验公开证书/CA PEM 字段（委托 core/tlsutil 唯一实现）。
 func ValidatePublicCertificatePEM(s string) error {
 	return tlsutil.ValidatePublicCertificatePEM(s)
 }
 
-// RedactPublicPEM 纵深防御：若公开 PEM 字段中意外出现私钥 PEM，则替换为 RedactedValue（review-1 B5）。
+// RedactPublicPEM 纵深防御：若公开 PEM 字段中意外出现私钥 PEM，则替换为 RedactedValue。
 func RedactPublicPEM(s string) string {
 	if ContainsPrivateKeyPEM(s) {
 		return RedactedValue
@@ -154,7 +154,7 @@ func RedactPublicPEM(s string) string {
 	return s
 }
 
-// RedactPrivateKeyPEMInMap 纵深防御：深拷贝 map 并把任意字符串值中意外包含的私钥 PEM 替换为 RedactedValue（review-1 B5）。
+// RedactPrivateKeyPEMInMap 纵深防御：深拷贝 map 并把任意字符串值中意外包含的私钥 PEM 替换为 RedactedValue。
 func RedactPrivateKeyPEMInMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return m

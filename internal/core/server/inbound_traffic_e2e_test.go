@@ -555,7 +555,7 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 	_ = wsConn.CloseNow()
 	wsCancel()
 
-	// 3) frp 监听上用 D8 测试访客 IPv4 (192.0.2.10) 与 IPv6 (2001:db8::10) 各发一条 2048B POST
+	// 3) frp 监听上用测试访客 IPv4 (192.0.2.10) 与 IPv6 (2001:db8::10) 各发一条 2048B POST
 	const visitorV4 = "192.0.2.10"
 	const visitorV6 = "2001:db8::10"
 	for _, vip := range []string{visitorV4, visitorV6} {
@@ -582,7 +582,7 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status=%d body=%s", path, resp.StatusCode, string(body))
 		}
-		// D8：所有入站 API 响应绝不含测试访客 IP
+		// 所有入站 API 响应绝不含测试访客 IP
 		if strings.Contains(string(body), visitorV4) || strings.Contains(string(body), visitorV6) {
 			t.Fatalf("D8 PRIVACY VIOLATION: visitor IP leaked in %s response: %s", path, string(body))
 		}
@@ -612,7 +612,7 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 	if err := json.Unmarshal(fetchJSON("/api/traffic/inbound/summary?window=24h"), &sum); err != nil {
 		t.Fatal(err)
 	}
-	// M7 R1 M1：逐字节校验 Hijack 后原始 RFC 6455 WS 帧字节（不含 HTTP Upgrade 请求头与 101 响应头）：
+	// 逐字节校验 Hijack 后原始 RFC 6455 WS 帧字节（不含 HTTP Upgrade 请求头与 101 响应头）：
 	//   - 客户端→服务端：1536B 掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1536B = 1544B；
 	//   - 服务端→客户端：1536B 无掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 1536B = 1540B。
 	const (
@@ -666,10 +666,10 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 	_ = fetchJSON("/api/traffic/inbound/trend?window=24h")
 	_ = fetchJSON("/api/traffic/inbound/exposures?window=24h")
 
-	// 5) D8 全库扫描 traffic.db 的每一张表与每一行，断言 192.0.2.10 与 2001:db8::10 零出现！
+	// 5) 隐私全库扫描 traffic.db 的每一张表与每一行，断言 192.0.2.10 与 2001:db8::10 零出现！
 	scanDBForSentinels(t, svcs.Traffic.DB().ReadDB(), []string{visitorV4, visitorV6})
 
-	// 6) D8 日志扫描：除既有 ingress access 日志保持原样（§9）外，其余新增/业务日志绝不含访客 IP
+	// 6) 隐私日志扫描：除既有 ingress access 日志保持原样外，其余新增/业务日志绝不含访客 IP
 	for _, line := range strings.Split(svcLogBuf.String(), "\n") {
 		if strings.Contains(line, `"msg":"ingress access"`) {
 			continue

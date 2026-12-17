@@ -39,7 +39,7 @@ const (
 	subLocalWarnMaxKeys    = 256
 	subAuditMaxUARunes     = 64
 
-	// nasConfigDriftWarningMessage 为 A3 指定的外部漂移预览告警文案。
+	// nasConfigDriftWarningMessage 为外部配置漂移的预览告警文案。
 	nasConfigDriftWarningMessage = "NAS 当前配置与已部署记录不一致"
 )
 
@@ -49,7 +49,7 @@ var (
 	subForbiddenDirectOnlyBody = []byte("forbidden: device subscription only accepts direct LAN connections\n")
 )
 
-// DeviceSubscriptionDTO 为管理端返回的设备订阅视图（绝不含 token_hash 或明文 token，D7）。
+// DeviceSubscriptionDTO 为管理端返回的设备订阅视图（绝不含 token_hash 或明文 token）。
 type DeviceSubscriptionDTO struct {
 	ID                       string   `json:"id"`
 	Instance                 string   `json:"instance"`
@@ -73,7 +73,7 @@ type DeviceSubscriptionDTO struct {
 	Updated                  string   `json:"updated,omitempty"`
 }
 
-// DeviceSubscriptionWithTokenDTO 仅在创建与轮换时返回一次明文 token（D7）。
+// DeviceSubscriptionWithTokenDTO 仅在创建与轮换时返回一次明文 token。
 type DeviceSubscriptionWithTokenDTO struct {
 	DeviceSubscriptionDTO
 	Token string `json:"token"`
@@ -101,7 +101,7 @@ type DeviceSubscriptionPreviewInput struct {
 	ExcludeRulesWithPolicies *[]string `json:"exclude_rules_with_policies,omitempty"`
 }
 
-// DeviceSubscriptionPreviewResponse 为按设备订阅「生成预览」的脱敏响应体（§5 / D5 / §3.3 / A3）。
+// DeviceSubscriptionPreviewResponse 为按设备订阅「生成预览」的脱敏响应体。
 type DeviceSubscriptionPreviewResponse struct {
 	SubscriptionID    string           `json:"subscription_id"`
 	Format            string           `json:"format"`
@@ -130,7 +130,7 @@ type DeviceSubscriptionListResponse struct {
 	ViaIngress            bool                    `json:"via_ingress,omitempty"`
 }
 
-// DeviceLinkedSubscriptionDTO 为设备页展示的最小非敏感订阅摘要（§5）。
+// DeviceLinkedSubscriptionDTO 为设备页展示的最小非敏感订阅摘要。
 type DeviceLinkedSubscriptionDTO struct {
 	ID            string `json:"id"`
 	Instance      string `json:"instance"`
@@ -144,7 +144,7 @@ type DeviceLinkedSubscriptionDTO struct {
 }
 
 // -----------------------------------------------------------------------------
-// /sub/ 有界每 IP 失败限速器（§3.4：每 IP 每分钟最多 10 次失败，超出后返回 429 持续 10 分钟，键数上限 4096）
+// /sub/ 有界每 IP 失败限速器（每 IP 每分钟最多 10 次失败，超出后返回 429 持续 10 分钟，键数上限 4096）
 // -----------------------------------------------------------------------------
 
 type subFailEntry struct {
@@ -175,7 +175,7 @@ func (l *subFailRateLimiter) keyCount() int {
 	return len(l.entries)
 }
 
-// normalizeSubRateLimitKey 将来源 IP 规范化为限速键（S5）：
+// normalizeSubRateLimitKey 将来源 IP 规范化为限速键：
 //   - IPv4-mapped IPv6（::ffff:a.b.c.d）还原为 IPv4；
 //   - IPv6 统一按 /64 前缀计键，防止同一 /64 子网用不同主机地址灌满 4096 键表；
 //   - 非法/空地址回退原串。
@@ -224,7 +224,7 @@ func (l *subFailRateLimiter) recordFailure(ip string, now time.Time) (bool, int)
 		if len(l.entries) >= l.maxKeys {
 			l.evictLocked(now)
 		}
-		// S5：若全部 maxKeys 槽位均被处于封禁期内的条目占满，则绝不淘汰活跃封禁条目，
+		// 若全部 maxKeys 槽位均被处于封禁期内的条目占满，则绝不淘汰活跃封禁条目，
 		// 直接跳过插入新键以同时保证内存上界与封禁不被绕过。
 		if len(l.entries) >= l.maxKeys {
 			return false, 0
@@ -264,7 +264,7 @@ func (l *subFailRateLimiter) evictLocked(now time.Time) {
 			delete(l.entries, k)
 		}
 	}
-	// S5：仅从非封禁条目中按最久未活跃顺序淘汰，仍在封禁期（now < bannedUntil）的条目绝不参与淘汰。
+	// 仅从非封禁条目中按最久未活跃顺序淘汰，仍在封禁期（now < bannedUntil）的条目绝不参与淘汰。
 	for len(l.entries) >= l.maxKeys {
 		var oldestKey string
 		var oldestSeen time.Time
@@ -286,7 +286,7 @@ func (l *subFailRateLimiter) evictLocked(now time.Time) {
 	}
 }
 
-// SubRateLimiterKeyCount 返回当前 /sub/ 失败限速器的键数（供测试验证键数上限，§6 #9）。
+// SubRateLimiterKeyCount 返回当前 /sub/ 失败限速器的键数（供测试验证键数上限）。
 func (s *Service) SubRateLimiterKeyCount() int {
 	if s.subLimit == nil {
 		return 0
@@ -294,18 +294,18 @@ func (s *Service) SubRateLimiterKeyCount() int {
 	return s.subLimit.keyCount()
 }
 
-// SetSubPanicHookForTest 仅供 A4 内部单测注入 /sub/ handler panic 验证脱敏恢复。
+// SetSubPanicHookForTest 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复。
 func (s *Service) SetSubPanicHookForTest(fn func()) {
 	s.subPanic = fn
 }
 
-// SetBeforeSubFetchUpdateHookForTest 仅供 B2 内部单测在拉取统计定向 UPDATE 之前注入并发轮换或停用。
+// SetBeforeSubFetchUpdateHookForTest 仅供内部单测在拉取统计定向 UPDATE 之前注入并发轮换或停用。
 func (s *Service) SetBeforeSubFetchUpdateHookForTest(fn func(subID string)) {
 	s.beforeSubFetchUpdate = fn
 }
 
 // -----------------------------------------------------------------------------
-// Token 生成与哈希（D7）
+// Token 生成与哈希
 // -----------------------------------------------------------------------------
 
 func generateDeviceSubToken() (plain, hashHex, prefix string, err error) {
@@ -325,7 +325,7 @@ func hashDeviceSubToken(plain string) string {
 }
 
 // -----------------------------------------------------------------------------
-// 管理端 CRUD / 轮换 / 预览（§3.1 / §3.5 / A3）
+// 管理端 CRUD / 轮换 / 预览
 // -----------------------------------------------------------------------------
 
 func (s *Service) deviceSubRecordToDTO(ctx context.Context, r *core.Record, instName string) DeviceSubscriptionDTO {
@@ -597,7 +597,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 	}, nil
 }
 
-// UpdateDeviceSubscription 更新按设备订阅配置（B2：事务内重读并定向只更新配置列，绝不覆盖 token_hash/token_prefix/rotated_at 或拉取统计）。
+// UpdateDeviceSubscription 更新按设备订阅配置（事务内重读并定向只更新配置列，绝不覆盖 token_hash/token_prefix/rotated_at 或拉取统计）。
 // 注意：本集合的更新通过定向 SQL UPDATE 执行，不走 app.Save，不会触发 PocketBase OnRecordUpdate 钩子或 realtime 广播；
 // 调用方与前端请使用查询刷新/失效机制，不要依赖记录钩子或 PocketBase realtime。
 func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID string, in DeviceSubscriptionInput) (*DeviceSubscriptionDTO, error) {
@@ -742,7 +742,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 	return &dto, nil
 }
 
-// DeleteDeviceSubscription 删除按设备订阅（立即失效，旧 token 返回 404，§3.5）。
+// DeleteDeviceSubscription 删除按设备订阅（立即失效，旧 token 返回 404）。
 func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID string) error {
 	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
 	if err != nil {
@@ -771,7 +771,7 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 }
 
 // RotateDeviceSubscription 轮换设备订阅 token：定向只更新 token_hash/token_prefix/rotated_at，旧 token 立即失效，
-// 绝不覆盖并发修改的 enabled/template/拉取统计（§3.5 / D7 / B2）。
+// 绝不覆盖并发修改的 enabled/template/拉取统计。
 // 注意：本操作走定向 SQL UPDATE，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID string) (*DeviceSubscriptionWithTokenDTO, error) {
 	cleanID := strings.TrimSpace(subID)
@@ -928,7 +928,7 @@ func (s *Service) PreviewDeviceSubscription(ctx context.Context, subID string, o
 }
 
 // -----------------------------------------------------------------------------
-// 公开订阅下发 GET /sub/{token}（§3.4 / D6 / D7 / A3 / A4）
+// 公开订阅下发 GET /sub/{token}
 // -----------------------------------------------------------------------------
 
 func (s *Service) isViaIngressRequest(r *http.Request) bool {
@@ -982,7 +982,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 仅供 A4 内部单测注入 panic 验证恢复路径不泄露 token。
+	// 仅供内部单测注入 panic 验证恢复路径不泄露 token。
 	if s.subPanic != nil {
 		s.subPanic()
 	}
@@ -1083,7 +1083,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// B2：在返回内容和写成功审计之前，用带 token_hash 与 enabled=1 条件的定向 SQL UPDATE 原子递增拉取统计；
+	// 在返回内容和写成功审计之前，用带 token_hash 与 enabled=1 条件的定向 SQL UPDATE 原子递增拉取统计；
 	// 若影响 0 行（编译期间发生轮换、停用或删除），视同失败返回与未知 token 完全相同的 404，绝不复活旧 token 或停用状态。
 	// 注意：本更新走定向 SQL，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 	if s.beforeSubFetchUpdate != nil {
@@ -1114,7 +1114,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// §3.4：每次成功拉取写审计（订阅 ID、token_prefix、来源 IP、User-Agent 前 64 字符）
+	// 每次成功拉取写审计（订阅 ID、token_prefix、来源 IP、User-Agent 前 64 字符）
 	ua := truncateRunes(strings.TrimSpace(r.UserAgent()), subAuditMaxUARunes)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  audit.SystemActor(ModuleName),
@@ -1239,7 +1239,7 @@ func (s *Service) logRejectedSubPeer(peerKey, reason string, lookupErr error, no
 }
 
 func extractDirectRemoteIP(r *http.Request) string {
-	// D6 / §3.4：绝不信任 Host、X-Forwarded-For 或 X-Forwarded-Host，直接从 TCP RemoteAddr 提取来源 IP。
+	// 绝不信任 Host、X-Forwarded-For 或 X-Forwarded-Host，直接从 TCP RemoteAddr 提取来源 IP。
 	if r == nil {
 		return "unknown"
 	}
@@ -1289,7 +1289,7 @@ func formatSubContentDisposition(name string) string {
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, encodeRFC5987AttrValue(clean))
 }
 
-// encodeRFC5987AttrValue 严格按 RFC 5987 §3.2.1 attr-char 集合编码 UTF-8 字符串（S7）：
+// encodeRFC5987AttrValue 严格按 RFC 5987 §3.2.1 attr-char 集合编码 UTF-8 字符串：
 // 仅保留 ALPHA / DIGIT / ! # $ & + - . ^ _ ` | ~，其余字节一律以大写 %XX 百分号编码。
 func encodeRFC5987AttrValue(s string) string {
 	const hexDigits = "0123456789ABCDEF"

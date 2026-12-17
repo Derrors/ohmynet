@@ -103,7 +103,7 @@ func cleanOrigins(raw []string) []string {
 }
 
 // spaHandler 提供前端静态文件与 SPA 路由回退，同时显式排除 /api/* 与 /_/* 避免被回退覆盖，
-// 并对所有 HTML 响应附加严格 Content-Security-Policy 头（M2b §3.3）。
+// 并对所有 HTML 响应附加严格 Content-Security-Policy 头。
 func spaHandler(webFS fs.FS) func(*core.RequestEvent) error {
 	staticHandler := apis.Static(webFS, true)
 	return func(e *core.RequestEvent) error {

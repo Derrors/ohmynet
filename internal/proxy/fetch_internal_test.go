@@ -63,7 +63,7 @@ func TestValidateRedirectStrictPrivateAndDowngrade(t *testing.T) {
 		})
 	}
 
-	// 跨源重定向时剥离全部认证头与用户自定义头（M6）。
+	// 跨源重定向时剥离全部认证头与用户自定义头。
 	crossReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://public.example.com:8443/v2", nil)
 	crossReq.Header.Set("Authorization", "Bearer top-secret")
 	crossReq.Header.Set("Cookie", "sid=secret")

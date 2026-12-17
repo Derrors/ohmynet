@@ -164,7 +164,7 @@ rules:
 
 	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
-	// 显式开启 PocketBase _logs 记录（MinLevel=-8 记录所有请求），确保 _logs 哨兵断言非空洞（A4）。
+	// 显式开启 PocketBase _logs 记录（MinLevel=-8 记录所有请求），确保 _logs 哨兵断言非空洞。
 	app.Settings().Logs.MaxDays = 7
 	app.Settings().Logs.MinLevel = -8
 
@@ -198,7 +198,7 @@ rules:
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
-	// 用与生产 OnServe 相同的 WrapSubHTTPHandler 包装 Server.Handler（A4）。
+	// 用与生产 OnServe 相同的 WrapSubHTTPHandler 包装 Server.Handler。
 	// httptest.NewServer 经本机回环建连，而 /sub 仅接受局域网设备直连；本端到端测试模拟一台局域网手机（192.168.1.77）直连访问。
 	wrappedHandler := proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
 	lanSimulatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +237,7 @@ rules:
 		t.Fatalf("save instance: %v", err)
 	}
 
-	// 创建一个 devices 记录，验证关联及删除设备后订阅保留（§3.5）
+	// 创建一个 devices 记录，验证关联及删除设备后订阅保留
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices: %v", err)
@@ -256,7 +256,7 @@ rules:
 		t.Fatalf("OwnerSyncInstance: %v", err)
 	}
 
-	// 导入初始配置 -> 立即预览应为 noop（§4 #1）-> 切到 full 模式
+	// 导入初始配置 -> 立即预览应为 noop-> 切到 full 模式
 	if _, err := svcs.Proxy.ImportInstanceConfig(ctx, "admin", "192.0.2.1", inst.Id, proxy.ImportOptions{}); err != nil {
 		t.Fatalf("ImportInstanceConfig: %v", err)
 	}
@@ -264,7 +264,7 @@ rules:
 		t.Fatalf("SwitchProxyMode(full): %v", err)
 	}
 
-	// A3：导入后首次 Apply 为 noop -> 也必须成功生成加密已部署记录（deployed_ref）！
+	// 导入后首次 Apply 为 noop -> 也必须成功生成加密已部署记录（deployed_ref）！
 	noopPrev, err := svcs.Proxy.PreviewApply(ctx, inst.Id)
 	if err != nil || !noopPrev.Noop {
 		t.Fatalf("expected noop preview after import, got err=%v noop=%v", err, noopPrev != nil && noopPrev.Noop)
@@ -319,7 +319,7 @@ rules:
 		t.Fatal("LEAK: list device-subscriptions returned plaintext token")
 	}
 
-	// RBAC（§6 #11）：Viewer 调管理接口全部 403；调设备页关联摘要 200 且不含敏感内容
+	// RBAC：Viewer 调管理接口全部 403；调设备页关联摘要 200 且不含敏感内容
 	for _, tc := range []struct {
 		method, path string
 		body         any
@@ -341,7 +341,7 @@ rules:
 		t.Fatalf("viewer device subscriptions view failed: %d %s", devSubResp.StatusCode, string(devSubRaw))
 	}
 
-	// 2. 免登录拉取 /sub/{token} + 响应头验证 + 忽略伪造 Host / X-Forwarded-*（§3.4 / §6 #9）
+	// 2. 免登录拉取 /sub/{token} + 响应头验证 + 忽略伪造 Host / X-Forwarded-*
 	fetchSub := func(token, ua string, extraHeaders map[string]string) (*http.Response, []byte) {
 		req, err := http.NewRequest(http.MethodGet, apiSrv.URL+"/sub/"+token, nil)
 		if err != nil {
@@ -387,7 +387,7 @@ rules:
 		t.Fatalf("D4/D5 violation in /sub/ output:\n%s", string(body1))
 	}
 
-	// 伪造 Host / X-Forwarded-Host / X-Forwarded-Proto 输出必须逐字节一致（§6 #9）
+	// 伪造 Host / X-Forwarded-Host / X-Forwarded-Proto 输出必须逐字节一致
 	rSpoof, bodySpoof := fetchSub(origToken, "Clash", map[string]string{
 		"Host":              "evil.example.com:9999",
 		"X-Forwarded-Host":  "spoof.example.com",
@@ -398,7 +398,7 @@ rules:
 		t.Fatalf("spoofed Host/X-Forwarded-* altered /sub/ output (status=%d)", rSpoof.StatusCode)
 	}
 
-	// 3. A3：编辑手动节点、策略组、规则但不 Apply -> /sub/{token} 输出完全不变！
+	// 3. 编辑手动节点、策略组、规则但不 Apply -> /sub/{token} 输出完全不变！
 	enTrue := true
 	if _, err := svcs.Proxy.CreateManualNode(ctx, "admin", "192.0.2.1", inst.Id, proxy.ManualNodeInput{
 		Name:    "Node-Unapplied",
@@ -427,10 +427,10 @@ rules:
 	}
 	_, bodyBeforeApply := fetchSub(origToken, "Clash", nil)
 	if !bytes.Equal(body1, bodyBeforeApply) {
-		t.Fatalf("A3 violation: unapplied edits changed /sub/ output!\nbefore:\n%s\nafter:\n%s", string(body1), string(bodyBeforeApply))
+		t.Fatalf("unapplied edits changed /sub/ output!\nbefore:\n%s\nafter:\n%s", string(body1), string(bodyBeforeApply))
 	}
 
-	// 4. A3：执行 Apply 之后 -> /sub/{token} 立刻反映新节点、新组与新规则
+	// 4. 执行 Apply 之后 -> /sub/{token} 立刻反映新节点、新组与新规则
 	prev2, err := svcs.Proxy.PreviewApply(ctx, inst.Id)
 	if err != nil || prev2.Noop {
 		t.Fatalf("PreviewApply expected non-noop, got err=%v noop=%v", err, prev2 != nil && prev2.Noop)
@@ -440,10 +440,10 @@ rules:
 	}
 	_, bodyAfterApply := fetchSub(origToken, "Clash", nil)
 	if !strings.Contains(string(bodyAfterApply), "Node-Unapplied") || !strings.Contains(string(bodyAfterApply), "Group-Unapplied") || !strings.Contains(string(bodyAfterApply), "unapplied.example.com") {
-		t.Fatalf("A3: expected /sub/ to reflect newly applied config:\n%s", string(bodyAfterApply))
+		t.Fatalf("expected /sub/ to reflect newly applied config:\n%s", string(bodyAfterApply))
 	}
 
-	// 5. A3：执行 proxy_rollback 回到上一个快照 -> /sub/{token} 跟着回退到旧内容！
+	// 5. 执行 proxy_rollback 回到上一个快照 -> /sub/{token} 跟着回退到旧内容！
 	snaps, err := svcs.Proxy.ListConfigSnapshots(ctx, inst.Id)
 	if err != nil || len(snaps) == 0 {
 		t.Fatalf("ListConfigSnapshots: err=%v len=%d", err, len(snaps))
@@ -457,7 +457,7 @@ rules:
 	}
 	_, bodyAfterRollback := fetchSub(origToken, "Clash", nil)
 	if strings.Contains(string(bodyAfterRollback), "Node-Unapplied") || strings.Contains(string(bodyAfterRollback), "Group-Unapplied") {
-		t.Fatalf("A3: expected /sub/ to revert after rollback:\n%s", string(bodyAfterRollback))
+		t.Fatalf("expected /sub/ to revert after rollback:\n%s", string(bodyAfterRollback))
 	}
 
 	// 6. 模拟遗留实例（清空 deployed_ref，保留匹配的 last_apply_sha256）-> 首次拉取触发自动补建并写审计！
@@ -505,7 +505,7 @@ rules:
 		t.Fatal(err)
 	}
 
-	// 7. A3：外部修改磁盘 config.yaml 导致漂移 -> /sub/ 继续按已部署记录下发，Preview 告警「NAS 当前配置与已部署记录不一致」
+	// 7. 外部修改磁盘 config.yaml 导致漂移 -> /sub/ 继续按已部署记录下发，Preview 告警「NAS 当前配置与已部署记录不一致」
 	origDiskCfg, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -526,7 +526,7 @@ rules:
 		t.Fatal(err)
 	}
 
-	// 8. 删除关联设备（devices）-> 订阅本身保留且 device 置空（§3.5）
+	// 8. 删除关联设备（devices）-> 订阅本身保留且 device 置空
 	if err := app.Delete(devRec); err != nil {
 		t.Fatalf("delete device: %v", err)
 	}
@@ -538,7 +538,7 @@ rules:
 		t.Fatalf("expected subscription.device cleared after device deletion, got %q", subAfterDevDel.GetString("device"))
 	}
 
-	// 9. 轮换 token -> 旧 token 立即 404，新 token 200（§3.5）
+	// 9. 轮换 token -> 旧 token 立即 404，新 token 200
 	rotResp, rotRaw := doJSONReq(t, apiSrv.URL, http.MethodPost, fmt.Sprintf("/api/proxy/device-subscriptions/%s/rotate", created.ID), adminTok, nil)
 	if rotResp.StatusCode != http.StatusOK {
 		t.Fatalf("rotate failed: %d %s", rotResp.StatusCode, string(rotRaw))
@@ -559,7 +559,7 @@ rules:
 		t.Fatalf("new token after rotate expected 200, got %d", rNew.StatusCode)
 	}
 
-	// 10. 未知、禁用、非 full 模式返回逐字节完全相同的 404（§6 #9）
+	// 10. 未知、禁用、非 full 模式返回逐字节完全相同的 404
 	rUnknown, body404Unknown := fetchSub("UNKNOWN_TOKEN_SENTINEL_1111", "Clash", nil)
 	if rUnknown.StatusCode != http.StatusNotFound || !bytes.Equal(body404Old, body404Unknown) {
 		t.Fatalf("unknown token 404 body differs from rotated token 404")
@@ -593,12 +593,12 @@ rules:
 	if rOff.StatusCode != http.StatusNotFound || !bytes.Equal(body404Unknown, body404Off) {
 		t.Fatalf("non-full mode 404 body differs: status=%d", rOff.StatusCode)
 	}
-	// 切回 full 模式以供后续 A4 测试使用
+	// 切回 full 模式以供后续日志脱敏测试使用
 	if _, err := svcs.Proxy.SwitchProxyMode(ctx, "admin", "192.0.2.1", inst.Id, proxy.ProxyModeFull); err != nil {
 		t.Fatalf("switch mode back to full: %v", err)
 	}
 
-	// 11. A4：PocketBase _logs 表 + slog + audit + panic 脱敏全变体测试
+	// 11. PocketBase _logs 表 + slog + audit + panic 脱敏全变体测试
 	// 11a. 先发一条会触发 PocketBase activityLogger 的金丝雀请求，断言 _logs 确实处于活跃落库状态，防止空表误通过！
 	_, _ = doJSONReq(t, apiSrv.URL, http.MethodGet, "/api/proxy/instances/canary-logs-probe-12345/status", adminTok, nil)
 	logCount, logsDump := waitForPBLogContaining(t, app, "canary-logs-probe-12345", 5*time.Second)
@@ -606,7 +606,7 @@ rules:
 		t.Fatalf("canary request did not appear in PocketBase _logs (count=%d); _logs assertion would be vacuous", logCount)
 	}
 
-	// 11b. 发送 A4 要求的全部 /sub/ 变体（使用独立的未限速来源：先测有效 200 与各类变体，再触发 429 与 panic 500）
+	// 11b. 发送全部 /sub/ 路径变体（使用独立的未限速来源：先测有效 200 与各类变体，再触发 429 与 panic 500）
 	// 有效 + query 携带 token
 	if rQ, _ := fetchSub(newToken+"?x="+newToken, "Clash", nil); rQ.StatusCode != http.StatusOK {
 		t.Fatalf("GET /sub/<t>?x=<t> expected 200, got %d", rQ.StatusCode)
@@ -668,7 +668,7 @@ rules:
 		t.Fatal("expected 429 Too Many Requests after repeated /sub/ failures")
 	}
 
-	// 11c. 刷盘并全表扫描 PocketBase _logs、slog 缓冲、audit_logs 表，断言全部 token 零出现！（A4）
+	// 11c. 刷盘并全表扫描 PocketBase _logs、slog 缓冲、audit_logs 表，断言全部 token 零出现！
 	_, finalLogsDump := waitForPBLogContaining(t, app, "ref-scrub-check-67890", 5*time.Second)
 	if !strings.Contains(finalLogsDump, "ref-scrub-check-67890") || !strings.Contains(finalLogsDump, "[redacted-sub-referer]") {
 		t.Fatalf("expected _logs to record ref-scrub-check-67890 with scrubbed [redacted-sub-referer]")

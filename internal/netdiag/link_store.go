@@ -393,7 +393,7 @@ func (s *Service) InsertLinkSample(res linkprobe.ProbeResult) error {
 	return nil
 }
 
-// QueryLinkSamples 查询指定目标与路径在 [from, to] 区间内的样本（供 HTTP API 与 M6c MCP 复用）：
+// QueryLinkSamples 查询指定目标与路径在 [from, to] 区间内的样本（供 HTTP API 与 MCP 只读工具复用）：
 //   - 时间跨度 > 48h 时自动改用 link_probe_hourly；
 //   - 单次最多返回 2000 个点（超出时保留最新 2000 个点并置 Truncated=true）。
 func (s *Service) QueryLinkSamples(_ context.Context, targetID, path string, from, to time.Time) (*LinkSamplesResponse, error) {
@@ -506,7 +506,7 @@ func (s *Service) QueryLinkSamples(_ context.Context, targetID, path string, fro
 	return out, nil
 }
 
-// RunLinkRetentionAndAggregation 按 D9 执行小时级聚合与过期数据清理：
+// RunLinkRetentionAndAggregation 执行小时级聚合与过期数据清理：
 //  1. 稳态下仅扫描自上次聚合水位前 1 个安全小时以来的增量原始样本（冷启动首轮执行一次全量回填），
 //     并批量单次查询已有 link_probe_hourly 记录以避免 N+1 查询及 O(7d) 重复全表扫描；
 //  2. 删除超过 7 天的 link_probe_samples 原始样本；

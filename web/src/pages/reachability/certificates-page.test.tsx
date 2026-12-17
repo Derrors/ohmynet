@@ -178,7 +178,7 @@ describe("CertificatesPage", () => {
     expect(alertDialog.textContent).toMatch(/路由|routes/i);
   });
 
-  it("shows effective-on-next-issue banner with Reissue Now button after editing key_type (R2)", async () => {
+  it("shows effective-on-next-issue banner with Reissue Now button after editing key_type", async () => {
     const user = userEvent.setup();
 
     vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({

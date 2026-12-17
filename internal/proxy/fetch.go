@@ -50,10 +50,10 @@ type FetchResult struct {
 	UserInfo   *UserInfo
 }
 
-// HostResolverFn 允许单元测试注入自定义 DNS 解析器（绝不访问真实网络，§9 #3）。
+// HostResolverFn 允许单元测试注入自定义 DNS 解析器（绝不访问真实网络）。
 type HostResolverFn func(ctx context.Context, host string, family int) ([]netip.Addr, error)
 
-// SubscriptionFetcher 封装基于 netx.Manager 的订阅抓取器（D5、§3 #1）。
+// SubscriptionFetcher 封装基于 netx.Manager 的订阅抓取器。
 type SubscriptionFetcher struct {
 	netMgr   *netx.Manager
 	resolver HostResolverFn
@@ -147,7 +147,7 @@ func (f *SubscriptionFetcher) Fetch(ctx context.Context, req FetchRequest) (*Fet
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		// 脱敏错误信息，避免把订阅 URL 明文带入错误链或日志（§7 哨兵要求）。
+		// 脱敏错误信息，避免把订阅 URL 明文带入错误链或日志。
 		return nil, sanitizeFetchError(err, req.URL)
 	}
 	defer resp.Body.Close()
@@ -191,7 +191,7 @@ func (f *SubscriptionFetcher) validateRedirect(nextReq *http.Request, via []*htt
 	if preErr := f.precheckURLHost(nextReq.Context(), nextReq.URL, allowPrivate); preErr != nil {
 		return preErr
 	}
-	// M6：跨源重定向时，剥离全部用户配置的自定义请求头（headers_secret）以及全部认证头，防止凭据泄露给第三方主机。
+	// 跨源重定向时，剥离全部用户配置的自定义请求头（headers_secret）以及全部认证头，防止凭据泄露给第三方主机。
 	if !strings.EqualFold(nextReq.URL.Scheme, origScheme) || !strings.EqualFold(nextReq.URL.Host, origHost) {
 		nextReq.Header.Del("Authorization")
 		nextReq.Header.Del("Cookie")
@@ -231,7 +231,7 @@ func (f *SubscriptionFetcher) precheckURLHost(ctx context.Context, u *url.URL, a
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ValidateSubscriptionTargetIP(ip, allowPrivate)
 	}
-	// M7：拒绝单标签主机名（如 localhost、metadata、2130706433），避免 netx 走系统 DNS 绕过自定义解析器。
+	// 拒绝单标签主机名（如 localhost、metadata、2130706433），避免 netx 走系统 DNS 绕过自定义解析器。
 	if !strings.Contains(host, ".") {
 		return fmt.Errorf("%w: single-label hostname %q is forbidden", ErrForbiddenSSRF, host)
 	}

@@ -193,7 +193,7 @@ rules:
 		t.Fatalf("PreviewApply: %v", err)
 	}
 	if !prev.Noop || prev.RedactedConfigDiff != "" {
-		t.Fatalf("R4: import with rules after MATCH must stay noop=true with empty diff, got noop=%v diff:\n%s", prev.Noop, prev.RedactedConfigDiff)
+		t.Fatalf("import with rules after MATCH must stay noop=true with empty diff, got noop=%v diff:\n%s", prev.Noop, prev.RedactedConfigDiff)
 	}
 	assertUnreachableWarning(t, "NAS PreviewApply", prev.Warnings, []string{
 		"DOMAIN-SUFFIX,after-1.example.com,DIRECT",
@@ -221,7 +221,7 @@ rules:
 	})
 	if !strings.Contains(subPrev.RedactedYAML, "DOMAIN-SUFFIX,after-1.example.com,DIRECT") ||
 		!strings.Contains(subPrev.RedactedYAML, "DOMAIN-SUFFIX,after-2.example.com,Proxy") {
-		t.Fatalf("R4: device subscription preview must preserve rules after MATCH (not auto-delete), got:\n%s", subPrev.RedactedYAML)
+		t.Fatalf("device subscription preview must preserve rules after MATCH (not auto-delete), got:\n%s", subPrev.RedactedYAML)
 	}
 }
 

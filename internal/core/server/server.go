@@ -327,7 +327,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				if err := se.Next(); err != nil {
 					return err
 				}
-				// M4b §3.4 / A4：在 PocketBase Server.Handler 外层拦截 /sub/*，
+				// 在 PocketBase Server.Handler 外层拦截 /sub/*，
 				// 使订阅 token 绝不进入 PocketBase 路由、_logs 表或默认 panic 日志。
 				if se.Server != nil && se.Server.Handler != nil && svcs.Proxy != nil {
 					se.Server.Handler = proxy.WrapSubHTTPHandler(se.Server.Handler, svcs.Proxy, rt.Logger)

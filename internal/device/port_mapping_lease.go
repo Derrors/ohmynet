@@ -15,8 +15,8 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// RunPortMappingRenewalTick 执行一轮端口映射续租巡检（入口 3：续租，D4 / D7 / §3 #4）。
-// 租期过半时检查 D6 开关与门槛 G（a–d），不满足时停止续租、标记 degraded、写审计并发去重通知，发往路由器的写请求数为 0。
+// RunPortMappingRenewalTick 执行一轮端口映射续租巡检（入口 3：续租）。
+// 租期过半时检查全局开关与安全门槛（a–d），不满足时停止续租、标记 degraded、写审计并发去重通知，发往路由器的写请求数为 0。
 func (s *Service) RunPortMappingRenewalTick(ctx context.Context) int {
 	recs, err := s.listActiveOrDegradedPortMappingRecords()
 	if err != nil || len(recs) == 0 {
@@ -31,7 +31,7 @@ func (s *Service) RunPortMappingRenewalTick(ctx context.Context) int {
 		}
 		lease := rec.GetInt("lease_seconds")
 		if lease <= 0 {
-			// D4：永久租期不按时间续租，漂移交由 Observe 检查
+			// 永久租期不按时间续租，漂移交由 Observe 检查
 			continue
 		}
 		lastRenewed := parseRecordTime(rec.GetString("last_renewed_at"))
@@ -59,7 +59,7 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 	prevStatus := rec.GetString("status")
 	prevErr := strings.TrimSpace(rec.GetString("last_error"))
 
-	// 入口 3（续租）：发任何写动作前必须通过 D6 开关与门槛 G（a–d）。
+	// 入口 3（续租）：发任何写动作前必须通过全局开关与安全门槛（a–d）。
 	gate, err := s.checkGateG(ctx)
 	if err != nil {
 		msg := redact.SanitizeAndRedactDisplayString(nil, err.Error(), 256)
@@ -81,7 +81,7 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 	pm := s.portMapperClient()
 	internalClient := gate.ep.EgressIPv4.Unmap().String()
 
-	// 续租前检查路由器当前映射是否被他人替换（D8）。
+	// 续租前检查路由器当前映射是否被他人替换。
 	existing, getErr := pm.GetMappingOnEndpoint(ctx, gate.ep, extPort)
 	rebuilt := false
 	if getErr != nil {
@@ -148,11 +148,11 @@ func (s *Service) renewSinglePortMappingRecord(ctx context.Context, rec *core.Re
 			map[string]any{"owner": owner, "external_port": extPort, "internal_port": entry.InternalPort},
 		)
 	}
-	// §3 #4：常规续租成功不写审计，避免刷屏。
+	// 常规续租成功不写审计，避免刷屏。
 }
 
-// ObservePortMapping 检查指定所有者的受管映射是否存在漂移（入口 4：自动重建，D13 限频每 5 分钟最多 1 次，§3 #5）。
-// 当路由器上映射丢失时，仅当 D6 开关开启且门槛 G（a–d）全部通过才自动重建，否则标记 degraded 且发往路由器的写请求数为 0。
+// ObservePortMapping 检查指定所有者的受管映射是否存在漂移（入口 4：自动重建，限频每 5 分钟最多 1 次）。
+// 当路由器上映射丢失时，仅当全局开关开启且安全门槛（a–d）全部通过才自动重建，否则标记 degraded 且发往路由器的写请求数为 0。
 func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMappingDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -168,7 +168,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 	rec := recs[0]
 	now := s.now().UTC()
 
-	// D6 / §8：全局开关关闭时不向路由器发送任何 D2 动作（含 GetSpecificPortMappingEntry），直接标记 degraded。
+	// 全局开关关闭时不向路由器发送任何端口映射动作（含 GetSpecificPortMappingEntry），直接标记 degraded。
 	if !s.IsPortMappingEnabled() {
 		if rec.GetString("status") == PortMappingStatusActive {
 			rec.Set("status", PortMappingStatusDegraded)
@@ -179,7 +179,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 		return &dto, nil
 	}
 
-	// D13：健康检查读取映射状态每 5 分钟最多 1 次。
+	// 健康检查读取映射状态每 5 分钟最多 1 次。
 	s.pmStateMu.Lock()
 	lastObs := s.pmLastObserve[cleanOwner]
 	if !lastObs.IsZero() && now.Sub(lastObs) < PortMappingObserveMinInterval {
@@ -297,7 +297,7 @@ func (s *Service) ObservePortMapping(ctx context.Context, owner string) (*PortMa
 func (s *Service) portMappingLoop(ctx context.Context) {
 	for {
 		if !s.IsPortMappingEnabled() {
-			// 全局开关关闭时完全静默，绝不发包（M6b D6 / §8）。
+			// 全局开关关闭时完全静默，绝不发包。
 			select {
 			case <-ctx.Done():
 				return
@@ -308,7 +308,7 @@ func (s *Service) portMappingLoop(ctx context.Context) {
 
 		s.RunPortMappingRenewalTick(ctx)
 
-		// D13：开关打开时每 6 小时自动执行一次孤儿扫描。
+		// 开关打开时每 6 小时自动执行一次孤儿扫描。
 		s.pmStateMu.Lock()
 		lastAuto := s.pmLastAutoScan
 		s.pmStateMu.Unlock()

@@ -264,7 +264,7 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 		}
 	}
 
-	// 6. M1：禁用实例后，所有 gateway 接口必须返回 409 且不向 controller 发任何请求。
+	// 6. 禁用实例后，所有 gateway 接口必须返回 409 且不向 controller 发任何请求。
 	disabled := false
 	if _, err := svc.UpdateInstance(context.Background(), "admin", "127.0.0.1", inst.ID, mihomo.InstanceInput{
 		Enabled: &disabled,

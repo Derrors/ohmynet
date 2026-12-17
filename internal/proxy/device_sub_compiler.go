@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	// DeviceSubFormatProfile 生成完整客户端配置（模板 + 接管键 + 托管 rule_direct，§3.1）。
+	// DeviceSubFormatProfile 生成完整客户端配置（模板 + 接管键 + 托管 rule_direct）。
 	DeviceSubFormatProfile = "mihomo_profile"
-	// DeviceSubFormatProvider 仅输出 proxies 列表供客户端作为 proxy-provider 使用（§3.1 / A3 #3）。
+	// DeviceSubFormatProvider 仅输出 proxies 列表供客户端作为 proxy-provider 使用。
 	DeviceSubFormatProvider = "mihomo_provider"
 
-	// DefaultDeviceSubUpdateIntervalHours 为设备订阅默认更新周期（24 小时，§3.1）。
+	// DefaultDeviceSubUpdateIntervalHours 为设备订阅默认更新周期（24 小时）。
 	DefaultDeviceSubUpdateIntervalHours = 24
 	// MinDeviceSubUpdateIntervalHours / MaxDeviceSubUpdateIntervalHours 更新周期上下界。
 	MinDeviceSubUpdateIntervalHours = 1
@@ -28,7 +28,7 @@ const (
 	deviceFilterMatchTimeout = 100 * time.Millisecond
 )
 
-// DefaultDeviceSubTemplate 为按设备订阅的内置默认客户端模板（§3.2）。
+// DefaultDeviceSubTemplate 为按设备订阅的内置默认客户端模板。
 // 仅包含客户端侧顶层键（绝不含 NAS 的 external-controller/secret/tun 等本机配置）。
 const DefaultDeviceSubTemplate = `mixed-port: 7890
 allow-lan: false
@@ -43,7 +43,7 @@ dns:
     - https://dns.quad9.net/dns-query
 `
 
-// ForbiddenDeviceTemplateKeys 列出设备订阅自定义模板中一律禁止出现的顶层键及其前缀（§3.2，供文档与 UI 展示）。
+// ForbiddenDeviceTemplateKeys 列出设备订阅自定义模板中一律禁止出现的顶层键及其前缀（供文档与 UI 展示）。
 var ForbiddenDeviceTemplateKeys = []string{
 	"proxies",
 	"proxy-providers",
@@ -62,7 +62,7 @@ var ForbiddenDeviceTemplateKeys = []string{
 	"routing-mark",
 }
 
-// DeviceSubStrippedNASFields 列出设备订阅编译阶段从节点、策略组、provider 与 provider.override 中剥离的 NAS 本机专用字段（D4 / M7）。
+// DeviceSubStrippedNASFields 列出设备订阅编译阶段从节点、策略组、provider 与 provider.override 中剥离的 NAS 本机专用字段。
 var DeviceSubStrippedNASFields = []string{
 	"interface-name",
 	"routing-mark",
@@ -70,7 +70,7 @@ var DeviceSubStrippedNASFields = []string{
 	"proxy (on kept provider/rule-provider when target does not exist in compiled device profile)",
 }
 
-// IsForbiddenDeviceTemplateKey 判断经 NormalizeMihomoKey 规范化后的模板顶层键是否被 §3.2 禁止。
+// IsForbiddenDeviceTemplateKey 判断经 NormalizeMihomoKey 规范化后的模板顶层键是否属于禁止覆盖项。
 func IsForbiddenDeviceTemplateKey(key string) bool {
 	norm := NormalizeMihomoKey(key)
 	switch norm {
@@ -85,7 +85,7 @@ func IsForbiddenDeviceTemplateKey(key string) bool {
 	return false
 }
 
-// ValidateDeviceSubTemplate 校验按设备订阅自定义模板（§3.2 / M8）：
+// ValidateDeviceSubTemplate 校验按设备订阅自定义模板：
 //   - 允许为空（回退 DefaultDeviceSubTemplate）；
 //   - 非空时必须为合法 YAML 顶层映射；
 //   - 禁止任何层级的 YAML 锚点（&anchor）、别名（*alias）、合并键（<<）与 !!merge 标签；
@@ -115,7 +115,7 @@ func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
 		if kNode.Kind != yaml.ScalarNode {
 			return nil, fmt.Errorf("%w: template top-level keys must be strings", ErrInvalidInput)
 		}
-		// M8：顶层键仅接受普通字符串标量（拒绝 !!binary、!!merge、!!int 等标签绕过）。
+		// 顶层键仅接受普通字符串标量（拒绝 !!binary、!!merge、!!int 等标签绕过）。
 		if tag := kNode.ShortTag(); tag != "" && tag != "!!str" {
 			return nil, fmt.Errorf("%w: template top-level key tag %q is forbidden (only plain strings are allowed)", ErrForbiddenField, tag)
 		}
@@ -140,7 +140,7 @@ func ValidateDeviceSubTemplate(raw string) (*yaml.Node, error) {
 	return cloneYAMLNodeNoComments(root), nil
 }
 
-// rejectForbiddenTemplateFeatures 递归拒绝模板任意层级的锚点、别名、合并键 `<<` 及 `!!merge` 标签（§3.2 / M8）。
+// rejectForbiddenTemplateFeatures 递归拒绝模板任意层级的锚点、别名、合并键 `<<` 及 `!!merge` 标签。
 func rejectForbiddenTemplateFeatures(n *yaml.Node) error {
 	if n == nil {
 		return nil
@@ -177,14 +177,14 @@ func rejectForbiddenTemplateFeatures(n *yaml.Node) error {
 	return nil
 }
 
-// DeviceSubCompileInput 为按设备订阅纯编译器的输入（只依赖加密解密后的 DeployedArtifact，绝不查业务表，A3）。
+// DeviceSubCompileInput 为按设备订阅纯编译器的输入（只依赖加密解密后的 DeployedArtifact，绝不查业务表）。
 type DeviceSubCompileInput struct {
 	Artifact                 *DeployedArtifact
 	Format                   string   // mihomo_profile | mihomo_provider
 	Template                 string   // 可空（空时使用 DefaultDeviceSubTemplate）
-	IncludeUpstreamURLs      bool     // D5：默认 false
+	IncludeUpstreamURLs      bool     // 默认 false
 	IncludeGroups            []string // 可空（空=全部）
-	ExcludeRulesWithPolicies []string // A3 #1：区分大小写，仅作用于用户规则，不影响托管 rule_direct
+	ExcludeRulesWithPolicies []string // 区分大小写，仅作用于用户规则，不影响托管 rule_direct
 }
 
 // DeviceSubCompileOutput 为按设备订阅编译结果。
@@ -199,7 +199,7 @@ type DeviceSubCompileOutput struct {
 	HasUserInfoHeader bool
 }
 
-// CompileDeviceSubscription 根据已部署记录生成按设备下发的 mihomo 配置或 provider 节点列表（D4/D5/§3.2/§3.3/A3/M4-M8/M11/S8）。
+// CompileDeviceSubscription 根据已部署记录生成按设备下发的 mihomo 配置或 provider 节点列表。
 // 纯函数：相同输入保证逐字节相同输出，并在返回前重新解码最终 YAML 确认合法性与无禁止顶层键。
 func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutput, error) {
 	if in.Artifact == nil {
@@ -228,7 +228,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 
 	var warnings []CompileWarning
 
-	// 1. 解析已部署记录中的 5 个接管键（不含任何 NAS 非接管键，D4）。
+	// 1. 解析已部署记录中的 5 个接管键（不含任何 NAS 非接管键）。
 	manualProxies, err := parseSectionProxies(in.Artifact.Sections["proxies"])
 	if err != nil {
 		return nil, fmt.Errorf("parse deployed proxies: %w", err)
@@ -250,7 +250,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		return nil, fmt.Errorf("parse deployed rules: %w", err)
 	}
 
-	// M4：预占全部策略组名以及内置策略名（DIRECT/REJECT/REJECT-DROP/PASS/COMPATIBLE/GLOBAL），
+	// 预占全部策略组名以及内置策略名（DIRECT/REJECT/REJECT-DROP/PASS/COMPATIBLE/GLOBAL），
 	// 防止来自上游订阅的内联节点与组名或内置策略重名导致客户端 mihomo 拒绝加载。
 	deployedGroupNames := make(map[string]bool, len(deployedGroups))
 	reservedNames := map[string]bool{
@@ -268,7 +268,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}
 	}
 
-	// 2. 内联手动节点 + ohmynet 托管 file provider 节点 + inline provider 节点（S8），按 D5 分类处理 proxy-providers。
+	// 2. 内联手动节点 + ohmynet 托管 file provider 节点 + inline provider 节点，按安全裁剪策略分类处理 proxy-providers。
 	inlinedProxies := make([]ProxyNode, 0, len(manualProxies))
 	inlinedNameSet := make(map[string]bool)
 	inlinedNodeTypeByName := make(map[string]string)
@@ -352,7 +352,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			inlinedByProvider[pName] = provNodeNames
 
 		case "inline":
-			// S8：type: inline 的 proxy-provider 节点直接在配置 payload 中，按内联节点展开下发。
+			// type: inline 的 proxy-provider 节点直接在配置 payload 中，按内联节点展开下发。
 			inlineNodes := extractInlineProviderNodes(pMap)
 			if len(inlineNodes) == 0 {
 				omittedProxyProviders[pName] = true
@@ -383,7 +383,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 				})
 				continue
 			}
-			// M7：保留的 HTTP provider 必须剥离顶层与 override 内的 NAS 出口字段（interface-name / routing-mark 等）。
+			// 保留的 HTTP provider 必须剥离顶层与 override 内的 NAS 出口字段（interface-name / routing-mark 等）。
 			cp := sanitizeKeptProviderMap(cloneMapNormalizeClientPath(pMap, "./providers", pName))
 			keptProxyProviders = append(keptProxyProviders, namedMapEntry{Name: pName, Value: cp})
 			keptProxyProviderSet[pName] = true
@@ -400,9 +400,9 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 
 	uiHeader, hasUIHeader := AggregateSubscriptionUserInfo(in.Artifact.SourceUserInfos)
 
-	// 3. mihomo_provider 格式（A3 #3）：仅输出 proxies 列表，忽略 include_groups 与 exclude_rules_with_policies。
+	// 3. mihomo_provider 格式：仅输出 proxies 列表，忽略 include_groups 与 exclude_rules_with_policies。
 	if format == DeviceSubFormatProvider {
-		// M7：在 provider 模式下检查内联节点的 dialer-proxy，若指向未内联的外部名称则剥离并告警。
+		// 在 provider 模式下检查内联节点的 dialer-proxy，若指向未内联的外部名称则剥离并告警。
 		stripInvalidDialerProxies(inlinedProxies, inlinedNameSet, nil, &warnings)
 		if len(inlinedProxies) == 0 {
 			warnings = append(warnings, CompileWarning{
@@ -426,7 +426,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}, nil
 	}
 
-	// 4. mihomo_profile 格式：按 D5 分类 rule-providers。
+	// 4. mihomo_profile 格式：按安全裁剪策略分类 rule-providers。
 	keptRuleProviders := make([]namedMapEntry, 0, len(deployedRuleProviders))
 	omittedRuleProviders := make(map[string]bool)
 	for _, ent := range deployedRuleProviders {
@@ -468,8 +468,8 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		}
 	}
 
-	// 5. 按 include_groups 裁剪策略组、展开已内联的 provider（使用 regexp2，M11）、处理 include-all*（M5）、
-	//    剔除被去掉的组引用并为空组补 DIRECT（§3.3 #2）。
+	// 5. 按 include_groups 裁剪策略组、展开已内联的 provider（使用 regexp2，M11）、处理 include-all*、
+	//    剔除被去掉的组引用并为空组补 DIRECT。
 	includeGroupSet := make(map[string]bool)
 	for _, g := range in.IncludeGroups {
 		if trimmed := strings.TrimSpace(g); trimmed != "" {
@@ -503,7 +503,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		keptGroupNames[gn] = true
 	}
 
-	// M7：确定最终保留的策略目标集合，检查并剥离节点 dialer-proxy 与保留 provider 的无效 proxy/dialer-proxy 引用。
+	// 确定最终保留的策略目标集合，检查并剥离节点 dialer-proxy 与保留 provider 的无效 proxy/dialer-proxy 引用。
 	validDeviceTargets := make(map[string]bool, len(BuiltinPolicies)+len(keptGroupNames)+len(inlinedNameSet))
 	for bp := range BuiltinPolicies {
 		validDeviceTargets[bp] = true
@@ -537,7 +537,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			continue
 		}
 		gc, _ := deepCopyValue(g).(map[string]any)
-		// D4 / M7：剥离组上的 NAS 出口绑定字段
+		// 剥离组上的 NAS 出口绑定字段
 		stripNASFieldsFromMap(gc)
 
 		origMembers := mapStringSliceVal(gc, "proxies")
@@ -613,7 +613,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			}
 		}
 
-		// M5：按实际剩余的 keptProxyProviders 与 inlinedProxies 重新评估 include-all / include-all-proxies / include-all-providers。
+		// 按实际剩余的 keptProxyProviders 与 inlinedProxies 重新评估 include-all / include-all-proxies / include-all-providers。
 		if filterUncertain {
 			// 正则不确定时清除所有动态展开指令，防止客户端运行时放宽过滤
 			deleteNormalizedKey(gc, "include-all")
@@ -638,7 +638,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 						}
 					}
 				}
-				// M5 关键修复：若不再有任何保留的 proxy-providers，必须去掉 include-all-providers，否则 mihomo 报缺 proxies/use！
+				// 若不再有任何保留的 proxy-providers，必须去掉 include-all-providers，否则 mihomo 报缺 proxies/use！
 				if len(keptProxyProviders) == 0 {
 					deleteNormalizedKey(gc, "include-all-providers")
 					includeAllProviders = false
@@ -702,11 +702,11 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		finalGroups = append(finalGroups, gc)
 	}
 
-	// 6. 组装 rules（§3.3 #2/#3 + A3 #1 + M6）：
+	// 6. 组装 rules：
 	//    - 托管块 rule_direct 始终保留在最前面，任何情况下都不受 exclude_rules_with_policies 影响；
-	//    - 顶层及 AND/OR/NOT 逻辑规则内任意层级引用的 RULE-SET 若指向被省略的 rule-provider，整条删除并告警（M6）；
-	//    - 本阶段不支持 SUB-RULE，出现时删除并告警（M6）；
-	//    - 排除策略按精确大小写匹配，仅作用于用户规则；最终若无 MATCH 规则则告警（A3 #1）。
+	//    - 顶层及 AND/OR/NOT 逻辑规则内任意层级引用的 RULE-SET 若指向被省略的 rule-provider，整条删除并告警；
+	//    - 本阶段不支持 SUB-RULE，出现时删除并告警；
+	//    - 排除策略按精确大小写匹配，仅作用于用户规则；最终若无 MATCH 规则则告警。
 	excludedPolicies := make(map[string]bool, len(in.ExcludeRulesWithPolicies))
 	for _, p := range in.ExcludeRulesWithPolicies {
 		if trimmed := strings.TrimSpace(p); trimmed != "" {
@@ -738,7 +738,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			})
 			continue
 		}
-		// M6：SUB-RULE 暂不支持设备订阅，删除并告警，不得静默下发。
+		// SUB-RULE 暂不支持设备订阅，删除并告警，不得静默下发。
 		ruleSets, hasSubRule := extractRuleSetsAndSubRules(parsed)
 		if hasSubRule {
 			warnings = append(warnings, CompileWarning{
@@ -748,7 +748,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			})
 			continue
 		}
-		// M6：顶层 RULE-SET 与 AND/OR/NOT 内任意嵌套 RULE-SET 只要引用了被省略的 rule-provider，删除整条规则并告警。
+		// 顶层 RULE-SET 与 AND/OR/NOT 内任意嵌套 RULE-SET 只要引用了被省略的 rule-provider，删除整条规则并告警。
 		omittedRP := ""
 		for _, rsName := range ruleSets {
 			if omittedRuleProviders[rsName] {
@@ -797,7 +797,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 			Message: "最终规则中不再包含 MATCH 兜底规则（mihomo 可正常加载，未命中流量将默认直连）",
 		})
 	} else if unreachable := collectUnreachableRulesAfterMatch(finalRules); len(unreachable) > 0 {
-		// M4c R4：位于第一条 MATCH 之后的规则在客户端同样永远不会命中，保留原样并告警。
+		// 位于第一条 MATCH 之后的规则在客户端同样永远不会命中，保留原样并告警。
 		warnings = append(warnings, CompileWarning{
 			Code: "rule_unreachable_after_match",
 			Message: fmt.Sprintf(
@@ -812,7 +812,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 		})
 	}
 
-	// 7. 合并模板顶层映射 + 5 个编译出的接管键（固定顺序，确保输出确定性，§3.2 / §3.3 #4）。
+	// 7. 合并模板顶层映射 + 5 个编译出的接管键（固定顺序，确保输出确定性）。
 	outRoot := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	if templateRoot != nil {
 		outRoot.Content = append(outRoot.Content, templateRoot.Content...)
@@ -887,7 +887,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 	if err != nil {
 		return nil, fmt.Errorf("encode compiled device profile yaml: %w", err)
 	}
-	// §3.2 & M8 最后一道关：将最终输出完整解码为 map[string]any，再次核验合法性并拒绝任何被禁止的顶层键。
+	// 输出前最终校验：将最终输出完整解码为 map[string]any，再次核验合法性并拒绝任何被禁止的顶层键。
 	if err := verifyCompiledDeviceYAML(yamlBytes, false); err != nil {
 		return nil, fmt.Errorf("verify compiled device profile yaml: %w", err)
 	}
@@ -904,7 +904,7 @@ func CompileDeviceSubscription(in DeviceSubCompileInput) (*DeviceSubCompileOutpu
 	}, nil
 }
 
-// AggregateSubscriptionUserInfo 按 §3.4 聚合多来源 subscription-userinfo：
+// AggregateSubscriptionUserInfo 聚合多来源 subscription-userinfo 响应头：
 // 取各来源中最早的到期时间（>0 的最小值）与最小的剩余流量（max(0, total-upload-download) 最小者）；
 // 没有任何有效数据时返回 ("", false)。
 func AggregateSubscriptionUserInfo(infos []UserInfo) (string, bool) {
@@ -1092,7 +1092,7 @@ func (f *mihomoGroupFilter) apply(nodes []string, nodeTypes map[string]string) (
 }
 
 // -----------------------------------------------------------------------------
-// M6：递归解析逻辑规则（AND/OR/NOT）中的 RULE-SET 与 SUB-RULE
+// 递归解析逻辑规则（AND/OR/NOT）中的 RULE-SET 与 SUB-RULE
 // -----------------------------------------------------------------------------
 
 func extractRuleSetsAndSubRules(parsed *ParsedRule) (ruleSets []string, hasSubRule bool) {
@@ -1213,10 +1213,10 @@ func rewriteRuleTargetPolicy(rawRule, oldPolicy, newPolicy string) string {
 }
 
 // -----------------------------------------------------------------------------
-// M7 / M8 / S8：最终输出校验、NAS 字段剥离与解析辅助函数
+// 最终输出校验、NAS 字段剥离与解析辅助函数
 // -----------------------------------------------------------------------------
 
-// verifyCompiledDeviceYAML 在下发前将最终 YAML 完整解码为 map[string]any（M8 最后一道关）：
+// verifyCompiledDeviceYAML 在下发前将最终 YAML 完整解码为 map[string]any（最终结构守卫）：
 // 校验语法合法性，并断言顶层绝不含任何被禁止的非接管键（secret / external-controller* / external-ui* / interface-name / routing-mark）。
 func verifyCompiledDeviceYAML(raw []byte, providerOnly bool) error {
 	var doc yaml.Node
@@ -1437,7 +1437,7 @@ func stripNASOnlyNodeFields(node ProxyNode) ProxyNode {
 	return cp
 }
 
-// sanitizeKeptProviderMap 剥离保留的 http proxy-provider / rule-provider 顶层与 override 中的 NAS 本机出口绑定字段（M7）。
+// sanitizeKeptProviderMap 剥离保留的 http proxy-provider / rule-provider 顶层与 override 中的 NAS 本机出口绑定字段。
 func sanitizeKeptProviderMap(m map[string]any) map[string]any {
 	if m == nil {
 		return map[string]any{}

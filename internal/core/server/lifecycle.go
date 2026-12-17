@@ -244,7 +244,7 @@ func (s *Services) StartAuditDrain(ctx context.Context) {
 	logger := s.log()
 	dataDir := s.DataRootDir
 
-	// M8 review-2 N1：先回收上次进程异常崩溃残留的孤儿 .draining-<pid>-* 文件，再立即执行首次排空。
+	// 先回收上次进程异常崩溃残留的孤儿 .draining-<pid>-* 文件，再立即执行首次排空。
 	update.RecoverOrphanDrainingAudits(dataDir, 0, logger)
 	update.DrainPendingAudits(ctx, dataDir, s.Audit, logger)
 

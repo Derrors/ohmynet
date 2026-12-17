@@ -21,7 +21,7 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// DNS 解析（经由 netx.Resolver）与物理出口源 IP 绑定（M3b §3、Q4）
+// DNS 解析（经由 netx.Resolver）与物理出口源 IP 绑定
 // -----------------------------------------------------------------------------
 
 func (s *Service) resolveServerAddr(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -475,7 +475,7 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 }
 
 // -----------------------------------------------------------------------------
-// TUN 排除同步（M3b §5、Q4）
+// TUN 排除同步
 // -----------------------------------------------------------------------------
 
 func ownerKeyForServer(serverID string) string {

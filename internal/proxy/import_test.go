@@ -12,7 +12,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/proxy"
 )
 
-// buildReferenceStructureFixture 按 M4a spec §9 #6 构造与参考环境结构完全一致的合成配置：
+// buildReferenceStructureFixture 构造多订阅来源与多策略组结构的合成参考配置：
 //   - 24 个顶层键；
 //   - 3 个带 header、health-check 和 override 的 http provider；
 //   - 16 个策略组（select 11、fallback 3、url-test 2，其中 14 个用 use，11 个用 exclude-filter）；

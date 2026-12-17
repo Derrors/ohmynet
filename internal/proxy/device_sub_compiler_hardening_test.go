@@ -133,41 +133,41 @@ rules:
 		t.Fatalf("unmarshal compiled yaml: %v", err)
 	}
 
-	// S8：inline-prov 节点已被内联，且 interface-name 已剥离；inline-prov 不再作为 proxy-provider 残留。
+	// inline-prov 节点已被内联，且 interface-name 已剥离；inline-prov 不再作为 proxy-provider 残留。
 	nodeByName := make(map[string]map[string]any)
 	for _, n := range parsed.Proxies {
 		name, _ := n["name"].(string)
 		nodeByName[name] = n
 	}
 	if _, ok := nodeByName["Inline-HK"]; !ok {
-		t.Fatalf("S8: expected Inline-HK from type:inline provider inlined into proxies")
+		t.Fatalf("expected Inline-HK from type:inline provider inlined into proxies")
 	}
 	if _, ok := nodeByName["Inline-HK"]["interface-name"]; ok {
-		t.Fatalf("D4: expected interface-name stripped from inlined node")
+		t.Fatalf("expected interface-name stripped from inlined node")
 	}
 	if _, stillProv := parsed.ProxyProviders["inline-prov"]; stillProv {
-		t.Fatalf("S8: expected inline-prov removed from proxy-providers after inlining")
+		t.Fatalf("expected inline-prov removed from proxy-providers after inlining")
 	}
 
-	// M7：Manual-A 的悬空 dialer-proxy 被剥离，Manual-B 的有效 dialer-proxy（Manual-A）保留；
+	// Manual-A 的悬空 dialer-proxy 被剥离，Manual-B 的有效 dialer-proxy（Manual-A）保留；
 	// http-prov 的悬空 proxy、override.interface-name、override.routing-mark、override.dialer-proxy 均被剥离。
 	if _, has := nodeByName["Manual-A"]["dialer-proxy"]; has {
-		t.Fatalf("M7: expected dangling dialer-proxy stripped from Manual-A")
+		t.Fatalf("expected dangling dialer-proxy stripped from Manual-A")
 	}
 	if got, _ := nodeByName["Manual-B"]["dialer-proxy"].(string); got != "Manual-A" {
-		t.Fatalf("M7: expected valid dialer-proxy Manual-A preserved on Manual-B, got %q", got)
+		t.Fatalf("expected valid dialer-proxy Manual-A preserved on Manual-B, got %q", got)
 	}
 	httpProv := parsed.ProxyProviders["http-prov"]
 	if httpProv == nil {
 		t.Fatalf("expected http-prov kept when IncludeUpstreamURLs=true")
 	}
 	if _, has := httpProv["proxy"]; has {
-		t.Fatalf("M7: expected dangling proxy ref stripped from kept http-prov")
+		t.Fatalf("expected dangling proxy ref stripped from kept http-prov")
 	}
 	if ov, ok := httpProv["override"].(map[string]any); ok {
 		for _, bad := range []string{"interface-name", "routing-mark", "dialer-proxy"} {
 			if _, has := ov[bad]; has {
-				t.Fatalf("M7: expected override.%s stripped from kept http-prov", bad)
+				t.Fatalf("expected override.%s stripped from kept http-prov", bad)
 			}
 		}
 	}
@@ -189,10 +189,10 @@ rules:
 		}
 	}
 
-	// M6：两条 SUB-RULE（顶层和嵌套在 AND 中）必须全部删除并告警。
+	// 两条 SUB-RULE（顶层和嵌套在 AND 中）必须全部删除并告警。
 	for _, r := range parsed.Rules {
 		if strings.Contains(strings.ToUpper(r), "SUB-RULE") {
-			t.Fatalf("M6: expected SUB-RULE dropped, still found: %q", r)
+			t.Fatalf("expected SUB-RULE dropped, still found: %q", r)
 		}
 	}
 	warnCodes := make(map[string]bool)

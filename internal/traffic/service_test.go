@@ -645,7 +645,7 @@ func TestTrafficSettingsRBACStatusAndDeleteTrafficLifecycle(t *testing.T) {
 	}
 }
 
-// TestDomainsAndIPsPaginationPast200WithRealtimeMerge 验证 B1：
+// TestDomainsAndIPsPaginationPast200WithRealtimeMerge 验证：
 // 合并实时增量时，域名与 IP 分页必须按实际 offset/limit 查库，total 正确且 offset>=200 的页面正常返回，
 // 实时新增键仅在第 0 页注入（与 neko-master realtime.store.ts:823-950 一致）。
 func TestDomainsAndIPsPaginationPast200WithRealtimeMerge(t *testing.T) {
@@ -767,13 +767,13 @@ func TestDomainsAndIPsPaginationPast200WithRealtimeMerge(t *testing.T) {
 	}
 }
 
-// TestWSTicketHardeningAndSettingsSecurityGuards 验证 S1/S2/S3 与 M5/S4/S7 HTTP 层约束。
+// TestWSTicketHardeningAndSettingsSecurityGuards 验证 WebSocket 票据安全加固与流量设置校验约束。
 func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 
-	// 1. M5/S4：设置接口拒绝含 userinfo 或凭据 query 的 GeoIP URL，以及非 HTTPS 自定义下载源。
+	// 1. 设置接口拒绝含 userinfo 或凭据 query 的 GeoIP URL，以及非 HTTPS 自定义下载源。
 	for _, body := range []string{
 		`{"geoip_mode":"online","geoip_online_api_url":"https://user:pass@api.example.com/ipinfo"}`,
 		`{"geoip_mode":"online","geoip_online_api_url":"https://api.example.com/ipinfo?token=secret"}`,
@@ -786,7 +786,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// 2. S7：禁止将 cloudflare 类型的 DDNS 密钥绑定为 geoip_maxmind_license_secret。
+	// 2. 禁止将 cloudflare 类型的 DDNS 密钥绑定为 geoip_maxmind_license_secret。
 	ddnsSec, err := env.secretSvc.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
 		Name: "cf-ddns-tok", Kind: "cloudflare", Value: "cf-token-value",
 	})
@@ -801,7 +801,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 		t.Fatalf("expected 400 when binding cloudflare secret to maxmind license, got %d %s", recWrongKind.Code, recWrongKind.Body.String())
 	}
 
-	// 3. S3：支持通过 Sec-WebSocket-Protocol: ohmynet-ticket.<ticket> 传递票据且不落入 URL query。
+	// 3. 支持通过 Sec-WebSocket-Protocol: ohmynet-ticket.<ticket> 传递票据且不落入 URL query。
 	srv := httptest.NewServer(env.mux)
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
@@ -823,7 +823,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "done")
 
-	// 4. S2：单用户并发 WS 连接数上限为 8，第 9 条应返回 429。
+	// 4. 单用户并发 WS 连接数上限为 8，第 9 条应返回 429。
 	conns := make([]*websocket.Conn, 0, 8)
 	defer func() {
 		for _, c := range conns {
@@ -859,7 +859,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 		t.Fatalf("expected 429 for 9th concurrent WS conn, got resp=%v err=%v", resp9, err9)
 	}
 
-	// 5. S1：单用户 1 分钟内超过 30 次票据申请应触发 429 限流。
+	// 5. 单用户 1 分钟内超过 30 次票据申请应触发 429 限流。
 	hit429 := false
 	for i := 0; i < 35; i++ {
 		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.viewerTok, "")
@@ -873,7 +873,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 	}
 }
 
-// TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET 验证 R2 S2：
+// TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET 验证：
 // 若数据库中已存有历史不安全 GeoIP URL（含 userinfo 或敏感 query 参数），启动加载时输出告警（不含明文凭据），
 // 且 GET /api/traffic/settings 与 GET /api/traffic/status 返回打码后的 URL，绝不泄露明文凭据。
 func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {

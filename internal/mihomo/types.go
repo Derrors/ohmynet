@@ -29,7 +29,7 @@ const (
 	ModuleName = "mihomo"
 	// DefaultSampleIntervalMS 为默认 /connections WebSocket 采样间隔（1000ms，与 neko-master 逐字节一致）。
 	DefaultSampleIntervalMS = 1000
-	// FastSampleIntervalMS 为可选高频 /connections WebSocket 采样间隔（500ms，M7 D1）。
+	// FastSampleIntervalMS 为可选高频 /connections WebSocket 采样间隔（500ms）。
 	FastSampleIntervalMS = 500
 )
 
@@ -56,7 +56,7 @@ var (
 	ErrInvalidInput = errors.New("invalid mihomo instance input")
 	// ErrConflict 表示实例名称冲突。
 	ErrConflict = errors.New("mihomo instance conflict")
-	// ErrWriteMethodForbidden 表示尝试向 mihomo controller 发送非只读 HTTP 方法（M2a 严格禁止写操作）。
+	// ErrWriteMethodForbidden 表示尝试通过只读客户端向 mihomo controller 发送非 GET 方法。
 	ErrWriteMethodForbidden = errors.New("mihomo controller write operations are forbidden (only GET is allowed)")
 )
 
@@ -109,7 +109,7 @@ func (o OptionalString) MarshalJSON() ([]byte, error) {
 }
 
 // InstanceInput 定义创建或更新 mihomo 实例的请求体。
-// 更新时，未传入 secret、config_path 或 reload_path 将保留原值；显式传入 "" 或 null 才会清空（M6）。
+// 更新时，未传入 secret、config_path 或 reload_path 将保留原值；显式传入 "" 或 null 才会清空。
 type InstanceInput struct {
 	Name             string         `json:"name"`
 	ControllerURL    string         `json:"controller_url"`

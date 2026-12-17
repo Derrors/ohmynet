@@ -110,7 +110,7 @@ func TestOpenHandlesQuestionMarkInPath(t *testing.T) {
 	}
 }
 
-// TestSchemaV2InboundColumnWhitelist 验证 M7 D4 & D8（C4）：
+// TestSchemaV2InboundColumnWhitelist 验证：
 // 使用 PRAGMA table_info 严格断言 4 张入站新表的列名白名单，确保不存在任何 IP、hostname、域名、远端端口或 User-Agent 列。
 func TestSchemaV2InboundColumnWhitelist(t *testing.T) {
 	db, err := storage.Open(":memory:")
@@ -170,7 +170,7 @@ func TestSchemaV2InboundColumnWhitelist(t *testing.T) {
 	}
 }
 
-// TestSchemaV1ToV2UpgradePreservesExistingDataAndRejectsNewerSchema 验证 M7 D4（C3）：
+// TestSchemaV1ToV2UpgradePreservesExistingDataAndRejectsNewerSchema 验证：
 // 1. 构造真实 v1 traffic.db 并写入出站数据后，以 v2 打开升级；
 // 2. 升级后 PRAGMA user_version == 2，4 张入站表已创建，所有 v1 原有数据逐行不变；
 // 3. 当数据库 user_version > CurrentSchemaVersion 时拒绝打开（模拟旧二进制打开新版库）。

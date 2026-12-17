@@ -184,7 +184,7 @@ var sensitiveQueryExact = map[string]bool{
 }
 
 // isSensitiveQueryKey 按参数名精确匹配或按 "_" / "-" 分词后再匹配敏感凭据词，
-// 避免子串匹配误伤合法参数名（如 design、author、monkey 等，R2 S2）。
+// 避免子串匹配误伤合法参数名（如 design、author、monkey 等）。
 func isSensitiveQueryKey(rawKey string) bool {
 	lk := strings.ToLower(strings.TrimSpace(rawKey))
 	if lk == "" {
@@ -206,7 +206,7 @@ func isSensitiveQueryKey(rawKey string) bool {
 // ValidateSafeURL 校验 GeoIP 在线查询与自定义 MMDB 下载 URL：
 //   - 仅允许 http/https（httpsOnly 为 true 时仅允许 https）；
 //   - 严禁内嵌 userinfo（user:pass@host）；
-//   - 严禁在 query 参数中携带凭据参数（按精确名或 _/- 分词匹配，M5、R2 S2）。
+//   - 严禁在 query 参数中携带凭据参数（按精确名或 _/- 分词匹配）。
 func ValidateSafeURL(field, raw string, httpsOnly bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -266,7 +266,7 @@ func validateRedirectURL(raw string, requireHTTPS bool) error {
 	return nil
 }
 
-// MaskUnsafeURL 对已存储但不符合安全规范的 URL 进行凭据打码（用于 GET 响应脱敏，R2 S2）。
+// MaskUnsafeURL 对已存储但不符合安全规范的 URL 进行凭据打码（用于 GET 响应脱敏）。
 // 若 URL 合法原样返回且 unsafe=false；若不合法返回打码后的 URL 且 unsafe=true。
 func MaskUnsafeURL(field, raw string, httpsOnly bool) (masked string, unsafe bool) {
 	trimmed := strings.TrimSpace(raw)

@@ -98,7 +98,7 @@ func ptrFloat(v float64) *float64 { return &v }
 func ptrBool(v bool) *bool        { return &v }
 func ptrUint64(v uint64) *uint64  { return &v }
 
-// TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel 覆盖 M5 §7 #7 / D8 / C4：
+// TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel 覆盖：
 //  1. 密码存密钥库 kind=device，API 响应/slog/审计/错误信息中哨兵 0 泄露；
 //  2. 登录失败一次即暂停自动轮询（auth_failed + auto_poll_paused=true），重新保存凭据后恢复；
 //  3. 最小 5 分钟轮询间隔（含手动刷新）直接返回缓存结果，不触碰光猫；
@@ -213,7 +213,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 		t.Fatalf("configure ONT adapter status=%d body=%s", rCfg.Code, rCfg.Body.String())
 	}
 	if strings.Contains(rCfg.Body.String(), sentinelPass) {
-		t.Fatalf("C4 violation: plaintext password leaked in configure response")
+		t.Fatalf("plaintext password leaked in configure response")
 	}
 	var cfgResp device.DeviceDTO
 	_ = json.Unmarshal(rCfg.Body.Bytes(), &cfgResp)
@@ -230,7 +230,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 		t.Fatalf("expected ErrInUse deleting referenced device secret, got %v", err)
 	}
 
-	// 3. 登录失败一次即暂停自动轮询（D8）
+	// 3. 登录失败一次即暂停自动轮询
 	stub.err = &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	rFail := doReq(http.MethodPost, "/api/devices/"+ontDev.ID+"/adapter/refresh", "")
 	if rFail.Code != http.StatusOK {
@@ -241,14 +241,14 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	}
 	devAfterFail, _ := svc.Get(ctx, ontDev.ID)
 	if devAfterFail.AdapterStatus == nil || devAfterFail.AdapterStatus.State != adapter.ErrCategoryAuthFailed || !devAfterFail.AdapterStatus.AutoPollPaused {
-		t.Fatalf("D8: expected auth_failed + auto_poll_paused=true, got %+v", devAfterFail.AdapterStatus)
+		t.Fatalf("expected auth_failed + auto_poll_paused=true, got %+v", devAfterFail.AdapterStatus)
 	}
 
 	// 前进 10 分钟并触发自动轮询：必须跳过（不继续撞密码触发光猫锁定）
 	advance(10 * time.Minute)
 	svc.PollONTAdaptersOnce(ctx)
 	if stub.calls.Load() != 1 {
-		t.Fatalf("D8 violation: auto poll ran despite auth_failed pause (calls=%d)", stub.calls.Load())
+		t.Fatalf("auto poll ran despite auth_failed pause (calls=%d)", stub.calls.Load())
 	}
 
 	// 重新保存凭据后解除暂停
@@ -282,17 +282,17 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	}
 	devOK, _ := svc.Get(ctx, ontDev.ID)
 	if devOK.LastSeen == "" {
-		t.Fatalf("§4.3 #5: successful ONT read must update device last_seen")
+		t.Fatalf("successful ONT read must update device last_seen")
 	}
 
 	// 2 分钟后再刷：受 5 分钟硬下限约束，返回缓存，calls 仍为 2
 	advance(2 * time.Minute)
 	_, cached2, err := svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ontDev.ID, true)
 	if err != nil || !cached2 || stub.calls.Load() != 2 {
-		t.Fatalf("§4.2: refresh within 5m must return cached status without calling ONT, cached=%v calls=%d err=%v", cached2, stub.calls.Load(), err)
+		t.Fatalf("refresh within 5m must return cached status without calling ONT, cached=%v calls=%d err=%v", cached2, stub.calls.Load(), err)
 	}
 
-	// 5. 光功率低于阈值触发 1 次告警 -> 持续偏低不重复 -> 恢复后触发 1 次恢复通知（§4.3 #6）
+	// 5. 光功率低于阈值触发 1 次告警 -> 持续偏低不重复 -> 恢复后触发 1 次恢复通知
 	advance(4 * time.Minute) // 累计 6 分钟
 	stub.snap = &adapter.ONTSnapshot{
 		ReadAt:  nowFn(),
@@ -311,7 +311,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	}
 	_, _, _ = svc.RefreshONTAdapter(ctx, "admin1", "192.0.2.1", ontDev.ID, false)
 	if evs := notifier.Events(); len(evs) != 1 {
-		t.Fatalf("§4.3 #6: ongoing low optical power must not repeat notification, got %d", len(evs))
+		t.Fatalf("ongoing low optical power must not repeat notification, got %d", len(evs))
 	}
 
 	// 再过 6 分钟恢复正常：触发 1 次恢复通知
@@ -328,17 +328,17 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	// 6. 哨兵全链路检查：API 响应、slog 日志、audit_logs 均 0 泄露明文密码
 	rGet := doReq(http.MethodGet, "/api/devices/"+ontDev.ID, "")
 	if strings.Contains(rGet.Body.String(), sentinelPass) {
-		t.Fatalf("C4 violation: sentinel password leaked in GET /api/devices/{id}")
+		t.Fatalf("sentinel password leaked in GET /api/devices/{id}")
 	}
 	if strings.Contains(logBuf.String(), sentinelPass) {
-		t.Fatalf("C4 violation: sentinel password leaked in slog output")
+		t.Fatalf("sentinel password leaked in slog output")
 	}
 	auditCol, _ := app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	var auditRecs []*core.Record
 	_ = app.RecordQuery(auditCol).All(&auditRecs)
 	for _, ar := range auditRecs {
 		if strings.Contains(ar.GetString("detail"), sentinelPass) {
-			t.Fatalf("C4 violation: sentinel password leaked in audit_logs detail")
+			t.Fatalf("sentinel password leaked in audit_logs detail")
 		}
 	}
 	if len(seenPasswords) < 2 || seenPasswords[0] != sentinelPass || seenPasswords[1] != newPass {

@@ -245,7 +245,7 @@ export function DeviceTopologyPage() {
             </Card>
           </div>
 
-          {/* 自绘轻量 SVG 逻辑拓扑图（不引入大型图形库，M5 §5） */}
+          {/* 自绘轻量 SVG 逻辑拓扑图（不引入大型图形库） */}
           <Card>
             <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3">
               <div>

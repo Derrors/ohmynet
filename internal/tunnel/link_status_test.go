@@ -10,7 +10,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 )
 
-// TestListServerStatusesReadOnlyRedactsErrorAndTracksChangeTime 验证 M6a D10 / §6：
+// TestListServerStatusesReadOnlyRedactsErrorAndTracksChangeTime 验证：
 // ListServerStatuses 只读返回 frp_servers 的状态、脱敏后的 last_error 与状态变化时间，绝不发起额外网络连接。
 func TestListServerStatusesReadOnlyRedactsErrorAndTracksChangeTime(t *testing.T) {
 	env := setupTunnelTestEnv(t)

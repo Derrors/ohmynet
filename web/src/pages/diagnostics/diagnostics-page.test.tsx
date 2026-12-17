@@ -168,7 +168,7 @@ describe("DiagnosticsPage", () => {
     expect(screen.getByRole("note").textContent).toContain("回显服务会看到你的公网 IP");
   });
 
-  it("displays system DNS failed status and non-gateway IGD warning instead of clean status [B1, M2]", async () => {
+  it("displays system DNS failed status and non-gateway IGD warning instead of clean status", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
     vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
     vi.spyOn(api, "me").mockResolvedValue({

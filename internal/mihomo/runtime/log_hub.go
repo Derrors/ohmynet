@@ -16,14 +16,14 @@ import (
 )
 
 const (
-	// MaxLogBufferLines 为单实例内存环形日志缓冲的最大行数（不落库，§2.1）。
+	// MaxLogBufferLines 为单实例内存环形日志缓冲的最大行数（不落库）。
 	MaxLogBufferLines = 1000
-	// DefaultLogIdleDisconnect 为最后一个订阅者离开后延迟断开上游 WS 的时间（60 秒，§2.1）。
+	// DefaultLogIdleDisconnect 为最后一个订阅者离开后延迟断开上游 WS 的时间（60 秒）。
 	DefaultLogIdleDisconnect = 60 * time.Second
 	logSubChanSize           = 128
 )
 
-// LogEntry 表示单条经过 URL 脱敏的 mihomo 运行时日志（§2.1 / §2.3）。
+// LogEntry 表示单条经过 URL 脱敏的 mihomo 运行时日志。
 type LogEntry struct {
 	Seq     uint64 `json:"seq"`
 	Time    string `json:"time"`
@@ -88,7 +88,7 @@ func (s *LogSubscription) deliver(entry LogEntry) {
 	}
 }
 
-// LogHubTimer 抽象可取消定时器（便于单测注入可控时钟验证 60 秒断连，§6 #5）。
+// LogHubTimer 抽象可取消定时器（便于单测注入可控时钟验证 60 秒断连）。
 type LogHubTimer interface {
 	Stop() bool
 }
@@ -440,7 +440,7 @@ func (r *logInstanceRunner) filteredHistoryLocked(minRank int) []LogEntry {
 }
 
 func (r *logInstanceRunner) appendAndBroadcast(logType, rawPayload string) {
-	// §2.3：进入环形缓冲之前先做 URL 脱敏，确保带上游 token 的 provider URL 绝不留存于内存缓冲或推送给浏览器。
+	// 进入环形缓冲之前先做 URL 脱敏，确保带上游 token 的 provider URL 绝不留存于内存缓冲或推送给浏览器。
 	cleanPayload := r.hub.redactPayload(rawPayload)
 	cleanType := strings.ToLower(strings.TrimSpace(logType))
 	if cleanType == "" {

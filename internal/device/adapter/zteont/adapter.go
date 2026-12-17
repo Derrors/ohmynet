@@ -28,7 +28,7 @@ const (
 	AccountTypeAdmin = "admin"
 )
 
-// NormalizeAccountType 校验并规范化光猫账号角色（review-ont-1 #4：仅允许 user | admin，空串默认 user）。
+// NormalizeAccountType 校验并规范化光猫账号角色（仅允许 user | admin，空串默认 user）。
 func NormalizeAccountType(raw string) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
@@ -47,17 +47,17 @@ type Config struct {
 	Address              string
 	Username             string
 	Password             string
-	AccountType          string // 账号角色（"user" | "admin"，默认 "user"，review-ont-1 #4）
+	AccountType          string // 账号角色（"user" | "admin"，默认 "user"）
 	Interface            string
 	Timeout              time.Duration
 	InsecureSkipVerify   bool
-	FirmwareFamily       string                         // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET（qa.md A1 #1）
+	FirmwareFamily       string                         // 已持久化的固件代际（"lua_xml" | "gch"），非空时跳过代际识别 GET
 	LoginPath            string                         // 已持久化的登录入口路径（"/?_type=loginData&_tag=login_entry" | "/login.gch" | "/"）
-	ResolvedEndpoints    map[string]string              // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点（qa.md A1 #2）
-	OnDetected           func(family, loginPath string) // 纯 GET 识别出固件代际与登录路径后立即回调，便于持久化（review-ont-1 #1）
-	CaptureDir           string                         // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭，qa.md A1 #3）
+	ResolvedEndpoints    map[string]string              // 已确认的状态页端点（optical/dev_info/wan），非空时仅请求已确认端点
+	OnDetected           func(family, loginPath string) // 纯 GET 识别出固件代际与登录路径后立即回调，便于持久化
+	CaptureDir           string                         // 可选本地脱敏抓取目录（仅本地开发通过环境变量开启，默认关闭）
 	MaxSessionRequests   int                            // 可选单次会话请求上限（仅允许收紧，不可超过安全默认上限）
-	Logger               *slog.Logger                   // 用于 S8 登出失败 debug 日志与脱敏端点统计日志
+	Logger               *slog.Logger                   // 用于登出失败 debug 日志与脱敏端点统计日志
 	PreviousState        string                         // 上一次轮询的持久化状态（如 "ok"）；未变更的常规成功轮询记 Debug，状态变化或失败记 Info
 	Clock                func() time.Time
 	randomNumFn          func() (string, error) // 仅用于包内确定性单测；生产默认使用 crypto/rand
@@ -98,7 +98,7 @@ func (a *Adapter) Name() string {
 	return AdapterID
 }
 
-// Capabilities 声明该适配器支持的只读能力集合（M5 §4.1）。
+// Capabilities 声明该适配器支持的只读能力集合。
 func (a *Adapter) Capabilities() []adapter.Capability {
 	return []adapter.Capability{
 		adapter.CapOpticalStatus,
@@ -146,11 +146,11 @@ func (a *Adapter) ReadUptime(ctx context.Context) (*adapter.UptimeStatus, error)
 	return snap.Uptime, nil
 }
 
-// ReadSnapshot 执行完整的一次「无状态会话：识别固件代际 → 单次登录 → 读取只读状态页 → 强制登出」（M5 D8 / B1 / qa.md A1）。
+// ReadSnapshot 执行完整的一次「无状态会话：识别固件代际 → 单次登录 → 读取只读状态页 → 强制登出」。
 // 严格规则：
-//   - 每次调用新建独立内存 CookieJar，返回前必须尝试登出并丢弃会话（S8：发送登录 POST 后即注册登出）；
+//   - 每次调用新建独立内存 CookieJar，返回前必须尝试登出并丢弃会话（发送登录 POST 后即注册登出）；
 //   - 固件代际仅使用 GET 识别，且登录只尝试识别出的那一代一次，绝不猜测或跨代重试；
-//   - 登录判定 fail-closed（B1）：非预期响应、重定向回登录页、登录页特征、会话超时标记或 readOK==0 均归为 auth_failed；
+//   - 登录判定 fail-closed：非预期响应、重定向回登录页、登录页特征、会话超时标记或 readOK==0 均归为 auth_failed；
 //   - 返回错误与告警中绝不出现密码、Cookie、会话令牌或原始页面正文。
 func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, retErr error) {
 	maxReqs := probeMaxSessionRequests
@@ -233,7 +233,7 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 
 	family := detectedFamily
 
-	// qa.md A1 #1 & review-ont-1 #1：若已持久化固件代际与登录路径，直接走已确认路径，绝不跨代或回退猜测。
+	// 若已持久化固件代际与登录路径，直接走已确认路径，绝不跨代或回退猜测。
 	if family == FirmwareFamilyLuaXML {
 		const luaLoginPath = "/?_type=loginData&_tag=login_entry"
 		entryResp, err := cli.do(ctx, http.MethodGet, luaLoginPath, nil, nil)
@@ -311,7 +311,7 @@ func (a *Adapter) ReadSnapshot(ctx context.Context) (snap *adapter.ONTSnapshot, 
 		return a.readGCHSession(ctx, cli, "/", rootResp.Body)
 	}
 
-	// review-ont-1 #1：识别不出任何已知登录表单时直接返回 unsupported_firmware，绝不发送任何 POST。
+	// 识别不出任何已知登录表单时直接返回 unsupported_firmware，绝不发送任何 POST。
 	return nil, &adapter.AdapterError{
 		Category: adapter.ErrCategoryUnsupportedFirmware,
 		Message:  "unrecognized ZTE ONT web interface family",
@@ -324,7 +324,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		return nil, err
 	}
 
-	// qa.md A1 #4：登录前检查锁定状态（lockingTime > 0 或已锁定提示），直接返回 rate_limited，绝不提交登录。
+	// 登录前检查锁定状态（lockingTime > 0 或已锁定提示），直接返回 rate_limited，绝不提交登录。
 	if isONTResponseLocked(entryParams, entryBody) {
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryRateLimited, Message: "ONT web login is temporarily locked"}
 	}
@@ -342,7 +342,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		return nil, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: "failed to parse ONT login token response"}
 	}
 
-	// M6：拿不到 Frm_Logintoken 时立刻返回 unsupported_firmware，绝不回退为明文密码猜测登录。
+	// 拿不到 Frm_Logintoken 时立刻返回 unsupported_firmware，绝不回退为明文密码猜测登录。
 	loginToken := firstParam(tokParams, "Frm_Logintoken", "login_token", "ajax_response_xml_root")
 	if loginToken == "" {
 		return nil, &adapter.AdapterError{
@@ -369,7 +369,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		form.Set("_sessionTOKEN", sessionToken)
 	}
 
-	// S8：在发出登录 POST 前即注册登出，即便 POST 出现传输错误也会尝试登出释放可能已建立的会话。
+	// 在发出登录 POST 前即注册登出，即便 POST 出现传输错误也会尝试登出释放可能已建立的会话。
 	shouldLogout := true
 	defer func() {
 		if !shouldLogout {
@@ -399,7 +399,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		shouldLogout = false
 		return nil, loginErr
 	}
-	// review-ont-5 #3：登录成功后标记已认证状态，后续只读 GET 自动附带同源 Referer。
+	// 登录成功后标记已认证状态，后续只读 GET 自动附带同源 Referer。
 	cli.setAuthenticated("/")
 
 	snap := &adapter.ONTSnapshot{
@@ -409,7 +409,7 @@ func (a *Adapter) readLuaXMLSession(ctx context.Context, cli *whitelistedClient,
 		ResolvedEndpoints: make(map[string]string, 3),
 	}
 
-	// M10 + qa.md A1 #2：按页面职责分别读取与解析，绝不把所有页面混进同一个扁平 map。
+	// 按页面职责分别读取与解析，绝不把所有页面混进同一个扁平 map。
 	opticalEndpoints := resolveRoleEndpoints(a.cfg.ResolvedEndpoints, "optical", []string{
 		"/?_type=menuData&_tag=optical_info",
 		"/?_type=menuData&_tag=optical_info_lua",
@@ -554,7 +554,7 @@ func fetchLuaStatusPage(ctx context.Context, cli *whitelistedClient, ep string, 
 	return resp, kv, true, nil
 }
 
-// generateUserRandomNum 使用 crypto/rand 生成 8 位随机十进制数 [10000000, 99999999]（与页面 JS 范围一致，review-ont-1 #3）。
+// generateUserRandomNum 使用 crypto/rand 生成 8 位随机十进制数 [10000000, 99999999]（与页面 JS 范围一致）。
 func (a *Adapter) generateUserRandomNum() (string, error) {
 	if a.cfg.randomNumFn != nil {
 		return a.cfg.randomNumFn()
@@ -567,7 +567,7 @@ func (a *Adapter) generateUserRandomNum() (string, error) {
 }
 
 func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, loginPath string, loginPage []byte) (*adapter.ONTSnapshot, error) {
-	// review-ont-1 #1：登录提交目标严格等于本次识别返回登录表单的路径（仅允许 /login.gch 或 /）。
+	// 登录提交目标严格等于本次识别返回登录表单的路径（仅允许 /login.gch 或 /）。
 	if loginPath != "/login.gch" && loginPath != "/" {
 		return nil, ErrEndpointNotAllowed
 	}
@@ -581,7 +581,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 	var form orderedForm
 
 	if formSpec.UsesSHA256Random {
-		// review-ont-1 #3 & review-ont-3 #1/#2：动态 SHA-256 随机盐表单（如运营商定制 GET /）
+		// 动态 SHA-256 随机盐表单（如运营商定制 GET /）
 		// 严格按页面 allInputsAttrs 的 DOM 顺序编码，仅提交页面实际出现的字段：
 		// Frm_Logintoken, Frm_Loginchecktoken, _cu_url, Right, Username, UserRandomNum, Password, action, accountType
 		if formSpec.hasField("Frm_Logintoken") && formSpec.LoginToken == "" {
@@ -644,7 +644,7 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		}
 	}
 
-	// S8 & review-ont-5 #1：登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
+	// 登录 POST 发出前即注册登出，确保即便出现传输错误也尝试释放会话。
 	// 当登录入口为根路径 "/" 时，真实登出端点为 POST /（固定表单 logout=1&menuSucc=）；经典 /login.gch 沿用 POST /logout.gch。
 	shouldLogout := true
 	logoutPath := "/logout.gch"
@@ -682,10 +682,10 @@ func (a *Adapter) readGCHSession(ctx context.Context, cli *whitelistedClient, lo
 		shouldLogout = false
 		return nil, loginErr
 	}
-	// review-ont-5 #3：登录成功后标记已认证状态，所有后续只读 GET 自动附带同源 Referer。
+	// 登录成功后标记已认证状态，所有后续只读 GET 自动附带同源 Referer。
 	cli.setAuthenticated(loginPath)
 
-	// review-ont-5 #2：若登录返回一级门户菜单页（含 flogout/menu.gch/menuSucc），仅提交固定只读状态菜单表单 logout=&menuSucc=status。
+	// 若登录返回一级门户菜单页（含 flogout/menu.gch/menuSucc），仅提交固定只读状态菜单表单 logout=&menuSucc=status。
 	var templateBody []byte
 	if loginPath == "/" && isGCHStatusMenuPortal(loginResp.Body) {
 		menuHeaders := map[string]string{
@@ -981,7 +981,7 @@ func resolveRoleEndpoints(resolved map[string]string, role string, candidates []
 	return candidates
 }
 
-// evaluateLuaLoginResponse 按 B1 fail-closed 原则判定 Lua/XML 登录响应：
+// evaluateLuaLoginResponse 按 fail-closed 原则判定 Lua/XML 登录响应：
 //   - 空响应、非 200、JSON、HTML、非法 XML、含任何错误字段或登录页标记 -> 立刻返回 auth_failed（锁定则返回 rate_limited）；
 //   - 仅当出现明确成功信号（会话 Cookie、sess_token、IF_ERRORSTR=SUCC 等）时返回 confirmed=true；
 //   - 干净空 XML 根在无显式错误时返回 confirmed=false，后续状态页若无有效结构仍一律归为 auth_failed。
@@ -989,7 +989,7 @@ func evaluateLuaLoginResponse(cli *whitelistedClient, preLoginCookies map[string
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT login rejected"}
 	}
-	// review-ont-1 #2：登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
+	// 登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT login endpoint returned HTTP %d", resp.StatusCode)}
 	}
@@ -1058,7 +1058,7 @@ func evaluateGCHLoginResponse(cli *whitelistedClient, preLoginCookies map[string
 	if resp == nil {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryAuthFailed, Message: "ONT authentication failed"}
 	}
-	// review-ont-1 #2：登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
+	// 登录端点返回 404/405 归类为 unsupported_firmware，不误导用户以为密码错误。
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		return false, &adapter.AdapterError{Category: adapter.ErrCategoryUnsupportedFirmware, Message: fmt.Sprintf("ONT login endpoint returned HTTP %d", resp.StatusCode)}
 	}
@@ -1219,7 +1219,7 @@ func isGCHLoginPage(body []byte) bool {
 		strings.Contains(s, "Frm_Password")
 }
 
-// isGCHStatusMenuPortal 判断 POST / 登录成功后的响应是否为带 menu.gch / flogout 的一级门户菜单页（review-ont-5 #2）。
+// isGCHStatusMenuPortal 判断 POST / 登录成功后的响应是否为带 menu.gch / flogout 的一级门户菜单页。
 func isGCHStatusMenuPortal(body []byte) bool {
 	s := string(body)
 	return strings.Contains(s, "menu.gch") &&

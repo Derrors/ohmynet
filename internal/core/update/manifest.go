@@ -1,4 +1,4 @@
-// Package update 实现 ohmynet 发布清单签名验签、安全归档解包、数据快照回滚与签名自更新能力（M8 D1/D4）。
+// Package update 实现 ohmynet 发布清单签名验签、安全归档解包、数据快照回滚与签名自更新能力。
 package update
 
 import (
@@ -29,7 +29,7 @@ const (
 	DefaultPublisher = "Derrors/ohmynet"
 	// MaxManifestSizeBytes 为单个清单或签名文件的最大允许字节数（1 MiB）。
 	MaxManifestSizeBytes int64 = 1 * 1024 * 1024
-	// MaxArchiveSizeBytes 为单个发布 tar.gz 归档的最大允许字节数（200 MiB，M8 §2 #4）。
+	// MaxArchiveSizeBytes 为单个发布 tar.gz 归档的最大允许字节数（200 MiB）。
 	MaxArchiveSizeBytes int64 = 200 * 1024 * 1024
 	// MaxInflatedArchiveBytes 为解包后总字节数上限（512 MiB，防 gzip/tar 炸弹）。
 	MaxInflatedArchiveBytes int64 = 512 * 1024 * 1024
@@ -37,7 +37,7 @@ const (
 	CurrentTrafficDBSchema = 2
 	// CurrentPBMigration 为当前构建包含的最新 PocketBase 迁移文件数字前缀。
 	CurrentPBMigration = "1700000021"
-	// DefaultUserAgent 为更新出站请求使用的通用 User-Agent（不携带本机隐私信息，M8 §5.3）。
+	// DefaultUserAgent 为更新出站请求使用的通用 User-Agent（不携带本机隐私信息）。
 	DefaultUserAgent = "ohmynet-updater/1"
 )
 
@@ -77,7 +77,7 @@ var (
 	}
 )
 
-// Manifest 为单目标平台发布清单（manifest-<target>.json）的规范结构（M8 §2 #4、§5.5、qa Q2）。
+// Manifest 为单目标平台发布清单（manifest-<target>.json）的规范结构。
 // 签名对象为清单文件的原始字节，不做任何规范化处理。
 type Manifest struct {
 	Schema           int    `json:"schema"`
@@ -128,7 +128,7 @@ func AgentManifestSigFilename(target string) string {
 	return fmt.Sprintf("manifest-agent-%s.json.sig", target)
 }
 
-// IsValidReleaseVersion 判断版本字符串是否为带 v 前缀的合法语义化版本（qa Q2）。
+// IsValidReleaseVersion 判断版本字符串是否为带 v 前缀的合法语义化版本。
 func IsValidReleaseVersion(v string) bool {
 	return strings.HasPrefix(v, "v") && semver.IsValid(v)
 }
@@ -353,7 +353,7 @@ func SHA256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// VersionTransitionOptions 描述一次版本变更前的安全校验参数（M8 §5.5 与 qa Q2）。
+// VersionTransitionOptions 描述一次版本变更前的安全校验参数。
 type VersionTransitionOptions struct {
 	ExplicitVersion        bool
 	AllowDowngrade         bool
@@ -373,7 +373,7 @@ func CheckVersionTransition(currentVersion string, target *Manifest, opts Versio
 
 	curIsSemver := IsValidReleaseVersion(currentVersion)
 	if !curIsSemver {
-		// 非 semver 开发构建（dev、m7 等）不参与自动比较，apply 时必须显式指定 --version（qa Q2）。
+		// 非 semver 开发构建（dev、m7 等）不参与自动比较，apply 时必须显式指定 --version。
 		if !opts.ExplicitVersion {
 			return fmt.Errorf("%w (current=%q)", ErrDevVersionRequiresExplicitTarget, currentVersion)
 		}

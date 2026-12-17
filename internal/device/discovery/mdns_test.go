@@ -109,7 +109,7 @@ func buildTestMDNSResponse(hostName, serviceType, instanceName string, ipv4 [4]b
 	return pkt
 }
 
-// TestMDNSOneShotQuerySemanticsBoundsAndMalformed 覆盖 M5 §7 #2：
+// TestMDNSOneShotQuerySemanticsBoundsAndMalformed 覆盖：
 // 绝不绑定 5353、查询带 RFC 6762 QU 一次性查询位、响应条数与报文大小上限、畸形报文不崩溃。
 func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
 	sys := &fakeSysNet{
@@ -223,7 +223,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 		}
 	}
 
-	// 2. S2：ctx 取消时阻塞中的 ReadFrom 必须被 Close 立刻唤醒，不等待 5 秒 CollectWindow。
+	// 2. ctx 取消时阻塞中的 ReadFrom 必须被 Close 立刻唤醒，不等待 5 秒 CollectWindow。
 	bConn := newBlockingPacketConn(&net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50011})
 	cliSlow := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
 		ServiceTypes:  []string{"_http._tcp.local."},
@@ -238,7 +238,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	start := time.Now()
 	_, _, _ = cliSlow.Discover(ctx, "", time.Now())
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
-		t.Fatalf("S2: mDNS Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
+		t.Fatalf("mDNS Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
 	}
 }
 
@@ -262,7 +262,7 @@ func (b *blockingPacketConn) SetDeadline(time.Time) error               { return
 func (b *blockingPacketConn) SetReadDeadline(time.Time) error           { return nil }
 func (b *blockingPacketConn) SetWriteDeadline(time.Time) error          { return nil }
 
-// FuzzParseMDNSMessage 覆盖 M5 §7 #2 fuzz 测试：任意畸形字节输入均不得 panic 或死循环。
+// FuzzParseMDNSMessage 覆盖 mDNS 报文解析模糊测试：任意畸形字节输入均不得 panic 或死循环。
 func FuzzParseMDNSMessage(f *testing.F) {
 	f.Add(buildTestMDNSResponse("NAS.local.", "_http._tcp.local.", "NAS._http._tcp.local.", [4]byte{192, 168, 1, 2}))
 	f.Add([]byte{0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x0C})

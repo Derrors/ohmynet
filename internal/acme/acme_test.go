@@ -619,7 +619,7 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 		t.Fatalf("expected OnCertUpdated called once, got %d", reloadCalls)
 	}
 
-	// 哨兵检查（C3）：解密私钥内容，确认 API、Plan、审计中绝不出现私钥或账户私钥
+	// 哨兵检查：解密私钥内容，确认 API、Plan、审计中绝不出现私钥或账户私钥
 	tlsKeyPlain, err := env.secrets.Resolve(secret.WithCaller(ctx, "acme"), issued.KeyID)
 	if err != nil {
 		t.Fatal(err)
@@ -893,7 +893,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	}
 
 	ctx := context.Background()
-	// S5: custom CA 仅允许 https 且规范化尾斜杠
+	// custom CA 仅允许 https 且规范化尾斜杠
 	if _, _, err := acme.DirectoryURLForCA(acme.CACustom, "http://127.0.0.1:14000/dir"); !errors.Is(err, acme.ErrInvalidInput) {
 		t.Fatalf("expected http custom directory_url rejected, got %v", err)
 	}
@@ -928,7 +928,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("expected ErrInvalidInput when ApplyIssue called without plan_id, got %v", err)
 	}
 
-	// M9: 签发期间并发修改 export_dir，签发结束后修改不得丢失且会导出到新目录
+	// 签发期间并发修改 export_dir，签发结束后修改不得丢失且会导出到新目录
 	blockIssue.Store(true)
 	prev, err := svc.PreviewIssue(ctx, cert.ID)
 	if err != nil {
@@ -963,7 +963,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("expected cert exported to updated export_dir %q: %v", updatedDir, err)
 	}
 
-	// S8: 部分更新省略 ExportDir 时保留原值
+	// 部分更新省略 ExportDir 时保留原值
 	deployFalse := false
 	partialUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
 		DeployIngress: &deployFalse,
@@ -975,7 +975,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("omitting export_dir in UpdateCertificate should preserve %q, got %q", updatedDir, partialUpd.ExportDir)
 	}
 
-	// R2/M6: 修改 domains 后状态重置为 pending 且返回 EffectiveOnNextIssue=true；旧证仍保留给 ingress 按 Leaf SAN 服务旧域名
+	// 修改 domains 后状态重置为 pending 且返回 EffectiveOnNextIssue=true；旧证仍保留给 ingress 按 Leaf SAN 服务旧域名
 	reUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
 		Domains: []string{"b.example.com"},
 	})
@@ -992,7 +992,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatalf("expected RenewNow to succeed without plan_id, got rep=%+v err=%v", rep, err)
 	}
 
-	// R2 裁定：只改 key_type 时保持 valid 状态、不卸载证书，并返回 EffectiveOnNextIssue=true
+	// 只改 key_type 时保持 valid 状态、不卸载证书，并返回 EffectiveOnNextIssue=true
 	reloadsBeforeKey := reloads.Load()
 	ktUpd, err := svc.UpdateCertificate(ctx, "admin", "127.0.0.1", cert.ID, acme.CertificateInput{
 		KeyType: acme.KeyTypeEC384,
@@ -1001,10 +1001,10 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 		t.Fatal(err)
 	}
 	if ktUpd.Status != acme.StatusValid || !ktUpd.EffectiveOnNextIssue {
-		t.Fatalf("R2: expected status=valid and effective_on_next_issue=true when only changing key_type, got status=%q eff=%v", ktUpd.Status, ktUpd.EffectiveOnNextIssue)
+		t.Fatalf("expected status=valid and effective_on_next_issue=true when only changing key_type, got status=%q eff=%v", ktUpd.Status, ktUpd.EffectiveOnNextIssue)
 	}
 	if reloads.Load() != reloadsBeforeKey {
-		t.Fatalf("R2: changing only key_type must not trigger ingress unload/reload")
+		t.Fatalf("changing only key_type must not trigger ingress unload/reload")
 	}
 
 	// M12: 通过 ddns.Service 删除被证书或 pending TXT 引用的 DNS 服务商必须被拒绝
@@ -1060,7 +1060,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	}
 }
 
-// TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT 验证 R1：
+// TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT 验证：
 // 1. 正在签发中的证书（签发锁被占用）即使 TXT 已超过 propagationTimeout+5m 也不得被定时清理误删；
 // 2. 创建时间未超过 propagationTimeout+5m 的新鲜记录即使无锁也不得被定时清理删除；
 // 3. 签发结束释放锁且超龄后，定时清理能顺利清除并从远端移除。
@@ -1141,10 +1141,10 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 	// 1. 新鲜记录（年龄 < propagationTimeout + 5m = 7m），即便无锁也不清理
 	env.setNow(time.Now().UTC().Add(3 * time.Minute))
 	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 0 {
-		t.Fatalf("R1: expected 0 cleaned for fresh TXT record, got %d", cleaned)
+		t.Fatalf("expected 0 cleaned for fresh TXT record, got %d", cleaned)
 	}
 	if len(env.fakeStore.Snapshot(dnsProvID)) != 1 {
-		t.Fatalf("R1: fresh TXT record should still exist in fake DNS")
+		t.Fatalf("fresh TXT record should still exist in fake DNS")
 	}
 
 	// 2. 启动签发占用 cert.ID 的签发锁，并将时钟拨快 20 分钟（远超 7m），定时清理必须因 TryLock 失败而跳过
@@ -1157,10 +1157,10 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 
 	env.setNow(time.Now().UTC().Add(20 * time.Minute))
 	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 0 {
-		t.Fatalf("R1: expected 0 cleaned while issue lock is held, got %d", cleaned)
+		t.Fatalf("expected 0 cleaned while issue lock is held, got %d", cleaned)
 	}
 	if len(env.fakeStore.Snapshot(dnsProvID)) != 1 {
-		t.Fatalf("R1: active challenge TXT must NOT be deleted while issuance is running")
+		t.Fatalf("active challenge TXT must NOT be deleted while issuance is running")
 	}
 
 	// 释放签发锁等待完成
@@ -1188,10 +1188,10 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 	}
 	env.setNow(time.Now().UTC().Add(30 * time.Minute))
 	if cleaned := svc.CleanupStalePendingTXT(ctx); cleaned != 1 {
-		t.Fatalf("R1: expected 1 cleaned for stale unlocked TXT, got %d", cleaned)
+		t.Fatalf("expected 1 cleaned for stale unlocked TXT, got %d", cleaned)
 	}
 	if len(env.fakeStore.Snapshot(dnsProvID)) != 0 {
-		t.Fatalf("R1: stale TXT should have been removed from fake DNS, got %+v", env.fakeStore.Snapshot(dnsProvID))
+		t.Fatalf("stale TXT should have been removed from fake DNS, got %+v", env.fakeStore.Snapshot(dnsProvID))
 	}
 }
 
@@ -1273,7 +1273,7 @@ func TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T)
 		t.Fatal(err)
 	}
 	if afterFail.Status == acme.StatusValid || afterFail.Status != acme.StatusPending {
-		t.Fatalf("R2: after domain change + failed issuance, status must stay pending (never valid), got %q", afterFail.Status)
+		t.Fatalf("after domain change + failed issuance, status must stay pending (never valid), got %q", afterFail.Status)
 	}
 
 	// 从未成功签发过的草稿证书改 domains 后签发失败 -> status=failed
@@ -1291,7 +1291,7 @@ func TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T)
 	_, _ = svc.RenewNow(ctx, "admin", "127.0.0.1", freshDraft.ID)
 	draftAfterFail, _ := svc.GetCertificate(ctx, freshDraft.ID)
 	if draftAfterFail.Status != acme.StatusFailed {
-		t.Fatalf("R2: never-issued cert after failed issuance should be failed, got %q", draftAfterFail.Status)
+		t.Fatalf("never-issued cert after failed issuance should be failed, got %q", draftAfterFail.Status)
 	}
 
 	// 先成功签发 b.example.com 使其变为 valid
@@ -1305,13 +1305,13 @@ func TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T)
 		KeyType: acme.KeyTypeEC384,
 	})
 	if err != nil || ktUpd.Status != acme.StatusValid || !ktUpd.EffectiveOnNextIssue {
-		t.Fatalf("R2: key_type-only edit should keep status=valid and set effective_on_next_issue, got %+v err=%v", ktUpd, err)
+		t.Fatalf("key_type-only edit should keep status=valid and set effective_on_next_issue, got %+v err=%v", ktUpd, err)
 	}
 	failNext.Store(true)
 	_, _ = svc.RenewNow(ctx, "admin", "127.0.0.1", cert.ID)
 	afterKTFail, _ := svc.GetCertificate(ctx, cert.ID)
 	if afterKTFail.Status != acme.StatusValid {
-		t.Fatalf("R2: key_type-only edit + failed reissue must preserve status=valid, got %q", afterKTFail.Status)
+		t.Fatalf("key_type-only edit + failed reissue must preserve status=valid, got %q", afterKTFail.Status)
 	}
 
 	// 场景 3：签发期间并发修改 key_type -> Phase 3 写回时检测到配置变更，状态保持 pending（不得写成 valid）
@@ -1343,7 +1343,7 @@ func TestDomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.T)
 		t.Fatal(err)
 	}
 	if afterConcurrentKT.Status == acme.StatusValid || afterConcurrentKT.Status != acme.StatusPending {
-		t.Fatalf("R2: changing key_type during issuance must leave status=pending (not valid), got %q", afterConcurrentKT.Status)
+		t.Fatalf("changing key_type during issuance must leave status=pending (not valid), got %q", afterConcurrentKT.Status)
 	}
 }
 
@@ -1435,7 +1435,7 @@ func TestDeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 	// 场景 2：两张证书（cert1 正在签发阻塞，cert2 已到期但会在调度器轮到它之前被并发续签）
 	// 调度器遍历 [cert1, cert2] 时，cert1 的签发期间外部把 cert2 续签为 90 天有效；
 	// 调度器轮到 cert2 并重检，发现不再到期 -> 跳过不重复签发；
-	// 另外再直接测同一张到期证书：手动签发占用签发锁的同时，调度器排在锁后，拿到锁后重检返回 StatusSkipped（建议 1）。
+	// 另外再直接测同一张到期证书：手动签发占用签发锁的同时，调度器排在锁后，拿到锁后重检返回 StatusSkipped。
 	certRace, err := svc.CreateCertificate(ctx, "admin", "127.0.0.1", acme.CertificateInput{
 		Domains:       []string{"race-renew.example.com"},
 		AccountID:     acc.ID,
@@ -1499,7 +1499,7 @@ func TestDeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 	}
 }
 
-// TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT 回归 M3a review-3 建议 2：
+// TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT 回归：
 // 1. CleanupStartupPendingTXT 只清理早于进程启动时刻的残留 TXT，不触碰启动后新写入的挑战记录；
 // 2. 若某证书正在签发（持有签发锁），即使其记录早于启动时刻，启动清理与全量清理也必须 TryLock 跳过。
 func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {

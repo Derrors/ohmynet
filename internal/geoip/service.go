@@ -25,17 +25,17 @@ import (
 )
 
 const (
-	// MaxOnlineQueueSize 为在线查询等待队列上限（与规格 §4 / neko-master 一致：100）。
+	// MaxOnlineQueueSize 为在线查询等待队列上限（与 neko-master 一致：100）。
 	MaxOnlineQueueSize = 100
-	// DefaultOnlineMinInterval 为在线请求最小间隔（与规格 §4 / neko-master 一致：100ms）。
+	// DefaultOnlineMinInterval 为在线请求最小间隔（与 neko-master 一致：100ms）。
 	DefaultOnlineMinInterval = 100 * time.Millisecond
-	// DefaultFailCooldown 为单个 IP 在线查询失败后的冷却时间（与规格 §4 / neko-master 一致：30 分钟）。
+	// DefaultFailCooldown 为单个 IP 在线查询失败后的冷却时间（与 neko-master 一致：30 分钟）。
 	DefaultFailCooldown = 30 * time.Minute
 	// DefaultUnknownCacheTTL 为在线查询返回 Unknown 时的独立负缓存 TTL，避免冷却期内反复回源。
 	DefaultUnknownCacheTTL = 15 * time.Minute
 	// DefaultDownloadTimeout 为整轮 MMDB 下载校验的整体截止时间。
 	DefaultDownloadTimeout = 5 * time.Minute
-	// DefaultMemoryCacheMaxEntries 为内存缓存条目上限（与规格 §4 / neko-master 一致：50000）。
+	// DefaultMemoryCacheMaxEntries 为内存缓存条目上限（与 neko-master 一致：50000）。
 	DefaultMemoryCacheMaxEntries = 50000
 	// onlineHTTPTimeout 为单次在线查询请求超时。
 	onlineHTTPTimeout   = 8 * time.Second
@@ -265,7 +265,7 @@ func (s *Service) configSnapshot() (Config, uint64) {
 }
 
 // UpdateConfig 动态更新 GeoIP 配置，并在目录变化时重新检测 MMDB。
-// 当切到严格 local 模式时，立即清空待发在线队列并取消在途在线请求，保证严格不出网（B4）。
+// 当切到严格 local 模式时，立即清空待发在线队列并取消在途在线请求，保证严格不出网。
 func (s *Service) UpdateConfig(next Config) Config {
 	norm := NormalizeConfig(next, s.defaultMMDBDir)
 	s.cfgMu.Lock()
@@ -675,7 +675,7 @@ func (s *Service) popNextJob() (onlineJob, bool) {
 }
 
 func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
-	// 终极安全防线：发起 HTTP 请求前再次核验当前模式非严格 local 且目标为公网单播 IP（B4）。
+	// 终极安全防线：发起 HTTP 请求前再次核验当前模式非严格 local 且目标为公网单播 IP。
 	cfg := s.Config()
 	if cfg.Mode == ModeLocal {
 		return nil

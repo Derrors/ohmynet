@@ -22,7 +22,7 @@ type ArchiveEntry struct {
 // WriteDeterministicTarGz 生成可复现的 tar.gz 归档：
 //   - 按文件名字典序排序；
 //   - 统一 Uid/Gid=0、Uname/Gname=""、ModTime=fixedModTime；
-//   - gzip 头清零 ModTime 与 Name，确保相同输入产生逐字节一致的归档 SHA-256（M8 C1）。
+//   - gzip 头清零 ModTime 与 Name，确保相同输入产生逐字节一致的归档 SHA-256。
 func WriteDeterministicTarGz(dstPath string, entries []ArchiveEntry, fixedModTime time.Time) (int64, error) {
 	sorted := append([]ArchiveEntry(nil), entries...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })

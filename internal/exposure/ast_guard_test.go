@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// TestModuleBoundaryASTGuard 静态守卫 M3d C2 与 C6：
+// TestModuleBoundaryASTGuard 静态守卫 exposure 模块跨包依赖与凭据边界：
 //  1. internal/exposure 绝不能直接引用外部模块的 PocketBase 集合名（字符串字面量或 collections.Collection* 常量），
 //     只能读写 services / exposures / exposure_jobs 三张自有表，所有跨模块操作一律经由依赖接口；
 //  2. internal/exposure 绝不能调用任何密钥 Resolve(...) 读取明文（仅持有 secret ID 与只读元数据）。

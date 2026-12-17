@@ -107,7 +107,7 @@ func encodeProxyProtoV2(t *testing.T, srcIP string, srcPort uint16) []byte {
 	return buf.Bytes()
 }
 
-// TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild 验证 M7 D2 / C2：
+// TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild 验证：
 //  1. HTTP POST 请求体与响应体精确逐字节计数（不含头与 TLS），覆盖 2xx/3xx/401(basic_auth)/403(lan_only)/502(上游失败)；
 //  2. 未匹配 Host（404）与 SNI/Host 不一致（421）分别计入对应监听类型（direct/frp）的 route_id="" 桶，不存 Host；
 //  3. WebSocket 101 升级计入 ws_upgrades 且不计入 status_*，长连接在打开期间「边传边计」ws_bytes_in/ws_bytes_out；
@@ -343,7 +343,7 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 		t.Fatalf("ws read 1 mismatch: len=%d err=%v", len(got), err)
 	}
 
-	// M7 R1 M1：逐字节校验 Hijack 后的原始 RFC 6455 WS 帧字节（不含 HTTP 升级请求头与 101 响应头）：
+	// 逐字节校验 Hijack 后的原始 RFC 6455 WS 帧字节（不含 HTTP 升级请求头与 101 响应头）：
 	//   - 客户端→服务端二进制帧（1024B 载荷，126..65535）：2B 基础头 + 2B 扩展长度 + 4B 掩码 + 1024B = 1032B；
 	//   - 服务端→客户端二进制帧（1024B 载荷，无掩码）：2B 基础头 + 2B 扩展长度 + 1024B = 1028B。
 	const (
@@ -444,7 +444,7 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	if appDirect2.BytesIn != 512 || appDirect2.BytesOut != 512 {
 		t.Fatalf("post-rebuild HTTP bytes = (%d, %d), want (512, 512)", appDirect2.BytesIn, appDirect2.BytesOut)
 	}
-	// M7 R1 M1：逐字节校验路由重建后的在途 WS 原始帧字节（不含 HTTP 升级头与 101 响应头）：
+	// 逐字节校验路由重建后的在途 WS 原始帧字节（不含 HTTP 升级头与 101 响应头）：
 	//   - 客户端→服务端：2048B 掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 4B 掩码 + 2048B = 2056B；
 	//   - 服务端→客户端：2048B 无掩码二进制帧 = 2B 基础头 + 2B 扩展长度 + 2048B = 2052B。
 	const (
@@ -456,7 +456,7 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 	}
 }
 
-// TestIngressInboundStatsInflightPreservedAcrossRouteDeletion 回归验证 M7 R1 S1 / R2-M1：
+// TestIngressInboundStatsInflightPreservedAcrossRouteDeletion 回归验证：
 // 已删除或停用的路由上仍有慢响应 HTTP 在途请求时，即使期间发生多次 SwapDeltas 刷盘，
 // 计数桶也不会在请求结束前被回收，最终响应字节与状态码仍能完整入账。
 func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {

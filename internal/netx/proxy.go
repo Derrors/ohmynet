@@ -58,7 +58,7 @@ type parsedLoopbackProxy struct {
 	canonical string
 }
 
-// ValidateLoopbackProxyURL 严格校验 M6a D2/D5/A3 代理地址：
+// ValidateLoopbackProxyURL 严格校验回环代理地址安全约束：
 //   - 仅允许 http:// 或 socks5:// 协议；
 //   - 仅允许回环 IP 字面量（127.0.0.0/8 或 [::1]），拒绝 localhost、域名与非回环 IP；
 //   - 必须包含显式端口（1–65535），禁止 userinfo、path、query、fragment。
@@ -124,7 +124,7 @@ func parseLoopbackProxyURL(raw string) (parsedLoopbackProxy, error) {
 	}, nil
 }
 
-// DialViaProxy 经由已校验的本机回环代理（http:// CONNECT 或 socks5://）建立到 targetAddr 的隧道连接（M6a D2/D5/A4）。
+// DialViaProxy 经由已校验的本机回环代理（http:// CONNECT 或 socks5://）建立到 targetAddr 的隧道连接。
 // 主机名原样交给代理，绝不在本地解析；绝不读取 HTTP_PROXY/HTTPS_PROXY 环境变量。
 func (m *Manager) DialViaProxy(ctx context.Context, proxyURL, targetAddr string, timeout time.Duration) (net.Conn, error) {
 	proxySpec, err := parseLoopbackProxyURL(proxyURL)
@@ -219,7 +219,7 @@ func (m *Manager) DialViaProxy(ctx context.Context, proxyURL, targetAddr string,
 	return tunConn, nil
 }
 
-// NewProxiedHTTPClient 构建仅经由指定回环代理（http:// 或 socks5://）出站的 HTTP 客户端（M6a D5）。
+// NewProxiedHTTPClient 构建仅经由指定回环代理（http:// 或 socks5://）出站的 HTTP 客户端。
 // 显式置 Transport.Proxy = nil，绝不读取 HTTP_PROXY/HTTPS_PROXY 环境变量。
 func (m *Manager) NewProxiedHTTPClient(proxyURL string, opts HTTPClientOptions) (*http.Client, error) {
 	proxySpec, err := parseLoopbackProxyURL(proxyURL)
@@ -375,7 +375,7 @@ func handshakeSOCKS5Connect(conn net.Conn, targetHost string, targetPort int) (n
 		return nil, fmt.Errorf("%w: socks5 proxy rejected no-auth method (ver=%d method=0x%02x)", ErrProxyUnreachable, methodReply[0], methodReply[1])
 	}
 
-	// 2. 构造 CONNECT 请求：主机名严格按 ATYP=0x03 原样发送，不在本地解析（M6a D2/A4）。
+	// 2. 构造 CONNECT 请求：主机名严格按 ATYP=0x03 原样发送，不在本地解析。
 	req := make([]byte, 0, 7+len(targetHost))
 	req = append(req, 0x05, 0x01, 0x00)
 	if ip, err := netip.ParseAddr(targetHost); err == nil {

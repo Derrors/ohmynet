@@ -36,7 +36,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP 验证 M9 P0 #4：
+// TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP 验证：
 // 组合根已将 traffic.Service.FindSecretReferences 注册为 secretSvc.RefChecker，
 // 删除仍被 traffic_settings.geoip_maxmind_license_secret 引用的密钥必须被拒绝（ErrSecretInUse），解除引用后允许删除。
 func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
@@ -81,7 +81,7 @@ func TestSecretDeletionBlockedWhenReferencedByTrafficGeoIP(t *testing.T) {
 	}
 }
 
-// TestRegisterHooksDecoupledFromTrafficNil 验证 M9 Wave 3：
+// TestRegisterHooksDecoupledFromTrafficNil 验证：
 // RegisterHooks 依赖 Services.App 而非 Services.Traffic != nil，即使 Traffic 为 nil 依然能注册用户与密钥钩子。
 func TestRegisterHooksDecoupledFromTrafficNil(t *testing.T) {
 	t.Parallel()
@@ -126,7 +126,7 @@ func TestRegisterHooksDecoupledFromTrafficNil(t *testing.T) {
 	}
 }
 
-// TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop 验证 M9 Wave 3：
+// TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop 验证：
 // StartAuditDrain 启动时先回收孤儿 .draining-* 文件并排空补写进 audit_logs；Stop 幂等且能优雅排空后台协程。
 func TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop(t *testing.T) {
 	_, svcs, _ := setupServerTestEnv(t)
@@ -183,7 +183,7 @@ func TestServicesLifecycleOrphanAuditRecoveryAndIdempotentStop(t *testing.T) {
 	svcs.Stop()
 }
 
-// TestCrossModuleAdaptersWiredInServer 验证 M9 Wave 3 跨模块只读适配器装配正确：
+// TestCrossModuleAdaptersWiredInServer 验证跨模块只读适配器装配正确：
 // acme 经由 ddns / ingress 适配器可见 DNS 服务商与入口域名，且共享 Notifier 与 ClearImportLayout 已装配。
 func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
 	t.Parallel()

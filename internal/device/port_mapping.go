@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	// ModuleNamePortMapping 为 device 模块在 Reconciler 中注册的端口映射模块名（M6b §0 / D12）。
+	// ModuleNamePortMapping 为 device 模块在 Reconciler 中注册的端口映射模块名。
 	ModuleNamePortMapping = "port_mapping"
 
 	// PortMappingStatusActive / Degraded / Error / Removed 为 port_mappings.status 枚举。
@@ -31,21 +31,21 @@ const (
 	PortMappingStatusError    = "error"
 	PortMappingStatusRemoved  = "removed"
 
-	// ProfileMaxAgeForPortForward 为门槛 G(a) 允许的环境画像最大有效期（D7：24 小时）。
+	// ProfileMaxAgeForPortForward 为门槛 G(a) 允许的环境画像最大有效期（24 小时）。
 	ProfileMaxAgeForPortForward = 24 * time.Hour
 
-	// PortMappingObserveMinInterval 为健康检查读取映射状态的最小间隔（D13：每 5 分钟最多 1 次）。
+	// PortMappingObserveMinInterval 为健康检查读取映射状态的最小间隔（每 5 分钟最多 1 次）。
 	PortMappingObserveMinInterval = 5 * time.Minute
-	// PortMappingManualOrphanScanCooldown 为手动孤儿扫描冷却期（§4：每 10 分钟最多 1 次）。
+	// PortMappingManualOrphanScanCooldown 为手动孤儿扫描冷却期（每 10 分钟最多 1 次）。
 	PortMappingManualOrphanScanCooldown = 10 * time.Minute
-	// PortMappingAutoOrphanScanInterval 为自动孤儿扫描周期（D13：开关打开时每 6 小时 1 次）。
+	// PortMappingAutoOrphanScanInterval 为自动孤儿扫描周期（开关打开时每 6 小时 1 次）。
 	PortMappingAutoOrphanScanInterval = 6 * time.Hour
-	// PortMappingNotifyDedupWindow 为同一映射同一通知类型的去重窗口（§3 #4：30 分钟）。
+	// PortMappingNotifyDedupWindow 为同一映射同一通知类型的去重窗口（30 分钟）。
 	PortMappingNotifyDedupWindow = 30 * time.Minute
 	// portMappingRenewalPollInterval 为后台续租巡检唤醒间隔。
 	portMappingRenewalPollInterval = 1 * time.Minute
 
-	// M6b §3 #7 稳定前置检查与错误原因码（供前端 i18n 直接映射）。
+	// UPnP 端口映射稳定前置检查与错误原因码（供前端 i18n 直接映射）。
 	ReasonPortMappingDisabled  = "port_mapping_disabled"
 	ReasonProfileMissing       = "profile_missing"
 	ReasonProfileStale         = "profile_stale"
@@ -109,7 +109,7 @@ type PortForwardCheckItem struct {
 	Detail     string `json:"detail,omitempty"`
 }
 
-// PortForwardAvailability 描述 port_forward 策略基于只读画像与开关状态的可用性视图（零 SOAP 请求，§4）。
+// PortForwardAvailability 描述 port_forward 策略基于只读画像与开关状态的可用性视图（零 SOAP 请求）。
 type PortForwardAvailability struct {
 	Available         bool                   `json:"available"`
 	SwitchEnabled     bool                   `json:"switch_enabled"`
@@ -142,7 +142,7 @@ type PortMappingDTO struct {
 	Updated         string `json:"updated"`
 }
 
-// PortMappingOrphanEntry 描述在路由器上发现或本地孤立的 ohmynet:* 端口映射条目（D14）。
+// PortMappingOrphanEntry 描述在路由器上发现或本地孤立的 ohmynet:* 端口映射条目。
 type PortMappingOrphanEntry struct {
 	Owner           string `json:"owner"`
 	IGDLocationHost string `json:"igd_location_host"`
@@ -210,7 +210,7 @@ func (s *Service) SetPortMapper(pm *upnpigd.Client) {
 	s.portMapperMu.Unlock()
 }
 
-// SetAdminPortFunc 动态注入管理界面端口查询函数（用于 D3 禁止外部端口与管理界面冲突）。
+// SetAdminPortFunc 动态注入管理界面端口查询函数（用于禁止外部端口与管理界面冲突）。
 func (s *Service) SetAdminPortFunc(fn func() int) {
 	s.portMapperMu.Lock()
 	s.adminPort = fn
@@ -233,7 +233,7 @@ func (s *Service) portMapperClient() *upnpigd.Client {
 	return s.portMapper
 }
 
-// PortMappingDescriptionForOwner 根据所有者标识（exposure:<id>）生成符合 D3 约定的映射描述（ohmynet:<id>）。
+// PortMappingDescriptionForOwner 根据所有者标识（exposure:<id>）生成标准映射描述（ohmynet:<id>）。
 func PortMappingDescriptionForOwner(owner string) string {
 	trimmed := strings.TrimSpace(owner)
 	if strings.HasPrefix(trimmed, "exposure:") {
@@ -260,7 +260,7 @@ func ownerFromDescription(desc string) string {
 	return "exposure:" + suffix
 }
 
-// EvaluatePortForwardAvailability 严格只读检查画像与开关状态，返回 port_forward 策略可用性与逐项检查（绝不发 SOAP，§4）。
+// EvaluatePortForwardAvailability 严格只读检查画像与开关状态，返回 port_forward 策略可用性与逐项检查（绝不发 SOAP）。
 func (s *Service) EvaluatePortForwardAvailability(ctx context.Context) PortForwardAvailability {
 	st := s.GetPortMappingSettings()
 	now := s.now().UTC()
@@ -383,7 +383,7 @@ func (s *Service) EvaluatePortForwardAvailability(ctx context.Context) PortForwa
 		Detail:     igdErrMsg,
 	})
 
-	// 5. 全局 UPnP 端口映射开关（D6）
+	// 5. 全局 UPnP 端口映射开关
 	switchItem := PortForwardCheckItem{
 		Key: "switch",
 		OK:  st.Enabled,
@@ -395,7 +395,7 @@ func (s *Service) EvaluatePortForwardAvailability(ctx context.Context) PortForwa
 	out.Checks = append(out.Checks, switchItem)
 
 	// 主原因优先级：画像缺失/过期 → NAT 环境（双重 NAT / CGNAT / 未知）→ WAN 公网/一致 → 默认网关 IGD → 全局开关关闭。
-	// 确保在双重 NAT 参考环境中即使开关关闭，表单也直接展示双重 NAT 原因与改桥接建议（M6b §5 / §8）。
+	// 确保在双重 NAT 参考环境中即使开关关闭，表单也直接展示双重 NAT 原因与改桥接建议。
 	switch {
 	case !profileOK:
 		out.ReasonCode = profileErrCode
@@ -445,7 +445,7 @@ func deriveProfilePortForward(snap *NetdiagTopologySnapshot) (bool, string, stri
 	}
 }
 
-// checkGateG 执行 M6b D7 核心安全闸全项实时校验（D6 开关 + (a) 画像可用且<=24h + (d) 默认网关 IGD + (b) 实时公网 WAN IPv4 + (c) 与画像公网出口一致）。
+// checkGateG 执行端口映射安全闸全项实时校验（全局开关 + (a) 画像可用且<=24h + (d) 默认网关 IGD + (b) 实时公网 WAN IPv4 + (c) 与画像公网出口一致）。
 // 在 Plan、Apply、续租、自动重建 4 个入口均强制调用，任一项失败直接返回带 reason code 的 *PortMappingError，绝不发出任何写动作。
 func (s *Service) checkGateG(ctx context.Context) (*gateGResult, error) {
 	st := s.GetPortMappingSettings()
@@ -632,7 +632,7 @@ func (s *Service) ListOrphanPortMappings(ctx context.Context, existingExposureID
 	return orphans, nil
 }
 
-// ScanOrphanPortMappings 遍历路由器当前映射表（最多 128 条）找出 description 以 ohmynet: 开头但无本地受管记录的孤儿映射（D13/D14/§4）。
+// ScanOrphanPortMappings 遍历路由器当前映射表（最多 128 条）找出 description 以 ohmynet: 开头但无本地受管记录的孤儿映射。
 // 开关关闭时手动调用返回 ErrPortMappingDisabled（HTTP 409），自动调用静默返回且发 0 请求；手动调用 10 分钟内限频返回 ErrOrphanScanRateLimited（HTTP 429）。
 func (s *Service) ScanOrphanPortMappings(ctx context.Context, actor, ip string, manual bool) (*OrphanPortMappingScanResult, error) {
 	if !s.IsPortMappingEnabled() {

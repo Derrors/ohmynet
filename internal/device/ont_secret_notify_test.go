@@ -17,9 +17,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
-// TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval 验证 Wave 2 新增的 NotifySecretChanged 钩子：
+// TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval 验证 NotifySecretChanged 钩子行为：
 //  1. 无关密钥变更不影响其他 ONT 设备的 auth_failed 暂停状态；
-//  2. 被引用密钥更新后，NotifySecretChanged 解除 AutoPollPaused 并恢复为 idle，同时保留 LastReadAt（遵守 D8 5 分钟保护）；
+//  2. 被引用密钥更新后，NotifySecretChanged 解除 AutoPollPaused 并恢复为 idle，同时保留 LastReadAt（遵守 5 分钟最小读取间隔保护）；
 //  3. 超过 5 分钟冷却后自动轮询使用新凭据恢复为 ok。
 func TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval(t *testing.T) {
 	t.Parallel()
@@ -173,7 +173,7 @@ func TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval(t *testin
 		t.Fatalf("expected LastReadAt preserved (%q), got %q", origLastReadAt, got.AdapterStatus.LastReadAt)
 	}
 
-	// 5 分钟冷却内轮询应继续跳过（遵守 D8 保护）
+	// 5 分钟冷却内轮询应继续跳过（遵守最小读取间隔保护）
 	beforeCalls := stub.calls.Load()
 	svc.PollONTAdaptersOnce(ctx)
 	if stub.calls.Load() != beforeCalls {

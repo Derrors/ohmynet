@@ -297,7 +297,7 @@ func TestStaleConnectionEvictionDuringGatewayOutage(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Spec §6 E2E Replay Test: Mock mihomo WS -> Hub -> Collector -> Writer -> traffic.db
+// E2E Replay Test: Mock mihomo WS -> Hub -> Collector -> Writer -> traffic.db
 // Covers: create, grow, idle, close, counter reset, reconnect, preexisting, GeoIP, Stash counters
 // -----------------------------------------------------------------------------
 
@@ -511,12 +511,12 @@ func TestCollectorMockWSReplayEndToEndTrafficDB(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Spec §6 Concurrent Read/Write/Flush Consistency & -race Test
+// Concurrent Read/Write/Flush Consistency & -race Test
 // -----------------------------------------------------------------------------
 
 func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	ctx := context.Background()
-	// 使用真实文件 WAL 数据库，使读写连接池并发运行以严格验证 M1 刷盘提交与实时清空的原子性。
+	// 使用真实文件 WAL 数据库，使读写连接池并发运行以严格验证刷盘提交与实时清空的原子性。
 	db, err := storage.Open(t.TempDir() + "/traffic.db")
 	if err != nil {
 		t.Fatal(err)
@@ -732,7 +732,7 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 		t.Fatalf("expected evicted-reappeared conn not double-counted (125/240/1), got (%d/%d/%d)", up, down, conns)
 	}
 
-	// R2 S4：验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
+	// 验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
 	// 当前 active={c1, c2}，evictedOrder=[{c1,1}]，evictedIDs={}。
 	// t=4s: 刷新 c2，加入 c4 挤出 c1（c1 第二次被驱逐 -> seq=2，FIFO=[{c1,1},{c1,2}]）。
 	now = now.Add(time.Second)

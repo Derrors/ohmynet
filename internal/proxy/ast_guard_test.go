@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// TestProxyModuleBoundaryASTGuard 静态守卫（M4a §9 #11、D2、A4 #3）：
+// TestProxyModuleBoundaryASTGuard 静态守卫：
 //  1. internal/proxy 生产代码禁止导入 internal/mihomo/managed（所有写盘/重载/快照操作必须经由 MihomoConfigBridge）；
 //  2. internal/proxy 生产代码禁止直接引用其他业务模块或核心安全模块的集合表名（包括 mihomo_managed_entries、secrets、snapshots 等），
 //     仅允许访问自身 7 张 proxy_* 表及只读/模式字段所属的 mihomo_instances。
@@ -79,7 +79,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 
-		// 1. 禁止导入 internal/mihomo/managed 与 internal/mihomo/runtime（D2）
+		// 1. 禁止导入 internal/mihomo/managed 与 internal/mihomo/runtime
 		for _, imp := range fileAST.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			if strings.Contains(impPath, "internal/mihomo/managed") {

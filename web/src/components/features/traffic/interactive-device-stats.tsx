@@ -1,7 +1,7 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/features/devices/interactive-device-stats.tsx
- * Enhanced (M2b §4.3): merges /api/devices on the frontend using canonical netip
+ * Enhanced: merges /api/devices on the frontend using canonical netip
  * IP matching (IPv4 & compressed IPv6), displays device names alongside IPs,
  * searches by both device name and IP, supports admin inline "Name this device",
  * and links directly to /devices.

@@ -28,11 +28,11 @@ type ImportRecordDTO struct {
 }
 
 // -----------------------------------------------------------------------------
-// Persistent Import（§6：只读 config.yaml，落库 ohmynet 自有表并生成往返比较报告）
+// Persistent Import（只读 config.yaml，落库 ohmynet 自有表并生成往返比较报告）
 // -----------------------------------------------------------------------------
 
 // ImportInstanceConfig 只读读取目标 mihomo 实例的 config.yaml，将其 5 个接管键拆解存入 ohmynet 表，
-// 并立即执行语义往返比较、记录 proxy_imports 报告（绝不修改 config.yaml 或磁盘文件，§6）。
+// 并立即执行语义往返比较、记录 proxy_imports 报告（绝不修改 config.yaml 或磁盘文件）。
 func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceID string, opts ImportOptions) (*ImportRecordDTO, error) {
 	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {

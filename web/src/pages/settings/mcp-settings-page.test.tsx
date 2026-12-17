@@ -55,7 +55,7 @@ const SAMPLE_TOKEN: MCPTokenDTO = {
   updated: "2026-12-12T10:00:00Z",
 };
 
-describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
+describe("Settings -> MCP UI", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -70,7 +70,7 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
     expect(listSpy).not.toHaveBeenCalled();
   });
 
-  it("requires D10 data-sharing confirmation checkbox before creation and displays plaintext token once", async () => {
+  it("requires data-sharing confirmation checkbox before creation and displays plaintext token once", async () => {
     await i18n.changeLanguage("zh");
     mockRole("admin");
 
@@ -93,7 +93,7 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
     const user = userEvent.setup();
     renderWithProviders(<MCPSettingsPage />);
 
-    // Verify primary snippets recommend --token-file (0600) and NEVER pass --token flag (S1)
+    // Verify primary snippets recommend --token-file (0600) and NEVER pass --token flag
     const claudeSnippet = await screen.findByTestId("mcp-claude-snippet");
     expect(claudeSnippet.textContent).toContain("--token-file ~/.config/ohmynet/mcp-token");
     expect(claudeSnippet.textContent).not.toContain("--token ");
@@ -110,7 +110,7 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
 
     await user.click(screen.getByTestId("mcp-create-token-btn"));
 
-    // D10 warning copy visible & submit disabled until checkbox ticked
+    // Data-sharing warning copy visible & submit disabled until checkbox ticked
     const notice = await screen.findByTestId("mcp-data-sharing-notice");
     expect(notice).toHaveTextContent(
       "AI 客户端读取的内容（包括设备名、内网和公网地址、域名、访问记录）可能会发送给 AI 服务商",
@@ -188,8 +188,8 @@ describe("M6c Settings -> MCP UI (§5 / §7 #9)", () => {
     });
   });
 
-  it("warns when admin UI origin uses plaintext http:// with dotted hostname or non-private IP (S2)", async () => {
-    // Pure helper matrix aligned with CLI D11 ValidateServerURL
+  it("warns when admin UI origin uses plaintext http:// with dotted hostname or non-private IP", async () => {
+    // Pure helper matrix aligned with CLI ValidateServerURL
     expect(isPlaintextHttpDisallowedByCLI("http://nas.lan:8787")).toBe(true);
     expect(isPlaintextHttpDisallowedByCLI("http://ohmynet.example.com")).toBe(true);
     expect(isPlaintextHttpDisallowedByCLI("http://203.0.113.10:8787")).toBe(true);

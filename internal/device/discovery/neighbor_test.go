@@ -36,7 +36,7 @@ func (f fakeTrafficProvider) RecentSourceIPs(_ context.Context, _ time.Duration)
 	return f.ips, nil
 }
 
-// TestDiscoverNeighborsFilteringAndIPv6PrivacyMerge 覆盖 M5 §7 #1：
+// TestDiscoverNeighborsFilteringAndIPv6PrivacyMerge 覆盖：
 // 状态过滤、虚拟网卡排除、链路本地处理、IPv6 隐私地址按 MAC 归并、TTL 过期移除。
 func TestDiscoverNeighborsFilteringAndIPv6PrivacyMerge(t *testing.T) {
 	sys := &fakeSysNet{

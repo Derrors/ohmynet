@@ -224,7 +224,7 @@ func TestValidateDNSUpstreamRejectsHostnamesAndFakeIP(t *testing.T) {
 
 func startLocalDNSServer(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
-	// M6a §3 #7 / S-N1：UDP 分配临时端口后，同一端口偶尔被 TCP 临时占用，遇到绑定冲突时最多重试 5 次。
+	// UDP 分配临时端口后，同一端口偶尔被 TCP 临时占用，遇到绑定冲突时最多重试 5 次。
 	var (
 		pc    net.PacketConn
 		tcpLn net.Listener
@@ -415,7 +415,7 @@ func TestHTTPClientUsesCustomResolverAndLogsKernelAddrsWithoutQuery(t *testing.T
 	}
 }
 
-// TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS 验证 M7：
+// TestSingleLabelLocalHostnameTraceFakeIPRejectionAndDottedCustomDNS 验证：
 // 1. 单标签主机名（如 Docker 容器名）走本地解析路径并写入 tracer（OHMYNET_NET_TRACE）；
 // 2. 单标签主机名若解析到 fake-ip（198.18.0.0/15），必须被 ErrDNSFakeIPHijack 拒绝连接；
 // 3. 带点的域名（如 app.example.com / host.local）绝不走单标签本地分支，仍强制走自建公共 DNS 解析器。
@@ -572,7 +572,7 @@ func TestResolverLookupTXTAtServer(t *testing.T) {
 		t.Fatalf("unexpected TXT values: %#v", vals)
 	}
 
-	// S7: SERVFAIL 必须返回错误，NXDOMAIN 视为尚无记录（nil, nil）
+	// SERVFAIL 必须返回错误，NXDOMAIN 视为尚无记录（nil, nil）
 	errDNSAddr := startLocalDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
@@ -592,7 +592,7 @@ func TestResolverLookupTXTAtServer(t *testing.T) {
 	}
 }
 
-// TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope 覆盖 M5 review-pre S5 与 S6：
+// TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope 覆盖：
 //   - IsVirtualLink 与 SelectPhysicalEgress 使用同一套虚拟网卡判定（含 bridge、ovs-system、macvlan、ipvlan）；
 //   - OVS 内部承载宿主机 LAN 的端口（非 ovs-system）被保留为合法物理出口；
 //   - PhysicalEgressFor 指定网卡时不套用全局覆盖源 IP，仅空网卡名时套用。
@@ -651,7 +651,7 @@ func TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope(t *testing
 		t.Fatalf("expected enp2s0-ovs, got %q", eg.Interface)
 	}
 
-	// S6：显式指定网卡 eth1 时不应被 OverrideSourceV4 覆盖；空网卡名才应用覆盖
+	// 显式指定网卡 eth1 时不应被 OverrideSourceV4 覆盖；空网卡名才应用覆盖
 	mgr := netx.NewManager(netx.Config{
 		Sys:              sys,
 		OverrideSourceV4: netip.MustParseAddr("192.168.1.99"),
@@ -662,7 +662,7 @@ func TestIsVirtualLinkUnifiedWithSelectPhysicalEgressAndOverrideScope(t *testing
 	}
 	eth1Eg, err := mgr.PhysicalEgressFor("eth1")
 	if err != nil || eth1Eg.IPv4 != netip.MustParseAddr("192.168.1.20") {
-		t.Fatalf("S6: explicit interface must keep its own IPv4 192.168.1.20, got %+v err=%v", eth1Eg, err)
+		t.Fatalf("explicit interface must keep its own IPv4 192.168.1.20, got %+v err=%v", eth1Eg, err)
 	}
 }
 

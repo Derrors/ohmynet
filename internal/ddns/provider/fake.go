@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 )
 
-// FakeFaultOp 定义 fake 服务商支持注入写故障的操作类型（仅作用于写操作，M3d A1）。
+// FakeFaultOp 定义 fake 服务商支持注入写故障的操作类型（仅作用于写操作）。
 const (
 	FakeFaultOpAll       = "all"
 	FakeFaultOpUpsert    = "upsert"
@@ -39,7 +39,7 @@ func NewFakeStore() *FakeStore {
 	}
 }
 
-// SetFault 按 providerID 与写操作类型注入故障（errMsg 为空表示清除该故障，M3d A1）。
+// SetFault 按 providerID 与写操作类型注入故障（errMsg 为空表示清除该故障）。
 func (s *FakeStore) SetFault(providerID, op, errMsg string) error {
 	pid := strings.TrimSpace(providerID)
 	normOp := strings.ToLower(strings.TrimSpace(op))

@@ -26,7 +26,7 @@ var (
 	ErrInvalidInput = errors.New("invalid snapshot input")
 	// ErrEncryptionKeyRequired 表示保存或解密加密快照时未提供有效主密钥。
 	ErrEncryptionKeyRequired = errors.New("master key is required for encrypted snapshot")
-	// ErrEncryptedSnapshotDiffForbidden 表示禁止对加密快照执行明文 Diff（M3a §2.4）。
+	// ErrEncryptedSnapshotDiffForbidden 表示禁止对加密快照执行明文 Diff。
 	ErrEncryptedSnapshotDiffForbidden = errors.New("diff is forbidden on encrypted snapshots")
 )
 

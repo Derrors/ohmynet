@@ -1,7 +1,7 @@
-// Package mcp 实现 M6c 只读 MCP 服务端能力：专用只读 token 管理、14 个只读工具注册表、
+// Package mcp 实现只读 MCP 服务端能力：专用只读 token 管理、只读工具注册表、
 // /api/mcp/v1/* 独立鉴权路由、限流、256 KiB 响应裁剪、脱敏与审计。
 //
-// 安全边界（D3）：本包绝不导入任何业务模块写路径，仅依赖本文件定义的窄只读 Reader 接口。
+// 安全边界：本包绝不导入任何业务模块写路径，仅依赖本文件定义的窄只读 Reader 接口。
 package mcp
 
 import (
@@ -14,7 +14,7 @@ import (
 const (
 	// CategoryDiagnostics 网络环境画像与诊断历史工具类别。
 	CategoryDiagnostics = "diagnostics"
-	// CategoryLink M6a 链路探测状态与样本工具类别。
+	// CategoryLink 链路探测状态与样本工具类别。
 	CategoryLink = "link"
 	// CategoryTraffic 流量统计与趋势工具类别。
 	CategoryTraffic = "traffic"
@@ -25,37 +25,37 @@ const (
 	// CategoryAudit 审计日志查询工具类别。
 	CategoryAudit = "audit"
 
-	// TokenPrefixLiteral 为 MCP 专用只读 token 的固定明文前缀（D6）。
+	// TokenPrefixLiteral 为 MCP 专用只读 token 的固定明文前缀。
 	TokenPrefixLiteral = "omn_mcp_"
-	// TokenPrefixDisplayLen 为入库与日志展示的 token 前缀长度（D6：前 12 个字符）。
+	// TokenPrefixDisplayLen 为入库与日志展示的 token 前缀长度（前 12 个字符）。
 	TokenPrefixDisplayLen = 12
-	// TokenEntropyBytes 为 MCP token 的随机字节数（D6：至少 32 字节熵）。
+	// TokenEntropyBytes 为 MCP token 的随机字节数（至少 32 字节熵）。
 	TokenEntropyBytes = 32
 
-	// DefaultListLimit 为列表型参数的默认条数（D7）。
+	// DefaultListLimit 为列表型参数的默认条数。
 	DefaultListLimit = 50
-	// MaxListLimit 为列表型参数的最大条数上限（D7）。
+	// MaxListLimit 为列表型参数的最大条数上限。
 	MaxListLimit = 500
-	// MaxTimeRangeDuration 为查询时间范围的最大跨度上限（D7：31 天）。
+	// MaxTimeRangeDuration 为查询时间范围的最大跨度上限（31 天）。
 	MaxTimeRangeDuration = 31 * 24 * time.Hour
-	// MaxResultBytes 为单次工具返回 JSON 的最大字节数（D7：256 KiB）。
+	// MaxResultBytes 为单次工具返回 JSON 的最大字节数（256 KiB）。
 	MaxResultBytes = 256 * 1024
-	// DefaultRateLimitPerMinute 为每个 token 每分钟最多允许的工具调用次数（D7）。
+	// DefaultRateLimitPerMinute 为每个 token 每分钟最多允许的工具调用次数。
 	DefaultRateLimitPerMinute = 60
 
-	// AuditActionToolCall 为 MCP 工具调用审计动作（D8）。
+	// AuditActionToolCall 为 MCP 工具调用审计动作。
 	AuditActionToolCall = "mcp.tool_call"
-	// AuditActionAuthFailure 为 MCP 鉴权失败审计动作（D8）。
+	// AuditActionAuthFailure 为 MCP 鉴权失败审计动作。
 	AuditActionAuthFailure = "mcp.auth.failure"
-	// AuditActionTokenCreate 为管理员创建 MCP token 审计动作（D6）。
+	// AuditActionTokenCreate 为管理员创建 MCP token 审计动作。
 	AuditActionTokenCreate = "mcp.token.create"
-	// AuditActionTokenUpdate 为管理员更新 MCP token 审计动作（D6）。
+	// AuditActionTokenUpdate 为管理员更新 MCP token 审计动作。
 	AuditActionTokenUpdate = "mcp.token.update"
-	// AuditActionTokenDelete 为管理员撤销/删除 MCP token 审计动作（D6）。
+	// AuditActionTokenDelete 为管理员撤销/删除 MCP token 审计动作。
 	AuditActionTokenDelete = "mcp.token.delete"
 )
 
-// AllCategories 返回 M6c 支持的全部 6 个 MCP 工具类别（固定顺序）。
+// AllCategories 返回支持的全部 6 个 MCP 工具类别（固定顺序）。
 var AllCategories = []string{
 	CategoryDiagnostics,
 	CategoryLink,
@@ -66,7 +66,7 @@ var AllCategories = []string{
 }
 
 var (
-	// ErrInvalidInput 表示请求参数不合法或超出 D7 上限。
+	// ErrInvalidInput 表示请求参数不合法或超出允许上限。
 	ErrInvalidInput = errors.New("invalid mcp input")
 	// ErrNotFound 表示目标 token 或工具或业务对象不存在。
 	ErrNotFound = errors.New("mcp resource not found")
@@ -96,7 +96,7 @@ type TokenDTO struct {
 	Updated     string   `json:"updated"`
 }
 
-// CreateTokenInput 为 POST /api/mcp/tokens 的请求体（D6/D10）。
+// CreateTokenInput 为 POST /api/mcp/tokens 的请求体。
 type CreateTokenInput struct {
 	Name                   string   `json:"name"`
 	Categories             []string `json:"categories"`
@@ -104,7 +104,7 @@ type CreateTokenInput struct {
 	AcknowledgeDataSharing bool     `json:"acknowledge_data_sharing"`
 }
 
-// CreateTokenResult 为创建 token 成功时的一次性响应，仅此次返回明文 token（D6）。
+// CreateTokenResult 为创建 token 成功时的一次性响应，仅此次返回明文 token。
 type CreateTokenResult struct {
 	Token          TokenDTO `json:"token"`
 	PlaintextToken string   `json:"plaintext_token"`
@@ -158,13 +158,13 @@ type DiagnosticsReader interface {
 	ListNetworkReports(ctx context.Context, limit int) ([]map[string]any, int, error)
 }
 
-// LinkReader 只读访问 M6a 链路诊断已存储状态与样本（不触发探测）。
+// LinkReader 只读访问链路诊断已存储状态与样本（不触发探测）。
 type LinkReader interface {
 	GetLinkStatus(ctx context.Context) (map[string]any, error)
 	QueryLinkSamples(ctx context.Context, targetID, path string, from, to time.Time) (map[string]any, error)
 }
 
-// TrafficReader 只读访问流量统计汇总、排行、趋势与 M7 入站流量（不触发 favicon/GeoIP 外网请求）。
+// TrafficReader 只读访问流量统计汇总、排行、趋势与入站流量（不触发 favicon/GeoIP 外网请求）。
 type TrafficReader interface {
 	GetTrafficSummary(ctx context.Context, instance string, from, to *time.Time) (map[string]any, error)
 	GetTrafficTop(ctx context.Context, instance, dimension string, from, to *time.Time, limit int) (map[string]any, error)
@@ -203,7 +203,7 @@ type Readers struct {
 
 func boolPtr(v bool) *bool { return &v }
 
-// IsValidCategory 检查类别是否属于 M6c 合法的 6 个工具类别之一。
+// IsValidCategory 检查类别是否属于合法的 6 个工具类别之一。
 func IsValidCategory(c string) bool {
 	switch c {
 	case CategoryDiagnostics, CategoryLink, CategoryTraffic, CategoryDevices, CategoryExposure, CategoryAudit:

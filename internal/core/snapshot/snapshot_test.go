@@ -316,7 +316,7 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		t.Fatalf("expected snapshot ciphertext to fail decryption with zero domain, got %v", err)
 	}
 
-	// M3: DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标
+	// DeleteByTarget 级联删除该目标下的全部快照，且不影响其他目标
 	otherSnap, _, err := svc.Save(ctx, snapshot.SaveInput{
 		Module:    "mihomo_config",
 		Target:    "mihomo_config:other-inst",

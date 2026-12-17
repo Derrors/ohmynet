@@ -29,7 +29,7 @@ type TunnelCounterKey struct {
 	ProxyType string
 }
 
-// InboundTunnelDelta 表示单个隧道桶自上次交换以来的原子增量（M7 D3/D4）。
+// InboundTunnelDelta 表示单个隧道桶自上次交换以来的原子增量。
 type InboundTunnelDelta struct {
 	ServerID  string
 	ProxyName string
@@ -108,7 +108,7 @@ func (r *InboundTunnelRegistry) GetOrCreate(serverID, proxyName, proxyType strin
 	return ctr
 }
 
-// MarkServerDeleted 标记指定 frp_server 已删除：其残留计数会在下一次 SwapDeltas 刷盘后丢弃回收（M7 D3 §4.4）。
+// MarkServerDeleted 标记指定 frp_server 已删除：其残留计数会在下一次 SwapDeltas 刷盘后丢弃回收。
 func (r *InboundTunnelRegistry) MarkServerDeleted(serverID string) {
 	sid := strings.TrimSpace(serverID)
 	if sid == "" {

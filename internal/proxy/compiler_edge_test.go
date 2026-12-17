@@ -185,7 +185,7 @@ rules:
 	}
 	s := string(out.YAML)
 	if strings.Contains(s, "zz-nas-eth0") || strings.Contains(s, "4242") {
-		t.Errorf("D4: NAS-only interface-name/routing-mark leaked via kept provider override:\n%s", s)
+		t.Errorf("NAS-only interface-name/routing-mark leaked via kept provider override:\n%s", s)
 	}
 }
 
@@ -202,7 +202,7 @@ func TestDeviceSubTemplateRejectsMergeKeyBypass(t *testing.T) {
 		if err := yaml.Unmarshal(out.YAML, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		t.Errorf("§3.2: template with merge key accepted; decoded top-level external-controller=%v secret=%v interface-name=%v",
+		t.Errorf("template with merge key accepted; decoded top-level external-controller=%v secret=%v interface-name=%v",
 			decoded["external-controller"], decoded["secret"], decoded["interface-name"])
 	}
 }
@@ -221,7 +221,7 @@ func TestDeviceSubTemplateRejectsBinaryTaggedKeyBypass(t *testing.T) {
 		if err := yaml.Unmarshal(out.YAML, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		t.Errorf("§3.2: template with !!binary key accepted; decoded secret=%v external-controller=%v", decoded["secret"], decoded["external-controller"])
+		t.Errorf("template with !!binary key accepted; decoded secret=%v external-controller=%v", decoded["secret"], decoded["external-controller"])
 	}
 }
 

@@ -21,7 +21,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TestCLIFlagPolicyAndValidationD11 覆盖 §7 #7 参数校验：
+// TestCLIFlagPolicyAndValidation 覆盖 CLI 参数与服务端 URL 安全校验：
 // - 不提供 --token 命令行参数；
 // - 拒绝 http:// 到公网地址与公网域名，允许回环、RFC1918、ULA 与 https://；
 // - 拒绝权限宽于 0600 的 token 文件，接受 0600 与环境变量 OHMYNET_MCP_TOKEN；
@@ -29,7 +29,7 @@ import (
 func TestCLIFlagPolicyAndValidation(t *testing.T) {
 	cmd := stdio.NewCommand(nil)
 	if cmd.Flags().Lookup("token") != nil {
-		t.Fatalf("D11 violation: ohmynet mcp must NOT expose a --token CLI flag")
+		t.Fatalf("ohmynet mcp must NOT expose a --token CLI flag")
 	}
 	if cmd.Flags().Lookup("server") == nil || cmd.Flags().Lookup("token-file") == nil {
 		t.Fatalf("expected --server and --token-file flags")
@@ -132,7 +132,7 @@ func TestCLIFlagPolicyAndValidation(t *testing.T) {
 	}
 }
 
-// TestStdioPipeInitializePingToolsListCallAndPureJSONRPCStdout 覆盖 §7 #7：
+// TestStdioPipeInitializePingToolsListCallAndPureJSONRPCStdout 覆盖：
 // - 用内存管道驱动 stdio 完成 initialize、ping、tools/list、tools/call（含 429 转 MCP 错误）；
 // - 验证 stdout 的第一字节与每一行都是合法 JSON-RPC；
 // - 验证 stderr 日志绝不包含明文 token。
@@ -187,7 +187,7 @@ func TestStdioPipeInitializePingToolsListCallAndPureJSONRPCStdout(t *testing.T) 
 		})
 	}()
 
-	// 捕获所有 stdout 字节以逐行验证 JSON-RPC 纯净性（D11）。
+	// 捕获所有 stdout 字节以逐行验证 JSON-RPC 纯净性。
 	var stdoutCapture bytes.Buffer
 	teeOut := io.TeeReader(s2cR, &stdoutCapture)
 	scanner := bufio.NewScanner(teeOut)
@@ -285,6 +285,6 @@ func TestStdioPipeInitializePingToolsListCallAndPureJSONRPCStdout(t *testing.T) 
 
 	// 校验 stderr 日志绝不含明文 token
 	if strings.Contains(logBuf.String(), secretToken) {
-		t.Fatalf("D11 violation: stderr log leaked plaintext token: %s", logBuf.String())
+		t.Fatalf("stderr log leaked plaintext token: %s", logBuf.String())
 	}
 }

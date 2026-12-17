@@ -188,7 +188,7 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 		}
 	})
 
-	t.Run("cleans expired M7 inbound minute and hourly tables while preserving fresh rows", func(t *testing.T) {
+	t.Run("cleans expired inbound minute and hourly tables while preserving fresh rows", func(t *testing.T) {
 		db, err := storage.Open(":memory:")
 		if err != nil {
 			t.Fatal(err)

@@ -53,7 +53,7 @@ func canonicalDeviceIP(raw string) string {
 	return s
 }
 
-// ListStored 供 M6c MCP 只读工具读取已存储的设备清单（D4/D9）：
+// ListStored 供 MCP 只读工具读取已存储的设备清单：
 // 仅读 devices 集合，剥离全部适配器凭据配置（仅保留只读 adapter_status 已存储状态），不发起任何网络探测或光猫登录。
 func (s *Service) ListStored(ctx context.Context) ([]DeviceDTO, error) {
 	items, err := s.List(ctx)
@@ -66,7 +66,7 @@ func (s *Service) ListStored(ctx context.Context) ([]DeviceDTO, error) {
 	return items, nil
 }
 
-// GetStored 供 M6c MCP 只读工具读取单个设备及最近观测记录（D4/D9）：
+// GetStored 供 MCP 只读工具读取单个设备及最近观测记录：
 // 仅读 devices 与 device_observations 集合，剥离全部适配器凭据配置，obsLimit 范围为 1..500（默认 50）。
 func (s *Service) GetStored(ctx context.Context, id string, obsLimit int) (*DeviceDTO, []ObservationDTO, error) {
 	dev, err := s.Get(ctx, id)
@@ -141,7 +141,7 @@ func (s *Service) listObservationsStored(deviceID string, limit int) ([]Observat
 	return out, nil
 }
 
-// TopologyStored 供 M6c MCP 只读工具读取逻辑拓扑与最近已存储的光猫只读状态（D4/D9）：
+// TopologyStored 供 MCP 只读工具读取逻辑拓扑与最近已存储的光猫只读状态：
 // 仅读数据库与本地路由接口元数据，绝不登录光猫或触发任何网络探测。
 func (s *Service) TopologyStored(ctx context.Context) (*TopologyDTO, error) {
 	return s.BuildTopology(ctx)

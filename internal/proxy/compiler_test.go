@@ -150,7 +150,7 @@ func TestCompileDeterminismManagedRulesProvidersAndWarnings(t *testing.T) {
 		}
 	}
 
-	// 2. 托管 rule_direct 排在 rules 最前，按 (owner, value) 排序，与 M3a 逐字节一致。
+	// 2. 托管 rule_direct 排在 rules 最前，按 (owner, value) 排序，与局部托管编辑器逐字节一致。
 	rulesLines := strings.Split(out1.Sections["rules"], "\n")
 	if len(rulesLines) < 5 {
 		t.Fatalf("unexpected rules section:\n%s", out1.Sections["rules"])

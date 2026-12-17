@@ -24,12 +24,12 @@ func (r *singleConnConfigResolver) ResolveConnectionConfig(_ context.Context, _ 
 	return r.cfg, nil
 }
 
-// TestHubConnectionsA1AllPathsSingleflightAndSizeLimit 验证 M4b A1 的全部要求：
+// TestHubConnectionsAllPathsSingleflightAndSizeLimit 验证活动连接快照的全部回退路径、singleflight 与体积上限：
 //  1. Hub 中有活跃 runner 且 WS 快照 <= 5 秒：直接复用，不发起 HTTP 请求；
 //  2. 无 runner（未开启 collect_traffic）：回退 GET /connections，缓存 10 秒，并发请求经 singleflight 合并为 1 次；
 //  3. 有 runner 但最新快照已超过 5 秒：走 HTTP 回退；
 //  4. 响应体超过 16 MiB 时报错（不截断继续使用）。
-func TestHubConnectionsA1AllPathsSingleflightAndSizeLimit(t *testing.T) {
+func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
 	var httpGetCount atomic.Int32
 	var wsSent atomic.Bool
 	var sendOversized atomic.Bool

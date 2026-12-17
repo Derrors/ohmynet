@@ -19,7 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// SourceDiffSummary 描述预览中单个 provider 文件的节点增删摘要（§7）。
+// SourceDiffSummary 描述预览中单个 provider 文件的节点增删摘要。
 type SourceDiffSummary struct {
 	SourceID     string   `json:"source_id,omitempty"`
 	SourceName   string   `json:"source_name"`
@@ -31,7 +31,7 @@ type SourceDiffSummary struct {
 	RemovedNodes []string `json:"removed_nodes,omitempty"`
 }
 
-// SectionChangeSummary 描述预览中组、规则等按部分分组的变更摘要（§7）。
+// SectionChangeSummary 描述预览中组、规则等按部分分组的变更摘要。
 type SectionChangeSummary struct {
 	Sources       []SourceDiffSummary `json:"sources"`
 	GroupsAdded   []string            `json:"groups_added,omitempty"`
@@ -42,7 +42,7 @@ type SectionChangeSummary struct {
 	RuleCountTo   int                 `json:"rule_count_to"`
 }
 
-// PreviewResponse 是预览（Apply 或历史快照回滚）接口的返回体（全文 diff 已彻底脱敏，§7）。
+// PreviewResponse 是预览（Apply 或历史快照回滚）接口的返回体（全文 diff 已彻底脱敏）。
 type PreviewResponse struct {
 	PlanID             string                `json:"plan_id"`
 	InstanceID         string                `json:"instance_id"`
@@ -316,7 +316,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID, s
 			desiredProvs[k] = []byte(v)
 		}
 	} else {
-		// M3a 纯文本快照不含 provider_files 时，保持当前 provider 文件不变。
+		// 单文件纯文本快照不含 provider_files 时，保持当前 provider 文件不变。
 		for k, v := range curProvs {
 			desiredProvs[k] = append([]byte(nil), v...)
 		}
@@ -860,7 +860,7 @@ func computeSectionChangeSummaryParsed(
 ) SectionChangeSummary {
 	var out SectionChangeSummary
 
-	// 1. provider 文件节点增删统计（§7）
+	// 1. provider 文件节点增删统计
 	fileNames := make(map[string]struct{}, len(beforeProvs)+len(afterProvs))
 	for k := range beforeProvs {
 		fileNames[k] = struct{}{}
@@ -908,7 +908,7 @@ func computeSectionChangeSummaryParsed(
 		out.Sources = []SourceDiffSummary{}
 	}
 
-	// 2. 策略组增删改统计（按已解析 AST 语义比较，键序/格式变化不误报为 groups_changed，M4b §4 #1）
+	// 2. 策略组增删改统计（按已解析 AST 语义比较，键序/格式变化不误报为 groups_changed）
 	beforeGroups := extractGroupNodesByNameFromRoot(beforeRoot)
 	afterGroups := extractGroupNodesByNameFromRoot(afterRoot)
 	if beforeRoot != afterRoot {
@@ -1092,7 +1092,7 @@ func equalStringMaps(a, b map[string]string) bool {
 	return true
 }
 
-// evaluatePreviewD6Status 为预览页面计算当前 Plan 的 D6 订阅自动应用判定结果（§7、B4）。
+// evaluatePreviewD6Status 为预览页面计算当前 Plan 的订阅自动应用判定结果。
 func evaluatePreviewD6Status(
 	enabled bool,
 	lastAppliedSHA, currentConfigSHA, afterConfigSHA string,

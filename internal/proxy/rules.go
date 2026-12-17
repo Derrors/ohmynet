@@ -17,7 +17,7 @@ type ParsedRule struct {
 	RuleSetName string // 仅当 Type == "RULE-SET" 时非空
 }
 
-// 合法的 mihomo 规则类型集合（§2、§4.2）。
+// 合法的 mihomo 规则类型集合。
 var (
 	// 单参数+策略的常规规则（Type,Payload,Policy[,modifiers...]）
 	standardTwoArgRuleTypes = map[string]bool{

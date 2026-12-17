@@ -271,7 +271,7 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
-	// S6：128 个中文字符（384 UTF-8 字节）应允许保存，129 个中文字符应拒绝（按字符数而非字节数）
+	// 128 个中文字符（384 UTF-8 字节）应允许保存，129 个中文字符应拒绝（按字符数而非字节数）
 	ok128 := strings.Repeat("备", 128)
 	rOK := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"`+ok128+`","ips":["192.0.2.2"]}`)
 	if rOK.Code != http.StatusCreated {
@@ -283,7 +283,7 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 		t.Fatalf("expected 129-rune Chinese name to fail with 400, got %d", rBad.Code)
 	}
 
-	// S6：超过 128 条 IP 应在解析前直接拒绝（即使含无效 IP 字面量也不逐条解析）
+	// 超过 128 条 IP 应在解析前直接拒绝（即使含无效 IP 字面量也不逐条解析）
 	tooMany := make([]string, 129)
 	for i := range tooMany {
 		tooMany[i] = "not-parsed-ip"

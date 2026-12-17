@@ -28,7 +28,7 @@ const (
 )
 
 func init() {
-	// M3a §3.2：lego v4 的 dns01.GetChallengeInfo 在未设置 LEGO_DISABLE_CNAME_SUPPORT=true 时
+	// lego v4 的 dns01.GetChallengeInfo 在未设置 LEGO_DISABLE_CNAME_SUPPORT=true 时
 	// 会硬编码调用内部未绑定源地址的 dnsQuery 追踪 _acme-challenge 的 CNAME，可能被宿主机 TUN 劫持。
 	// 关闭 CNAME 跟随可从根源消除 lego 自身的未绑定 DNS 查询。
 	_ = os.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "true")
@@ -165,7 +165,7 @@ func (p *dns01ChallengeProvider) CleanUp(domain, _ /*token*/, keyAuth string) er
 
 // PreCheck 供 dns01.WrapPreCheck 使用：完全替代 lego 默认传播检查，绝不调用 lego 内置 precheck 回调。
 // 通过 netx.Resolver 向 zone 的全部权威 NS 发起绑定源地址的 TXT 查询，所有权威 NS 均返回期望值方可通过。
-// M7：若 ctx 已取消或超时，返回 (true, ctx.Err()) 使 lego wait.For 立即停止轮询。
+// 若 ctx 已取消或超时，返回 (true, ctx.Err()) 使 lego wait.For 立即停止轮询。
 func (p *dns01ChallengeProvider) PreCheck(domain, fqdn, value string, _ dns01.PreCheckFunc) (bool, error) {
 	if err := p.ctx.Err(); err != nil {
 		return true, err
@@ -176,7 +176,7 @@ func (p *dns01ChallengeProvider) PreCheck(domain, fqdn, value string, _ dns01.Pr
 		return true, fmt.Errorf("invalid ACME precheck target fqdn=%q", fqdn)
 	}
 
-	// S7：单次 NS 探测使用 2.5s 超时避免黑洞 IP 拖慢轮询，并在无全局 IPv6 出口时跳过非回环 IPv6 NS IP
+	// 单次 NS 探测使用 2.5s 超时避免黑洞 IP 拖慢轮询，并在无全局 IPv6 出口时跳过非回环 IPv6 NS IP
 	resolver := p.netMgr.Resolver(2500 * time.Millisecond)
 	if p.authNSOverride != "" {
 		vals, err := resolver.LookupTXTAtServer(p.ctx, p.authNSOverride, cleanFQDN)
@@ -217,7 +217,7 @@ func (p *dns01ChallengeProvider) PreCheck(domain, fqdn, value string, _ dns01.Pr
 			if p.ctx.Err() != nil {
 				return true, p.ctx.Err()
 			}
-			// S7：本机无 IPv6 出口源地址时，跳过非回环 IPv6 NS IP 以免白等超时
+			// 本机无 IPv6 出口源地址时，跳过非回环 IPv6 NS IP 以免白等超时
 			if ip.Is6() && !ip.IsLoopback() && !hasV6 {
 				continue
 			}

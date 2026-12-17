@@ -46,7 +46,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, msg s
 	t.Fatalf("timed out waiting: %s", msg)
 }
 
-// TestFrpEngineHasZeroPocketBaseImports 验证 D2：frpengine 严禁依赖任何 PocketBase 包。
+// TestFrpEngineHasZeroPocketBaseImports 验证：frpengine 严禁依赖任何 PocketBase 包。
 func TestFrpEngineHasZeroPocketBaseImports(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -137,38 +137,38 @@ func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
 		TLSTrustedCA:   testCertPEM,
 	}
 
-	// Q5 / B1：开启 TLS（含 wss）但无 CA 且未开启 tls_insecure_skip_verify 时必须拒绝启动
+	// 开启 TLS（含 wss）但无 CA 且未开启 tls_insecure_skip_verify 时必须拒绝启动
 	noCASpec := base
 	noCASpec.TLSTrustedCA = ""
 	if _, err := BuildClientCommonConfig(noCASpec); !errors.Is(err, ErrTLSCAUnverified) {
-		t.Fatalf("Q5: expected ErrTLSCAUnverified when TLS enabled without CA, got %v", err)
+		t.Fatalf("expected ErrTLSCAUnverified when TLS enabled without CA, got %v", err)
 	}
 	wssNoCA := noCASpec
 	wssNoCA.Transport.Protocol = "wss"
 	wssNoCA.Transport.TLS.Enable = boolPtr(false) // wss 强制开启 TLS
 	if _, err := BuildClientCommonConfig(wssNoCA); !errors.Is(err, ErrTLSCAUnverified) {
-		t.Fatalf("Q5: expected ErrTLSCAUnverified for wss without CA, got %v", err)
+		t.Fatalf("expected ErrTLSCAUnverified for wss without CA, got %v", err)
 	}
-	// Q5：显式开启 tls_insecure_skip_verify=true 允许无 CA 启动，且导出顶部注明未校验服务端证书
+	// 显式开启 tls_insecure_skip_verify=true 允许无 CA 启动，且导出顶部注明未校验服务端证书
 	insecureSpec := noCASpec
 	insecureSpec.TLSInsecureSkipVerify = true
 	if cfgInsec, err := BuildClientCommonConfig(insecureSpec); err != nil {
-		t.Fatalf("Q5: expected TLSInsecureSkipVerify=true without CA allowed, got %v", err)
+		t.Fatalf("expected TLSInsecureSkipVerify=true without CA allowed, got %v", err)
 	} else if cfgInsec.Transport.TLS.TrustedCaFile != "" {
-		t.Fatalf("Q5: expected empty TrustedCaFile when no CA supplied, got %q", cfgInsec.Transport.TLS.TrustedCaFile)
+		t.Fatalf("expected empty TrustedCaFile when no CA supplied, got %q", cfgInsec.Transport.TLS.TrustedCaFile)
 	}
 	if expOut, err := ExportToml(ExportInput{Server: insecureSpec}); err != nil {
-		t.Fatalf("Q5: export insecure server failed: %v", err)
+		t.Fatalf("export insecure server failed: %v", err)
 	} else if !strings.Contains(string(expOut.TOML), "未校验服务端证书") || strings.Contains(string(expOut.TOML), "trustedCaFile") {
-		t.Fatalf("Q5: expected unverified warning comment and no trustedCaFile in export:\n%s", string(expOut.TOML))
+		t.Fatalf("expected unverified warning comment and no trustedCaFile in export:\n%s", string(expOut.TOML))
 	}
-	// Q5 #3：同时提供 CA 与 tls_insecure_skip_verify=true 时，以 CA 校验为准
+	// 同时提供 CA 与 tls_insecure_skip_verify=true 时，以 CA 校验为准
 	bothSpec := base
 	bothSpec.TLSInsecureSkipVerify = true
 	if cfgBoth, err := BuildClientCommonConfig(bothSpec); err != nil {
-		t.Fatalf("Q5 #3: expected CA + insecure allowed, got %v", err)
+		t.Fatalf("expected CA + insecure allowed, got %v", err)
 	} else if cfgBoth.Transport.TLS.TrustedCaFile != testCertPEM {
-		t.Fatalf("Q5 #3: expected TrustedCaFile preserved so CA takes precedence, got %q", cfgBoth.Transport.TLS.TrustedCaFile)
+		t.Fatalf("expected TrustedCaFile preserved so CA takes precedence, got %q", cfgBoth.Transport.TLS.TrustedCaFile)
 	}
 
 	cfg, err := BuildClientCommonConfig(base)
@@ -235,7 +235,7 @@ func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
 		}
 	}
 
-	// 运行期拒绝 oidc（Q1 #2）
+	// 运行期拒绝 oidc
 	oidcSpec := base
 	oidcSpec.Auth = AuthSpec{
 		Method:               "oidc",
@@ -252,7 +252,7 @@ func TestBuildClientCommonConfigValidationAndWhitelist(t *testing.T) {
 		t.Fatalf("expected oidc allowed in ForExport mode, got %v", err)
 	}
 
-	// 拒绝 proxyURL（§3 #3）
+	// 拒绝 proxyURL
 	proxySpec := base
 	proxySpec.Transport.ProxyURL = "http://127.0.0.1:7890"
 	if _, err := BuildClientCommonConfig(proxySpec); !errors.Is(err, ErrProxyURLForbidden) {
@@ -273,7 +273,7 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		t.Fatalf("expected ErrUnsupportedProxyType for xtcp visitor, got %v", err)
 	}
 
-	// 2. http_proxy / socks5 插件运行期禁用（Q1 #3）
+	// 2. http_proxy / socks5 插件运行期禁用
 	for _, badPlug := range []string{"http_proxy", "socks5"} {
 		if _, err := BuildProxyConfig(ProxySpec{
 			ID: "p2", Name: "open-proxy", ProxyType: "tcp", RemotePort: 6001,
@@ -291,7 +291,7 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		t.Fatalf("expected ErrInvalidConfig for relative static_file localPath, got %v", err)
 	}
 
-	// 4. Q1 #4: local_ip 与 plugin.localAddr 只接受 IP 字面量或 localhost，拒绝域名
+	// 4. local_ip 与 plugin.localAddr 只接受 IP 字面量或 localhost，拒绝域名
 	if _, err := BuildProxyConfig(ProxySpec{
 		ID: "p4", Name: "dom-local", ProxyType: "tcp", LocalIP: "nas.internal.test", LocalPort: 8080, RemotePort: 6003,
 	}); !errors.Is(err, ErrLocalHostNotLiteral) {
@@ -304,7 +304,7 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		t.Fatalf("expected ErrLocalHostNotLiteral for domain plugin.localAddr, got %v", err)
 	}
 
-	// localhost 与 IP 字面量均通过，且运行期使用裸 name（Q2）
+	// localhost 与 IP 字面量均通过，且运行期使用裸 name
 	cfg, err := BuildProxyConfig(ProxySpec{
 		ID: "p6", Name: "web-app", ProxyType: "http", LocalIP: "localhost", LocalPort: 8080,
 		CustomDomains: []string{"web.example.test"},
@@ -315,21 +315,21 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		t.Fatalf("valid localhost proxy failed: %v", err)
 	}
 	if cfg.GetBaseConfig().Name != "web-app" {
-		t.Fatalf("Q2: expected bare proxy name 'web-app', got %q", cfg.GetBaseConfig().Name)
+		t.Fatalf("expected bare proxy name 'web-app', got %q", cfg.GetBaseConfig().Name)
 	}
 	httpCfg, ok := cfg.(*v1.HTTPProxyConfig)
 	if !ok || httpCfg.HTTPPassword != "secret-pass" || httpCfg.HTTPUser != "alice" {
 		t.Fatalf("expected injected HTTPPassword and HTTPUser, got %+v", cfg)
 	}
 
-	// M1：插件键名大小写变体（如 LocalAddr / LOCAL_ADDR）不得绕过域名校验，且拒绝冲突重复键
+	// 插件键名大小写变体（如 LocalAddr / LOCAL_ADDR）不得绕过域名校验，且拒绝冲突重复键
 	for _, badKey := range []string{"LocalAddr", "LOCAL_ADDR", "localaddr", "local-addr"} {
 		if _, err := BuildProxyConfig(ProxySpec{
 			ID: "p-case", Name: "p-case", ProxyType: "http",
 			CustomDomains: []string{"a.example.test"},
 			Plugin:        map[string]any{"type": "http2https", badKey: "internal.example.com:443"},
 		}); !errors.Is(err, ErrLocalHostNotLiteral) {
-			t.Fatalf("M1: expected ErrLocalHostNotLiteral for plugin key %q, got %v", badKey, err)
+			t.Fatalf("expected ErrLocalHostNotLiteral for plugin key %q, got %v", badKey, err)
 		}
 	}
 	if _, err := BuildProxyConfig(ProxySpec{
@@ -337,18 +337,18 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 		CustomDomains: []string{"a.example.test"},
 		Plugin:        map[string]any{"type": "http2https", "localAddr": "127.0.0.1:443", "LocalAddr": "127.0.0.1:8443"},
 	}); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("M1: expected ErrInvalidConfig for colliding plugin keys, got %v", err)
+		t.Fatalf("expected ErrInvalidConfig for colliding plugin keys, got %v", err)
 	}
 
-	// B5：ValidatePublicCertificatePEM 拒绝私钥与非 CERTIFICATE 块；非含凭据导出纵深脱敏私钥 PEM
+	// ValidatePublicCertificatePEM 拒绝私钥与非 CERTIFICATE 块；非含凭据导出纵深脱敏私钥 PEM
 	if err := ValidatePublicCertificatePEM("-----BEGIN PRIVATE KEY-----\nTUlJQg==\n-----END PRIVATE KEY-----"); err == nil {
-		t.Fatalf("B5: expected private key rejected by ValidatePublicCertificatePEM")
+		t.Fatalf("expected private key rejected by ValidatePublicCertificatePEM")
 	}
 	if err := ValidatePublicCertificatePEM("-----BEGIN PUBLIC KEY-----\nTUlJQg==\n-----END PUBLIC KEY-----"); err == nil {
-		t.Fatalf("B5: expected non-CERTIFICATE PEM rejected by ValidatePublicCertificatePEM")
+		t.Fatalf("expected non-CERTIFICATE PEM rejected by ValidatePublicCertificatePEM")
 	}
 	if err := ValidatePublicCertificatePEM("-----BEGIN CERTIFICATE-----\nTUlJQg==\n-----END CERTIFICATE-----"); err != nil {
-		t.Fatalf("B5: expected valid CERTIFICATE PEM accepted, got %v", err)
+		t.Fatalf("expected valid CERTIFICATE PEM accepted, got %v", err)
 	}
 	leakKey := "-----BEGIN PRIVATE KEY-----\nLEAK-DEFENSE-SENTINEL\n-----END PRIVATE KEY-----"
 	expDefense, err := ExportToml(ExportInput{
@@ -369,7 +369,7 @@ func TestBuildProxyAndVisitorRuntimeRestrictions(t *testing.T) {
 	}
 	for _, cf := range expDefense.CertFiles {
 		if strings.Contains(cf.Content, "LEAK-DEFENSE-SENTINEL") {
-			t.Fatalf("B5: non-secret export leaked private key in %s", cf.RelPath)
+			t.Fatalf("non-secret export leaked private key in %s", cf.RelPath)
 		}
 	}
 }
@@ -442,7 +442,7 @@ func TestExportTomlLoadsInFrpc(t *testing.T) {
 				t.Errorf("includeSecrets=%v: secret %q present=%v", includeSecrets, sec, strings.Contains(text, sec))
 			}
 		}
-		// Q2: 裸名，不含 -<id> 后缀
+		// 裸名，不含 -<id> 后缀
 		if !strings.Contains(text, "name = 'ssh'") || strings.Contains(text, "ssh-proxy0000000001") {
 			t.Fatalf("expected bare proxy name 'ssh' in export:\n%s", text)
 		}
@@ -853,7 +853,7 @@ func (b *syncBytesBuffer) String() string {
 	return b.buf.String()
 }
 
-// TestStopAllWaitsForInFlightObserverCallback 验证 M4c R1：
+// TestStopAllWaitsForInFlightObserverCallback 验证：
 // observedConnector.Close() 进入 OnServerState 后阻塞，StopAll() 必须等到该回调完成后才返回。
 func TestStopAllWaitsForInFlightObserverCallback(t *testing.T) {
 	entered := make(chan struct{})
@@ -928,7 +928,7 @@ func TestStopAllWaitsForInFlightObserverCallback(t *testing.T) {
 	<-closeDone
 }
 
-// TestStopAllSuppressesObserverAfterReturn 验证 M4c R1：
+// TestStopAllSuppressesObserverAfterReturn 验证：
 // StopAll() 返回之后再次触发 observedConnector.Close()，不得再调用 observer。
 func TestStopAllSuppressesObserverAfterReturn(t *testing.T) {
 	obs := &blockingHookObserver{}
@@ -964,7 +964,7 @@ func TestStopAllSuppressesObserverAfterReturn(t *testing.T) {
 	}
 }
 
-// TestStopAllObserverDrainTimeoutLogsServerIDOnly 验证 M4c R1：
+// TestStopAllObserverDrainTimeoutLogsServerIDOnly 验证：
 // 在途回调超过 ObserverDrainTimeout 时，StopAll() 必须有界返回并记 warn 日志（仅含 server_id，不含地址或凭据）。
 func TestStopAllObserverDrainTimeoutLogsServerIDOnly(t *testing.T) {
 	entered := make(chan struct{})

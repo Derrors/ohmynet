@@ -41,7 +41,7 @@ func SHA256Hex(b []byte) string {
 }
 
 // StripManagedLinesBytes 返回去掉所有带 # ohmynet:managed / # ohmynet:managed-section 行尾标记后的原始字节，
-// 供写回前不变量校验（B1）与回滚预览检测非托管手工修改行数（M2）使用。
+// 供写回前不变量校验与回滚预览检测非托管手工修改行数使用。
 func StripManagedLinesBytes(raw []byte) []byte {
 	hasBOM := bytes.HasPrefix(raw, utf8BOM)
 	body := raw
@@ -255,7 +255,7 @@ func EditConfigWithOptions(raw []byte, desiredEntries []Entry, opts EditOptions)
 	}
 
 	if whitelistMode {
-		// M1：whitelist 模式下，fake_ip_filter 期望集合视为空——不仅跳过新增，还必须删除文件中已有的托管行并给出告警。
+		// whitelist 模式下，fake_ip_filter 期望集合视为空——不仅跳过新增，还必须删除文件中已有的托管行并给出告警。
 		removedCount := 0
 		if dnsVal != nil && dnsVal.Kind == yaml.MappingNode {
 			fKey, fVal := findMapKey(dnsVal, "fake-ip-filter")
@@ -499,7 +499,7 @@ func EditConfigWithOptions(raw []byte, desiredEntries []Entry, opts EditOptions)
 		}
 	}
 
-	// B1 要求 3（删除前硬核对）：每一行在删除前都必须确认原始文本里带有合法托管行尾标记，否则立即中止。
+	// 删除前硬核对：每一行在删除前都必须确认原始文本里带有合法托管行尾标记，否则立即中止。
 	for idx := range deleteSet {
 		if idx < 0 || idx >= len(lines) || !isRawLineManaged(lines[idx].text) {
 			return nil, fmt.Errorf("%w: refusing to delete non-managed line %d", ErrEditInvariantViolation, idx+1)
@@ -523,7 +523,7 @@ func EditConfigWithOptions(raw []byte, desiredEntries []Entry, opts EditOptions)
 		outBytes = outBody
 	}
 
-	// B1 要求 4（写回前双重不变量校验，R5 移除 eofSepOK 特例）：
+	// 写回前双重不变量校验（无任何特例）：
 	// 1. 输入与输出的尾换行状态及各自去掉托管行（含 managed-section 段头）后剩余字节必须完全相等；
 	// 2. 三个目标列表中非托管条目的值与顺序完全一致；
 	// 3. 输出可被 yaml.v3 正常解析（复用已解析的 AST 与行切片生成 afterInspect，避免重复解析）。
@@ -547,7 +547,7 @@ func EditConfigWithOptions(raw []byte, desiredEntries []Entry, opts EditOptions)
 	}, nil
 }
 
-// verifyEditInvariants 强制验证 B1/R5 要求的两项写回不变量（无任何特例）：
+// verifyEditInvariants 强制验证两项写回不变量（无任何特例）：
 // 1. UTF-8 BOM 与尾换行状态不变，且输入与输出各自去掉托管行（含 managed-section 段头）后剩余字节完全相等；
 // 2. 三个目标列表中非托管条目的值与顺序完全一致。
 func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines []rawLine) (*yaml.Node, []rawLine, error) {
@@ -568,7 +568,7 @@ func verifyEditInvariants(origRaw, outRaw []byte, origRoot *yaml.Node, origLines
 			ErrEditInvariantViolation, origHasTrailingEOL, outHasTrailingEOL)
 	}
 
-	// 不变量 1：各自去掉带标记的托管行（含 managed-section 段头）后，剩余字节必须完全相等（R5：移除 eofSepOK 特例）。
+	// 不变量 1：各自去掉带标记的托管行（含 managed-section 段头）后，剩余字节必须完全相等（移除 eofSepOK 特例）。
 	origStripped := stripManagedLinesFromBody(origLines)
 	outStripped := stripManagedLinesFromBody(afterLines)
 	if !bytes.Equal(origStripped, outStripped) {
@@ -625,7 +625,7 @@ func stripManagedLinesFromBody(lines []rawLine) []byte {
 		kept = append(kept, ln)
 	}
 	if !hasTrailingEOL && len(kept) > 0 {
-		// R5：若原文件本身不带末尾换行，且末尾的托管行已剥离，恢复剩余末行的无换行状态。
+		// 若原文件本身不带末尾换行，且末尾的托管行已剥离，恢复剩余末行的无换行状态。
 		kept[len(kept)-1].eol = ""
 	}
 	var buf bytes.Buffer
@@ -655,7 +655,7 @@ func renderEditedLines(lines []rawLine, deleteSet map[int]bool, insertAfter map[
 		outLines = append(outLines, appendAtEOF...)
 	}
 
-	// R5：中间行缺失换行时补齐 defaultEOL；最后一行严格保持与原文件一致的尾换行状态
+	// 中间行缺失换行时补齐 defaultEOL；最后一行严格保持与原文件一致的尾换行状态
 	// （原文件末尾无换行时，追加到末尾的最后一条托管行不带换行；删掉末尾托管行后剩余末行也同步去掉换行）。
 	for i := 0; i < len(outLines); i++ {
 		if i < len(outLines)-1 {

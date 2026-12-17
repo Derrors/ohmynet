@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 )
 
-// DefaultPlaceholderKeywords 是默认丢弃的订阅占位节点名称关键字表（§3 #4，支持按配置覆盖）。
+// DefaultPlaceholderKeywords 是默认丢弃的订阅占位节点名称关键字表（支持按配置覆盖）。
 var DefaultPlaceholderKeywords = []string{
 	"剩余流量",
 	"套餐到期",
@@ -41,7 +41,7 @@ var DefaultPlaceholderKeywords = []string{
 	"traffic reset",
 }
 
-// 占位节点过滤用到的非公网/保留地址段（与 SSRF 过滤器语义相反，单独维护，见 A2）：
+// 占位节点过滤用到的非公网/保留地址段（与 SSRF 过滤器语义相反，单独维护）：
 // 放行文档/测试地址段 RFC 5737（192.0.2.0/24、198.51.100.0/24、203.0.113.0/24）与 RFC 3849（2001:db8::/32），
 // 使单测、neko-cube 移植用例与 arm 隔离端到端测试无需关闭过滤即可使用标准测试地址。
 var (
@@ -54,11 +54,11 @@ var (
 	placeholderRFC3849  = netip.MustParsePrefix("2001:db8::/32")
 )
 
-// IsPlaceholderServerHost 判断订阅节点 server 字段是否属于明显的占位/本地保留地址（§3 #4、A2）。
+// IsPlaceholderServerHost 判断订阅节点 server 字段是否属于明显的占位/本地保留地址。
 //
-// 重要说明（与 SSRF 过滤器区别，A2）：
+// 重要说明（与 SSRF 过滤器区别）：
 //   - 本函数只检查 IP 字面量与 localhost / *.local / *.localhost 等本地域名，绝不发起 DNS 解析；
-//   - 与 M3c 探测及订阅抓取的 SSRF 过滤器语义不同：此处刻意放行 RFC 5737 与 RFC 3849 文档地址段，
+//   - 与入站探测及订阅抓取的 SSRF 过滤器语义不同：此处刻意放行 RFC 5737 与 RFC 3849 文档地址段，
 //     以免过滤掉合规测试 fixture 中的节点；绝不与 SSRF 过滤共用函数。
 func IsPlaceholderServerHost(server string) bool {
 	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(server), "."))
@@ -76,7 +76,7 @@ func IsPlaceholderServerHost(server string) bool {
 	}
 	ip, err := netip.ParseAddr(raw)
 	if err != nil {
-		// 非 IP 字面量（普通域名）：不做 DNS 解析，直接放行（A2）。
+		// 非 IP 字面量（普通域名）：不做 DNS 解析，直接放行。
 		return false
 	}
 	ip = ip.Unmap()
@@ -107,7 +107,7 @@ func IsPlaceholderServerHost(server string) bool {
 	return false
 }
 
-// ProcessNodes 对解析出的节点列表执行 §3 #3-#5 完整处理流水线：
+// ProcessNodes 对解析出的节点列表执行完整处理流水线（校验、筛选、重命名与去重）：
 //  1. 协议类型白名单（13 种）与节点名非空/长度 <= 128 校验；
 //  2. 订阅来源剥离 interface-name、routing-mark、dialer-proxy；
 //  3. 订阅来源过滤占位节点（名称关键字 + 占位地址字面量）；
@@ -230,7 +230,7 @@ func ProcessNodes(rawNodes []ProxyNode, opts ProcessOptions) (*ProcessResult, er
 		candidates = append(candidates, node)
 	}
 
-	// 阶段 B：按内容指纹去重（§3 #5）。
+	// 阶段 B：按内容指纹去重。
 	seenFP := make(map[string]string, len(candidates)) // fingerprint -> kept name
 	usedNames := make(map[string]bool, len(candidates))
 	for _, node := range candidates {
@@ -462,7 +462,7 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max])
 }
 
-// RegionPreset 定义常见地域分组的词边界匹配规则（§9 #2：避免 Russia / Australia 误匹配 US）。
+// RegionPreset 定义常见地域分组的词边界匹配规则（避免 Russia / Australia 误匹配 US）。
 type RegionPreset struct {
 	Code        string
 	DisplayName string

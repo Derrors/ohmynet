@@ -19,14 +19,14 @@ func upM6bPortMapping(app core.App) error {
 		return fmt.Errorf("create %s collection: %w", collections.CollectionPortMappings, err)
 	}
 	if err := upgradeExposuresForM6b(app); err != nil {
-		return fmt.Errorf("upgrade %s for M6b: %w", collections.CollectionExposures, err)
+		return fmt.Errorf("upgrade %s for port mapping: %w", collections.CollectionExposures, err)
 	}
 	return nil
 }
 
 func downM6bPortMapping(app core.App) error {
 	if err := downgradeExposuresForM6b(app); err != nil {
-		return fmt.Errorf("downgrade %s for M6b: %w", collections.CollectionExposures, err)
+		return fmt.Errorf("downgrade %s for port mapping: %w", collections.CollectionExposures, err)
 	}
 	if col, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings); err == nil {
 		if err := app.Delete(col); err != nil {

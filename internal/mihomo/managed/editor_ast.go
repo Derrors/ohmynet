@@ -68,7 +68,7 @@ func (idx *astLineIndex) nextLineAfter(afterLine, limit int) int {
 	return limit
 }
 
-// validateLineBreaks 拒绝会与 yaml.v3（libyaml）产生行号错位的非标准换行符（B1 要求 1）：
+// validateLineBreaks 拒绝会与 yaml.v3（libyaml）产生行号错位的非标准换行符：
 // 单独的 CR（\r 未紧跟 \n）、NEL（U+0085）、LS（U+2028）、PS（U+2029）。
 func validateLineBreaks(body []byte) error {
 	for i := 0; i < len(body); {
@@ -278,7 +278,7 @@ func seqEndLineIndex(keyNode, seqVal *yaml.Node, lines []rawLine, idx *astLineIn
 }
 
 // nodeEndLineIndex 精确计算 YAML 节点在原始行数组中的最后一行索引（0-based），
-// 完整支持多行双引号标量、多行单引号标量、多行 plain 标量、块标量（|/>）与多行流式集合（B1 要求 2）。
+// 完整支持多行双引号标量、多行单引号标量、多行 plain 标量、块标量（|/>）与多行流式集合。
 func nodeEndLineIndex(keyNode, n *yaml.Node, lines []rawLine, idx *astLineIndex) (int, error) {
 	endLine := 1
 	if keyNode != nil && keyNode.Line > endLine {
@@ -393,7 +393,7 @@ func scalarEndLine(parentKey, n *yaml.Node, lines []rawLine, idx *astLineIndex) 
 		}
 		return lastNonEmpty, nil
 	default:
-		// Plain 标量：使用预计算的 AST 行号索引在 O(log N) 内定位下一个 AST 节点起始行，捕获所有合法续行（B1 要求 2）。
+		// Plain 标量：使用预计算的 AST 行号索引在 O(log N) 内定位下一个 AST 节点起始行，捕获所有合法续行。
 		nextNodeLine := idx.nextLineAfter(n.Line, len(lines)+1)
 		startText := lines[startIdx].text
 		startIndent := len(leadingWhitespace(startText))

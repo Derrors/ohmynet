@@ -62,7 +62,7 @@ type Options struct {
 	Writer               buffer.TrafficWriter
 	Realtime             *realtime.Store
 	GeoLookup            GeoLookup
-	CommitLock           func() (unlock func()) // M1：刷盘提交与实时清空期间持有的实例写锁
+	CommitLock           func() (unlock func()) // 刷盘提交与实时清空期间持有的实例写锁
 	OnTrafficUpdate      func(instanceID string)
 	Logger               *slog.Logger
 	Clock                func() time.Time
@@ -153,7 +153,7 @@ type Collector struct {
 	connMu            sync.Mutex
 	activeConnections map[string]*trackedConnection
 	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID 及其最新驱逐代数（有界 FIFO），
-	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量（M8、R2 S4）。
+	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量。
 	evictedSeq       uint64
 	evictedIDs       map[string]uint64
 	evictedOrder     []evictedEntry
@@ -664,7 +664,7 @@ func (c *Collector) recordCapacityEvictedLocked(connID string) {
 		c.evictedOrder[0] = evictedEntry{}
 		c.evictedOrder = c.evictedOrder[1:]
 		popped = true
-		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录（R2 S4）。
+		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录。
 		if cur, ok := c.evictedIDs[drop.id]; ok && cur == drop.seq {
 			delete(c.evictedIDs, drop.id)
 		}

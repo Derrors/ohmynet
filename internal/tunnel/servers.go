@@ -608,7 +608,7 @@ func (s *Service) validateServerInput(ctx context.Context, in ServerInput, enabl
 		}
 	}
 
-	// Q3：拒绝 JSON 字段中的明文凭据与公开证书字段中的私钥 PEM
+	// 拒绝 JSON 字段中的明文凭据与公开证书字段中的私钥 PEM
 	if err := checkNoPlaintextSecretsInJSON("auth_config", out.AuthConfig); err != nil {
 		return out, err
 	}

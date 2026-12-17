@@ -159,12 +159,12 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 }
 
 // UpdateCertificate 更新手动证书配置（owned_by 非空时拒绝修改）。
-// R2 裁定：
+// 状态更新规则：
 // - 修改 domains 时状态改为 pending（旧证书仍保留，ingress 按叶子证书 SAN 继续服务它实际覆盖的旧域名）；
 // - 仅修改 key_type 或 account 时保持原状态（如 valid），不从 ingress 卸载有效证书；
 // - domains / key_type / account 任一变更时返回 EffectiveOnNextIssue=true 供 UI 提示「将在下次签发时生效」；
-// M9：持有证书记录锁，与并发签发/续签互斥，防止覆盖；
-// S8：未提供 export_dir 时保留原值，仅显式传入时更新或清空。
+// 持有证书记录锁，与并发签发/续签互斥，防止覆盖；
+// 未提供 export_dir 时保留原值，仅显式传入时更新或清空。
 func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, in CertificateInput) (*CertificateDTO, error) {
 	cleanID := strings.TrimSpace(id)
 	recMu := s.recordLockForCert(cleanID)

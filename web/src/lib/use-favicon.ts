@@ -11,7 +11,7 @@ export const FAVICON_MEMORY_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB data-URL LRU b
 export const FAVICON_FAILURE_TTL_MS = 60_000; // 60s failure cache TTL (429/5xx never cached)
 const FAVICON_FAILURE_MAX_ENTRIES = 500;
 
-// 有界 LRU 内存缓存 + 短 TTL 失败冷却表 + 并发去重（M7）
+// 有界 LRU 内存缓存 + 短 TTL 失败冷却表 + 并发去重
 const faviconDataCache = new Map<string, string>();
 let faviconCacheBytes = 0;
 const faviconFailureCache = new Map<string, number>();
@@ -170,7 +170,7 @@ export async function fetchFaviconDataURL(
         { headers },
       );
       if (!res.ok) {
-        // 429 与 5xx 属于临时故障，绝不缓存，等待后续重试（M7）
+        // 429 与 5xx 属于临时故障，绝不缓存，等待后续重试
         if (res.status !== 429 && res.status < 500) {
           setFailedFavicon(cacheKey);
         }

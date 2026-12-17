@@ -62,7 +62,7 @@ describe("SecretsPage master key mismatch warning", () => {
     });
   });
 
-  it("locks kind and value inputs when editing system-managed tls_key secret (S2)", async () => {
+  it("locks kind and value inputs when editing system-managed tls_key secret", async () => {
     const user = userEvent.setup();
     vi.spyOn(authModule, "useAuth").mockReturnValue({
       initialized: true,

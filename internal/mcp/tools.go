@@ -197,7 +197,7 @@ func (s *Service) registerAllTools() {
 	}
 }
 
-// toolsForToken 返回指定已认证 token 类别白名单内可见的工具列表（D2/D6）。
+// toolsForToken 返回指定已认证 token 类别白名单内可见的工具列表。
 func (s *Service) toolsForToken(tok *authenticatedToken) []ToolDescriptor {
 	out := make([]ToolDescriptor, 0, len(s.tools))
 	for _, t := range s.tools {

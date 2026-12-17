@@ -52,7 +52,7 @@ func (s *Service) ListTokens(_ context.Context) ([]TokenDTO, error) {
 	return items, nil
 }
 
-// CreateToken 创建新的只读 MCP token，强制校验 acknowledge_data_sharing（D10），仅此次返回明文（D6）。
+// CreateToken 创建新的只读 MCP token，强制校验 acknowledge_data_sharing，仅此次返回明文。
 func (s *Service) CreateToken(ctx context.Context, actor, sourceIP string, in CreateTokenInput) (*CreateTokenResult, error) {
 	if !in.AcknowledgeDataSharing {
 		return nil, fmt.Errorf("%w: acknowledge_data_sharing must be true", ErrInvalidInput)
@@ -123,7 +123,7 @@ func (s *Service) CreateToken(ctx context.Context, actor, sourceIP string, in Cr
 	}, nil
 }
 
-// UpdateToken 修改 MCP token 的名称、允许类别、启用状态或过期时间，并写入审计日志（D6）。
+// UpdateToken 修改 MCP token 的名称、允许类别、启用状态或过期时间，并写入审计日志。
 func (s *Service) UpdateToken(ctx context.Context, actor, sourceIP, id string, in UpdateTokenInput) (*TokenDTO, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -202,7 +202,7 @@ func (s *Service) UpdateToken(ctx context.Context, actor, sourceIP, id string, i
 	return &dto, nil
 }
 
-// DeleteToken 立即撤销并删除 MCP token，并写入审计日志（D6）。
+// DeleteToken 立即撤销并删除 MCP token，并写入审计日志。
 func (s *Service) DeleteToken(ctx context.Context, actor, sourceIP, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -234,7 +234,7 @@ func (s *Service) DeleteToken(ctx context.Context, actor, sourceIP, id string) e
 	return nil
 }
 
-// authenticateMCPToken 校验传入的 Bearer 明文 token（D6）：
+// authenticateMCPToken 校验传入的 Bearer 明文 token：
 //   - 校验 omn_mcp_ 前缀；
 //   - 计算 SHA-256 哈希查询并执行常数时间比对；
 //   - 校验启用状态与有效期；
@@ -276,7 +276,7 @@ func (s *Service) authenticateMCPToken(rawToken string) (*authenticatedToken, st
 		return nil, "expired", ErrUnauthorized
 	}
 
-	// 按分钟精度节流更新 last_used_at，避免高频调用反复写 SQLite（§2）。
+	// 按分钟精度节流更新 last_used_at，避免高频调用反复写 SQLite。
 	minuteBucket := now.Truncate(time.Minute)
 	lastUsed := rec.GetDateTime("last_used_at").Time().UTC()
 	if lastUsed.IsZero() || !lastUsed.Truncate(time.Minute).Equal(minuteBucket) {

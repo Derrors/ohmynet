@@ -65,7 +65,7 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 		t.Fatalf("expected non-empty setup token and path")
 	}
 
-	// 验证 setup.token 文件权限为 0600，且启动日志仅含路径、绝不含令牌明文或带令牌 URL（M8 D6 / C7）。
+	// 验证 setup.token 文件权限为 0600，且启动日志仅含路径、绝不含令牌明文或带令牌 URL。
 	info, err := os.Stat(tokenPath)
 	if err != nil {
 		t.Fatalf("stat setup.token: %v", err)
@@ -90,8 +90,8 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 		t.Fatalf("expected startup log to mention token file path %q, got: %s", tokenPath, logBuf.String())
 	}
 
-	// 容器部署场景（S5）：日志读取提示应包含 docker exec 与宿主机 ./data 路径，且仍不含明文令牌。
-	t.Run("container read_command hint (M8 R1 S5)", func(t *testing.T) {
+	// 容器部署场景：日志读取提示应包含 docker exec 与宿主机 ./data 路径，且仍不含明文令牌。
+	t.Run("container read_command hint", func(t *testing.T) {
 		t.Setenv("OHMYNET_IN_CONTAINER", "1")
 		var cBuf bytes.Buffer
 		cLogger := slog.New(slog.NewTextHandler(&cBuf, nil))
@@ -120,7 +120,7 @@ func TestFirstTimeSetupRequiresOneTimeToken(t *testing.T) {
 		t.Fatalf("/api/auth/status must not leak setup token")
 	}
 
-	// 场景 1：回环地址（IPv4 127.0.0.1 与 IPv6 ::1）不带 token 一律被拒绝（403，M8 D6）。
+	// 场景 1：回环地址（IPv4 127.0.0.1 与 IPv6 ::1）不带 token 一律被拒绝（403）。
 	for _, remoteAddr := range []string{"127.0.0.1:41234", "[::1]:41235"} {
 		req = httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"admin@example.com","password":"StrongPassword123!"}`))
 		req.Header.Set("Content-Type", "application/json")

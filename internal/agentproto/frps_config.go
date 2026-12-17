@@ -22,7 +22,7 @@ type PortRange struct {
 	Single int `json:"single,omitempty"`
 }
 
-// FRPSConfig 定义允许通过 agent API 管理的 frps 严格白名单配置（M3c §2.3、Q1 #1）：
+// FRPSConfig 定义允许通过 agent API 管理的 frps 严格白名单配置：
 // 仅开放 bindPort、vhostHTTPPort、vhostHTTPSPort、subDomainHost、transport.tls.force、
 // transport.maxPoolCount、allowPorts、maxPortsPerClient、log.level（以及独立传递的 auth_token）。
 // 明确排除 webServer、httpPlugins、sshTunnelGateway、enablePrometheus、kcpBindPort、quicBindPort、bindAddr 与 TLS 证书路径。
@@ -46,7 +46,7 @@ type ConfigFieldDiff struct {
 	After  any    `json:"after,omitempty"`
 }
 
-// DefaultFRPSConfig 返回符合 M3c Q1 #5 建议的默认 frps 配置（默认开启 transport.tls.force=true）。
+// DefaultFRPSConfig 返回安全的默认 frps 配置（默认开启 transport.tls.force=true）。
 func DefaultFRPSConfig() FRPSConfig {
 	tlsForce := true
 	return FRPSConfig{
@@ -58,7 +58,7 @@ func DefaultFRPSConfig() FRPSConfig {
 	}
 }
 
-// EffectiveTLSForce 返回归一化后的 transport.tls.force 布尔值（nil 视为 true，符合 Q1 #5）。
+// EffectiveTLSForce 返回归一化后的 transport.tls.force 布尔值（nil 视为 true，默认强制 TLS）。
 func (c FRPSConfig) EffectiveTLSForce() bool {
 	if c.TLSForce == nil {
 		return true

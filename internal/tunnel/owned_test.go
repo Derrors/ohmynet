@@ -127,16 +127,16 @@ func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
 		LocalPort:     19443,
 		CustomDomains: []string{"app.example.com"},
 	}); !errors.Is(err, tunnel.ErrOwnedByReadOnly) {
-		t.Fatalf("D4 violated: expected ErrOwnedByReadOnly on UpdateProxy(owned), got %v", err)
+		t.Fatalf("expected ErrOwnedByReadOnly on UpdateProxy(owned), got %v", err)
 	}
 	if _, err := env.tunnelSvc.BatchSetProxiesEnabled(ctx, "admin", "127.0.0.1", tunnel.BatchEnableInput{
 		IDs:     []string{ownedList[0].ID},
 		Enabled: false,
 	}); !errors.Is(err, tunnel.ErrOwnedByReadOnly) {
-		t.Fatalf("D4 violated: expected ErrOwnedByReadOnly on BatchSetProxiesEnabled(owned), got %v", err)
+		t.Fatalf("expected ErrOwnedByReadOnly on BatchSetProxiesEnabled(owned), got %v", err)
 	}
 	if err := env.tunnelSvc.DeleteProxy(ctx, "admin", "127.0.0.1", ownedList[0].ID); !errors.Is(err, tunnel.ErrOwnedByReadOnly) {
-		t.Fatalf("D4 violated: expected ErrOwnedByReadOnly on DeleteProxy(owned), got %v", err)
+		t.Fatalf("expected ErrOwnedByReadOnly on DeleteProxy(owned), got %v", err)
 	}
 
 	if err := env.tunnelSvc.RevertChange(ctx, chCreate); err != nil {

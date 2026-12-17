@@ -73,7 +73,7 @@ type Service struct {
 	remoteIDMu       sync.Mutex
 	appliedRemoteIDs map[string]string
 
-	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚（M3d B1）。
+	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚。
 	ownedStepsMu      sync.Mutex
 	ownedAppliedSteps map[string]ownedStepMutation
 
@@ -320,7 +320,7 @@ func (s *Service) ValidateNamedProviderRefCheckers(requiredModules ...string) er
 	return errors.Join(errs...)
 }
 
-// FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查，S13）。
+// FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	secretID = strings.TrimSpace(secretID)
 	if secretID == "" || s.app == nil {

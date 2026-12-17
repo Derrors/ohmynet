@@ -188,7 +188,7 @@ func (s *Service) Stop() {
 	}
 }
 
-// NotifySecretChanged 在密钥元数据（如 kind）或密文变更时通知引用该密钥的 mihomo 实例立即重连（R2）。
+// NotifySecretChanged 在密钥元数据（如 kind）或密文变更时通知引用该密钥的 mihomo 实例立即重连。
 func (s *Service) NotifySecretChanged(secretID string) {
 	ids := s.InstanceIDsBySecret(secretID)
 	for _, id := range ids {
@@ -222,7 +222,7 @@ func (s *Service) InstanceIDsBySecret(secretID string) []string {
 	return ids
 }
 
-// FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查，S13）。
+// FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	secretID = strings.TrimSpace(secretID)
 	if secretID == "" || s.app == nil {
@@ -318,7 +318,7 @@ func (s *Service) GetInstanceInTx(_ context.Context, txApp core.App, id string) 
 	return &dto, nil
 }
 
-// ResolveInstance 解析实例标识（遵循 qa.md Q3）：
+// ResolveInstance 解析实例标识：
 //   - 当 idOrName 非空时：先按 ID 匹配，再按唯一 name 匹配；
 //   - 当 idOrName 为空时：按 created ASC, id ASC 取第一个 enabled=true && collect_traffic=true 的实例，
 //     若无则兜底取第一个实例；全空返回 ErrNotFound。

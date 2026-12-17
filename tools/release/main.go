@@ -1,4 +1,4 @@
-// Command release 构建可复现的双平台 ohmynet 签名发布物（tar.gz、Ed25519 签名清单、独立 install.sh、SHA256SUMS 与第三方许可证清单，M8 D1）。
+// Command release 构建可复现的双平台 ohmynet 签名发布物（tar.gz、Ed25519 签名清单、独立 install.sh、SHA256SUMS 与第三方许可证清单）。
 package main
 
 import (

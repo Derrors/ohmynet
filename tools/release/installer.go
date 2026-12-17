@@ -21,7 +21,7 @@ type InstallerTemplateConfig struct {
 	DefaultVersion string
 }
 
-// RenderInstallerScript 生成独立、自包含、仅依赖 POSIX sh + OpenSSL 3 + tar + sha256sum（及 curl/wget、可选 systemd）的 install.sh（M8 D2）。
+// RenderInstallerScript 生成独立、自包含、仅依赖 POSIX sh + OpenSSL 3 + tar + sha256sum（及 curl/wget、可选 systemd）的 install.sh。
 func RenderInstallerScript(cfg InstallerTemplateConfig) (string, error) {
 	if strings.TrimSpace(cfg.Publisher) == "" {
 		return "", fmt.Errorf("publisher is required")

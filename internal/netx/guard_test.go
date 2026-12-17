@@ -42,7 +42,7 @@ var baseForbiddenSelectors = map[string]map[string]bool{
 	},
 }
 
-// prodExtraForbiddenSelectors 仅在生产代码（!*_test.go，internal/netx 之外）中额外禁止的直连入口（M3）。
+// prodExtraForbiddenSelectors 仅在生产代码（!*_test.go，internal/netx 之外）中额外禁止的直连入口。
 var prodExtraForbiddenSelectors = map[string]map[string]bool{
 	"net/http": {
 		"DefaultTransport": true,
@@ -74,7 +74,7 @@ var prodExtraForbiddenSelectors = map[string]map[string]bool{
 	},
 }
 
-// prodForbiddenTypes 在生产代码（!*_test.go，internal/netx 之外）中禁止直接构造的网络客户端/拨号器/解析器类型（M3）。
+// prodForbiddenTypes 在生产代码（!*_test.go，internal/netx 之外）中禁止直接构造的网络客户端/拨号器/解析器类型。
 // 仅禁止字面量构造（T{} / &T{}）、new(T) 以及非指针值声明（var x T），允许作为指针类型注解（*http.Client）接收 netx 实例。
 var prodForbiddenTypes = map[string]map[string]bool{
 	"net/http": {
@@ -98,7 +98,7 @@ var prodForbiddenTypes = map[string]map[string]bool{
 //     严禁使用 http.DefaultTransport/net.ListenUDP/net.ListenPacket/tls.Dial*；
 //   - 所有非测试生产代码中 github.com/coder/websocket.Dial 不得作为方法值逃逸，且每次调用必须在流敏感分析下
 //     传入显式非 nil 且非自建字面量的 HTTPClient；
-//   - 全仓库 UPnP 写动作字符串守卫（M6b §3 #6 / D2）：
+//   - 全仓库 UPnP 写动作字符串守卫：
 //     AddPortMapping 与 DeletePortMapping 仅允许出现在 internal/device/adapter/upnpigd/（含 igdmock）下；
 //     其余 5 个禁止动作与 WANIPv6FirewallControl 全仓库（包括 upnpigd 本身）严禁出现。
 func TestOutboundNetworkASTGuard(t *testing.T) {
@@ -159,7 +159,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 				}
 			}
 			// 非严格包的测试允许使用本地 HTTP/WS 客户端做端到端测试；
-			// 全部生产代码（!isTest）受全量 M3 规则保护，严格业务包测试受基础直连禁止清单保护。
+			// 全部生产代码（!isTest）受全量出站直连规则保护，严格业务包测试受基础直连禁止清单保护。
 			if isTest && !inStrictPkg {
 				return nil
 			}
@@ -180,7 +180,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 		}
 	}
 
-	// 全仓库 UPnP 写动作字符串扫描（M6b §3 #6 / D2，排除本测试文件本身与 .git/.local/node_modules/bin/dist）。
+	// 全仓库 UPnP 写动作字符串扫描（排除本测试文件本身及版本控制/本地忽略/构建产物目录）。
 	skipDirs := map[string]bool{
 		".git":         true,
 		".local":       true,
@@ -222,7 +222,7 @@ func TestOutboundNetworkASTGuard(t *testing.T) {
 	}
 }
 
-// checkUPnPStringPolicy 校验 M6b §3 #6 / D2 的 UPnP 字符串守卫策略：
+// checkUPnPStringPolicy 校验 UPnP 写动作字符串隔离守卫策略：
 //   - AddPortMapping / DeletePortMapping 仅允许出现在 internal/device/adapter/upnpigd/（含 igdmock）下；
 //   - AddAnyPortMapping / DeletePortMappingRange / SetConnectionType / ForceTermination / RequestConnection / WANIPv6FirewallControl
 //     全仓库严禁出现，包括 internal/device/adapter/upnpigd/ 本身。
@@ -407,7 +407,7 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 		return true
 	})
 
-	// Pass 2：按语句执行顺序递归检查所有声明、函数体与闭包，执行流敏感的变量追踪（含未初始化 nil 客户端与闭包/别名失效，R2 S3）。
+	// Pass 2：按语句执行顺序递归检查所有声明、函数体与闭包，执行流敏感的变量追踪（含未初始化 nil 客户端与闭包/别名失效）。
 	type flowState struct {
 		validOpts  map[string]bool // 确定携带有效非 nil netx HTTPClient 的 DialOptions 变量
 		nilClients map[string]bool // 已知为 nil（或未初始化）的 *http.Client 变量
@@ -436,7 +436,7 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 		switch e := expr.(type) {
 		case *ast.FuncLit:
 			// 闭包独立检查自身语句；若闭包体中对外层变量重新赋值或把任意 .HTTPClient 设为无效值，
-			// 则立即撤销外层对应变量的有效状态，防止闭包篡改绕过（R2 S3）。
+			// 则立即撤销外层对应变量的有效状态，防止闭包篡改绕过。
 			if e.Body != nil {
 				ast.Inspect(e.Body, func(n ast.Node) bool {
 					assign, ok := n.(*ast.AssignStmt)
@@ -577,7 +577,7 @@ func inspectWebsocketDials(fset *token.FileSet, fileAST *ast.File, wsAliases, ht
 								st.validOpts[id.Name] = true
 							}
 						} else {
-							// 任何 .HTTPClient = nil/无效值（含通过别名写入）均保守撤销全部追踪的 opts，防止别名绕过（R2 S3）。
+							// 任何 .HTTPClient = nil/无效值（含通过别名写入）均保守撤销全部追踪的 opts，防止别名绕过。
 							clear(st.validOpts)
 						}
 					}
@@ -795,7 +795,7 @@ func isValidHTTPClientExpr(expr ast.Expr, httpAliases map[string]bool, nilClient
 			}
 		}
 	case *ast.CallExpr:
-		// 拦截显式类型转换的 nil，如 (*http.Client)(nil)（R2 S3）。
+		// 拦截显式类型转换的 nil，如 (*http.Client)(nil)。
 		if len(e.Args) == 1 && isNilIdent(e.Args[0]) {
 			return false
 		}
@@ -837,7 +837,7 @@ func exprHasValidHTTPClient(expr ast.Expr, httpAliases map[string]bool, nilClien
 	return false
 }
 
-// TestOutboundASTGuardCatchesAllBypasses 验证 M3 提出的全部绕过写法和新增禁止项均被准确拦截，且合法用法零误报。
+// TestOutboundASTGuardCatchesAllBypasses 验证出站直连绕过写法和禁止项均被准确拦截，且合法用法零误报。
 func TestOutboundASTGuardCatchesAllBypasses(t *testing.T) {
 	badCases := []struct {
 		name string
@@ -1104,7 +1104,7 @@ func goodVar(ctx context.Context, c *http.Client) {
 	}
 }
 
-// TestUPnPStringPolicyGuard 验证 M6b §3 #6 收窄后的 UPnP 写字符串守卫对合法与非法位置均准确判定。
+// TestUPnPStringPolicyGuard 验证收窄后的 UPnP 写字符串守卫对合法与非法位置均准确判定。
 func TestUPnPStringPolicyGuard(t *testing.T) {
 	if v := checkUPnPStringPolicy("internal/device/adapter/upnpigd/client.go", "AddPortMapping DeletePortMapping"); len(v) != 0 {
 		t.Fatalf("expected AddPortMapping/DeletePortMapping allowed inside upnpigd, got: %v", v)
@@ -1144,7 +1144,7 @@ func TestUPnPStringPolicyGuard(t *testing.T) {
 	}
 }
 
-// TestLegoConfigHTTPClientASTGuard 验证 M3a §3.2 守卫要求：
+// TestLegoConfigHTTPClientASTGuard 验证 ACME lego HTTPClient 绑定物理出口的守卫要求：
 // 全仓库所有生产代码中每次构造 lego.Config（lego.NewConfig(...) 或 lego.Config{...}）
 // 均必须显式将 HTTPClient 设置为非 nil 且非默认直连的客户端（来自 netx）。
 func TestLegoConfigHTTPClientASTGuard(t *testing.T) {
@@ -1367,7 +1367,7 @@ func unwrapLegoConfigLit(expr ast.Expr, legoAliases map[string]bool) (*ast.Compo
 	return lit, ok && legoAliases[id.Name] && sel.Sel.Name == "Config"
 }
 
-// TestMihomoWriteClientIsolationGuard 验证 M3a §2.5 / C4 守卫要求：
+// TestMihomoWriteClientIsolationGuard 验证 mihomo 写客户端隔离守卫要求：
 // internal/traffic/... 以及 internal/mihomo 内的只读模块（client.go、gateway.go、hub.go、http.go、service.go）
 // 不得引用 mihomo 写客户端（internal/mihomo/managed 或 ConfigClient）。
 func TestMihomoWriteClientIsolationGuard(t *testing.T) {
@@ -1458,7 +1458,7 @@ func TestMihomoWriteClientIsolationGuard(t *testing.T) {
 	}
 }
 
-// TestNetxICMPNeverUsesRawSocket 验证 M6a D6/A4：internal/netx 全目录生产代码严禁使用 SOCK_RAW 或原始 ICMP 套接字。
+// TestNetxICMPNeverUsesRawSocket 验证：internal/netx 全目录生产代码严禁使用 SOCK_RAW 或原始 ICMP 套接字。
 func TestNetxICMPNeverUsesRawSocket(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -1498,7 +1498,7 @@ func TestNetxICMPNeverUsesRawSocket(t *testing.T) {
 	}
 }
 
-// TestSystemHTTPClientCallerIsolationGuard 验证 M8 R1 M3 守卫要求：
+// TestSystemHTTPClientCallerIsolationGuard 验证 SystemHTTPClient 调用方隔离守卫要求：
 // netx.NewSystemHTTPClient 不绑定物理网卡且启用 ProxyFromEnvironment，全仓库生产代码中仅允许
 // internal/core/update 调用，其余任何包（含 cmd/ 与其他 internal/ 模块）引用均视为越权绕过。
 func TestSystemHTTPClientCallerIsolationGuard(t *testing.T) {
@@ -1572,7 +1572,7 @@ func inspectForbiddenSystemHTTPClient(fset *token.FileSet, fileAST *ast.File) []
 	return violations
 }
 
-// TestParamsTableOwnershipASTGuard 验证 M9 架构边界：
+// TestParamsTableOwnershipASTGuard 验证系统参数表所有权架构边界：
 // PocketBase 内部 _params 表的直接 SQL 访问仅允许出现在 internal/core/settings/ 中，
 // 其他业务与核心包（cmd/ 与 internal/ 生产代码）必须经由 internal/core/settings 读写配置。
 func TestParamsTableOwnershipASTGuard(t *testing.T) {
@@ -1683,7 +1683,7 @@ func isIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
 }
 
-// TestModuleBoundaryImportASTGuard 验证 M9 模块边界守卫：
+// TestModuleBoundaryImportASTGuard 验证模块间导入边界守卫：
 //   - internal/agent、internal/agentd、internal/tunnel、internal/exposure 生产代码不得导入 internal/mihomo/managed（应使用中立包 internal/mihomo/managedspec）；
 //   - internal/agent、internal/agentd 生产代码不得导入 internal/tunnel/frpengine（证书校验应使用 internal/core/tlsutil）；
 //   - internal/ddns/... 与 internal/device/... 生产代码不得导入 internal/netdiag（只读 UPnP 应使用中立包 internal/upnp）。

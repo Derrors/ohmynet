@@ -117,7 +117,7 @@ func TestAgentDAndCmdZeroPocketBaseImports(t *testing.T) {
 	}
 }
 
-// TestStateStoreAtomicPermissionsAndCorruptRejection 覆盖 §7 #11 与 Q1 #1：
+// TestStateStoreAtomicPermissionsAndCorruptRejection 覆盖：
 // 权限 0700/0600、API 与 frps 独立密钥、frps 证书含 IsCA/ServerAuth/SAN、损坏状态拒绝启动不静默重置。
 func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "agent-state")
@@ -146,7 +146,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 		t.Fatalf("expected state.json perm 0600, got %04o", stInfo.Mode().Perm())
 	}
 
-	// 验证 frps 证书符合 Q1 #1（独立 ECDSA 密钥、ServerAuth、IsCA、SAN=ohmynet-frps.internal）
+	// 验证 frps 证书符合要求（独立 ECDSA 密钥、ServerAuth、IsCA、SAN=ohmynet-frps.internal）
 	frpsCertPath, frpsKeyPath := store.FRPSTLSPaths()
 	for _, p := range []string{frpsCertPath, frpsKeyPath} {
 		fi, err := os.Stat(p)
@@ -178,7 +178,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 		t.Fatalf("expected frps cert EKU to include ExtKeyUsageServerAuth")
 	}
 	if agentproto.ComputeSPKISHA256(frpsCert) == store.SPKIFingerprint() {
-		t.Fatalf("Q1 #1 violated: frps TLS key must be separate from agent API SPKI key")
+		t.Fatalf("frps TLS key must be separate from agent API SPKI key")
 	}
 
 	// 再次打开时复用持久化身份，不生成新配对码
@@ -207,7 +207,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 	}
 }
 
-// TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit 覆盖 §7 #1、#2、#3 与 Q4 #3。
+// TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit 覆盖配对、鉴权、两阶段令牌轮换确认/超时、吊销与限流。
 func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	var nowMu sync.Mutex
@@ -358,7 +358,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 200 with token A, got %d", st)
 	}
 
-	// 5. Q4 #3 两阶段换发：超时场景（>10m 未确认 -> pending 作废，旧 token 依然有效）。
+	// 5. 两阶段换发超时场景（>10m 未确认 -> pending 作废，旧 token 依然有效）。
 	stRot1, bodyRot1 := doAuth(http.MethodPost, agentproto.PathTokenRotate, pairA.Token)
 	if stRot1 != http.StatusOK {
 		t.Fatalf("rotate 1 failed: %d %s", stRot1, bodyRot1)
@@ -429,7 +429,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	}
 }
 
-// TestProbeTargetFilterModesAndRateLimit 覆盖 §7 #5 与 §4.1（全量禁止地址表、私网测试开关、tls/nonce/tcp/no_route_family 与限速）。
+// TestProbeTargetFilterModesAndRateLimit 覆盖入站探测目标过滤与限速（全量禁止地址表、私网测试开关、tls/nonce/tcp/no_route_family 与限速）。
 func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	ownIPs := []netip.Addr{
 		netip.MustParseAddr("198.51.100.99"),
@@ -824,7 +824,7 @@ func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 		t.Fatalf("frps token sentinel leaked in GET /v1/frps/config")
 	}
 
-	// 4. Q1 #6：用 frp transport.NewClientTLSConfig 校验内嵌 frps TLS（正确 CA 成功，换 CA 失败）
+	// 4. 用 frp transport.NewClientTLSConfig 校验内嵌 frps TLS（正确 CA 成功，换 CA 失败）
 	caFile := filepath.Join(t.TempDir(), "frps-ca.pem")
 	if err := os.WriteFile(caFile, []byte(pr.AgentInfo.FRPSCACertPEM), 0o600); err != nil {
 		t.Fatal(err)
@@ -835,7 +835,7 @@ func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(frpsPort)), goodTLSCfg)
 	if err != nil {
-		t.Fatalf("Q1 #6: expected TLS handshake with derived agent frps CA to succeed: %v", err)
+		t.Fatalf("expected TLS handshake with derived agent frps CA to succeed: %v", err)
 	}
 	_ = conn.Close()
 
@@ -859,7 +859,7 @@ func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 	}
 	if badConn, badErr := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(frpsPort)), badTLSCfg); badErr == nil {
 		_ = badConn.Close()
-		t.Fatalf("Q1 #6: expected TLS handshake with wrong CA to fail")
+		t.Fatalf("expected TLS handshake with wrong CA to fail")
 	}
 
 	// 5. frps_port 探测：放行当前监听的 bindPort，拒绝未由 frps 监听的端口
@@ -922,7 +922,7 @@ func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 	}
 }
 
-// TestConfirmTokenIdempotentAfterCommit 验证 Q4 #3 边界场景：
+// TestConfirmTokenIdempotentAfterCommit 验证令牌提交后的幂等确认边界场景：
 // confirm 在 agent 侧已提交生效但 HTTP 响应丢包时，ohmynet 重试 confirm 仍返回 200 OK，
 // 同时未轮换过的初始 token 或已被淘汰的旧 token 绝不被 confirm 接受。
 func TestConfirmTokenIdempotentAfterCommit(t *testing.T) {

@@ -615,7 +615,7 @@ export function DiagnosticsPage() {
               </div>
             </div>
 
-            {/* M6a 链路诊断设置 */}
+            {/* 链路诊断设置 */}
             <div className="rounded-lg border border-border/70 p-4 space-y-4">
               <div>
                 <h3 className="text-sm font-semibold">
@@ -919,7 +919,7 @@ function ProfileView({
         </CardContent>
       </Card>
 
-      {/* Inbound Reachability (M3c) */}
+      {/* Inbound Reachability */}
       <InboundReachabilitySection
         inbound={profile.inbound}
         isAdmin={isAdmin}

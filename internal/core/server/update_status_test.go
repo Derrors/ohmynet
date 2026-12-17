@@ -103,7 +103,7 @@ func TestSystemUpdateStatusReadOnlyEndpointAndAuditDrain(t *testing.T) {
 		t.Fatalf("POST /api/system/update-status must not succeed, got %d", recPost.Code)
 	}
 
-	// 5. Verify GET /api/system/update-status is strictly read-only and did NOT drain pending audits (M8 R1 M2)
+	// 5. Verify GET /api/system/update-status is strictly read-only and did NOT drain pending audits
 	pageBefore, err := svcs.Audit.Query(context.Background(), audit.QueryFilter{
 		Action: audit.ActionSystemUpdate,
 	})

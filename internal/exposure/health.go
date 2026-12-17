@@ -15,8 +15,8 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// RefreshAllStatuses 按联动项只读刷新所有已启用 Exposure 的健康状态（每 5 分钟执行一次，M3d §6）。
-// 严格只读外部模块，绝不自动修复或自动切换策略（D5）。
+// RefreshAllStatuses 按联动项只读刷新所有已启用 Exposure 的健康状态（每 5 分钟执行一次）。
+// 严格只读外部模块，绝不自动修复或自动切换策略。
 func (s *Service) RefreshAllStatuses(ctx context.Context) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
@@ -34,7 +34,7 @@ func (s *Service) RefreshAllStatuses(ctx context.Context) {
 	}
 }
 
-// RefreshExposureStatus 对单条 Exposure 执行一次只读健康状态刷新并返回最新视图（M3d §6）。
+// RefreshExposureStatus 对单条 Exposure 执行一次只读健康状态刷新并返回最新视图。
 func (s *Service) RefreshExposureStatus(ctx context.Context, exposureID string) (*ExposureDTO, error) {
 	unlock := s.lockExposure(exposureID)
 	defer unlock()
@@ -92,44 +92,44 @@ func (s *Service) refreshExposureStatusLocked(ctx context.Context, expRec *core.
 		}
 	}
 
-	// 1. 证书健康检查（含复用证书被删除/失效检测，M3d D6 / §6）
+	// 1. 证书健康检查（含复用证书被删除/失效检测）
 	detail.Certificate = s.checkCertificateHealth(ctx, owner, effectiveHost, tlsMode, detail.ReusedCertID)
 	if detail.Certificate != nil && detail.Certificate.Status == StatusDegraded {
 		addDegraded("certificate: " + detail.Certificate.Message)
 	}
 
-	// 2. Ingress 路由健康检查（§6）
+	// 2. Ingress 路由健康检查
 	detail.Ingress = s.checkIngressHealth(ctx, owner, effectiveHost, tlsMode)
 	if detail.Ingress != nil && detail.Ingress.Status == StatusDegraded {
 		addDegraded("ingress: " + detail.Ingress.Message)
 	}
 
-	// 3. FRP 代理健康检查（§6）
+	// 3. FRP 代理健康检查
 	frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec)
 	detail.Tunnel = s.checkTunnelHealth(ctx, owner, effectiveHost, resolvedStrategy, expRec.GetString("frp_server"))
 	if detail.Tunnel != nil && detail.Tunnel.Status == StatusDegraded {
 		addDegraded("frp: " + detail.Tunnel.Message)
 	}
 
-	// 3b. UPnP 端口映射健康检查（M6b §3 #5 / D13 限频观察）
+	// 3b. UPnP 端口映射健康检查（限频观察）
 	detail.PortMapping = s.checkPortMappingHealth(ctx, owner, resolvedStrategy)
 	if detail.PortMapping != nil && detail.PortMapping.Status == StatusDegraded {
 		addDegraded("port_mapping: " + detail.PortMapping.Message)
 	}
 
-	// 4. DNS 记录健康检查（§6）
+	// 4. DNS 记录健康检查
 	detail.DNS = s.checkDNSHealth(ctx, expRec, owner, effectiveHost, resolvedStrategy, frpInfo)
 	if detail.DNS != nil && detail.DNS.Status == StatusDegraded {
 		addDegraded("dns: " + detail.DNS.Message)
 	}
 
-	// 5. Mihomo 托管块按 owner 只读状态检查（§6 / M3：核对本 Exposure 条目是否存在且已应用）
+	// 5. Mihomo 托管块按 owner 只读状态检查（核对本 Exposure 条目是否存在且已应用）
 	detail.Mihomo = s.checkMihomoHealth(ctx, owner, effectiveHost, expRec.GetBool("mihomo_link"), detail.MihomoSyncError)
 	if detail.Mihomo != nil && detail.Mihomo.Status == StatusDegraded {
 		addDegraded("mihomo: " + detail.Mihomo.Message)
 	}
 
-	// 6. D5：若 strategy=auto，只读评估是否有新策略建议（绝不自动切换）
+	// 6. 若 strategy=auto，只读评估是否有新策略建议（绝不自动切换）
 	if expRec.GetString("strategy") == StrategyAuto {
 		detail.SuggestReplan = s.evaluateAutoReplanSuggestion(ctx, expRec, frpInfo)
 	}
@@ -155,7 +155,7 @@ func (s *Service) checkCertificateHealth(ctx context.Context, owner, hostname, t
 		return &ComponentHealth{Status: StatusDegraded, Message: "acme module unavailable"}
 	}
 
-	// 优先校验被复用的外部证书（D6：若被复用的证书被删除、过期或取消 deploy_ingress，立刻标为 degraded）
+	// 优先校验被复用的外部证书（若被复用的证书被删除、过期或取消 deploy_ingress，立刻标为 degraded）
 	if strings.TrimSpace(reusedCertID) != "" {
 		valid, notAfter, reason := s.acme.CertificateCoversHostname(ctx, reusedCertID, hostname)
 		if !valid {
@@ -365,7 +365,7 @@ func (s *Service) checkDNSHealth(ctx context.Context, expRec *core.Record, owner
 		expectedTypes["A"] = pubV4
 		expectedTypes["AAAA"] = s.expectedNASIPv6ForHealth(ctx, expRec)
 	case StrategyPortForward:
-		// M6b D11：port_forward 仅建单条 A 记录（由 upnp_wan 动态跟随；若解析非公网地址则 rec.LastError 非空，下方即判为 degraded）。
+		// port_forward 仅建单条 A 记录（由 upnp_wan 动态跟随；若解析非公网地址则 rec.LastError 非空，下方即判为 degraded）。
 		expectedTypes["A"] = ""
 	}
 

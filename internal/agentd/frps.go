@@ -27,7 +27,7 @@ import (
 
 const (
 	frpsMetricsScopeNote = "今日累计（自 agent 进程启动以来，frps 重启不清零）"
-	maxLogScrubWords     = 64 // B1: 日志擦除表设上限，避免内存无界增长
+	maxLogScrubWords     = 64 // 日志擦除表设上限，避免内存无界增长
 )
 
 var (
@@ -53,7 +53,7 @@ type trackedProxy struct {
 	clientID   string
 }
 
-// genProxyTable 按 frps 实例代次记录当前在线代理与已成功绑定的 TCP 端口（Q2 #2 / #3）。
+// genProxyTable 按 frps 实例代次记录当前在线代理与已成功绑定的 TCP 端口。
 // 每次重启内嵌 frps 时 activeGen 递增，旧代次的 Close 回调不会误删新代次记录，旧代次端口全部作废。
 type genProxyTable struct {
 	mu        sync.RWMutex
@@ -170,7 +170,7 @@ func ensureFRPSRuntimeHooks(logger *slog.Logger) {
 		modelmetrics.EnableMem()
 	})
 
-	// Q2 #1：包装代理工厂仅在进程内执行一次，通过 Run() 成功后记录真实绑定的端口与在线状态。
+	// 包装代理工厂仅在进程内执行一次，通过 Run() 成功后记录真实绑定的端口与在线状态。
 	wrapFactoriesOnce.Do(func() {
 		wrap := func(confType reflect.Type, baseFactory func(*proxy.BaseProxy) proxy.Proxy) {
 			proxy.RegisterProxyFactory(confType, func(bp *proxy.BaseProxy) proxy.Proxy {
@@ -222,7 +222,7 @@ func ensureFRPSRuntimeHooks(logger *slog.Logger) {
 	})
 }
 
-// RegisterLogScrubSecret 注册需从 agent/frps 日志中擦除的敏感凭据（仅允许登记 agent 自己签发或确认过的秘密，B1）。
+// RegisterLogScrubSecret 注册需从 agent/frps 日志中擦除的敏感凭据（仅允许登记 agent 自己签发或确认过的秘密）。
 // 使用写时复制切片并限制最多保留 maxLogScrubWords 条，超出时淘汰最早条目。
 func RegisterLogScrubSecret(secret string) {
 	s := strings.TrimSpace(secret)
@@ -246,7 +246,7 @@ func RegisterLogScrubSecret(secret string) {
 	logScrubWords = next
 }
 
-// UnregisterLogScrubSecret 从日志擦除列表中移除已吊销/换发/作废的旧凭据（B1）。
+// UnregisterLogScrubSecret 从日志擦除列表中移除已吊销/换发/作废的旧凭据。
 func UnregisterLogScrubSecret(secret string) {
 	s := strings.TrimSpace(secret)
 	if s == "" {
@@ -365,7 +365,7 @@ func (m *FRPSManager) BindAddr() string {
 	return m.bindAddr
 }
 
-// ApplyConfig 校验白名单配置 -> 重启内嵌 frps -> 失败时自动回滚至上一版配置 -> 成功后原子持久化状态文件（§2.3）。
+// ApplyConfig 校验白名单配置 -> 重启内嵌 frps -> 失败时自动回滚至上一版配置 -> 成功后原子持久化状态文件。
 func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPSConfig, newToken *string) (string, agentproto.FRPSStatusResponse, error) {
 	normCfg, err := agentproto.NormalizeAndValidateFRPSConfig(rawCfg)
 	if err != nil {
@@ -444,14 +444,14 @@ func (m *FRPSManager) ApplyConfig(expectedVersion string, rawCfg agentproto.FRPS
 	return savedVer, m.statusLocked(), nil
 }
 
-// AllowedFRPSPorts 返回当前代次内嵌 frps 真实监听的 TCP 端口集合（Q2 #3：UDP 绝不放行）。
+// AllowedFRPSPorts 返回当前代次内嵌 frps 真实监听的 TCP 端口集合（UDP 绝不放行）。
 func (m *FRPSManager) AllowedFRPSPorts() []int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.allowedPortsLocked()
 }
 
-// Status 返回当前内嵌 frps 状态与统计（基于 pkg/metrics/mem + 当前代次在线代理表，Q2）。
+// Status 返回当前内嵌 frps 状态与统计（基于 pkg/metrics/mem + 当前代次在线代理表）。
 func (m *FRPSManager) Status() agentproto.FRPSStatusResponse {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -598,7 +598,7 @@ func (m *FRPSManager) buildServerConfig(cfg agentproto.FRPSConfig, token string)
 		MaxPortsPerClient: norm.MaxPortsPerClient,
 		AllowPorts:        allowPorts,
 		Auth: v1.AuthServerConfig{
-			Method: v1.AuthMethodToken, // 固定 token（M3b Q1：oidc 禁用）
+			Method: v1.AuthMethodToken, // 固定 token（oidc 禁用）
 			Token:  token,
 		},
 		Transport: v1.ServerTransportConfig{
@@ -614,7 +614,7 @@ func (m *FRPSManager) buildServerConfig(cfg agentproto.FRPSConfig, token string)
 		Log: v1.LogConfig{
 			Level: norm.LogLevel,
 		},
-		// 显式关闭所有白名单外的能力（§2.3）：
+		// 显式关闭所有白名单外的能力：
 		WebServer:        v1.WebServerConfig{},
 		EnablePrometheus: false,
 		KCPBindPort:      0,

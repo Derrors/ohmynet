@@ -106,7 +106,7 @@ func TestExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
 		t.Fatalf("admin DELETE /api/services/%s expected 200, got %d (%s)", created.ID, delRec.Code, delRec.Body.String())
 	}
 
-	// 4. 默认 EnableFakeDNS=false 时，fake 调试接口绝不注册，返回 404（A1）
+	// 4. 默认 EnableFakeDNS=false 时，fake 调试接口绝不注册，返回 404
 	for _, ep := range []struct {
 		method string
 		path   string

@@ -218,7 +218,7 @@ func appendTunnelApplyStep(plan *reconcile.Plan, st *applyStepsState, owner stri
 	}
 }
 
-// appendPortMappingApplyStep 构建 Phase 1.3b UPnP 端口映射步骤（D12 顺序：ACME → ingress → port_mapping → DNS）。
+// appendPortMappingApplyStep 构建 Phase 1.3b UPnP 端口映射步骤（执行顺序：ACME → ingress → port_mapping → DNS）。
 func appendPortMappingApplyStep(plan *reconcile.Plan, st *applyStepsState, pfPlanResult *device.PortMappingPlanResult) {
 	if pfPlanResult == nil {
 		return
@@ -243,7 +243,7 @@ func appendPortMappingApplyStep(plan *reconcile.Plan, st *applyStepsState, pfPla
 	}
 }
 
-// appendDNSApplySteps 构建 Phase 1.4 DDNS 变更步骤（最后写入，先准备数据路径再引导访客，§4.3）。
+// appendDNSApplySteps 构建 Phase 1.4 DDNS 变更步骤（最后写入，先准备数据路径再引导访客）。
 func (s *Service) appendDNSApplySteps(ctx context.Context, plan *reconcile.Plan, st *applyStepsState, owner string, desiredDNS []desiredDNSItem, ownedDNS []ddns.RecordDTO) error {
 	for _, d := range desiredDNS {
 		key := dnsTupleKey(d.spec.ProviderID, d.spec.Zone, d.spec.Name, d.spec.Type)
@@ -309,7 +309,7 @@ func (s *Service) appendDNSApplySteps(ctx context.Context, plan *reconcile.Plan,
 			}
 
 		case existingLocal == nil && remote != nil:
-			// 远端存在非 ohmynet 管理的同名同类型记录（A3 / B1）：标记覆盖，携带 ExistingRemote 与 Before(Owner="")，
+			// 远端存在非 ohmynet 管理的同名同类型记录：标记覆盖，携带 ExistingRemote 与 Before(Owner="")，
 			// 使 Apply 校验 ID 一致性且回滚时恢复原值并移除本地记录。
 			overwrites = true
 			prevVal = remote.Value

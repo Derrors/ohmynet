@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	// basicAuthVerifiedCacheTTL 为 M4 要求：Basic Auth 成功凭据的 HMAC 缓存有效期（5 分钟）。
+	// basicAuthVerifiedCacheTTL 为 Basic Auth 成功凭据的 HMAC 缓存有效期（5 分钟）。
 	basicAuthVerifiedCacheTTL = 5 * time.Minute
 	// basicAuthVerifiedCacheMax 限制内存缓存条目上限，避免异常流量耗尽内存。
 	basicAuthVerifiedCacheMax = 1024
@@ -51,7 +51,7 @@ type ServiceConfig struct {
 	Secrets            SecretStore
 	CertProvider       CertificateProvider // 必需依赖（亦可启动前经 SetCertificateProvider 注入）
 	Audit              audit.Recorder
-	Reconciler         *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	Reconciler         *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（仅处理 owned 对象）
 	AdminHTTPAddr      string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
 	Logger             *slog.Logger
 	AccessLogger       *slog.Logger
@@ -589,7 +589,7 @@ func (s *Service) clearAuthCache() {
 	s.authCacheMu.Unlock()
 }
 
-// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零入站路由增量（M7 D2/D4）。
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零入站路由增量。
 func (s *Service) DrainInboundStats() []InboundRouteDelta {
 	if s == nil || s.inboundStats == nil {
 		return nil
@@ -885,7 +885,7 @@ func (s *Service) applyListenersLocked(st Settings) {
 	s.listenerMu.Unlock()
 }
 
-// lowPortBindHint 在绑定 1024 以下特权端口遇到 EACCES 时返回排障提示（M8 R1 M1 #3）。
+// lowPortBindHint 在绑定 1024 以下特权端口遇到 EACCES 时返回排障提示。
 func lowPortBindHint(addr string, err error) string {
 	if err == nil || !errors.Is(err, syscall.EACCES) {
 		return ""
@@ -1144,7 +1144,7 @@ func (s *Service) DeleteRoute(ctx context.Context, actor, ip, id string) error {
 // 管理界面保护与辅助逻辑
 // -----------------------------------------------------------------------------
 
-// checkAdminUIProtection 实现 M3a §4.4 管理界面保护（保存时检查）：
+// checkAdminUIProtection 实现管理界面暴露保护（保存时检查）：
 // 解析上游地址，若其指向 ohmynet 管理界面的监听地址（包括通配 0.0.0.0 / :: 对应本机所有地址），
 // 拒绝保存除非显式开启 allow_admin_ui=true。
 func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error {
@@ -1182,7 +1182,7 @@ func (s *Service) checkAdminUIProtection(ctx context.Context, upstreamHost strin
 	return nil
 }
 
-// isAdminUIAddr 判断给定目标 IP 与端口是否指向 ohmynet 管理界面监听地址（供保存时与拨号时复用，S10）。
+// isAdminUIAddr 判断给定目标 IP 与端口是否指向 ohmynet 管理界面监听地址（供保存时与拨号时复用）。
 func (s *Service) isAdminUIAddr(ip netip.Addr, port int) bool {
 	adminAddr := s.adminHTTPAddrValue()
 	if adminAddr == "" || !ip.IsValid() || port <= 0 {
@@ -1246,7 +1246,7 @@ func sha256Sum(raw []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-// DirectTLSProbeInfo 描述当前监听中的 direct 入口端口及其期望证书指纹，供 netdiag §4.2 入站可达性校验使用。
+// DirectTLSProbeInfo 描述当前监听中的 direct 入口端口及其期望证书指纹，供 netdiag 入站可达性校验使用。
 type DirectTLSProbeInfo struct {
 	ListenAddr string
 	Port       int
@@ -1575,7 +1575,7 @@ func (t *adminTokenTransport) CloseIdleConnections() {
 	}
 }
 
-// wrapAdminUIGuardTransport 为未开启 allow_admin_ui 的路由包裹拨号期管理界面保护（S10）：
+// wrapAdminUIGuardTransport 为未开启 allow_admin_ui 的路由包裹拨号期管理界面保护：
 // 防止上游域名在保存时解析失败或 DNS 变更后绕过管理界面保护。
 func (s *Service) wrapAdminUIGuardTransport(tr *http.Transport) *http.Transport {
 	baseDial := tr.DialContext
@@ -1603,7 +1603,7 @@ func (s *Service) wrapAdminUIGuardTransport(tr *http.Transport) *http.Transport 
 	return tr
 }
 
-// FindSecretReferences 返回引用指定 basic_auth 密钥的入口路由列表，供密钥库删除前检查（S13）。
+// FindSecretReferences 返回引用指定 basic_auth 密钥的入口路由列表，供密钥库删除前检查。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	cleanID := strings.TrimSpace(secretID)
 	if cleanID == "" || s.app == nil {

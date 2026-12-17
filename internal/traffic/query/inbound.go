@@ -17,7 +17,7 @@ const (
 
 	// InboundDefaultLimit 为入站列表查询默认返回上限。
 	InboundDefaultLimit = 100
-	// InboundMaxLimit 为入站列表查询强制上限（M7 D5）。
+	// InboundMaxLimit 为入站列表查询强制上限。
 	InboundMaxLimit = 500
 )
 
@@ -109,7 +109,7 @@ type InboundTunnelTrendPoint struct {
 	InboundTunnelMetrics
 }
 
-// GetInboundRetentionDays 返回当前配置的分钟级与小时级保留天数（供前端按保留期置灰超限窗口，M7 R1 M2）。
+// GetInboundRetentionDays 返回当前配置的分钟级与小时级保留天数（供前端按保留期置灰超限窗口）。
 func (r *Repository) GetInboundRetentionDays() (minuteDays, hourlyDays int) {
 	minuteDays = r.router.GetMinuteRetentionDays()
 	hourlyDays = r.router.GetHourlyRetentionDays()
@@ -122,7 +122,7 @@ func (r *Repository) GetInboundRetentionDays() (minuteDays, hourlyDays int) {
 	return minuteDays, hourlyDays
 }
 
-// ResolveInboundWindow 校验入站查询的时间范围与粒度（强制不超过对应粒度的保留期，M7 D5）。
+// ResolveInboundWindow 校验入站查询的时间范围与粒度（强制不超过对应粒度的保留期）。
 //   - 当 start/end 均为空时，按 window（默认 24h，支持 1h/6h/24h/7d/30d）从当前时间回推；
 //   - 粒度为空时自动选择：跨度 ≤ 24h 且在分钟保留期内选 minute，否则选 hourly；
 //   - 明确传入 minute / hourly 时，要求起止时间与跨度严格落在对应保留期内。

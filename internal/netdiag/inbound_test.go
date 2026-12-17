@@ -148,7 +148,7 @@ func reserveFreeLoopbackPortND(t *testing.T) int {
 	return port
 }
 
-// TestClassifyCandidateProbeResult 验证 Q3 #1：
+// TestClassifyCandidateProbeResult 验证：
 // refused / timeout -> blocked，open + nonce_matched -> open，nonce 不匹配 -> nonce_mismatch 等分类。
 func TestClassifyCandidateProbeResult(t *testing.T) {
 	const expectNonce = "0123456789abcdef0123456789abcdef"
@@ -202,7 +202,7 @@ func TestClassifyCandidateProbeResult(t *testing.T) {
 	}
 }
 
-// TestInboundNoAgentNotAnError 验证 §4.2：未配置 VPS agent 时，诊断报告正常成功，Inbound.Status == "no_agent"。
+// TestInboundNoAgentNotAnError 验证：未配置 VPS agent 时，诊断报告正常成功，Inbound.Status == "no_agent"。
 func TestInboundNoAgentNotAnError(t *testing.T) {
 	svc := newTestInboundNetdiagService(t, newLoopbackSysNet())
 	svc.SetInboundDeps(&mockInboundAgentProber{agents: nil}, nil, nil)
@@ -216,7 +216,7 @@ func TestInboundNoAgentNotAnError(t *testing.T) {
 	}
 }
 
-// TestCandidatePortCheckNonceOccupiedTimeoutAndTargetValidation 验证 §7 #6 与 Q3 #2：
+// TestCandidatePortCheckNonceOccupiedTimeoutAndTargetValidation 验证：
 // 1. 仅绑定本机网卡上的具体目标 IP（127.0.0.1），成功端口 nonce 匹配返回 open，完成后立即释放监听；
 // 2. 已被占用端口跳过返回 skipped_in_use；
 // 3. 探测挂起时超过硬超时自动关闭临时监听（本测试注入 200ms 验证 30s 强制关停机制）；
@@ -289,7 +289,7 @@ func TestCandidatePortCheckNonceOccupiedTimeoutAndTargetValidation(t *testing.T)
 		t.Fatalf("expected closed listener Accept() -> net.ErrClosed, got %v", acceptErr)
 	}
 
-	// 2. Q3 #2：非本机网卡 IP 被拒绝
+	// 2. 非本机网卡 IP 被拒绝
 	if _, err := svc.RunCandidatePortCheck(ctx, "admin", "127.0.0.1", netdiag.CandidatePortCheckInput{
 		AgentID:  "ag1",
 		TargetIP: "198.51.100.99",
@@ -298,7 +298,7 @@ func TestCandidatePortCheckNonceOccupiedTimeoutAndTargetValidation(t *testing.T)
 		t.Fatalf("expected ErrInboundInvalid for non-local IP, got %v", err)
 	}
 
-	// 3. Q3 #2：agent 未开启 --allow-private-probe-targets 时拒绝回环/私网 IP
+	// 3. agent 未开启 --allow-private-probe-targets 时拒绝回环/私网 IP
 	if _, err := svc.RunCandidatePortCheck(ctx, "admin", "127.0.0.1", netdiag.CandidatePortCheckInput{
 		AgentID:  "ag-nopriv",
 		TargetIP: "127.0.0.1",
@@ -354,7 +354,7 @@ func TestCandidatePortCheckNonceOccupiedTimeoutAndTargetValidation(t *testing.T)
 	}
 }
 
-// TestInboundIngressTLSCertMatchAndFRPSPortCheck 验证 §4.2：
+// TestInboundIngressTLSCertMatchAndFRPSPortCheck 验证：
 // 1. ingress TLS 探测证书指纹匹配 -> open + cert_matched=true；指纹不匹配 -> cert_mismatch + cert_matched=false；
 // 2. frps_port 探测结果汇总入 InboundReport。
 func TestInboundIngressTLSCertMatchAndFRPSPortCheck(t *testing.T) {
@@ -480,22 +480,22 @@ func (l *closeTrackingListener) Close() error {
 	return l.Listener.Close()
 }
 
-// TestCandidatePortSkippedNonceMismatchAndConcurrentMutex 回归验证 M3、M6 与 S3：
-// 1. M3: ProbeStatusSkipped 归类为 CandidateStatusSkipped（未测），绝不误判为 CandidateStatusBlocked；
-// 2. M6: open + nonce_matched=false 归类为 CandidateStatusNonceMismatch；
-// 3. S3: 并发第二次 RunCandidatePortCheck 返回 ErrCandidateCheckInProgress（而非把第一次监听端口误判为 skipped_in_use）。
+// TestCandidatePortSkippedNonceMismatchAndConcurrentMutex 回归验证：
+// 1. ProbeStatusSkipped 归类为 CandidateStatusSkipped（未测），绝不误判为 CandidateStatusBlocked；
+// 2. open + nonce_matched=false 归类为 CandidateStatusNonceMismatch；
+// 3. 并发第二次 RunCandidatePortCheck 返回 ErrCandidateCheckInProgress（而非把第一次监听端口误判为 skipped_in_use）。
 func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
-	// M3: skipped -> CandidateStatusSkipped (untested, NOT blocked)
+	// skipped -> CandidateStatusSkipped (untested, NOT blocked)
 	skippedRes := netdiag.ClassifyCandidateProbeResult(agentproto.ProbeResult{
 		Port:   8443,
 		Mode:   agentproto.ProbeModeNonce,
 		Status: agentproto.ProbeStatusSkipped,
 	}, "expected-nonce")
 	if skippedRes.Status != netdiag.CandidateStatusSkipped {
-		t.Fatalf("M3 violated: expected CandidateStatusSkipped, got %+v", skippedRes)
+		t.Fatalf("expected CandidateStatusSkipped, got %+v", skippedRes)
 	}
 
-	// M6: open + nonce_matched=false -> CandidateStatusNonceMismatch
+	// open + nonce_matched=false -> CandidateStatusNonceMismatch
 	f := false
 	bannerRes := netdiag.ClassifyCandidateProbeResult(agentproto.ProbeResult{
 		Port:         8443,
@@ -505,10 +505,10 @@ func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
 		NonceMatched: &f,
 	}, "expected-nonce")
 	if bannerRes.Status != netdiag.CandidateStatusNonceMismatch || bannerRes.NonceMatched {
-		t.Fatalf("M6 violated: expected CandidateStatusNonceMismatch, got %+v", bannerRes)
+		t.Fatalf("expected CandidateStatusNonceMismatch, got %+v", bannerRes)
 	}
 
-	// S3: 并发第二次候选端口检查直接返回 ErrCandidateCheckInProgress
+	// 并发第二次候选端口检查直接返回 ErrCandidateCheckInProgress
 	ctx := context.Background()
 	svc := newTestInboundNetdiagService(t, newLoopbackSysNet())
 	probeEntered := make(chan struct{})
@@ -556,7 +556,7 @@ func TestCandidatePortSkippedNonceMismatchAndConcurrentMutex(t *testing.T) {
 		t.Fatalf("first candidate check failed: %v", err)
 	}
 	if !errors.Is(secondErr, netdiag.ErrCandidateCheckInProgress) {
-		t.Fatalf("S3 violated: expected ErrCandidateCheckInProgress for concurrent check, got %v", secondErr)
+		t.Fatalf("expected ErrCandidateCheckInProgress for concurrent check, got %v", secondErr)
 	}
 }
 

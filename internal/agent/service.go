@@ -37,7 +37,7 @@ const (
 
 type coreRecordAlias = core.Record
 
-// SecretStore 定义 agent 模块所需的密钥库接口（支持测试注入写库失败场景，§7 #3）。
+// SecretStore 定义 agent 模块所需的密钥库接口（支持测试注入写库失败场景）。
 type SecretStore interface {
 	Create(ctx context.Context, actor, ip string, in secret.CreateInput) (*secret.Metadata, error)
 	Update(ctx context.Context, actor, ip, id string, in secret.UpdateInput) (*secret.Metadata, error)
@@ -51,7 +51,7 @@ func agentSystemOwner(agentID string) string {
 	return "agent:" + strings.TrimSpace(agentID)
 }
 
-// MihomoOwnerSyncer 定义 agent 同步 mihomo TUN 排除（agent:<id>）的最小接口（D7）。
+// MihomoOwnerSyncer 定义 agent 同步 mihomo TUN 排除（agent:<id>）的最小接口。
 type MihomoOwnerSyncer interface {
 	managedspec.OwnerSyncer
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
@@ -98,7 +98,7 @@ type Service struct {
 	agentLocks map[string]*agentRefMutex
 
 	linkLocksMu    sync.Mutex
-	agentLinkLocks map[string]*agentRefMutex // S4: 仅用于序列化 DeleteAgent 与 tunnel 关联操作（锁序：agentLock -> serverLock -> linkLock）
+	agentLinkLocks map[string]*agentRefMutex // 仅用于序列化 DeleteAgent 与 tunnel 关联操作（锁序：agentLock -> serverLock -> linkLock）
 
 	plans *planstore.Store[*cachedFRPSPlan]
 
@@ -165,14 +165,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// SetFRPServerRefChecker 注入删除 agent 前检查关联 frp_servers 的回调（Q4 #1，遵循模块边界）。
+// SetFRPServerRefChecker 注入删除 agent 前检查关联 frp_servers 的回调（遵循模块边界）。
 func (s *Service) SetFRPServerRefChecker(fn func(ctx context.Context, agentID string) ([]string, error)) {
 	s.hooksMu.Lock()
 	s.frpServerRefChecker = fn
 	s.hooksMu.Unlock()
 }
 
-// SetOnFRPSConfigApplied 注入 agent frps 配置或 CA 更新成功后的回调，用于联动热加载关联 frpc（§5.2、Q1 #4）。
+// SetOnFRPSConfigApplied 注入 agent frps 配置或 CA 更新成功后的回调，用于联动热加载关联 frpc。
 func (s *Service) SetOnFRPSConfigApplied(fn func(ctx context.Context, agentID string)) {
 	s.hooksMu.Lock()
 	s.onFRPSConfigApplied = fn
@@ -211,7 +211,7 @@ func (s *Service) lockAgent(agentID string) func() {
 	return lockRefMutex(&s.locksMu, s.agentLocks, agentID)
 }
 
-// LockAgentLink 获取指定 agent 的关联引用互斥锁（S4）：
+// LockAgentLink 获取指定 agent 的关联引用互斥锁：
 // 用于串行化 DeleteAgent 的引用校验+删除与 tunnel CreateServer/UpdateServer 关联操作，
 // 严格遵守锁序 agentLock -> serverLock -> linkLock，防止并发绕过 409 关联保护且绝不死锁。
 func (s *Service) LockAgentLink(agentID string) func() {
@@ -247,7 +247,7 @@ func lockRefMutex(mapMu *sync.Mutex, table map[string]*agentRefMutex, key string
 	}
 }
 
-// CheckSecretReferences 实现 secret.RefChecker：检查密钥是否正被 agents 或 agent_frps_configs 引用（§5.1）。
+// CheckSecretReferences 实现 secret.RefChecker：检查密钥是否正被 agents 或 agent_frps_configs 引用。
 func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	cleanID := strings.TrimSpace(secretID)
 	if cleanID == "" {
@@ -277,7 +277,7 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 	return refs, nil
 }
 
-// NotifySecretChanged 在密钥库更新或删除密钥后调用（供 Wave 3 server 钩子装配）：
+// NotifySecretChanged 在密钥库更新或删除密钥后调用（由 server 装配钩子触发）：
 // 若变更的密钥正被某 agent 的认证令牌或 frps 配置引用，则立即失效该 agent 缓存的待执行 frps 预览计划，
 // 避免在密钥轮换后应用基于旧密钥生成的过期 diff 计划。
 func (s *Service) NotifySecretChanged(secretID string) {

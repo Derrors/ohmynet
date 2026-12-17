@@ -58,7 +58,7 @@ func normalizeOwnerEntries(entries []OwnerEntrySpec) ([]normalizedOwnerEntry, er
 }
 
 // OwnerSync 将指定外部所有者（例如 "frp_server:<id>"）的期望托管条目同步到所有开启 manage_config=true 的 mihomo 实例。
-//   - 不直接允许外部模块读写 mihomo_managed_entries 表（遵循 design §9 模块边界）；
+//   - 不直接允许外部模块读写 mihomo_managed_entries 表（遵循 docs/design.md §9 模块边界）；
 //   - 对 manage_config=false 的实例跳过且不写库；
 //   - 默认仅写库并生成 Plan 供用户预览确认，不自动 Apply；
 //   - 若某实例显式开启了 auto_apply_owned=true 且 Plan 有变更，则以 actor（如 "system:tunnel"）经由 Reconciler 自动 Apply 并写审计。
@@ -110,7 +110,7 @@ func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []
 	return res, errors.Join(syncErrs...)
 }
 
-// ListOwnersByPrefix 返回所有托管条目中 owned_by 以指定前缀开头的去重有序列表（供外部模块兜底清理孤儿条目，review-1 B3/S4）。
+// ListOwnersByPrefix 返回所有托管条目中 owned_by 以指定前缀开头的去重有序列表（供外部模块兜底清理孤儿条目）。
 func (s *Service) ListOwnersByPrefix(_ context.Context, prefix string) ([]string, error) {
 	p := strings.TrimSpace(prefix)
 	if p == "" {
@@ -186,7 +186,7 @@ func (s *Service) syncOwnerForInstance(
 		return nil, err
 	}
 
-	// M6：若开启 auto_apply_owned，在写入本次 owner 变更前先检查当前配置文件是否与现有托管条目完全同步。
+	// 若开启 auto_apply_owned，在写入本次 owner 变更前先检查当前配置文件是否与现有托管条目完全同步。
 	// 若同步前就已经存在未确认的手动改动（或其他未应用的变更），严禁自动 Apply 将其一并写入 mihomo。
 	autoApplyEligibleBefore := false
 	if inst.GetBool("auto_apply_owned") {
@@ -445,7 +445,7 @@ func (s *Service) ManagedStatusSummary(ctx context.Context) (*ManagedStatusSumma
 }
 
 // OwnerManagedStatus 只读核对指定外部所有者（如 exposure:<id>）的期望条目在各开启 manage_config=true 的
-// mihomo 实例上是否均已写入数据库并应用到配置文件（M3d M3，绝不修改数据库或配置文件）。
+// mihomo 实例上是否均已写入数据库并应用到配置文件（绝不修改数据库或配置文件）。
 func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected []OwnerEntrySpec) (*OwnerEntryStatus, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -598,7 +598,7 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 }
 
 // collectUnmanagedDirectRuleDomains 扫描配置文件 rules 列表中不带 # ohmynet:managed 标记的 DOMAIN,<domain>,DIRECT 规则，
-// 用于在 full 模式下与 M2 重复规则过滤保持一致。
+// 用于在 full 模式下与重复规则过滤逻辑保持一致。
 func collectUnmanagedDirectRuleDomains(rawCfg []byte) map[string]bool {
 	out := make(map[string]bool)
 	doc, lines, _, err := parseSingleYAMLDoc(rawCfg)

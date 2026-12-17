@@ -445,7 +445,7 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 		t.Fatalf("non-whitelisted SOAP action must be blocked before sending any HTTP request")
 	}
 
-	// 3. B1 安全用例：全部伪造来源、主机名、回环 SSRF、跨子网、跨源 controlURL、重定向与非网关 upnp_wan 必须被拒！
+	// 3. 安全用例：全部伪造来源、主机名、回环 SSRF、跨子网、跨源 controlURL、重定向与非网关 upnp_wan 必须被拒！
 	t.Run("B1_rejects_spoofed_sender", func(t *testing.T) {
 		before := serverHits.Load()
 		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/desc.xml", netip.MustParseAddr("192.168.1.50"), egress, false)

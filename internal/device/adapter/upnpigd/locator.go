@@ -1,5 +1,5 @@
-// Package upnpigd 实现基于 UPnP IGD 的端口映射写客户端（docs/design.md §5.11 / M6b D1–D4）。
-// 发现与来源/默认网关/同源校验全部复用 internal/upnp，动作受 D2 严格白名单与 D6 全局开关双重保护。
+// Package upnpigd 实现基于 UPnP IGD 的端口映射写客户端（docs/design.md §5.11）。
+// 发现与来源/默认网关/同源校验全部复用 internal/upnp，动作受严格白名单与全局开关双重保护。
 package upnpigd
 
 import (
@@ -24,7 +24,7 @@ type GatewayEndpoint struct {
 	FriendlyName string
 }
 
-// IGDLocator 定义定位已校验默认网关 IGD 控制端点的唯一接口（M6b §3 #2）。
+// IGDLocator 定义定位已校验默认网关 IGD 控制端点的唯一接口。
 // 生产代码仅存在 NetdiagIGDLocator 一种实现，绝不接受用户手工输入的 IGD 地址或 controlURL。
 type IGDLocator interface {
 	Locate(ctx context.Context) (*GatewayEndpoint, error)
@@ -36,7 +36,7 @@ type NetdiagIGDLocator struct {
 	roClient *upnp.ReadOnlyUPnPClient
 }
 
-// NewNetdiagIGDLocator 创建基于 upnp.ReadOnlyUPnPClient 的生产 IGDLocator（M6b §3 #2）。
+// NewNetdiagIGDLocator 创建基于 upnp.ReadOnlyUPnPClient 的生产 IGDLocator。
 func NewNetdiagIGDLocator(roClient *upnp.ReadOnlyUPnPClient) *NetdiagIGDLocator {
 	return &NetdiagIGDLocator{roClient: roClient}
 }

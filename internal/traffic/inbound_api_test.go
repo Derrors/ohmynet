@@ -43,7 +43,7 @@ func (s *stubInboundLabelResolver) ResolveInboundLabels(_ context.Context) traff
 	return s.snap
 }
 
-// TestInboundTrafficAPIAuthValidationAndLabels 验证 M7 D5 & Q1：
+// TestInboundTrafficAPIAuthValidationAndLabels 验证：
 //  1. 鉴权：5 个 /api/traffic/inbound/* 路由未登录返回 401，viewer 与 admin 均返回 200，且不存在任何写方法（POST/PUT/PATCH/DELETE 均被拒绝）；
 //  2. 参数校验：超出分钟/小时保留期返回 400，limit > 500 或 <= 0 返回 400；
 //  3. 业务语义：已删除路由/服务器标为 deleted=true；XTCP 代理即使无流量行也带 p2p_not_counted=true；Exposure 正确拆分 direct 与 frp。
@@ -100,7 +100,7 @@ func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
 		"/api/traffic/inbound/tunnels",
 	}
 
-	// 1. 鉴权测试（Q1：未登录 401，viewer 200，admin 200，不存在写方法）
+	// 1. 鉴权测试（未登录 401，viewer 200，admin 200，不存在写方法）
 	for _, ep := range endpoints {
 		if rec := env.doReq(http.MethodGet, ep, "", ""); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET %s = %d, want 401", ep, rec.Code)

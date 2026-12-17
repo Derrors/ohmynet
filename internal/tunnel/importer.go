@@ -28,7 +28,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-// poduxRecordIDSuffixRe 匹配 podux 导出时拼在代理名/访问者 serverName 末尾的 "-<15位PocketBase ID>" 后缀（M3b §6、Q2）。
+// poduxRecordIDSuffixRe 匹配 podux 导出时拼在代理名/访问者 serverName 末尾的 "-<15位PocketBase ID>" 后缀。
 var poduxRecordIDSuffixRe = regexp.MustCompile(`^(.+)-([a-z0-9]{15})$`)
 
 // stripPoduxSuffix 去掉 podux 运行期/导出附加的 "-<15位小写字母数字ID>" 后缀。
@@ -115,7 +115,7 @@ type tomlProxyConfig struct {
 	HealthCheck   map[string]any `toml:"healthCheck"`
 	Plugin        map[string]any `toml:"plugin"`
 
-	// 存入 frp_proxies.options（httpPassword 拆入密钥库 http_password，绝不写进 options JSON，Q3）
+	// 存入 frp_proxies.options（httpPassword 拆入密钥库 http_password，绝不写进 options JSON）
 	Locations         []string       `toml:"locations"`
 	HTTPUser          string         `toml:"httpUser"`
 	HTTPPassword      string         `toml:"httpPassword"`
@@ -284,7 +284,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		}
 	}
 
-	// B4/B5：若服务器本身未通过明文凭据或证书校验，禁止导入（绝不静默丢弃、绝不明文入库、绝不回显凭据值）
+	// 若服务器本身未通过明文凭据或证书校验，禁止导入（绝不静默丢弃、绝不明文入库、绝不回显凭据值）
 	if bundle.server.willReject {
 		joined := strings.Join(bundle.server.rejectReasons, "; ")
 		sentinel := ErrInvalidInput
@@ -294,7 +294,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		return nil, fmt.Errorf("%w: server %q cannot be imported: %s", sentinel, bundle.server.name, joined)
 	}
 
-	// 1. 决定目标服务器（S7：仅名称且地址端口全部相同时才匹配复用；仅名称相同但地址端口不同视为冲突）
+	// 1. 决定目标服务器（仅名称且地址端口全部相同时才匹配复用；仅名称相同但地址端口不同视为冲突）
 	exactSrv, nameConflictSrv := s.findExistingServerForImport(bundle.server.name, bundle.server.serverAddr, bundle.server.serverPort)
 	targetServerID := ""
 	targetServerName := bundle.server.name
@@ -329,7 +329,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		res.ServerAction = "created"
 	}
 
-	// B4：新建服务器前，先用与 API 相同的 validateServerInput 校验（不含尚未创建的密钥 ID）
+	// 新建服务器前，先用与 API 相同的 validateServerInput 校验（不含尚未创建的密钥 ID）
 	var validatedServerInput ServerInput
 	srvEnabled := !bundle.server.willDisable
 	if targetServerID == "" {
@@ -345,7 +345,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			Metadatas:             bundle.server.metadatas,
 			TLSClientCert:         bundle.server.tlsClientCert,
 			TLSTrustedCA:          bundle.server.tlsTrustedCA,
-			TLSInsecureSkipVerify: false, // Q5 #4：导入绝不替用户打开跳过校验
+			TLSInsecureSkipVerify: false, // 导入绝不替用户打开跳过校验
 		}
 		if _, verr := s.validateServerInput(ctx, preSrvIn, srvEnabled); verr != nil {
 			return nil, fmt.Errorf("imported server %q rejected: %w", targetServerName, verr)
@@ -426,7 +426,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			pp.action = "renamed"
 		}
 
-		// B4：在创建密钥之前先走与 API 相同的 validateProxyInputCore（明文凭据/私钥 PEM/键冲突在此拦截）
+		// 在创建密钥之前先走与 API 相同的 validateProxyInputCore（明文凭据/私钥 PEM/键冲突在此拦截）
 		pEnabled := !p.willDisable
 		preProxyIn := ProxyInput{
 			Name:          pp.finalName,
@@ -806,7 +806,7 @@ func extractImportZip(raw []byte) ([]byte, map[string]string, error) {
 	files := make(map[string][]byte, len(zr.File))
 
 	for _, f := range zr.File {
-		// M2：严格拒绝符号链接与其他非普通文件（fs.FileMode 不使用 0o170000 掩码，直接判断 IsDir / IsRegular）
+		// 严格拒绝符号链接与其他非普通文件（fs.FileMode 不使用 0o170000 掩码，直接判断 IsDir / IsRegular）
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -944,7 +944,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		warnings = append(warnings, ImportWarning{Code: code, Target: target, Detail: detail})
 	}
 
-	// 检查服务器级 Q1 不支持项
+	// 检查服务器级运行期禁用项
 	srv := parsedImportServer{
 		name:       fmt.Sprintf("%s:%d", cfg.ServerAddr, cfg.ServerPort),
 		serverAddr: cfg.ServerAddr,
@@ -1085,7 +1085,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		srv.tlsTrustedCA = caPEM
 	}
 
-	// Q5 #4（review-1 B1）：TLS 开启（含 wss）但无 CA 时，导入设为 disabled 并提示需要补充 CA 或显式选择不校验；绝不替用户开启不校验。
+	// TLS 开启（含 wss）但无 CA 时，导入设为 disabled 并提示需要补充 CA 或显式选择不校验；绝不替用户开启不校验。
 	if isServerTLSEnabled(srv.transport) && strings.TrimSpace(srv.tlsTrustedCA) == "" && !srv.willReject {
 		reason := "未提供 frps CA，无法校验证书；需要补充 CA，或显式选择不校验"
 		srv.willDisable = true
@@ -1093,7 +1093,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		addWarn(WarnTLSCAMissing, srv.name, reason)
 	}
 
-	// B4：在预览阶段即用存储层同一规则检查 server JSON 字段（metadatas、auth_config），绝不静默丢弃、绝不明文入库
+	// 在预览阶段即用存储层同一规则检查 server JSON 字段（metadatas、auth_config），绝不静默丢弃、绝不明文入库
 	if err := checkNoPlaintextSecretsInJSON("auth_config", srv.authConfig); err != nil {
 		srv.willReject = true
 		srv.rejectReasons = append(srv.rejectReasons, err.Error())
@@ -1105,13 +1105,13 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		addWarn(WarnObjectRejected, srv.name, err.Error())
 	}
 
-	// M7：只有当文件中所有有效代理名和访问者名都带 podux "-<15位ID>" 后缀时才整体剥离，避免把用户自定义名误剥成重名或断连
+	// 只有当文件中所有有效代理名和访问者名都带 podux "-<15位ID>" 后缀时才整体剥离，避免把用户自定义名误剥成重名或断连
 	shouldStripPodux, anyMatchedPodux := detectPoduxSuffixConvention(cfg.Proxies, cfg.Visitors)
 	if !shouldStripPodux && anyMatchedPodux {
 		addWarn(WarnPoduxSuffixKept, srv.name, "mixed naming detected (not all proxies/visitors carry podux ID suffix); kept original names without stripping")
 	}
 
-	// 代理列表解析（含 M7 后缀剥离、重名检测、Q1/Q3/B4/B5/M1 检查）
+	// 代理列表解析（含 podux 后缀剥离、重名检测、运行期禁用项与明文密钥检查）
 	seenProxyNames := map[string]bool{}
 	proxies := make([]parsedImportProxy, 0, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
@@ -1162,7 +1162,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			pp.originalName = rawName
 		}
 
-		// Q3：分离 options 与 httpPassword（绝不将 httpPassword 写入 options JSON）
+		// 分离 options 与 httpPassword（绝不将 httpPassword 写入 options JSON）
 		if len(p.Locations) > 0 {
 			pp.options["locations"] = p.Locations
 		}
@@ -1196,7 +1196,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			pp.secretFields = append(pp.secretFields, "secret_key")
 		}
 
-		// Q3 + Q1 + M1 + B5：先按不区分大小写/下划线规整 plugin 键名，再提取密钥库字段并保留未知字段供 B4 明文守卫拦截
+		// 先按不区分大小写/下划线规整 plugin 键名，再提取密钥库字段并保留未知字段供明文守卫拦截
 		if len(p.Plugin) > 0 {
 			canonPlug, cerr := frpengine.CanonicalizePluginMap(p.Plugin)
 			if cerr != nil {
@@ -1247,14 +1247,14 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 							}
 						}
 					default:
-						// B4：不再静默丢弃未知凭据键，交由下方明文守卫显式拒绝该代理并在预览中列出原因
+						// 不再静默丢弃未知凭据键，交由下方明文守卫显式拒绝该代理并在预览中列出原因
 						pp.plugin[k] = v
 					}
 				}
 			}
 		}
 
-		// Q1 + M1 运行期禁用检测（均读取规整后的规范键名）
+		// 运行期禁用项与插件目标字面量检测（均读取规整后的规范键名）
 		if !frpengine.AllowedRuntimeProxyTypes[pType] {
 			reason := fmt.Sprintf("proxy type %q is disabled at runtime", pType)
 			pp.willDisable = true
@@ -1293,7 +1293,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 			}
 		}
 
-		// B4：在预览阶段即用与 API 相同的明文凭据规则校验代理 JSON 字段，未通过的对象标记拒绝并在预览说明原因
+		// 在预览阶段即用与 API 相同的明文凭据规则校验代理 JSON 字段，未通过的对象标记拒绝并在预览说明原因
 		for _, pair := range []struct {
 			field string
 			val   map[string]any
@@ -1313,7 +1313,7 @@ func parseTomlToBundle(format string, tomlBytes []byte, zipCerts map[string]stri
 		proxies = append(proxies, pp)
 	}
 
-	// 访问者列表解析（M7：与代理共享同一剥离判定，遵循 Q2）
+	// 访问者列表解析（与代理共享同一剥离判定）
 	seenVisitorNames := map[string]bool{}
 	visitors := make([]parsedImportVisitor, 0, len(cfg.Visitors))
 	for _, v := range cfg.Visitors {
@@ -1502,7 +1502,7 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 	}
 }
 
-// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同，含其他服务器已发布 applied.Name）。
+// findExistingServerForImport 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同，含其他服务器已发布 applied.Name）。
 func (s *Service) findExistingServerForImport(name, addr string, port int) (exactMatch *core.Record, nameOnlyConflict *core.Record) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
@@ -1611,7 +1611,7 @@ func cleanImportedSecret(val string) string {
 	return v
 }
 
-// detectPoduxSuffixConvention 遵循 review-1 M7：仅当导入文件中所有有效代理与访问者的名字都符合 podux 后缀格式时才剥离。
+// detectPoduxSuffixConvention 仅当导入文件中所有有效代理与访问者的名字都符合 podux 后缀格式时才剥离。
 func detectPoduxSuffixConvention(proxies []tomlProxyConfig, visitors []tomlVisitorConfig) (allMatched bool, anyMatched bool) {
 	total := 0
 	all := true
@@ -1682,7 +1682,7 @@ func resolveImportedPEM(raw string, zipCerts map[string]string, allowPrivateKey 
 	if content == "" || content == frpengine.RedactedValue {
 		return "", false, nil
 	}
-	// B5：无论内联还是来自 zip 文件，公开证书/CA 字段只接受 CERTIFICATE PEM 块，严禁私钥或其他块进入公开列！
+	// 无论内联还是来自 zip 文件，公开证书/CA 字段只接受 CERTIFICATE PEM 块，严禁私钥或其他块进入公开列！
 	if !allowPrivateKey {
 		if err := frpengine.ValidatePublicCertificatePEM(content); err != nil {
 			return "", false, err

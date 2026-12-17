@@ -36,7 +36,7 @@ const (
 	defaultResolveInterval = 10 * time.Minute
 )
 
-// SecretStore 定义 tunnel 模块依赖的最小密钥库接口（遵循 design §9 模块边界）。
+// SecretStore 定义 tunnel 模块依赖的最小密钥库接口（遵循 docs/design.md §9 模块边界）。
 type SecretStore interface {
 	Create(ctx context.Context, actor, ip string, in secret.CreateInput) (*secret.Metadata, error)
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
@@ -52,7 +52,7 @@ type ManagedSyncer interface {
 	ListOwnersByPrefix(ctx context.Context, prefix string) ([]string, error)
 }
 
-// AgentProvider 定义 tunnel 模块按 agent ID 读取派生 frps 连接配置与关联锁的最小接口（design §9，禁止直接查询 agents 表）。
+// AgentProvider 定义 tunnel 模块按 agent ID 读取派生 frps 连接配置与关联锁的最小接口（docs/design.md §9，禁止直接查询 agents 表）。
 type AgentProvider interface {
 	ResolveLinkedServerConfig(ctx context.Context, agentID string) (*AgentLinkedServerSpec, error)
 	LockAgentLink(agentID string) func()
@@ -120,8 +120,8 @@ type Service struct {
 	agentSyncLocksMu sync.Mutex
 	agentSyncLocks   map[string]*refMutex
 
-	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
-	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放（M3b review-2 §2 #2）。
+	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步。
+	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放。
 	serverLocksMu sync.Mutex
 	serverLocks   map[string]*refMutex
 
@@ -163,7 +163,7 @@ type Service struct {
 	onAgentSyncLockContendedHook func(agentID string)
 }
 
-// ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
+// ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag 链路诊断读取，绝不触发新连接）。
 type ServerStatusSummary struct {
 	ID                string `json:"id"`
 	Name              string `json:"name"`
@@ -549,7 +549,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶，M7 D3/D4）。
+// DrainInboundStats 原子交换并取出自上次刷盘以来的全部非零 frpc 入站隧道增量（含兜底 unknown 桶）。
 func (s *Service) DrainInboundStats() []frpengine.InboundTunnelDelta {
 	if s == nil || s.engine == nil {
 		return nil
@@ -566,7 +566,7 @@ func (s *Service) Engine() *frpengine.Engine {
 }
 
 // -----------------------------------------------------------------------------
-// 密钥引用检查（M3a S13 / M3b §2 & Q3 #3）与密文更新通知
+// 密钥引用检查与密文更新通知
 // -----------------------------------------------------------------------------
 
 // FindSecretReferences 检查指定密钥 ID 是否正被任何 frp_servers、frp_proxies 或 frp_visitors
@@ -762,7 +762,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 }
 
 // -----------------------------------------------------------------------------
-// 校验与辅助函数（Q1、Q3）
+// 校验与辅助函数
 // -----------------------------------------------------------------------------
 
 func (s *Service) validateFRPSecretRef(ctx context.Context, field, secretID string) (string, error) {

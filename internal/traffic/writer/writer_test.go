@@ -278,7 +278,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 	})
 }
 
-// TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites 验证 B2：
+// TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites 验证：
 // 当写协程已开始执行事务且调用方 ctx 在提交前到期时，enqueue 必须等待事务的真实结果，
 // 防止调用方误判超时并把已提交批次重新放回缓冲导致二次写库。
 func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
@@ -331,7 +331,7 @@ func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
 	}
 }
 
-// TestWriterEnqueueCanceledBeforeStartSkipsWrite 验证 B2 另一侧：
+// TestWriterEnqueueCanceledBeforeStartSkipsWrite 验证入队后尚未执行即取消的语义：
 // 任务仍在队列等待、尚未被写协程接手前 ctx 已到期，应跳过执行且返回 ctx 错误、不写库。
 func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	db, w := newTestWriter(t)
@@ -386,7 +386,7 @@ func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	}
 }
 
-// TestWriterLockWaitMetrics 验证 R2 S5：Writer 准确记录提交锁等待耗时分位数与最大值。
+// TestWriterLockWaitMetrics 验证：Writer 准确记录提交锁等待耗时分位数与最大值。
 func TestWriterLockWaitMetrics(t *testing.T) {
 	_, w := newTestWriter(t)
 	w.RecordLockWait(5 * time.Millisecond)

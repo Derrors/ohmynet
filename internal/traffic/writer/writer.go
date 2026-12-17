@@ -61,7 +61,7 @@ type CountryUpdate struct {
 	TimestampMS int64
 }
 
-// FlushMetrics 记录刷盘次数、最近刷盘时间、刷盘耗时与提交锁等待耗时分位数（供状态接口、压测与慢查询排查使用，R2 S5）。
+// FlushMetrics 记录刷盘次数、最近刷盘时间、刷盘耗时与提交锁等待耗时分位数（供状态接口、压测与慢查询排查使用）。
 type FlushMetrics struct {
 	FlushCount     int64     `json:"flush_count"`
 	FailedFlushes  int64     `json:"failed_flushes"`
@@ -115,7 +115,7 @@ type Writer struct {
 	durations      []time.Duration // 保留最近 200 次刷盘耗时计算 P95
 	lastLockWait   time.Duration
 	maxLockWait    time.Duration
-	lockWaits      []time.Duration // 保留最近 200 次提交锁等待耗时计算 P95（R2 S5）
+	lockWaits      []time.Duration // 保留最近 200 次提交锁等待耗时计算 P95
 }
 
 // New 创建并启动单写协程 Writer。
@@ -172,7 +172,7 @@ func (w *Writer) loop() {
 			continue
 		}
 		// 一旦写协程接手任务，脱离调用方 ctx 取消信号并赋予独立执行超时，
-		// 保证事务提交/回滚结果唯一确定，调用方始终等待真实结果而不发生二次写库（B2）。
+		// 保证事务提交/回滚结果唯一确定，调用方始终等待真实结果而不发生二次写库。
 		execCtx, cancel := context.WithTimeout(context.WithoutCancel(job.ctx), w.execTimeout)
 		err := job.fn(execCtx)
 		cancel()
@@ -215,7 +215,7 @@ func (w *Writer) enqueue(ctx context.Context, fn func(context.Context) error) er
 	}
 }
 
-// RecordLockWait 记录一次刷盘提交阶段等待实例写锁的耗时（用于排查慢查询拖住刷盘，R2 S5）。
+// RecordLockWait 记录一次刷盘提交阶段等待实例写锁的耗时（用于排查慢查询拖住刷盘）。
 func (w *Writer) RecordLockWait(wait time.Duration) {
 	if wait < 0 {
 		wait = 0
@@ -296,7 +296,7 @@ func (w *Writer) WriteTrafficBatch(ctx context.Context, instanceID string, updat
 }
 
 // WriteTrafficBatchWithCommit 与 WriteTrafficBatch 相同，但允许在提交临界区内注入 commitFn
-// 以将 tx.Commit() 与内存实时增量清空包裹在同一实例写锁内原子完成（M1）。
+// 以将 tx.Commit() 与内存实时增量清空包裹在同一实例写锁内原子完成。
 func (w *Writer) WriteTrafficBatchWithCommit(ctx context.Context, instanceID string, updates []TrafficUpdate, commitFn func(commit func() error) error) error {
 	if len(updates) == 0 {
 		return nil
@@ -314,7 +314,7 @@ func (w *Writer) WriteCountryBatch(ctx context.Context, instanceID string, updat
 	return w.WriteCountryBatchWithCommit(ctx, instanceID, updates, nil)
 }
 
-// WriteCountryBatchWithCommit 与 WriteCountryBatch 相同，支持传入 commitFn 将事务提交与实时国家增量清空原子化（M1）。
+// WriteCountryBatchWithCommit 与 WriteCountryBatch 相同，支持传入 commitFn 将事务提交与实时国家增量清空原子化。
 func (w *Writer) WriteCountryBatchWithCommit(ctx context.Context, instanceID string, updates []CountryUpdate, commitFn func(commit func() error) error) error {
 	if len(updates) == 0 {
 		return nil

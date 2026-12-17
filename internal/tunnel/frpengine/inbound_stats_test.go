@@ -209,7 +209,7 @@ func (o *testInboundObserver) OnProxiesObserved(serverID string, states []ProxyR
 	}
 }
 
-// TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart 验证 M7 D3 & C2：
+// TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart 验证：
 //  1. 进程级 RegisterProxyFactory 仅注册一次（InboundFactoryInstallCount == 1）；
 //  2. 两个独立 frp_server（srvAlpha / srvBeta）使用完全相同的代理名 "shared-web"，字节与连接数严格分离且逐字节一致；
 //  3. frpc 重启后计数继续累加，不清零、不重复；
@@ -459,7 +459,7 @@ func (noopDiscardConn) Read(b []byte) (int, error)  { return len(b), nil }
 func (noopDiscardConn) Write(b []byte) (int, error) { return len(b), nil }
 func (noopDiscardConn) Close() error                { return nil }
 
-// BenchmarkFRPCTunnelCountingConn_32KiB 验证 M7 C5：frpc workConn 热路径读写严格 0 allocs/op。
+// BenchmarkFRPCTunnelCountingConn_32KiB 验证：frpc workConn 热路径读写严格 0 allocs/op。
 func BenchmarkFRPCTunnelCountingConn_32KiB(b *testing.B) {
 	reg := NewInboundTunnelRegistry()
 	ctr := reg.GetOrCreate("srv-bench", "web", "tcp")

@@ -21,9 +21,9 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// ApplyPlan 异步执行已预览的聚合 Plan（M3d D7 / §4.4 / A3）：
+// ApplyPlan 异步执行已预览的聚合 Plan：
 //   - 同步完成 Plan 校验（存在/未用/未过期）、单实例并发互斥、指纹重算（409）、
-//     以及 Apply 时刻远端 DNS 重检与 confirm_overwrite 校验（A3）；
+//     以及 Apply 时刻远端 DNS 重检与 confirm_overwrite 校验；
 //   - 落库 running job 并将 Exposure 置为 applying，启动后台协程按顺序执行并按逆序回滚；
 //   - 立即返回 202 Accepted 对应的 ApplyAcceptedResponse。
 func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID string, req ApplyRequest) (*ApplyAcceptedResponse, error) {
@@ -39,7 +39,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 		return nil, fmt.Errorf("%w: referenced service %q not found", ErrPrecheckFailed, expRec.GetString("service"))
 	}
 
-	// 单 Exposure 并发 Apply 互斥（D7 / §4.4）
+	// 单 Exposure 并发 Apply 互斥
 	s.jobsMu.Lock()
 	_, hasActive := s.activeJobs[expRec.Id]
 	s.jobsMu.Unlock()
@@ -67,7 +67,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 	planCopy := clonePlan(pending.plan)
 	dnsChecks := append([]plannedDNSCheck(nil), pending.dnsChecks...)
 
-	// 重算 plan_fingerprint，校验 Exposure / Service / 派生 agent 配置 / 复用证书 / owned 对象未在预览后发生变化（§4.4 / S1）
+	// 重算 plan_fingerprint，校验 Exposure / Service / 派生 agent 配置 / 复用证书 / owned 对象未在预览后发生变化
 	owner := OwnerKey(expRec.Id)
 	ownedCerts, ownedRoutes, ownedProxies, ownedDNS, ownedPM, err := s.snapshotOwnerResources(ctx, owner)
 	if err != nil {
@@ -78,7 +78,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 		return nil, ErrPlanFingerprintMismatch
 	}
 
-	// A3：在 Apply 时刻重新观察远端 DNS 状态并强制校验 confirm_overwrite
+	// 在 Apply 时刻重新观察远端 DNS 状态并强制校验 confirm_overwrite
 	if len(dnsChecks) > 0 && s.ddns != nil {
 		var unconfirmed []OverwriteRecordSummary
 		for _, chk := range dnsChecks {
@@ -99,7 +99,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, exposureID, planID s
 					})
 					continue
 				}
-				// 已显式 confirm_overwrite=true：按 Apply 时刻最新远端状态更新 Change 与 ExistingRemote，保证 B1 校验 ID 一致且回滚恢复原值
+				// 已显式 confirm_overwrite=true：按 Apply 时刻最新远端状态更新 Change 与 ExistingRemote，保证校验 ID 一致且回滚恢复原值
 				if chk.ChangeIndex >= 0 && chk.ChangeIndex < len(planCopy.Changes) {
 					chg := &planCopy.Changes[chk.ChangeIndex]
 					if afterSt, ok := chg.After.(*ddns.ChangeState); ok && afterSt != nil {
@@ -350,7 +350,7 @@ func (s *Service) runApplyJob(
 		return
 	}
 
-	// D3 / M3：先在 Apply 成功后执行 mihomo OwnerSync（不进入 Exposure 回滚链，但失败必须反映在状态与 health 中）
+	// 先在 Apply 成功后执行 mihomo OwnerSync（不进入 Exposure 回滚链，但失败必须反映在状态与 health 中）
 	var mihomoSyncNote string
 	if s.mihomoManaged != nil {
 		if pending.action == PlanActionDelete || pending.action == PlanActionDisable || !mihomoLink {
@@ -374,7 +374,7 @@ func (s *Service) runApplyJob(
 	case PlanActionDelete:
 		if freshExp, fErr := s.findExposureRecord(exposureID); fErr == nil {
 			if delErr := s.app.Delete(freshExp); delErr != nil {
-				// M7 #2：不能只写日志而让 Exposure 一直卡在 applying；明确标为 error 并让 job 体现该故障。
+				// 不能只写日志而让 Exposure 一直卡在 applying；明确标为 error 并让 job 体现该故障。
 				deleteRecordErr = delErr
 				errText := truncateErr("managed resources removed, but failed to delete exposure record: " + delErr.Error())
 				s.logger.Error("failed to delete exposure record after plan succeeded", "exposure_id", exposureID, "error", delErr)
@@ -418,7 +418,7 @@ func (s *Service) runApplyJob(
 			if detail == nil {
 				detail = &ExposureStatusDetail{}
 			}
-			// M5：记录已生效的 hostname（而非未 Apply 的编辑值）；M3：记录本次 OwnerSync 成败。
+			// 记录已生效的 hostname（而非未 Apply 的编辑值），同时记录本次 OwnerSync 成败。
 			detail.AppliedHostname = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 			detail.ReusedCertID = pending.reusedCertID
 			detail.MihomoSyncError = mihomoSyncNote
@@ -453,7 +453,7 @@ func (s *Service) runApplyJob(
 		}
 	}
 
-	// §4.3 / M5：Apply、禁用、删除落库后刷新 traffic 模块自有域名缓存
+	// Apply、禁用、删除落库后刷新 traffic 模块自有域名缓存
 	s.notifyOwnDomainsChanged()
 
 	if deleteRecordErr != nil {
@@ -475,7 +475,7 @@ func (s *Service) runApplyJob(
 		return
 	}
 
-	// §6：Apply 成功后按联动项刷新一次只读状态（含 M3 按 owner 核对 mihomo 状态）
+	// Apply 成功后按联动项刷新一次只读状态（含按 owner 核对 mihomo 状态）
 	if pending.action == PlanActionApply || pending.action == PlanActionEnable {
 		if pending.resolvedStrategy == StrategyFRP || pending.resolvedStrategy == StrategyHybrid {
 			s.waitBrieflyForFRPProxyOnline(ctx, owner)
@@ -614,7 +614,7 @@ func isPortMappingDisabledError(err error) bool {
 	return errors.As(err, &pmErr) && pmErr != nil && pmErr.ReasonCode == device.ReasonPortMappingDisabled
 }
 
-// GetJob 返回单个异步 Apply 任务状态与执行结果（D7）。
+// GetJob 返回单个异步 Apply 任务状态与执行结果。
 func (s *Service) GetJob(jobID string) (*JobDTO, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionExposureJobs, strings.TrimSpace(jobID))
 	if err != nil {
@@ -1115,7 +1115,7 @@ func extractMihomoSyncError(res *managedspec.OwnerSyncResult, err error) string 
 	return redact.TextWithKey(nil, strings.Join(parts, "; "))
 }
 
-// RetryMihomoSync 单独重试该 Exposure 的 mihomo OwnerSync（不重建或重跑 Exposure 聚合 Plan，M3d M3）。
+// RetryMihomoSync 单独重试该 Exposure 的 mihomo OwnerSync（不重建或重跑 Exposure 聚合 Plan）。
 func (s *Service) RetryMihomoSync(ctx context.Context, actor, ip, exposureID string) (*ExposureDTO, error) {
 	unlock := s.lockExposure(exposureID)
 	defer unlock()

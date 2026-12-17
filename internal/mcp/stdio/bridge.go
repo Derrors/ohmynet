@@ -1,7 +1,7 @@
 // Package stdio 实现 `ohmynet mcp` 薄桥子命令：通过官方 MCP Go SDK 在 stdio 上提供只读 MCP 协议，
 // 并将工具清单与工具调用转发给 ohmynet 服务端 `/api/mcp/v1/*`。
 //
-// 安全边界（D1/D11/D12/§6）：
+// 安全边界：
 //   - 不打开数据库、不读取数据目录、不监听任何端口、不导入任何业务包或 PocketBase；
 //   - 全部网络请求经 internal/netx 发起，禁止重定向，超时 30 秒；
 //   - stdout 专用于 MCP JSON-RPC 协议帧，日志仅输出到 stderr 且永不含 token 明文。
@@ -30,11 +30,11 @@ import (
 )
 
 const (
-	// DefaultServerURL 为 `ohmynet mcp` 默认连接的本地 ohmynet 控制面地址（D11）。
+	// DefaultServerURL 为 `ohmynet mcp` 默认连接的本地 ohmynet 控制面地址。
 	DefaultServerURL = "http://127.0.0.1:8787"
-	// EnvMCPToken 为读取 MCP token 的默认环境变量名（D11）。
+	// EnvMCPToken 为读取 MCP token 的默认环境变量名。
 	EnvMCPToken = "OHMYNET_MCP_TOKEN"
-	// DefaultHTTPTimeout 为单次服务端 HTTP 请求超时（D11：30 秒）。
+	// DefaultHTTPTimeout 为单次服务端 HTTP 请求超时（30 秒）。
 	DefaultHTTPTimeout = 30 * time.Second
 	// MaxHTTPResponseBytes 为单次服务端 HTTP 响应读取字节上限（防异常大包占用内存）。
 	MaxHTTPResponseBytes = 512 * 1024
@@ -47,7 +47,7 @@ var (
 	ErrInvalidTokenFile = errors.New("invalid mcp token file")
 	// ErrMissingToken 表示环境变量 OHMYNET_MCP_TOKEN 与 --token-file 均未提供有效 token。
 	ErrMissingToken = errors.New("missing MCP token (set OHMYNET_MCP_TOKEN or --token-file)")
-	// ErrRedirectRejected 表示服务端返回 3xx 重定向，客户端已拒绝跟随（D11）。
+	// ErrRedirectRejected 表示服务端返回 3xx 重定向，客户端已拒绝跟随。
 	ErrRedirectRejected = errors.New("redirects are not allowed for MCP client")
 )
 
@@ -96,7 +96,7 @@ type Bridge struct {
 	logger      *slog.Logger
 }
 
-// NewCommand 构建 `ohmynet mcp` 子命令（D11：不提供 --token 参数，只支持 --server 与 --token-file / OHMYNET_MCP_TOKEN）。
+// NewCommand 构建 `ohmynet mcp` 子命令（不提供 --token 参数，只支持 --server 与 --token-file / OHMYNET_MCP_TOKEN）。
 func NewCommand(logger *slog.Logger) *cobra.Command {
 	var (
 		serverURL string
@@ -141,7 +141,7 @@ func NewCommand(logger *slog.Logger) *cobra.Command {
 	return cmd
 }
 
-// LoadToken 从 --token-file 或环境变量 OHMYNET_MCP_TOKEN 读取 MCP token（D11）。
+// LoadToken 从 --token-file 或环境变量 OHMYNET_MCP_TOKEN 读取 MCP token。
 // 当 tokenFile 权限宽于 0600（任一 group/other 权限位非零）时拒绝启动。
 func LoadToken(tokenFile string, envLookup func(string) string) (string, error) {
 	path := strings.TrimSpace(tokenFile)
@@ -177,7 +177,7 @@ func LoadToken(tokenFile string, envLookup func(string) string) (string, error) 
 	return tok, nil
 }
 
-// ValidateServerURL 校验 D11 规定的服务端地址策略：
+// ValidateServerURL 校验 MCP stdio 桥接的服务端地址安全策略：
 //   - 仅允许 http:// 或 https://，禁止 userinfo、query 与 fragment；
 //   - http:// 仅允许回环地址（127.0.0.0/8、::1、localhost）或私网地址（RFC 1918、IPv6 ULA fc00::/7），拒绝公网明文 HTTP；
 //   - https:// 允许任意非 fake-ip 地址。
@@ -322,7 +322,7 @@ func (b *Bridge) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 func (b *Bridge) doSameOrigin(ctx context.Context, method, relPath string, payload []byte) ([]byte, int, error) {
 	reqURL := *b.baseURL
 	reqURL.Path = b.baseURL.Path + relPath
-	// D11：强制同源校验，确保 token 绝不发送到 --server 之外的任何源。
+	// 强制同源校验，确保 token 绝不发送到 --server 之外的任何源。
 	if reqURL.Scheme != b.baseURL.Scheme || reqURL.Host != b.baseURL.Host {
 		return nil, 0, fmt.Errorf("refusing cross-origin MCP request to %s", reqURL.Host)
 	}
@@ -347,7 +347,7 @@ func (b *Bridge) doSameOrigin(ctx context.Context, method, relPath string, paylo
 	}
 	defer resp.Body.Close()
 
-	// D11：显式拒绝一切 3xx 重定向，不跟随且不透传 token。
+	// 显式拒绝一切 3xx 重定向，不跟随且不透传 token。
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, resp.StatusCode, fmt.Errorf("%w (HTTP %d)", ErrRedirectRejected, resp.StatusCode)
 	}

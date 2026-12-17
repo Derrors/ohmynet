@@ -185,7 +185,7 @@ func setupFullMCPServerEnv(t *testing.T, onOutbound func(netx.TraceEvent)) (core
 	return app, svcs, se, mux, mkUser("admin@example.com", auth.RoleAdmin), mkUser("viewer@example.com", auth.RoleViewer)
 }
 
-// TestMCPAuthIsolationAcrossAllRegisteredRoutes 覆盖 M6c §7 #2 / D2 / D13：
+// TestMCPAuthIsolationAcrossAllRegisteredRoutes 覆盖：
 // 遍历服务端全部已注册路由（含 GET/POST/PUT/PATCH/DELETE），证明：
 // 1. 使用有效 MCP token 访问 /api/mcp/v1/* 以外的全部受保护业务路由一律返回 401；
 // 2. 使用管理员/查看者会话 JWT 访问 /api/mcp/v1/* 一律返回 401。
@@ -252,7 +252,7 @@ func TestMCPAuthIsolationAcrossAllRegisteredRoutes(t *testing.T) {
 				rec := httptest.NewRecorder()
 				mux.ServeHTTP(rec, req)
 				if rec.Code != http.StatusUnauthorized {
-					t.Fatalf("D2 violation: %s JWT on %s %s returned %d, want 401", roleTok.role, method, targetPath, rec.Code)
+					t.Fatalf("%s JWT on %s %s returned %d, want 401", roleTok.role, method, targetPath, rec.Code)
 				}
 			}
 			continue
@@ -276,7 +276,7 @@ func TestMCPAuthIsolationAcrossAllRegisteredRoutes(t *testing.T) {
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
 			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("D2/D13 violation: MCP token on %s %s (%s) returned HTTP %d (body=%s), want 401",
+				t.Fatalf("MCP token on %s %s (%s) returned HTTP %d (body=%s), want 401",
 					m, targetPath, rt.Path, rec.Code, rec.Body.String())
 			}
 			checkedProtected++
@@ -296,7 +296,7 @@ func snapshotBusinessCollections(t *testing.T, app core.App) map[string]string {
 	}
 	snap := make(map[string]string, len(cols))
 	for _, col := range cols {
-		// D3/§7 #3：排除系统表、audit_logs（每次调用写审计）与 mcp_tokens（last_used_at 按分钟更新）。
+		// 排除系统表、audit_logs（每次调用写审计）与 mcp_tokens（last_used_at 按分钟更新）。
 		if strings.HasPrefix(col.Name, "_") ||
 			col.Name == collections.CollectionAuditLogs ||
 			col.Name == collections.CollectionMCPTokens {
@@ -317,7 +317,7 @@ func snapshotBusinessCollections(t *testing.T, app core.App) map[string]string {
 	return snap
 }
 
-// TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E 覆盖 M6c §7 #3/#4/#8：
+// TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E 覆盖：
 // - 预置 6 类完整样本数据及各类 Secret（FRP token / DNS 凭据 / mihomo secret / ONT 密码 / Basic Auth / 订阅 URL / 设备订阅 token）；
 // - 使用官方 Go SDK MCP 客户端经 stdio 桥接连接完整 httptest 服务端，列出并调用全部 14 个工具；
 // - 断言：调用期间零出站（netx tracer 0 事件）、所有业务集合快照前后字节级一致、所有工具返回不含任何预置密文明文。
@@ -338,7 +338,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 
 	ctx := context.Background()
 
-	// 1. 预置各类 Secret 诱饵（D9：后续所有 14 个工具输出都不得含任何明文）
+	// 1. 预置各类 Secret 诱饵（后续所有 14 个工具输出都不得含任何明文）
 	secretCanaries := []string{
 		"CANARY_FRP_TOKEN_9911",
 		"CANARY_DNS_CRED_8822",
@@ -633,7 +633,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	traceActive = true
 	traceMu.Unlock()
 
-	// 5. 启动 stdio.Bridge + 官方 Go SDK MCP Client 经内存管道端到端通信（§7 #8）
+	// 5. 启动 stdio.Bridge + 官方 Go SDK MCP Client 经内存管道端到端通信
 	bridge, err := stdio.NewBridge(stdio.BridgeConfig{
 		ServerURL: httpSrv.URL,
 		Token:     createdTok.PlaintextToken,
@@ -663,7 +663,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 	defer session.Close()
 
-	// 5a. ListTools 必须返回 15 个只读工具（含 M7 get_inbound_traffic）
+	// 5a. ListTools 必须返回 15 个只读工具（含 get_inbound_traffic）
 	toolsList, err := session.ListTools(runCtx, nil)
 	if err != nil {
 		t.Fatalf("client ListTools: %v", err)
@@ -878,10 +878,10 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 		if !ok {
 			t.Fatalf("CallTool(%s) content[0] is not TextContent: %T", tc.name, res.Content[0])
 		}
-		// D9：断言全部预置 Secret 与明文 token 均未泄露
+		// 断言全部预置 Secret 与明文 token 均未泄露
 		for _, canary := range append(secretCanaries, createdTok.PlaintextToken, adminTok) {
 			if strings.Contains(txt.Text, canary) {
-				t.Fatalf("D9 violation: tool %q leaked secret canary %q in output: %s", tc.name, canary, txt.Text)
+				t.Fatalf("tool %q leaked secret canary %q in output: %s", tc.name, canary, txt.Text)
 			}
 		}
 		var parsed map[string]any
@@ -891,7 +891,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 		tc.check(t, txt.Text, parsed)
 	}
 
-	// 6. 关闭客户端并验证服务端零出站（D3c）与业务数据库字节级不变（§7 #3）
+	// 6. 关闭客户端并验证服务端零出站（D3c）与业务数据库字节级不变
 	_ = session.Close()
 	_ = c2sW.Close()
 	<-srvErrCh
@@ -908,10 +908,10 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if !reflect.DeepEqual(beforeSnap, afterSnap) {
 		for col, beforeJSON := range beforeSnap {
 			if afterSnap[col] != beforeJSON {
-				t.Fatalf("§7 #3 violation: business collection %q changed during read-only MCP tool calls!\nbefore=%s\nafter=%s", col, beforeJSON, afterSnap[col])
+				t.Fatalf("business collection %q changed during read-only MCP tool calls!\nbefore=%s\nafter=%s", col, beforeJSON, afterSnap[col])
 			}
 		}
-		t.Fatalf("§7 #3 violation: business collection set changed during read-only MCP tool calls")
+		t.Fatalf("business collection set changed during read-only MCP tool calls")
 	}
 }
 

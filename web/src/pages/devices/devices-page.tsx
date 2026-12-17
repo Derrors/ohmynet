@@ -507,7 +507,7 @@ export function DevicesPage() {
         </div>
       </div>
 
-      {/* 有流量但邻居表中不存在的 IP 提示（M5 §3.1 #4） */}
+      {/* 有流量但邻居表中不存在的 IP 提示 */}
       {unmatchedTrafficIPs.length > 0 && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />

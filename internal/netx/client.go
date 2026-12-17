@@ -45,7 +45,7 @@ type Config struct {
 	DirectLANCacheTTL time.Duration
 	// Now 可选时钟函数（供单元测试注入确定时间）。
 	Now func() time.Time
-	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试，M7）。
+	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试）。
 	LocalHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
@@ -405,7 +405,7 @@ var ErrDNSResolve = errors.New("dns resolution failed")
 
 type dialTraceContextKey struct{}
 
-// DialTrace 记录单次 netx 拨号（直连或经代理）过程中的分段耗时与目标地址族（M6a D1/§3）。
+// DialTrace 记录单次 netx 拨号（直连或经代理）过程中的分段耗时与目标地址族。
 type DialTrace struct {
 	DNSDuration     time.Duration
 	ConnectDuration time.Duration
@@ -440,7 +440,7 @@ type HTTPClientOptions struct {
 	CheckRedirect          func(req *http.Request, via []*http.Request) error // 可选自定义重定向策略（DisableRedirect 为 true 时忽略）
 	DisableClientTimeout   bool                                               // 为 WebSocket 长连接与大文件流式下载保留握手超时但关闭整体请求超时
 	DisableKeepAlives      bool                                               // 探测类请求禁用连接复用，确保每次测量完整建连/TLS 耗时
-	MaxResponseHeaderBytes int64                                              // 可选响应头字节上限（如 M6a HTTPS 探测 64 KiB）
+	MaxResponseHeaderBytes int64                                              // 可选响应头字节上限（如链路诊断 HTTPS 探测 64 KiB）
 	RootCAs                *x509.CertPool                                     // 可选自定义信任根（如 ACME custom CA / Pebble）
 	InsecureSkipVerify     bool                                               // 仅在显式配置 upstream_tls_skip_verify 或搭配 VerifyPeerCertificate 做 SPKI 公钥固定时使用
 	TLSMinVersion          uint16                                             // 可选最低 TLS 版本（默认 TLS 1.2；agent 通道强制 TLS 1.3）
@@ -574,7 +574,7 @@ func (m *Manager) getOrCreateHTTPTransport(opts HTTPClientOptions, timeout time.
 
 // NewSystemHTTPClient 构建遵循系统路由与系统 DNS 的常规出站 HTTP 客户端（不绑定物理网卡）。
 //
-// 安全边界（M8 D4 §5.3 / R1 M3）：
+// 安全边界：
 //   - 本构造函数受 internal/netx/guard_test.go AST 守卫严格限制，全仓库生产代码中仅允许
 //     internal/core/update 调用（用于签名自更新下载与本机健康检查），禁止任何业务探测或
 //     常规网络模块调用以绕开物理网卡绑定约束；
@@ -642,7 +642,7 @@ func (m *Manager) NewSystemHTTPClient(opts HTTPClientOptions) *http.Client {
 	return client
 }
 
-// DialTCP 使用自建解析器 + 物理出口源地址绑定建立一次 TCP 连接（供链路诊断直连 TCP 探测复用，M6a D2/§3）。
+// DialTCP 使用自建解析器 + 物理出口源地址绑定建立一次 TCP 连接（供链路诊断直连 TCP 探测复用）。
 func (m *Manager) DialTCP(ctx context.Context, addr string, opts HTTPClientOptions) (net.Conn, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Second
@@ -687,7 +687,7 @@ func (m *Manager) HasIPv6Source() bool {
 	return srcV6.IsValid()
 }
 
-// LocalAllIPs 返回本机所有网卡上的 IP 地址集合（包含回环地址，供 ingress 管理界面保护比对使用，M3a §4.4）。
+// LocalAllIPs 返回本机所有网卡上的 IP 地址集合（包含回环地址，供 ingress 管理界面保护比对使用）。
 func (m *Manager) LocalAllIPs() ([]netip.Addr, error) {
 	seen := map[netip.Addr]struct{}{
 		netip.MustParseAddr("127.0.0.1"): {},
@@ -1373,7 +1373,7 @@ func (m *Manager) dialResolved(ctx context.Context, addr string, opts HTTPClient
 }
 
 // PhysicalEgressFor 返回指定物理网卡（为空时为默认物理出口）的源地址与网关信息。
-// S6：仅当 ifaceName 为空（走默认出口）时才应用配置覆盖地址，显式指定网卡时始终使用该网卡真实地址。
+// 仅当 ifaceName 为空（走默认出口）时才应用配置覆盖地址，显式指定网卡时始终使用该网卡真实地址。
 func (m *Manager) PhysicalEgressFor(ifaceName string) (*EgressInfo, error) {
 	ifaceName = strings.TrimSpace(ifaceName)
 	if ifaceName == "" {

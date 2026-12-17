@@ -43,7 +43,7 @@ var (
 	ErrNotFound = errors.New("ingress resource not found")
 	// ErrConflict 表示域名冲突或对象由外部模块拥有只读。
 	ErrConflict = errors.New("ingress resource conflict")
-	// ErrOwnerConflict 表示目标域名路由已被手动管理或其他所有者占用（M3d §3）。
+	// ErrOwnerConflict 表示目标域名路由已被手动管理或其他所有者占用。
 	ErrOwnerConflict = errors.New("ingress route owned by another owner or managed manually")
 	// ErrInvalidInput 表示监听地址或路由输入不合法。
 	ErrInvalidInput = errors.New("invalid ingress input")

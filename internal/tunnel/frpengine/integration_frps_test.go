@@ -399,7 +399,7 @@ func startObservedForwarder(t *testing.T, targetAddr, protocol string, tlsOn, te
 	}
 }
 
-// TestOutboundBindingProtocolsAgainstInProcessFRPS 验证 M3b §8 #2 与 §3 #1-#3、Q1 #1：
+// TestOutboundBindingProtocolsAgainstInProcessFRPS 验证：
 // 对全部白名单协议（tcp、tcp+tls、websocket、wss）使用 ConnectLocalIP=127.0.0.2 连向 127.0.0.1 的进程内 frps，
 // 断言真实 TCP 源地址就是 127.0.0.2，且 TLS 校验使用原始域名 frps.example.test（而非 IP 字面量）；
 // 同时验证设置 http_proxy 环境变量也不会劫持出站，以及 IPv6 ::1 绑定有效。
@@ -575,7 +575,7 @@ func (c *captureObserver) OnUnexpectedExit(_ string, err error) {
 }
 func (c *captureObserver) OnStopped(_ string) {}
 
-// TestAuthFailureSentinelNeverLeaksAndTwoInstancesLogIsolated 验证 §8 #5 与 §4 #3 / C3：
+// TestAuthFailureSentinelNeverLeaksAndTwoInstancesLogIsolated 验证：
 // 1. 携带哨兵 token 的连接故意触发 frps 认证失败，日志、SSE 输出和错误回调中绝不出现哨兵；
 // 2. 同时启动两个 frpc 实例，各自日志流互不串行。
 func TestAuthFailureSentinelNeverLeaksAndTwoInstancesLogIsolated(t *testing.T) {
@@ -679,7 +679,7 @@ func TestAuthFailureSentinelNeverLeaksAndTwoInstancesLogIsolated(t *testing.T) {
 	}
 }
 
-// TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections 验证 §8 #6：
+// TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections 验证：
 // 进程内 frps + frpc + tcp 代理 + https 代理数据全通；
 // 热加载新增 tcp-2 并移除 https 代理时，tcp-1 上已建立的长连接不断开且持续通信。
 func TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections(t *testing.T) {
@@ -880,8 +880,8 @@ func TestInProcessFRPSE2EAndHotReloadPreservesExistingConnections(t *testing.T) 
 	}
 }
 
-// TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF 验证 §8 #7：
-// frpc https 代理（transport.proxyProtocolVersion=v2）指向 M3a ingress 的 frp 监听，
+// TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF 验证：
+// frpc https 代理（transport.proxyProtocolVersion=v2）指向 ingress 的 frp 监听，
 // 外部客户端以 127.0.0.3 访问 frps vhostHTTPSPort -> frpc -> ingress -> 上游看到 X-Forwarded-For 为 127.0.0.3。
 func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	// 1. 启动上游回显服务（返回 X-Forwarded-For）
@@ -894,7 +894,7 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// 2. 启动 M3a ingress.Service（仅开 frp 回环监听 + PROXY protocol）并写入证书与路由
+	// 2. 启动 ingress.Service（仅开 frp 回环监听 + PROXY protocol）并写入证书与路由
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
@@ -1081,13 +1081,13 @@ func (p staticIngressCertProvider) ListIngressCertificates(_ context.Context) ([
 	return append([]ingress.CertificateMaterial(nil), p.items...), nil
 }
 
-// TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS 验证 Q5 #6（review-1 B1）：
+// TestTLSCAAndInsecureSkipVerifyAgainstInProcessFRPS 验证：
 // 进程内 frps 使用自签 CA 签发的证书：
 //  1. 无 CA 且 tls_insecure_skip_verify=false -> 拒绝启动（ErrTLSCAUnverified）；
 //  2. 提供匹配 CA -> TLS 校验通过并成功连接；
 //  3. 提供不匹配 CA -> 握手失败，无法进入 running；
 //  4. 无 CA 且显式 tls_insecure_skip_verify=true -> 允许连接成功；
-//  5. 同时提供不匹配 CA 与 tls_insecure_skip_verify=true -> 以 CA 校验为准（Q5 #3），连接失败。
+//  5. 同时提供不匹配 CA 与 tls_insecure_skip_verify=true -> 以 CA 校验为准，连接失败。
 func TestTLSCAAndInsecureSkipVerifyAgainstInProcessFRPS(t *testing.T) {
 	goodCA, leafCert, leafKey := generateTestCAAndLeaf(t, []string{"frps-q5.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})
 	wrongCA, _, _ := generateTestCAAndLeaf(t, []string{"other-ca.example.test"}, []net.IP{net.ParseIP("127.0.0.1")})

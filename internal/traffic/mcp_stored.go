@@ -51,7 +51,7 @@ func (s *Service) getDeviceIPIndexReader() DeviceIPIndexReader {
 	return fn
 }
 
-// StoredSummary 表示 M6c MCP get_traffic_summary 返回的纯只读流量汇总。
+// StoredSummary 表示 MCP get_traffic_summary 返回的纯只读流量汇总。
 type StoredSummary struct {
 	InstanceID        string `json:"instance_id,omitempty"`
 	InstanceName      string `json:"instance_name,omitempty"`
@@ -66,7 +66,7 @@ type StoredSummary struct {
 	ActiveConnections int    `json:"active_connections"`
 }
 
-// StoredTopItem 表示 M6c MCP get_traffic_top 的单条排行项。
+// StoredTopItem 表示 MCP get_traffic_top 的单条排行项。
 type StoredTopItem struct {
 	Key              string         `json:"key"`
 	Label            string         `json:"label,omitempty"`
@@ -78,7 +78,7 @@ type StoredTopItem struct {
 	Extra            map[string]any `json:"extra,omitempty"`
 }
 
-// StoredTopResult 表示 M6c MCP get_traffic_top 返回结果。
+// StoredTopResult 表示 MCP get_traffic_top 返回结果。
 type StoredTopResult struct {
 	InstanceID   string          `json:"instance_id,omitempty"`
 	InstanceName string          `json:"instance_name,omitempty"`
@@ -89,7 +89,7 @@ type StoredTopResult struct {
 	Items        []StoredTopItem `json:"items"`
 }
 
-// StoredTrendResult 表示 M6c MCP get_traffic_trend 返回结果。
+// StoredTrendResult 表示 MCP get_traffic_trend 返回结果。
 type StoredTrendResult struct {
 	InstanceID    string                       `json:"instance_id,omitempty"`
 	InstanceName  string                       `json:"instance_name,omitempty"`
@@ -99,7 +99,7 @@ type StoredTrendResult struct {
 	Points        []realtime.TrafficTrendPoint `json:"points"`
 }
 
-// GetSummaryStored 供 M6c MCP 只读工具查询时间范围内的流量总量与连接数（D4：纯读 SQLite 与内存增量，零网络 I/O）。
+// GetSummaryStored 供 MCP 只读工具查询时间范围内的流量总量与连接数（纯读 SQLite 与内存增量，零网络 I/O）。
 func (s *Service) GetSummaryStored(ctx context.Context, instanceRef string, from, to *time.Time) (*StoredSummary, error) {
 	tr, startStr, endStr := buildStoredTimeRange(from, to)
 	inst, err := s.ResolveInstance(ctx, instanceRef)
@@ -128,7 +128,7 @@ func (s *Service) GetSummaryStored(ctx context.Context, instanceRef string, from
 	}, nil
 }
 
-// GetTopStored 供 M6c MCP 只读工具按维度查询 Top N 排行（D4：纯读 SQLite 与内存增量，零网络 I/O）。
+// GetTopStored 供 MCP 只读工具按维度查询 Top N 排行（纯读 SQLite 与内存增量，零网络 I/O）。
 func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension string, from, to *time.Time, limit int) (*StoredTopResult, error) {
 	dim := strings.ToLower(strings.TrimSpace(dimension))
 	var deviceIdxFn DeviceIPIndexReader
@@ -382,7 +382,7 @@ func (s *Service) GetInboundStored(ctx context.Context, scope, id string, from, 
 	}
 }
 
-// GetTrendStored 供 M6c MCP 只读工具查询时间范围内的流量趋势（自动选择分桶粒度，零网络 I/O）。
+// GetTrendStored 供 MCP 只读工具查询时间范围内的流量趋势（自动选择分桶粒度，零网络 I/O）。
 func (s *Service) GetTrendStored(ctx context.Context, instanceRef string, from, to *time.Time) (*StoredTrendResult, error) {
 	now := s.clock().UTC()
 	endTime := now

@@ -23,7 +23,7 @@ const (
 	maxAgentResponseBytes   = 256 << 10 // 256 KiB
 )
 
-// Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端（D5）。
+// Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端。
 type Client struct {
 	netMgr        *netx.Manager
 	resolveHostFn func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -62,7 +62,7 @@ func (c *Client) newPinnedHTTPClient(spkiSHA256 string, timeout time.Duration) (
 		Timeout:               timeout,
 		DisableRedirect:       true,
 		TLSMinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify:    true, // 仅与 VerifyPeerCertificate SPKI 固定配对使用（§3 #2）
+		InsecureSkipVerify:    true, // 仅与 VerifyPeerCertificate SPKI 固定配对使用
 		VerifyPeerCertificate: verifier,
 		ResolveHost:           resolveHost,
 	}), nil

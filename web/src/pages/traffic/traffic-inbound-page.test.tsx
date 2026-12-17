@@ -346,7 +346,7 @@ const SAMPLE_EXPOSURE: ExposureDTO = {
   updated: "2026-12-12T00:00:00Z",
 };
 
-describe("M7 D6 Inbound Traffic UI", () => {
+describe("Inbound Traffic UI", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
   });
@@ -382,7 +382,7 @@ describe("M7 D6 Inbound Traffic UI", () => {
     expect(screen.getAllByText("未匹配 / 扫描").length).toBeGreaterThanOrEqual(
       2,
     );
-    // S3: Unmatched is explicitly annotated as a subset of direct + frp
+    // Unmatched is explicitly annotated as a subset of direct + frp
     expect(screen.getByTestId("inbound-unmatched-subset")).toHaveTextContent(
       "已包含在上方直连 / 隧道统计中",
     );
@@ -644,7 +644,7 @@ describe("M7 D6 Inbound Traffic UI", () => {
     });
   });
 
-  it("fills zero intermediate buckets for sparse trend points (M7 R1 M4)", () => {
+  it("fills zero intermediate buckets for sparse trend points", () => {
     const filled = fillInboundTrendBuckets(
       [
         {
@@ -676,7 +676,7 @@ describe("M7 D6 Inbound Traffic UI", () => {
     ).toEqual([]);
   });
 
-  it("shows backend error states and disables windows exceeding retention across all 4 inbound views (M7 R1 M2)", async () => {
+  it("shows backend error states and disables windows exceeding retention across all 4 inbound views", async () => {
     mockAuth("viewer");
     // 1) Retention=7d disables 30d button on TrafficInboundPage
     mockInboundData(7);
@@ -861,7 +861,7 @@ describe("M7 D6 Inbound Traffic UI", () => {
     expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent("—");
   });
 
-  it("renders clean empty states on TrafficInboundPage when there is no inbound traffic (M7 R1 S4)", async () => {
+  it("renders clean empty states on TrafficInboundPage when there is no inbound traffic", async () => {
     mockAuth("viewer");
     vi.spyOn(trafficApi, "getInboundSummary").mockResolvedValue({
       granularity: "minute",

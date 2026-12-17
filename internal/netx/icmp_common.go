@@ -22,7 +22,7 @@ var icmpSeqCounter atomic.Uint32
 // ErrICMPUnavailable 表示当前内核/权限策略禁止创建非特权 ICMP datagram socket（如 net.ipv4.ping_group_range 未开放）。
 var ErrICMPUnavailable = errors.New("unprivileged ICMP ping socket is unavailable on this host")
 
-// ICMPCapability 描述本机非特权 ICMP 探测可用性及不可用原因（M6a D6）。
+// ICMPCapability 描述本机非特权 ICMP 探测可用性及不可用原因。
 type ICMPCapability struct {
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`

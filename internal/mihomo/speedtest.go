@@ -8,14 +8,14 @@ import (
 
 const (
 	// DefaultSpeedtestURL 与 mihomo 上游默认的延迟探测地址一致。
-	// 按 M4b A2 约定，该字面量在整个代码库中仅在此具名常量中出现一次；测试一律使用 example.com/httptest 或引用本常量名。
+	// 该字面量在整个代码库中仅在此具名常量中出现一次；测试一律使用 example.com/httptest 或引用本常量名。
 	DefaultSpeedtestURL = "https://www.gstatic.com/generate_204"
 
-	// MaxSpeedtestURLLen 为测速 URL 允许的最大长度（§2.2）。
+	// MaxSpeedtestURLLen 为测速 URL 允许的最大长度。
 	MaxSpeedtestURLLen = 512
 )
 
-// ValidateSpeedtestURL 校验测速探测 URL（供实例设置接口与控制台测速接口共用，M4b §2.2 / A2）：
+// ValidateSpeedtestURL 校验测速探测 URL（供实例设置接口与控制台测速接口共用）：
 //   - 若 allowEmpty=true 且输入为空白，返回 "", nil；
 //   - 仅允许 http / https 协议，长度上限 512，必须包含 host，禁止携带 userinfo；
 //   - 不做 SSRF 过滤（测速请求由 mihomo 经代理节点发出，不经过 ohmynet 出站）。

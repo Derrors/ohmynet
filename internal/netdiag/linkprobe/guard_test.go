@@ -20,7 +20,7 @@ var forbiddenProdTestHookFields = map[string]bool{
 }
 
 // TestCheckTargetIPBypassNeverInProdCode 通过 AST 守卫验证：
-// 整个仓库的非测试生产代码中，绝不向 NetxProber 的任何测试专用字段（如跳过 CheckTargetIP）赋值或初始化（M6a §7 #1）。
+// 整个仓库的非测试生产代码中，绝不向 NetxProber 的任何测试专用字段（如跳过 CheckTargetIP）赋值或初始化。
 func TestCheckTargetIPBypassNeverInProdCode(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {

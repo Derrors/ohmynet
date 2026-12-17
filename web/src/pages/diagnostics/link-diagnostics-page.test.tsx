@@ -123,7 +123,7 @@ describe("LinkDiagnosticsPage", () => {
     window.localStorage.clear();
   });
 
-  it("renders localized diagnosis banner (S2/M3), frpc status, disabled ICMP option (D6), M1 proxy rule, and port-22 warning (D4)", async () => {
+  it("renders localized diagnosis banner, frpc status, disabled ICMP option, proxy rule, and port-22 warning", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
     vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
     vi.spyOn(api, "me").mockResolvedValue({
@@ -173,7 +173,7 @@ describe("LinkDiagnosticsPage", () => {
     await i18n.changeLanguage("zh");
     renderLinkPage();
 
-    // S2 + M3：结论按 code + proxy_uncompared 本地化渲染，不直接显示英文 raw summary
+    // 结论按 code + proxy_uncompared 本地化渲染，不直接显示英文 raw summary
     await waitFor(() => {
       expect(
         screen.getByText("正常（国外直连受限 · 未配置代理，无法对比）"),
@@ -183,12 +183,12 @@ describe("LinkDiagnosticsPage", () => {
       screen.queryByText("RAW ENGLISH SUMMARY SHOULD NOT BE SHOWN DIRECTLY"),
     ).not.toBeInTheDocument();
 
-    // D6：页面与弹窗显示 ICMP 不可用原因（ping_group_range）
+    // 页面与弹窗显示 ICMP 不可用原因（ping_group_range）
     expect(screen.getByRole("note").textContent).toContain("ping_group_range");
-    // D10：表格展示关联 frpc 状态
+    // 表格展示关联 frpc 状态
     expect(screen.getByText("vps-hk: running")).toBeInTheDocument();
 
-    // 点击目标展开详情，切换至 proxy 路径检查 M1 connect_ms 提示
+    // 点击目标展开详情，切换至 proxy 路径检查代理 TCP connect_ms 说明提示
     fireEvent.click(screen.getByText("Google 204"));
     await waitFor(() => {
       expect(screen.getByText("经代理")).toBeInTheDocument();
@@ -200,7 +200,7 @@ describe("LinkDiagnosticsPage", () => {
       ).toBeInTheDocument();
     });
 
-    // 打开「添加目标」弹窗验证 ICMP 选项禁用（§7 #10）、M1 tcp 禁用 proxy、D4 22 端口 fail2ban 警告
+    // 打开「添加目标」弹窗验证 ICMP 选项禁用、tcp 禁用 proxy 路径、22 端口 fail2ban 警告
     fireEvent.click(screen.getByText("添加目标"));
     const kindSelect = (await screen.findByLabelText("探测类型")) as HTMLSelectElement;
     const icmpOption = Array.from(kindSelect.options).find(

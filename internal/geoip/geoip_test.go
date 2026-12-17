@@ -74,7 +74,7 @@ func newTestNetMgr() *netx.Manager {
 
 func allowLoopbackTarget(netip.Addr) error { return nil }
 
-// TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证 C7 & qa.md Q1：
+// TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证：
 // 私有、回环、链路本地、ULA、CGNAT（100.64.0.0/10）归 LOCAL；
 // fake-ip（198.18.0.0/15）、RFC 5737 / RFC 3849 文档地址、组播与保留段归 RESERVED；
 // 即使配置为 online 模式，上述地址也绝不能发往在线 GeoIP 服务。
@@ -137,7 +137,7 @@ func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 		"ff02::1",
 		"::ffff:198.18.0.10",
 		"::ffff:203.0.113.5",
-		// S5 新增 IPv6 过渡与保留段（可能内嵌私有 IPv4）
+		// IPv6 过渡与保留段（可能内嵌私有 IPv4）
 		"::192.168.1.1",
 		"::10.0.0.1",
 		"64:ff9b::192.168.1.1",
@@ -509,7 +509,7 @@ func TestNormalizeGeoIPArrayPreservesEmptyCity(t *testing.T) {
 	}
 }
 
-// TestSwitchToLocalDrainsQueuedOnlineRequests 验证 B4：
+// TestSwitchToLocalDrainsQueuedOnlineRequests 验证：
 // 从 online 模式切到严格 local 模式后，已排队的在线查询必须立即被清空且返回 nil，
 // 后续绝不能向模拟在线服务端发出任何请求。
 func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
@@ -601,7 +601,7 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 	}
 }
 
-// TestGeoIPURLValidationAndDownloadHardening 验证 M5 & S4：
+// TestGeoIPURLValidationAndDownloadHardening 验证：
 // URL 严禁 userinfo 与凭据 query 参数；自定义下载仅允许 HTTPS；tar 条目超限被拒绝。
 func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 	badURLs := []string{
@@ -621,7 +621,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		}
 	}
 
-	// R2 S2：合法参数名（design、author、monkey 等）不得被子串匹配误伤！
+	// 合法参数名（design、author、monkey 等）不得被子串匹配误伤！
 	goodURLs := []string{
 		"https://api.example.com/ipinfo?design=v2&author=team&monkey=1&lang=en",
 		"https://downloads.example.com/GeoLite2-City.mmdb?format=mmdb&version=2026",
@@ -638,7 +638,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		t.Fatalf("unexpected MaskUnsafeURL result: masked=%q unsafe=%v", masked, wasUnsafe)
 	}
 
-	// 自定义下载 URL 仅允许 https（S4）
+	// 自定义下载 URL 仅允许 https
 	if _, err := geoip.ValidateSafeURL("geoip_custom_city_url", "http://downloads.example.com/GeoLite2-City.mmdb", true); err == nil {
 		t.Fatalf("expected plain http custom MMDB URL to be rejected")
 	}
@@ -652,7 +652,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		t.Fatalf("unexpected sanitized URL: %q", sanitized)
 	}
 
-	// 验证 tar 条目数超限拒绝解压（S4）
+	// 验证 tar 条目数超限拒绝解压
 	var bomb bytes.Buffer
 	gzw := gzip.NewWriter(&bomb)
 	tw := tar.NewWriter(gzw)

@@ -18,7 +18,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// TestRuntimeEndpointWhitelistTable 覆盖 §6 #1 所有允许与拒绝的方法和路径（含 /configs、/restart、query 变体、路径穿越、%2F 等）。
+// TestRuntimeEndpointWhitelistTable 覆盖所有允许与拒绝的控制器方法和路径（含 /configs、/restart、query 变体、路径穿越、%2F 等）。
 func TestRuntimeEndpointWhitelistTable(t *testing.T) {
 	allowed := []struct {
 		method string
@@ -91,7 +91,7 @@ func TestRuntimeEndpointWhitelistTable(t *testing.T) {
 	}
 }
 
-// TestRuntimeResponseFieldWhitelistSentinel 覆盖 §6 #6：server、password、uuid、controller secret、provider URL 绝不出现在响应中。
+// TestRuntimeResponseFieldWhitelistSentinel 覆盖：server、password、uuid、controller secret、provider URL 绝不出现在响应中。
 func TestRuntimeResponseFieldWhitelistSentinel(t *testing.T) {
 	const (
 		sentinelServer  = "203.0.113.222"
@@ -223,7 +223,7 @@ func (r *testLogConfigResolver) ResolveConnectionConfig(_ context.Context, id st
 	}, nil
 }
 
-// TestLogHubSharedWSIdleDisconnectRingBufferAndURLRedaction 覆盖 §6 #5 全部要求：
+// TestLogHubSharedWSIdleDisconnectRingBufferAndURLRedaction 覆盖实时日志共享 WS、空闲断连、环形缓冲与 URL 脱敏：
 //  1. 多个订阅者共享同一条上游 WS；
 //  2. 最后一个订阅者离开后 60 秒断开（注入可控定时器，离开前复用、60 秒触发后关闭）；
 //  3. 环形缓冲上限 1000 行；
@@ -387,7 +387,7 @@ func TestLogHubSharedWSIdleDisconnectRingBufferAndURLRedaction(t *testing.T) {
 	}
 }
 
-// TestRuntimeClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// TestRuntimeClientRejectsControllerURLQueryAndFragment 覆盖：
 // 运行时客户端（HTTP + Logs WS）对含 ?x=、?、#x、# 的 controller_url 一律拒绝、零网络请求、错误信息不回显地址。
 func TestRuntimeClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	var hits atomic.Int32

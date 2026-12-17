@@ -45,7 +45,7 @@ func newTestAgentServer(t *testing.T, cfg ServerConfig) *Server {
 	return srv
 }
 
-// TestLogScrubberRejectsUnauthenticatedInputAndEnforcesCap 回归验证 B1：
+// TestLogScrubberRejectsUnauthenticatedInputAndEnforcesCap 回归验证：
 // 1. 未认证请求的 Authorization / pair_code / confirm token 绝不加入全局 logScrubWords；
 // 2. 攻击者无法借未认证请求撑爆内存或擦除 frps 日志关键字；
 // 3. 合法签发的 token 在换发确认与吊销后移出列表，且列表严格受 maxLogScrubWords 上限约束。
@@ -92,10 +92,10 @@ func TestLogScrubberRejectsUnauthenticatedInputAndEnforcesCap(t *testing.T) {
 	after := len(logScrubWords)
 	logScrubMu.RUnlock()
 	if after != before {
-		t.Fatalf("B1 violated: unauthenticated requests modified logScrubWords (%d -> %d)", before, after)
+		t.Fatalf("unauthenticated requests modified logScrubWords (%d -> %d)", before, after)
 	}
 	if got := ScrubLogText("[x] tcp proxy listen port [16000]"); strings.Contains(got, "<redacted>") {
-		t.Fatalf("B1 violated: unauthenticated input scrubbed frps log line: %q", got)
+		t.Fatalf("unauthenticated input scrubbed frps log line: %q", got)
 	}
 
 	// 登记超过上限的合法秘密时，列表长度不得超过 maxLogScrubWords。
@@ -170,7 +170,7 @@ func TestLogScrubberRejectsUnauthenticatedInputAndEnforcesCap(t *testing.T) {
 	}
 }
 
-// TestProbeRejectsIPv6ZoneAndEmbeddedV4Ranges 回归验证 B2 与 M5：
+// TestProbeRejectsIPv6ZoneAndEmbeddedV4Ranges 回归验证：
 // 1. 所有带 IPv6 zone（%eth0 / %lo）的地址均拒绝（无论严格模式还是测试开关）；
 // 2. NAT64、6to4、Teredo、::/96、::ffff:0:0:0/96、fec0::/10、192.0.0.0/24、100::/64 全部拒绝；
 // 3. RFC 5737 / RFC 3849 文档地址段仍允许放行；测试开关下 ::1 仍放行。
@@ -186,7 +186,7 @@ func TestProbeRejectsIPv6ZoneAndEmbeddedV4Ranges(t *testing.T) {
 		OwnIPsFn:            func() []netip.Addr { return own },
 	})
 
-	// B2: zone 后缀在所有模式下都必须拒绝
+	// zone 后缀在所有模式下都必须拒绝
 	for _, zoned := range []string{
 		"2001:db8::5%eth0",
 		"2001:db8::99%eth0",
@@ -202,7 +202,7 @@ func TestProbeRejectsIPv6ZoneAndEmbeddedV4Ranges(t *testing.T) {
 		}
 	}
 
-	// M5: 内嵌 IPv4 与特殊过渡网段全部拒绝
+	// 内嵌 IPv4 与特殊过渡网段全部拒绝
 	forbidden := []string{
 		"64:ff9b::a00:1",    // NAT64 -> 10.0.0.1
 		"64:ff9b::7f00:1",   // NAT64 -> 127.0.0.1
@@ -238,7 +238,7 @@ func TestProbeRejectsIPv6ZoneAndEmbeddedV4Ranges(t *testing.T) {
 	}
 }
 
-// TestSelfAddrFilteringAndContainerWarning 回归验证 M2：
+// TestSelfAddrFilteringAndContainerWarning 回归验证：
 // 1. --self-addr 声明的地址加入自身地址集合并上报 /v1/info.public_ips；
 // 2. 开启 --allow-private-probe-targets 时，探测 --self-addr 声明的私网地址同样被拒绝；
 // 3. 容器内未配置 --self-addr 时启动日志输出醒目警告且 /v1/info 返回 self_addr_configured=false, in_container=true。
@@ -310,7 +310,7 @@ func TestSelfAddrFilteringAndContainerWarning(t *testing.T) {
 	}
 }
 
-// TestProbeConcurrencyAndDeadlineSkipped 回归验证 M3 两种保障：
+// TestProbeConcurrencyAndDeadlineSkipped 验证探测并发上限与截止时间跳过保障：
 // 1. 16 个慢目标并发探测总耗时远低于 15s handler 超时，不会把剩余目标 0ms 误判为 timeout；
 // 2. 当外层 context 提前到期时，未完成/未开始的剩余目标明确标记为 skipped（而非 timeout）。
 func TestProbeConcurrencyAndDeadlineSkipped(t *testing.T) {
@@ -389,7 +389,7 @@ func TestProbeConcurrencyAndDeadlineSkipped(t *testing.T) {
 	}
 }
 
-// TestProbeNonceParentDeadlineTruncationAllSkipped 回归验证 M3-r：
+// TestProbeNonceParentDeadlineTruncationAllSkipped 回归验证：
 // 当 nonce 读取分支的有效截止时间被父 ctx 截断时，即使 socket netpoll 读截止时间先于 ctx 计时器触发、
 // 返回 i/o timeout 时 ctx.Err() 仍为 nil，所有被父截止时间截断的目标也必须全部判为 skipped，不得误报 timeout。
 func TestProbeNonceParentDeadlineTruncationAllSkipped(t *testing.T) {
@@ -496,7 +496,7 @@ func TestProbeNonceParentDeadlineTruncationAllSkipped(t *testing.T) {
 	})
 }
 
-// TestAuthRateLimitPostValidationIPv6AggregationAndCap 回归验证 M4：
+// TestAuthRateLimitPostValidationIPv6AggregationAndCap 回归验证：
 // 1. 同一 NAT IP 发满 20 次错误 token 触发 429 后，同 IP 携带有效 token 的合法请求依然返回 200；
 // 2. 同一 IPv6 /64 子网内切换不同地址共享同一个限速桶；
 // 3. 大量不同来源 IP 冲击时，限速表大小严格不超过 maxKeys，并在时间窗口后清理过期键。
@@ -544,7 +544,7 @@ func TestAuthRateLimitPostValidationIPv6AggregationAndCap(t *testing.T) {
 	rrValid := httptest.NewRecorder()
 	h.ServeHTTP(rrValid, reqValid)
 	if rrValid.Code != http.StatusOK {
-		t.Fatalf("M4 violated: valid token from shared NAT IP got %d instead of 200", rrValid.Code)
+		t.Fatalf("valid token from shared NAT IP got %d instead of 200", rrValid.Code)
 	}
 
 	// 同一 IPv6 /64 子网不同主机位共享限速桶：前 5 次 401，第 6 次 429。
@@ -564,7 +564,7 @@ func TestAuthRateLimitPostValidationIPv6AggregationAndCap(t *testing.T) {
 	rrV6Sixth := httptest.NewRecorder()
 	h.ServeHTTP(rrV6Sixth, reqV6Sixth)
 	if rrV6Sixth.Code != http.StatusTooManyRequests {
-		t.Fatalf("M4 violated: 6th attempt from same IPv6 /64 expected 429, got %d", rrV6Sixth.Code)
+		t.Fatalf("6th attempt from same IPv6 /64 expected 429, got %d", rrV6Sixth.Code)
 	}
 
 	// 大量不同来源 IP 冲击：限速表键数严格 <= AuthFailMaxKeys (16)
@@ -575,7 +575,7 @@ func TestAuthRateLimitPostValidationIPv6AggregationAndCap(t *testing.T) {
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	if n := srv.authFailLimiter.Len(); n > 16 {
-		t.Fatalf("M4 violated: authFailLimiter map grew to %d > maxKeys 16", n)
+		t.Fatalf("authFailLimiter map grew to %d > maxKeys 16", n)
 	}
 
 	// 窗口过期后下一次访问触发定期清理，过期键全部清空。
@@ -591,7 +591,7 @@ func TestAuthRateLimitPostValidationIPv6AggregationAndCap(t *testing.T) {
 	}
 }
 
-// TestNonceProbeNeverLeaksArbitraryBanner 回归验证 M6：
+// TestNonceProbeNeverLeaksArbitraryBanner 回归验证：
 // 目标端口返回非 OHMYNET-NONCE 前缀的任意 banner（例如 SSH 版本行）时，
 // 仅返回 status=open, nonce_matched=false，且 nonce 字段为空，绝不回传原始 banner。
 func TestNonceProbeNeverLeaksArbitraryBanner(t *testing.T) {
@@ -635,11 +635,11 @@ func TestNonceProbeNeverLeaksArbitraryBanner(t *testing.T) {
 		t.Fatalf("expected nonce_matched=false, got %+v", r)
 	}
 	if r.Nonce != "" || strings.Contains(r.Error, "OpenSSH") {
-		t.Fatalf("M6 violated: arbitrary banner leaked in probe result: %+v", r)
+		t.Fatalf("arbitrary banner leaked in probe result: %+v", r)
 	}
 }
 
-// TestConfirmTokenDiskWriteFailureReturns500AndPreservesState 回归验证 M7 与 S6：
+// TestConfirmTokenDiskWriteFailureReturns500AndPreservesState 回归验证：
 // 1. 状态目录不可写时，POST /v1/token/confirm 返回 500（绝不返回 401 invalid_pending_token）；
 // 2. 内存状态被恢复，旧 active token 依然有效，pending token 未提前生效；
 // 3. 恢复可写权限后，重试 confirm 成功且旧 token 失效。
@@ -671,18 +671,18 @@ func TestConfirmTokenDiskWriteFailureReturns500AndPreservesState(t *testing.T) {
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, reqConf)
 	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("M7 violated: expected 500 on confirm write failure, got %d body=%s", rr.Code, rr.Body.String())
+		t.Fatalf("expected 500 on confirm write failure, got %d body=%s", rr.Code, rr.Body.String())
 	}
 	if strings.Contains(rr.Body.String(), "invalid_pending_token") {
-		t.Fatalf("M7 violated: internal error mapped to invalid_pending_token: %s", rr.Body.String())
+		t.Fatalf("internal error mapped to invalid_pending_token: %s", rr.Body.String())
 	}
 
 	// 内存状态必须恢复：旧 token 仍有效，pending token 尚未变成 active。
 	if _, err := srv.store.AuthenticateActive(oldTok); err != nil {
-		t.Fatalf("M7 violated: old active token broken in memory after failed confirm write: %v", err)
+		t.Fatalf("old active token broken in memory after failed confirm write: %v", err)
 	}
 	if _, err := srv.store.AuthenticateActive(newTok); err == nil {
-		t.Fatalf("M7 violated: pending token prematurely activated in memory despite write failure")
+		t.Fatalf("pending token prematurely activated in memory despite write failure")
 	}
 
 	// 恢复可写权限后重试 confirm 必须成功，且旧 token 失效。
@@ -705,7 +705,7 @@ func TestConfirmTokenDiskWriteFailureReturns500AndPreservesState(t *testing.T) {
 	}
 }
 
-// TestPairConcurrentRaceAndRODirFailureCounter 回归验证并发配对唯一性与 S6 只读目录失败计数保活。
+// TestPairConcurrentRaceAndRODirFailureCounter 验证并发配对唯一性与只读目录失败计数保活。
 func TestPairConcurrentRaceAndRODirFailureCounter(t *testing.T) {
 	srv := newTestAgentServer(t, ServerConfig{})
 	code := srv.InitialPairCode()
@@ -731,16 +731,16 @@ func TestPairConcurrentRaceAndRODirFailureCounter(t *testing.T) {
 
 // TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho 回归验证 S5（具体 bindAddr 探测）与 S7（不回显用户输入）。
 func TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho(t *testing.T) {
-	// S7: log_level 校验错误不回显原始提交值
+	// log_level 校验错误不回显原始提交值
 	_, err := agentproto.NormalizeAndValidateFRPSConfig(agentproto.FRPSConfig{
 		BindPort: 7000,
 		LogLevel: "SENTINEL-RAW-INPUT-LEVEL",
 	})
 	if err == nil || strings.Contains(err.Error(), "SENTINEL-RAW-INPUT-LEVEL") {
-		t.Fatalf("S7 violated: expected error without echoing user input, got: %v", err)
+		t.Fatalf("expected error without echoing user input, got: %v", err)
 	}
 
-	// S5: 指定具体 127.0.0.2（或 127.0.0.1）为 frps-bind-addr 时，frps_port 应直拨该具体地址。
+	// 指定具体 127.0.0.2（或 127.0.0.1）为 frps-bind-addr 时，frps_port 应直拨该具体地址。
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -766,9 +766,9 @@ func TestFRPSPortDialsSpecificBindAddrAndErrorNoEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	if resp.Results[0].Status != agentproto.ProbeStatusOpen {
-		t.Fatalf("S5: expected frps_port open on specific bind addr, got %+v", resp.Results[0])
+		t.Fatalf("expected frps_port open on specific bind addr, got %+v", resp.Results[0])
 	}
 	if resp.Results[1].Status != agentproto.ProbeStatusRejected || strings.Contains(resp.Results[1].Error, "SENTINEL-BAD-MODE") {
-		t.Fatalf("S7: expected rejected without echoing mode, got %+v", resp.Results[1])
+		t.Fatalf("expected rejected without echoing mode, got %+v", resp.Results[1])
 	}
 }

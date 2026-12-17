@@ -114,7 +114,7 @@ func inspectManagedSequence(kind string, seqNode *yaml.Node, lines []rawLine, id
 		if item.Kind != yaml.ScalarNode {
 			continue
 		}
-		// B1 要求 3：必须直接核对原始行文本尾部是否带有合法托管标记，绝不盲信 AST 的 LineComment。
+		// 必须直接核对原始行文本尾部是否带有合法托管标记，绝不盲信 AST 的 LineComment。
 		rawComment := ""
 		if item.Line >= 1 && item.Line <= len(lines) {
 			rawComment = extractTrailingComment(lines[item.Line-1].text)

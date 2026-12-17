@@ -398,7 +398,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 	h := newConsoleTestHarness(t)
 	ctx := context.Background()
 
-	// 1. URL 与 timeout 参数校验（§6 #3）
+	// 1. URL 与 timeout 参数校验
 	badURLs := []string{
 		"file:///etc/passwd",
 		"ftp://example.com/204",
@@ -416,7 +416,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 		}
 	}
 
-	// 2. A2 URL 取值顺序：
+	// 2. 测速 URL 取值顺序：
 	//    单节点：req.url -> instance.speedtest_url -> mihomo.DefaultSpeedtestURL
 	//    整组：  req.url -> group.url -> instance.speedtest_url -> mihomo.DefaultSpeedtestURL
 	// 2a. 全部为空 -> 回退具名常量 mihomo.DefaultSpeedtestURL
@@ -435,7 +435,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 		t.Fatalf("expected default speedtest url for group, got %+v", resG)
 	}
 
-	// 2b. 设置实例 speedtest_url（A2 共用校验）
+	// 2b. 设置实例 speedtest_url（共用 URL 校验）
 	instURL := "http://example.com/inst-204"
 	st, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
 		SpeedtestURL: &instURL,
@@ -474,7 +474,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 		t.Fatalf("expected req url %q, got err=%v url=%q", reqURL, err, resG.URL)
 	}
 
-	// 3. 测速不写审计，只写 debug 日志（§2.3）
+	// 3. 测速不写审计，只写 debug 日志
 	auditPage, err := h.auditSvc.Query(ctx, audit.QueryFilter{PerPage: 50})
 	if err != nil {
 		t.Fatalf("query audit: %v", err)
@@ -488,7 +488,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 		t.Fatalf("expected debug logs for speedtest, got: %s", h.logBuf.String())
 	}
 
-	// 4. 同组并发去重 + 单实例并发上限 2（§6 #3）
+	// 4. 同组并发去重 + 单实例并发上限 2
 	blockCh := make(chan struct{})
 	started := make(chan string, 4)
 	h.console.mu.Lock()
@@ -533,7 +533,7 @@ func TestConsoleSpeedtestValidationFallbackLimitsAndDedup(t *testing.T) {
 	close(blockCh)
 	wg.Wait()
 
-	// 恢复即时返回，验证单管理员 30 次/分钟频率上限（§6 #3）
+	// 恢复即时返回，验证单管理员 30 次/分钟频率上限
 	h.console.mu.Lock()
 	h.console.delayProxyFn = nil
 	h.console.delayGroupFn = nil
@@ -585,11 +585,11 @@ func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
 		t.Fatalf("healthcheck provider failed: %v", err)
 	}
 
-	// 3. 关闭不存在的连接 ID 被拒绝（§6 #4）
+	// 3. 关闭不存在的连接 ID 被拒绝
 	if err := h.svc.ConsoleCloseConnection(ctx, "admin1", "192.0.2.1", h.instanceID, "missing-id"); !errors.Is(err, proxy.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound closing non-existent connection, got %v", err)
 	}
-	// 关闭存在的连接成功、清缓存、写审计且 old 记录 host/rule/chains（A1）
+	// 关闭存在的连接成功、清缓存、写审计且 old 记录 host/rule/chains
 	if err := h.svc.ConsoleCloseConnection(ctx, "admin1", "192.0.2.1", h.instanceID, "conn-1"); err != nil {
 		t.Fatalf("close existing connection failed: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestConsoleProvidersAndConnectionsAudit(t *testing.T) {
 		t.Fatalf("expected old audit detail to include host, rule, chains; got %s", string(oldJSON))
 	}
 
-	// 4. 关闭全部连接必须 confirm=true（§6 #4）
+	// 4. 关闭全部连接必须 confirm=true
 	if _, err := h.svc.ConsoleCloseAllConnections(ctx, "admin1", "192.0.2.1", h.instanceID, false); !errors.Is(err, proxy.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput when confirm=false, got %v", err)
 	}

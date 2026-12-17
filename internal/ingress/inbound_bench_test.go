@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// setupProductionIngressBenchmark 构造直接驱动生产 newIngressHandler(ListenerDirect) 的反代基准环境（M7 R1 S2）：
+// setupProductionIngressBenchmark 构造直接驱动生产 newIngressHandler(ListenerDirect) 的反代基准环境：
 //   - withCounting=false 时 inboundStats=nil 且 compiledRoute 计数器为空（关闭入站计数基线）；
 //   - withCounting=true  时装配真实 InboundStatsRegistry 与持久 *RouteCounter（开启无锁原子计数）；
 //   - 复用完整生产热路径：SNI/Host 校验、routeTable 匹配、inflight 追踪、访问控制、countingReadCloser、
@@ -86,7 +86,7 @@ func setupProductionIngressBenchmark(b *testing.B, withCounting bool, payloadSiz
 	client := &http.Client{Transport: tr}
 	b.Cleanup(tr.CloseIdleConnections)
 
-	// 预热连接池与上游协程，消除首次建连与执行顺序造成的系统性偏差（M7 R1 S2）。
+	// 预热连接池与上游协程，消除首次建连与执行顺序造成的系统性偏差。
 	for i := 0; i < 32; i++ {
 		resp, err := client.Post(proxySrv.URL, "application/octet-stream", bytes.NewReader(payload))
 		if err != nil {
@@ -116,7 +116,7 @@ func runSerialBench(b *testing.B, withCounting bool) {
 
 func runParallelBench(b *testing.B, withCounting bool, targetConcurrency int) {
 	srv, client, payload := setupProductionIngressBenchmark(b, withCounting, 1024)
-	// 先用相同并发度预热连接池与调度器（并预热 CPU 频率），避免不同子基准因热机顺序产生偏差（M7 R1 S2）。
+	// 先用相同并发度预热连接池与调度器（并预热 CPU 频率），避免不同子基准因热机顺序产生偏差。
 	var wg sync.WaitGroup
 	for i := 0; i < targetConcurrency; i++ {
 		wg.Add(1)
@@ -156,7 +156,7 @@ func runParallelBench(b *testing.B, withCounting bool, targetConcurrency int) {
 	})
 }
 
-// BenchmarkIngressCounting_1KiB 直接驱动生产 newIngressHandler 对比关闭/开启入站计数的 1 KiB 串行与 16 并发开销（M7 D2 / C5 / R1 S2）。
+// BenchmarkIngressCounting_1KiB 直接驱动生产 newIngressHandler 对比关闭/开启入站计数的 1 KiB 串行与 16 并发开销。
 // 并发组采用交替顺序（Enabled/Baseline）且各子基准独立并发预热，消除连接池与调频冷启动偏差。
 func BenchmarkIngressCounting_1KiB(b *testing.B) {
 	b.Run("Serial/Baseline", func(b *testing.B) {

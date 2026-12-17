@@ -145,7 +145,7 @@ func listDirNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// TestImportNekoDoesNotTouchSourceWALDirAndPreservesWALData 验证 M2：
+// TestImportNekoDoesNotTouchSourceWALDirAndPreservesWALData 验证：
 // 1. WAL 模式源库即使原本没有 -wal/-shm，导入前后源目录文件列表和 mtime 必须完全不变；
 // 2. 带有未 checkpoint -wal 的源库能够完整导入 WAL 中的最新数据，且仍不修改源目录；
 // 3. 损坏源库在 integrity_check 阶段被拒绝。
@@ -265,7 +265,7 @@ func TestImportNekoDoesNotTouchSourceWALDirAndPreservesWALData(t *testing.T) {
 	}
 }
 
-// TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer 验证 S10：
+// TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer 验证：
 // 1. geoip_cache / asn_cache 使用 INSERT OR IGNORE，绝不覆盖目标库已有缓存；
 // 2. 目标目录被 ohmynet serve 锁占用时拒绝导入，释放锁后正常成功。
 func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T) {
@@ -337,7 +337,7 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 	}
 }
 
-// TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging 验证 R3：
+// TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging 验证：
 // 1. 临时副本放在目标数据目录 <dir>/.import-tmp-* 下而非 os.TempDir()，导入结束自动清理；
 // 2. 导入全过程持有 <dir>/.ohmynet.lock 排他锁，并发调用 AcquireServeLock 必须被拒；
 // 3. 复制前后对 db 与 -wal 做 stat 比对：前两次变化时自动重试并在第 3 次成功；连续 3 次变化时返回 ErrSourceModified 并提示先停服或 cp。

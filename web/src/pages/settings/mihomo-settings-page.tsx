@@ -874,7 +874,7 @@ export function MihomoSettingsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Two-step Delete Confirmation with delete_traffic option (Spec §5.1) */}
+      {/* Two-step Delete Confirmation with delete_traffic option */}
       <AlertDialog
         open={Boolean(deleting)}
         onOpenChange={(open) => {

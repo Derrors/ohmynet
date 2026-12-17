@@ -193,7 +193,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 	addCleanup(ingressSvc.Stop)
 
-	// M6b §3 #2 / D1 / D6：全生产代码唯一一处构造 IGDLocator（复用中立 upnp 只读客户端的 SSDP 发现与默认网关校验）。
+	// 全生产代码唯一一处构造 IGDLocator（复用中立 upnp 只读客户端的 SSDP 发现与默认网关校验）。
 	var upnpLocator upnpigd.IGDLocator
 	if roUPnP, ok := netdiagSvc.UPnPClient().(*upnp.ReadOnlyUPnPClient); ok && roUPnP != nil {
 		upnpLocator = upnpigd.NewUPnPIGDLocator(roUPnP)
@@ -225,7 +225,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		return nil, fmt.Errorf("init acme service: %w", err)
 	}
 	addCleanup(acmeSvc.Stop)
-	// M9：经组合根将 acme 可部署证书查询接口注入 ingress，避免 ingress 直接查询 certificates 表。
+	// 经组合根将 acme 可部署证书查询接口注入 ingress，避免 ingress 直接查询 certificates 表。
 	ingressSvc.SetCertificateProvider(&ingressCertProviderAdapter{svc: acmeSvc})
 
 	tunnelSvc, err := tunnel.NewService(tunnel.ServiceConfig{
@@ -321,11 +321,11 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	}
 	addCleanup(exposureSvc.Stop)
 
-	// M3d §3：将 Exposure 已启用域名集合接入 traffic 自有服务标注缓存，并在 Exposure 变更时失效缓存。
+	// 将 Exposure 已启用域名集合接入 traffic 自有服务标注缓存，并在 Exposure 变更时失效缓存。
 	trafficSvc.SetOwnDomainSource(exposureSvc)
 	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
 
-	// M7 D2/D3/D4/D5：接入 ingress 与 frpc 原子入站计数交换源及纯本地展示标签解析器（遵守 design §9 模块边界）。
+	// 接入 ingress 与 frpc 原子入站计数交换源及纯本地展示标签解析器（遵守 docs/design.md §9 模块边界）。
 	trafficSvc.SetInboundSources(
 		&trafficIngressInboundAdapter{svc: ingressSvc},
 		&trafficTunnelInboundAdapter{svc: tunnelSvc},
@@ -333,10 +333,10 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	trafficSvc.SetInboundLabelResolver(newTrafficInboundLabelResolver(ingressSvc, exposureSvc, tunnelSvc, logger))
 	trafficSvc.SetDeviceIPIndexReader(newTrafficDeviceIPIndexReader(deviceSvc))
 
-	// M5 §3.1 / D10：接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
+	// 接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
 	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
 
-	// M4b D2 / review-1 B1：初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
+	// 初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
 	mihomoRuntimeClient := mihomoruntime.NewClient(netMgr)
 	mihomoRuntimeClient.SetRedactKey(redactKey)
 	mihomoLogHub := mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
@@ -395,7 +395,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		},
 	})
 
-	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
+	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 docs/design.md §9 模块边界）。
 	ddnsProviderRefRegistrations := []struct {
 		module  string
 		checker ddns.ProviderRefChecker
@@ -504,7 +504,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 }
 
 // -----------------------------------------------------------------------------
-// 跨模块轻量只读适配器（遵循 design §9，禁止业务模块之间直接查询彼此的数据库表）
+// 跨模块轻量只读适配器（遵循 docs/design.md §9，禁止业务模块之间直接查询彼此的数据库表）
 // -----------------------------------------------------------------------------
 
 type acmeDNSProviderAdapter struct {
@@ -709,7 +709,7 @@ func (a *netdiagTunnelAdapter) ListServerStatuses(ctx context.Context) ([]netdia
 	return out, nil
 }
 
-// deviceNetdiagAdapter 为 device 逻辑拓扑提供只读 netdiag 环境画像（遵循 design §9 模块边界）。
+// deviceNetdiagAdapter 为 device 逻辑拓扑提供只读 netdiag 环境画像（遵循 docs/design.md §9 模块边界）。
 type deviceNetdiagAdapter struct {
 	svc *netdiag.Service
 }

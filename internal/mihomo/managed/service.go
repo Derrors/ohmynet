@@ -367,7 +367,7 @@ func (s *Service) DeleteEntry(ctx context.Context, actor, ip, instanceID, entryI
 	return nil
 }
 
-// ListSnapshots 列出指定实例的加密快照历史（仅返回时间、操作者、摘要，永不含正文；按实例 ID 归档，M3）。
+// ListSnapshots 列出指定实例的加密快照历史（仅返回时间、操作者、摘要，永不含正文；按实例 ID 归档）。
 func (s *Service) ListSnapshots(ctx context.Context, instanceID string) ([]SnapshotSummary, error) {
 	inst, err := s.findInstanceRecord(instanceID)
 	if err != nil {
@@ -401,7 +401,7 @@ func (s *Service) ListSnapshots(ctx context.Context, instanceID string) ([]Snaps
 	return out, nil
 }
 
-// OnAfterDeleteInstance 供 mihomo.Service.RegisterHooks 注册的实例删除后级联清理钩子（M3 / 建议 3）：
+// OnAfterDeleteInstance 供 mihomo.Service.RegisterHooks 注册的实例删除后级联清理钩子：
 // 在实例记录已确认删除后再清理该实例的全部托管条目、该实例归档的加密快照（mihomo_config:<id>）与未执行 Plan，并写入审计日志。
 func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, _ bool) error {
 	id := strings.TrimSpace(instanceID)

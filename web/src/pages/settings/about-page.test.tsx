@@ -20,7 +20,7 @@ function renderAbout() {
   );
 }
 
-describe("AboutPage (M8 D7)", () => {
+describe("AboutPage", () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
     await i18n.changeLanguage("zh");

@@ -25,7 +25,7 @@ const (
 	allowedNeighborStates = NUDReachable | NUDStale | NUDDelay | NUDProbe
 )
 
-// TrafficSourceIPProvider 定义 device 模块读取 traffic 最近源 IP 的最小接口（M5 D10，不依赖 traffic 存储包）。
+// TrafficSourceIPProvider 定义 device 模块读取 traffic 最近源 IP 的最小接口（不依赖 traffic 存储包）。
 type TrafficSourceIPProvider interface {
 	RecentSourceIPs(ctx context.Context, window time.Duration) ([]string, error)
 }
@@ -40,7 +40,7 @@ type NeighborStats struct {
 	LinkLocalRows    int `json:"link_local_rows"`
 }
 
-// IsValidNeighborState 判断邻居表条目状态是否在 M5 §3.1 #1 允许集合（REACHABLE/STALE/DELAY/PROBE）内。
+// IsValidNeighborState 判断邻居表条目状态是否在允许集合（REACHABLE/STALE/DELAY/PROBE）内。
 func IsValidNeighborState(state int) bool {
 	if state&(NUDFailed|NUDIncomplete|NUDNoARP) != 0 {
 		return false
@@ -49,7 +49,7 @@ func IsValidNeighborState(state int) bool {
 }
 
 // DiscoverNeighbors 从 netx.SysNet 读取 ARP/NDP 邻居表（仅物理网卡、仅有效状态，排除虚拟网卡、组播与假 IP）。
-// IPv6 链路本地地址（fe80::）作为该 MAC 的附属信息记录在 LinkLocalIP，绝不放入 discovered_ips（M5 §3.1 #1）。
+// IPv6 链路本地地址（fe80::）作为该 MAC 的附属信息记录在 LinkLocalIP，绝不放入 discovered_ips。
 func DiscoverNeighbors(sys netx.SysNet, ifaceName string, now time.Time) ([]device.ObservationInput, NeighborStats, error) {
 	if sys == nil {
 		return nil, NeighborStats{}, fmt.Errorf("sysnet is nil")

@@ -366,7 +366,7 @@ export function ProxyNodesPage() {
           )}
         </TabsContent>
 
-        {/* 手动节点（CRUD，编辑时自动保留脱敏占位符 M8） */}
+        {/* 手动节点（CRUD，编辑时自动保留脱敏占位符） */}
         <TabsContent value="manual" className="space-y-4 mt-4">
           <Card>
             <CardHeader>

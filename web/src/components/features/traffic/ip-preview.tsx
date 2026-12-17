@@ -1,7 +1,7 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/features/stats/table/ip-preview.tsx
- * Adapted: shows managed device name badge alongside/tooltip when IP matches a known device (M2b §4.3).
+ * Adapted: shows managed device name badge alongside/tooltip when IP matches a known device.
  */
 
 import { type MouseEvent, useCallback } from "react";

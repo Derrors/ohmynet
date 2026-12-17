@@ -21,7 +21,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// TestD1SampleIntervalWhitelistAndByteExactWSURL 验证 M7 D1 / C1：
+// TestSampleIntervalWhitelistAndByteExactWSURL 验证：
 //  1. 默认 1000ms 时，WS 请求路径与 query 逐字节等于 "/connections"（无任何 query）；
 //  2. 500ms 时，WS 请求路径与 query 逐字节等于 "/connections?interval=500"；
 //  3. secret 仅出现在 Authorization: Bearer 请求头中，绝不出现在 URL query 中；

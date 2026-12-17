@@ -175,7 +175,7 @@ func TestACMEInjectedReadersAndDeployableCertLookup(t *testing.T) {
 		t.Fatalf("ApplyIssue failed: err=%v rep=%+v", err, rep)
 	}
 
-	// 验证暴露给 Wave 3 ingress.CertificateProvider 的 ListDeployableCertificates 与 GetCertificatePEM。
+	// 验证暴露给 ingress.CertificateProvider 接口的 ListDeployableCertificates 与 GetCertificatePEM。
 	deployable, err := svc.ListDeployableCertificates(ctx)
 	if err != nil {
 		t.Fatalf("ListDeployableCertificates: %v", err)

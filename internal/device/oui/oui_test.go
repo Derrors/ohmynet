@@ -22,7 +22,7 @@ func TestOUILookupAndRandomizedMACSkip(t *testing.T) {
 		t.Fatalf("expected consistent lookup across MAC formats, got %q vs %q", v2, vendor)
 	}
 
-	// D4：随机 MAC（首字节 bit 1 == 1，例如 02:00:5e:...、06:...、da:...）绝不查询 OUI
+	// 随机 MAC（首字节 bit 1 == 1，例如 02:00:5e:...、06:...、da:...）绝不查询 OUI
 	for _, randMAC := range []string{
 		"02:00:5e:00:53:01",
 		"06:00:00:11:22:33",
@@ -33,7 +33,7 @@ func TestOUILookupAndRandomizedMACSkip(t *testing.T) {
 		"invalid-mac",
 	} {
 		if got := oui.Lookup(randMAC); got != "" {
-			t.Errorf("D4 violation: expected empty OUI for randomized/invalid MAC %q, got %q", randMAC, got)
+			t.Errorf("expected empty OUI for randomized/invalid MAC %q, got %q", randMAC, got)
 		}
 	}
 }

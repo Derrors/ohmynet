@@ -50,7 +50,7 @@ func (s *Service) GetRecord(id string) (*RecordDTO, error) {
 	return &dto, nil
 }
 
-// SetRecordEnabled 仅修改记录的 enabled 开关（不触碰远端 DNS 记录）；拒绝操作 owned_by 非空的记录（M3d D4）。
+// SetRecordEnabled 仅修改记录的 enabled 开关（不触碰远端 DNS 记录）；拒绝操作 owned_by 非空的记录。
 func (s *Service) SetRecordEnabled(ctx context.Context, actor, ip, id string, enabled bool) (*RecordDTO, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, id)
 	if err != nil {
@@ -133,7 +133,7 @@ func (s *Service) PreviewCreatePlan(ctx context.Context, actor string, in Record
 }
 
 // PreviewRecordPlan 为已有 DDNS 记录生成 sync / update / delete 预览 Plan（不写本地库、不写远端）。
-// 拒绝操作 owned_by 非空的托管记录（M3d D4）。
+// 拒绝操作 owned_by 非空的托管记录。
 func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string, req RecordPlanRequest) (*PlanPreview, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, recordID)
 	if err != nil {
@@ -291,7 +291,7 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 // ApplyPlan 执行预览过的内存 Plan：
 //   - 严格校验创建者（换用户返回 403）、10 分钟有效期、单次执行；
 //   - 与定时同步共用记录互斥锁；
-//   - 执行前校验本地记录配置（S1）并重新 List 远端做漂移检测（发现漂移返回 409）；
+//   - 执行前校验本地记录配置并重新 List 远端做漂移检测（发现漂移返回 409）；
 //   - 经由 Reconciler 执行远端变更，随后落库本地配置；若远端成功而本地落库失败，明确写入审计与 ManualActions。
 func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*ApplyResponse, error) {
 	inspected, err := s.plans.InspectForApply(planID, actor)
@@ -302,7 +302,7 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, planID string) (*App
 	unlock := s.lockKeys(inspected.LockKeys)
 	defer unlock()
 
-	// 持锁后先校验本地记录是否在预览后发生变更或被删除（S1：防止并发预览互相覆盖）。
+	// 持锁后先校验本地记录是否在预览后发生变更或被删除（防止并发预览互相覆盖）。
 	var currentLocalRec *core.Record
 	if inspected.RecordID != "" {
 		rec, findErr := s.app.FindRecordById(collections.CollectionDNSRecords, inspected.RecordID)
@@ -464,7 +464,7 @@ func (s *Service) persistAfterApply(pending *PendingPlan) (*RecordDTO, string, e
 		}
 		rec := core.NewRecord(col)
 		s.applyDraftToRecord(rec, pending.Draft)
-		rec.Set("owned_by", "") // M1 恒为空，表示手动管理
+		rec.Set("owned_by", "") // 空值表示手动管理
 		rec.Set("last_ip", pending.DesiredIP)
 		rec.Set("last_sync", nowStr)
 		rec.Set("last_error", "")
@@ -546,7 +546,7 @@ func (s *Service) validateRecordDraft(in RecordDraft, excludeRecordID string) (R
 	if err != nil {
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: ip source %q not found", ErrInvalidInput, srcID)
 	}
-	// M3d A2：手动 DDNS 记录不得引用其他模块托管的 owned ip_source。
+	// 手动 DDNS 记录不得引用其他模块托管的 owned ip_source。
 	if owner := strings.TrimSpace(srcRec.GetString("owned_by")); owner != "" {
 		return RecordDraft{}, nil, ipsource.Config{}, fmt.Errorf("%w: ip source %q is managed by %q and cannot be referenced by manual DDNS records", ErrOwnedByReadOnly, srcRec.GetString("name"), owner)
 	}

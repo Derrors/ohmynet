@@ -14,10 +14,10 @@ import (
 	"time"
 )
 
-// DefaultHealthCheckTimeout 为升级后健康检查等待超时（M8 §5.4）。
+// DefaultHealthCheckTimeout 为升级后健康检查等待超时。
 const DefaultHealthCheckTimeout = 60 * time.Second
 
-// ServiceManager 抽象服务的启停、运行状态查询与健康检查，生产实现为 systemd，单元测试可替换为假实现（M8 §5.7 / R1 S4）。
+// ServiceManager 抽象服务的启停、运行状态查询与健康检查，生产实现为 systemd，单元测试可替换为假实现。
 type ServiceManager interface {
 	IsActive(ctx context.Context) (bool, error)
 	Stop(ctx context.Context) error

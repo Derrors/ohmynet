@@ -41,11 +41,11 @@ const (
 	// MaxDNSUpstreams 为 DNS 上游列表最大长度上限。
 	MaxDNSUpstreams = 10
 
-	// DefaultLinkWindowRounds 为链路诊断状态判定默认窗口轮数（D7）。
+	// DefaultLinkWindowRounds 为链路诊断状态判定默认窗口轮数。
 	DefaultLinkWindowRounds = 6
-	// MinLinkWindowRounds 为链路诊断状态判定窗口轮数下限（§2）。
+	// MinLinkWindowRounds 为链路诊断状态判定窗口轮数下限。
 	MinLinkWindowRounds = 3
-	// MaxLinkWindowRounds 为链路诊断状态判定窗口轮数上限（§2）。
+	// MaxLinkWindowRounds 为链路诊断状态判定窗口轮数上限。
 	MaxLinkWindowRounds = 20
 )
 
@@ -70,7 +70,7 @@ var DefaultEchoSourcesV6 = []string{
 // ErrInvalidSettings 表示诊断配置校验失败。
 var ErrInvalidSettings = errors.New("invalid netdiag settings")
 
-// LinkSettings 定义 M6a 链路诊断子配置（§2 / D2 / D7 / D12）。
+// LinkSettings 定义链路诊断子配置。
 type LinkSettings struct {
 	Enabled      bool   `json:"enabled"`
 	ProxyURL     string `json:"proxy_url"`

@@ -411,7 +411,7 @@ func TestApplyFlowEncryptedSnapshotPermissionsSelectorRestoreAndSentinelRedactio
 		t.Fatalf("DB snapshot content contains plaintext sentinel!")
 	}
 
-	// 哨兵泄露全面检测（C3）：Preview、ApplyResult、Snapshots List、Drift、Audit Logs 均不得出现任何密码或 secret
+	// 哨兵泄露全面检测：Preview、ApplyResult、Snapshots List、Drift、Audit Logs 均不得出现任何密码或 secret
 	snaps, err := env.managedSvc.ListSnapshots(ctx, env.instanceID)
 	if err != nil || len(snaps) != 1 {
 		t.Fatalf("ListSnapshots: %v len=%d", err, len(snaps))
@@ -548,13 +548,13 @@ func TestVerifyFailureTriggersRollbackAndExternalEditProducesManualAction(t *tes
 			t.Fatalf("expected StatusRevertFailed and ManualActions, got res=%+v", res)
 		}
 		if res.Steps[0].ErrorCode != managed.ErrCodeVerifyMissingDirectRules {
-			t.Fatalf("R3: expected step ErrorCode=%q, got %q (step=%+v)", managed.ErrCodeVerifyMissingDirectRules, res.Steps[0].ErrorCode, res.Steps[0])
+			t.Fatalf("expected step ErrorCode=%q, got %q (step=%+v)", managed.ErrCodeVerifyMissingDirectRules, res.Steps[0].ErrorCode, res.Steps[0])
 		}
 		if res.ManualActions[0].Code != managed.ErrCodeManualRollbackExternalEdit {
-			t.Fatalf("R3: expected ManualAction Code=%q, got %+v", managed.ErrCodeManualRollbackExternalEdit, res.ManualActions[0])
+			t.Fatalf("expected ManualAction Code=%q, got %+v", managed.ErrCodeManualRollbackExternalEdit, res.ManualActions[0])
 		}
 		if res.ManualActions[0].Params["snapshot_id"] == "" {
-			t.Fatalf("R3: expected snapshot_id param in ManualAction, got %+v", res.ManualActions[0])
+			t.Fatalf("expected snapshot_id param in ManualAction, got %+v", res.ManualActions[0])
 		}
 		cur, _ := os.ReadFile(env.configPath)
 		if !bytes.Equal(cur, tampered) {
@@ -581,10 +581,10 @@ func TestVerifyFailureTriggersRollbackAndExternalEditProducesManualAction(t *tes
 			t.Fatalf("selector restore failure must not fail apply, got err=%v res=%+v", err, res)
 		}
 		if len(res.Steps[0].WarningCodes) == 0 || res.Steps[0].WarningCodes[0].Code != managed.WarnSelectorRestoreFailed {
-			t.Fatalf("R3: expected structured WarningCodes[%q] when selector restore fails, got %+v", managed.WarnSelectorRestoreFailed, res.Steps[0].WarningCodes)
+			t.Fatalf("expected structured WarningCodes[%q] when selector restore fails, got %+v", managed.WarnSelectorRestoreFailed, res.Steps[0].WarningCodes)
 		}
 		if len(res.Steps[0].Warnings) != 0 {
-			t.Fatalf("R3: expected no hardcoded raw Warnings strings, got %+v", res.Steps[0].Warnings)
+			t.Fatalf("expected no hardcoded raw Warnings strings, got %+v", res.Steps[0].Warnings)
 		}
 	})
 }
@@ -746,7 +746,7 @@ func TestSnapshotScopedByInstanceIDRenameAndDeleteCascade(t *testing.T) {
 	}
 	snapID := snapsBefore[0].ID
 
-	// 1. 重命名实例后，快照历史仍然存在且归属同一实例 ID（M3），且 manage_config 变更审计记录 {from, to}（S14）
+	// 1. 重命名实例后，快照历史仍然存在且归属同一实例 ID，且 manage_config 变更审计记录 {from, to}
 	mcFalse := false
 	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
 		Name:         "lab-renamed",
@@ -759,7 +759,7 @@ func TestSnapshotScopedByInstanceIDRenameAndDeleteCascade(t *testing.T) {
 		t.Fatalf("expected snapshot history preserved after rename, got %+v err=%v", snapsAfterRename, err)
 	}
 
-	// 验证 S14：审计中记录 manage_config: {from: true, to: false}
+	// 验证：审计中记录 manage_config: {from: true, to: false}
 	auditLogs, err := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "mihomo.instance.update", Page: 1, PerPage: 5})
 	if err != nil || len(auditLogs.Items) == 0 {
 		t.Fatalf("expected mihomo.instance.update audit log, got %+v err=%v", auditLogs, err)
@@ -887,7 +887,7 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("unexpected status summary: %+v", sum)
 	}
 
-	// 2a. M6：存在未确认的手动条目 198.51.100.1/32 时，即使开启 auto_apply_owned=true 也不得自动应用
+	// 2a. 存在未确认的手动条目 198.51.100.1/32 时，即使开启 auto_apply_owned=true 也不得自动应用
 	aaTrue := true
 	if _, err := env.mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", env.instanceID, mihomo.InstanceInput{
 		AutoApplyOwned: &aaTrue,
@@ -901,11 +901,11 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("OwnerSync with pending manual entry failed: %v", err)
 	}
 	if syncPending.Instances[0].AutoApplied || !syncPending.Instances[0].AutoApplySkipped || syncPending.Instances[0].AutoApplySkipReason != "pending_unconfirmed_changes" {
-		t.Fatalf("M6: expected auto-apply skipped when unconfirmed manual entry exists, got %+v", syncPending.Instances[0])
+		t.Fatalf("expected auto-apply skipped when unconfirmed manual entry exists, got %+v", syncPending.Instances[0])
 	}
 	stillOrigBytes, _ := os.ReadFile(env.configPath)
 	if string(stillOrigBytes) != string(origBytes) {
-		t.Fatalf("M6: auto_apply_owned must NOT write unconfirmed manual entries into config.yaml")
+		t.Fatalf("auto_apply_owned must NOT write unconfirmed manual entries into config.yaml")
 	}
 
 	// 用户显式预览并确认应用后，配置恢复与 DB 同步
@@ -935,7 +935,7 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("old IP 198.51.100.20/32 should have been removed")
 	}
 
-	// ListOwnersByPrefix（B3/S4）：返回去重后的 frp_server:* 所有者列表
+	// ListOwnersByPrefix：返回去重后的 frp_server:* 所有者列表
 	owners, err := env.managedSvc.ListOwnersByPrefix(ctx, "frp_server:")
 	if err != nil || len(owners) != 1 || owners[0] != "frp_server:srv1" {
 		t.Fatalf("expected ListOwnersByPrefix=[frp_server:srv1], got %v err=%v", owners, err)
@@ -957,7 +957,7 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("manual entry 198.51.100.1/32 must be preserved")
 	}
 
-	// 4. M6 补充：用户再次新增未确认手动条目后，OwnerSync 必须再次跳过自动应用
+	// 4. 用户再次新增未确认手动条目后，OwnerSync 必须再次跳过自动应用
 	if _, err := env.managedSvc.CreateEntry(ctx, "admin1", "192.0.2.1", env.instanceID, managed.EntryInput{
 		Kind:  managed.KindRouteExclude,
 		Value: "198.51.100.99/32",
@@ -973,11 +973,11 @@ func TestOwnerSyncManagedUnmanagedAutoApplyAndConflict(t *testing.T) {
 		t.Fatalf("OwnerSync with second unconfirmed manual entry: %v", err)
 	}
 	if syncRes4.Instances[0].AutoApplied || !syncRes4.Instances[0].AutoApplySkipped {
-		t.Fatalf("M6: expected second unconfirmed manual entry to block auto-apply, got %+v", syncRes4.Instances[0])
+		t.Fatalf("expected second unconfirmed manual entry to block auto-apply, got %+v", syncRes4.Instances[0])
 	}
 	afterSecondSync, _ := os.ReadFile(env.configPath)
 	if string(afterSecondSync) != string(beforeSecondSync) {
-		t.Fatalf("M6: config.yaml must remain unchanged when unconfirmed manual entry exists")
+		t.Fatalf("config.yaml must remain unchanged when unconfirmed manual entry exists")
 	}
 }
 

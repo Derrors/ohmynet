@@ -539,7 +539,7 @@ export function ProxyTakeoverPage() {
         </CardContent>
       </Card>
 
-      {/* 2. D6 订阅自动应用设置 */}
+      {/* 2. 订阅自动应用设置 */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between gap-4">
           <div className="space-y-1">
@@ -676,7 +676,7 @@ export function ProxyTakeoverPage() {
                 )}
               </div>
 
-              {/* M9：ohmynet-providers/ 目录未知文件提示 */}
+              {/* ohmynet-providers/ 目录未知文件提示 */}
               {unknownFileWarnings.length > 0 && (
                 <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 space-y-1.5">
                   <p className="text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
@@ -694,7 +694,7 @@ export function ProxyTakeoverPage() {
                 </div>
               )}
 
-              {/* M4c R4：位于 MATCH 之后的不可达规则告警 */}
+              {/* 位于 MATCH 之后的不可达规则告警 */}
               {unreachableRuleWarnings.length > 0 && (
                 <div
                   role="alert"
@@ -763,7 +763,7 @@ export function ProxyTakeoverPage() {
                 </div>
               )}
 
-              {/* D6 自动应用判定结果 */}
+              {/* 自动应用判定结果 */}
               {preview.auto_apply && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
                   <span className="font-medium">
@@ -953,7 +953,7 @@ export function ProxyTakeoverPage() {
         </CardContent>
       </Card>
 
-      {/* full_file 整文件回滚二次确认弹窗（review-pre-2 #5 / A4 #2） */}
+      {/* full_file 整文件回滚二次确认弹窗 */}
       <AlertDialog
         open={Boolean(fullFileTargetSnap)}
         onOpenChange={(open) => {

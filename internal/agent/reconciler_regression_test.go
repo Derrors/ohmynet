@@ -23,7 +23,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/tunnel"
 )
 
-// TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken 回归验证 B3 与 M1：
+// TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken 回归验证：
 //  1. 过期计划（If-Match 冲突）失败时，agent 与关联 frp_server 均不被误回滚到更旧快照；
 //  2. 新配置在 agent 侧启动失败并由 agent 自行回退时，执行器 RevertChange 确认版本未变后不做二次回滚；
 //  3. 连续 Apply -> 失败 -> Revert -> 再 Apply 后，每条加密快照记录的 (version, bind_port, token, secret_id)
@@ -101,7 +101,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		t.Fatalf("apply v2: %v", err)
 	}
 
-	// Step 3 (B3 场景 1): 执行过期计划（If-Match 冲突）-> 必须失败，但 agent 与 frp_server 必须保持 v2 (port2, sec2)
+	// Step 3 (场景 1): 执行过期计划（If-Match 冲突）-> 必须失败，但 agent 与 frp_server 必须保持 v2 (port2, sec2)
 	_, staleErr := env.agentSvc.ApplyFRPSPlan(ctx, "admin", "", dto.ID, stalePlanID)
 	if !errors.Is(staleErr, agent.ErrVersionConflict) {
 		t.Fatalf("expected ErrVersionConflict on stale plan, got %v", staleErr)
@@ -115,10 +115,10 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		t.Fatal(err)
 	}
 	if srvAfterStale.ServerPort != port2 || srvAfterStale.AuthSecret != sec2.ID {
-		t.Fatalf("B3 violated: linked frp_server mutated after stale Apply: port=%d sec=%s", srvAfterStale.ServerPort, srvAfterStale.AuthSecret)
+		t.Fatalf("linked frp_server mutated after stale Apply: port=%d sec=%s", srvAfterStale.ServerPort, srvAfterStale.AuthSecret)
 	}
 
-	// Step 4 (B3 场景 2): 占用一个本地端口，令 agent 侧新 frps 启动失败并自行回退到 v2 -> ohmynet 绝不能二次回滚到 v1
+	// Step 4 (场景 2): 占用一个本地端口，令 agent 侧新 frps 启动失败并自行回退到 v2 -> ohmynet 绝不能二次回滚到 v1
 	busyLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -139,10 +139,10 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		t.Fatal(err)
 	}
 	if srvAfterBad.ServerPort != port2 || srvAfterBad.AuthSecret != sec2.ID {
-		t.Fatalf("B3 violated: linked frp_server mutated after agent startup failure: port=%d sec=%s", srvAfterBad.ServerPort, srvAfterBad.AuthSecret)
+		t.Fatalf("linked frp_server mutated after agent startup failure: port=%d sec=%s", srvAfterBad.ServerPort, srvAfterBad.AuthSecret)
 	}
 
-	// Step 5 (M1): 从 v1 加密快照手动 Revert -> agent 变为 v3 (port1, token-one)，再 Apply v4 (port4, token-three)
+	// Step 5: 从 v1 加密快照手动 Revert -> agent 变为 v3 (port1, token-one)，再 Apply v4 (port4, token-three)
 	snapsBeforeRev, err := env.snapshotSvc.List(ctx, "agent_frps:"+dto.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +174,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		t.Fatalf("Apply v4: %v", err)
 	}
 
-	// 核对全部加密快照：每个版本号对应的 port、token、secret_id 必须完全一致（M1）。
+	// 核对全部加密快照：每个版本号对应的 port、token、secret_id 必须完全一致。
 	expectedByVer := map[string]struct {
 		port  int
 		token string
@@ -212,7 +212,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 		}
 		seenVer[p.Version] = true
 		if p.Config.BindPort != want.port || p.AuthToken != want.token || p.AuthSecretID != want.secID {
-			t.Fatalf("M1 violated on snap %q (v%s): got port=%d token=%q sec=%q; want port=%d token=%q sec=%q",
+			t.Fatalf("stale snapshot rollback on snap %q (v%s): got port=%d token=%q sec=%q; want port=%d token=%q sec=%q",
 				sn.Note, p.Version, p.Config.BindPort, p.AuthToken, p.AuthSecretID, want.port, want.token, want.secID)
 		}
 	}
@@ -223,7 +223,7 @@ func TestFailedApplyNeverRevertsUntouchedAgentAndSnapshotsTrackAppliedToken(t *t
 	}
 }
 
-// TestFailedApplyNetworkDropRevertsOnlyIfAgentMutated 回归验证 B3 场景 3（网络中断/超时，agent 状态未知）：
+// TestFailedApplyNetworkDropRevertsOnlyIfAgentMutated 验证网络中断/超时（agent 状态未知）下的安全回滚：
 // - 子测试 A：PUT 断连但 agent 实际未修改（仍为 v1）-> RevertChange 读到 v1 后不回推，0 次额外 PUT；
 // - 子测试 B：PUT 已在 agent 落盘为 v2 但响应丢失 -> RevertChange 读到 v2 != v1 后精确恢复 v1 快照并同步 frp_server。
 func TestFailedApplyNetworkDropRevertsOnlyIfAgentMutated(t *testing.T) {
@@ -415,7 +415,7 @@ func TestFailedApplyNetworkDropRevertsOnlyIfAgentMutated(t *testing.T) {
 	}
 }
 
-// TestPreviewTokenRecoverySerializedWithPollAndRotate 回归验证 S1：
+// TestPreviewTokenRecoverySerializedWithPollAndRotate 回归验证：
 // PreviewFRPSConfig 持有 per-agent 锁后再执行 pending_token 自动恢复，与并发 PollAgent / RotateToken 串行化，
 // 既不误删正式 token，也不会清掉第二次换发产生的 pending_token 造成孤儿密钥。
 func TestPreviewTokenRecoverySerializedWithPollAndRotate(t *testing.T) {
@@ -506,7 +506,7 @@ func TestPreviewTokenRecoverySerializedWithPollAndRotate(t *testing.T) {
 	}()
 	select {
 	case <-pollDone:
-		t.Fatalf("S1 violated: PollAgent completed while PreviewFRPSConfig was still running confirm")
+		t.Fatalf("PollAgent completed while PreviewFRPSConfig was still running confirm")
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -532,14 +532,14 @@ func TestPreviewTokenRecoverySerializedWithPollAndRotate(t *testing.T) {
 	}
 }
 
-// TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization 回归验证 S2 与 S4：
-// 1. S2: PairAgent 收到非法 frps_ca_cert_pem 时立即调用 /v1/token/revoke，不残留孤儿客户端；
-// 2. S4: DeleteAgent 与并发 tunnel.CreateServer 经 LockAgentLink 串行化，绝不出现「删除成功且关联也成功」的竞态。
+// TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization 回归验证：
+// 1. PairAgent 收到非法 frps_ca_cert_pem 时立即调用 /v1/token/revoke，不残留孤儿客户端；
+// 2. DeleteAgent 与并发 tunnel.CreateServer 经 LockAgentLink 串行化，绝不出现「删除成功且关联也成功」的竞态。
 func TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization(t *testing.T) {
 	ctx := context.Background()
 	env := setupAgentTestEnv(t, nil, nil)
 
-	// S2: mock agent 返回包含 PRIVATE KEY 的非法 frps_ca_cert_pem，断言 /v1/token/revoke 被调用。
+	// mock agent 返回包含 PRIVATE KEY 的非法 frps_ca_cert_pem，断言 /v1/token/revoke 被调用。
 	var revoked atomic.Bool
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -578,10 +578,10 @@ func TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization(t *testing.
 		t.Fatalf("expected PairAgent to fail on invalid frps_ca_cert_pem")
 	}
 	if !revoked.Load() {
-		t.Fatalf("S2 violated: PairAgent did not revoke token after rejecting invalid frps CA certificate")
+		t.Fatalf("PairAgent did not revoke token after rejecting invalid frps CA certificate")
 	}
 
-	// S4: 并发 DeleteAgent 与 CreateServer(agent_id) 互斥校验
+	// 并发 DeleteAgent 与 CreateServer(agent_id) 互斥校验
 	agSrv := startLocalAgentD(t, t.TempDir(), "127.0.0.1:0", nil, false)
 	apiAddr := agSrv.Addr()
 	dto, err := env.agentSvc.PairAgent(ctx, "admin", "", agent.PairInput{
@@ -622,9 +622,9 @@ func TestPairInvalidFRPSCACertRevokesTokenAndLinkDeleteSerialization(t *testing.
 	wg.Wait()
 
 	if delErr == nil && createErr == nil {
-		t.Fatalf("S4 violated: both DeleteAgent and CreateServer succeeded concurrently, leaving dangling frp_server.agent")
+		t.Fatalf("both DeleteAgent and CreateServer succeeded concurrently, leaving dangling frp_server.agent")
 	}
 	if createErr == nil && !errors.Is(delErr, agent.ErrInUse) {
-		t.Fatalf("S4: CreateServer succeeded so DeleteAgent must return ErrInUse, got %v", delErr)
+		t.Fatalf("CreateServer succeeded so DeleteAgent must return ErrInUse, got %v", delErr)
 	}
 }

@@ -129,7 +129,7 @@ func (s *stubSysNet) RouteGet(dst, src netip.Addr) (netx.RouteLookupResult, erro
 }
 func (s *stubSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
 
-// stubNetdiag 模拟网络诊断画像与端口可达性检查（供 §5.2 auto 与 §4.2 预检单元测试控制各分支）。
+// stubNetdiag 模拟网络诊断画像与端口可达性检查（供 auto 策略选择与冲突预检单元测试控制各分支）。
 type stubNetdiag struct {
 	mu          sync.RWMutex
 	hasProfile  bool
@@ -190,7 +190,7 @@ func (d *stubNetdiag) InboundIPv6Port(port int) (bool, time.Time, bool) {
 	return r.open, r.checkedAt, true
 }
 
-// stubMihomoManaged 记录所有 OwnerSync 调用并可模拟不同托管实例组合（D3 / §9 #10）。
+// stubMihomoManaged 记录所有 OwnerSync 调用并可模拟不同托管实例组合。
 type stubMihomoManaged struct {
 	mu           sync.Mutex
 	summary      *managedspec.ManagedStatusSummary
@@ -369,7 +369,7 @@ func (a *testTunnelAdapter) ListOwned(ctx context.Context, owner string) ([]tunn
 	return list, nil
 }
 
-// recordingModuleWrapper 包装真实 reconcile.StepApplier，记录执行/回滚顺序并支持按模块+动作注入故障（§9 #4）。
+// recordingModuleWrapper 包装真实 reconcile.StepApplier，记录执行/回滚顺序并支持按模块+动作注入故障。
 type recordingModuleWrapper struct {
 	inner     reconcile.StepApplier
 	logMu     *sync.Mutex

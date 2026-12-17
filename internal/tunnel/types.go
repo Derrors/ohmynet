@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// ModuleName 为 tunnel 模块在 Reconciler 中注册的唯一名称（M3d D2）。
+	// ModuleName 为 tunnel 模块在 Reconciler 中注册的唯一名称。
 	ModuleName = "tunnel"
 
 	// SecretCallerModule 是 tunnel 模块调用密钥库时的作用域标识（仅允许 kind="frp"）。
@@ -22,10 +22,10 @@ const (
 	// SystemActorTunnel 是系统自动同步 TUN 排除或后台任务写入审计日志的 actor 标识。
 	SystemActorTunnel = "system:tunnel"
 
-	// MaxImportUploadBytes 限制 podux 导入文件（.toml 或 .zip）的最大体积为 1 MiB（M3b §6）。
+	// MaxImportUploadBytes 限制 podux 导入文件（.toml 或 .zip）的最大体积为 1 MiB。
 	MaxImportUploadBytes = 1 << 20
 
-	// MaxImportZipExtractedBytes 限制 zip 解压后总字节数上限，防止 zip 炸弹（M3b §6）。
+	// MaxImportZipExtractedBytes 限制 zip 解压后总字节数上限，防止 zip 炸弹。
 	MaxImportZipExtractedBytes = 4 << 20
 
 	// MaxImportZipEntries 限制 zip 内的最大文件数。
@@ -78,17 +78,17 @@ var (
 	ErrConflict = errors.New("tunnel resource conflict")
 	// ErrInvalidInput 表示请求参数不合法。
 	ErrInvalidInput = errors.New("invalid tunnel input")
-	// ErrPayloadTooLarge 表示导入载荷超出 1 MiB 上限（HTTP 413，review-1 M3）。
+	// ErrPayloadTooLarge 表示导入载荷超出 1 MiB 上限（HTTP 413）。
 	ErrPayloadTooLarge = errors.New("import payload exceeds 1 MiB limit")
-	// ErrOwnedByReadOnly 表示被其他模块（如 Exposure）通过 owned_by 持有的资源禁止手动修改、启停或删除（M3d D4）。
+	// ErrOwnedByReadOnly 表示被其他模块（如 Exposure）通过 owned_by 持有的资源禁止手动修改、启停或删除。
 	ErrOwnedByReadOnly = errors.New("resource is managed by another module and is read-only")
-	// ErrOwnerConflict 表示目标代理名称或域名已被手动代理或其他所有者占用（M3d §3 / §4.2）。
+	// ErrOwnerConflict 表示目标代理名称或域名已被手动代理或其他所有者占用。
 	ErrOwnerConflict = errors.New("frp proxy conflicts with manual proxy or another owner")
-	// ErrUnsupportedAtRuntime 表示该协议、认证方式、代理类型或插件在本阶段运行期已禁用（M3b Q1）。
+	// ErrUnsupportedAtRuntime 表示该协议、认证方式、代理类型或插件在本阶段运行期已禁用。
 	ErrUnsupportedAtRuntime = errors.New("feature is disabled at runtime because it cannot bind to physical egress")
 	// ErrFakeIPRejected 表示目标地址解析结果命中 mihomo fake-ip 网段（198.18.0.0/15），拒绝启动与写入排除。
 	ErrFakeIPRejected = errors.New("resolved address is in fake-ip range")
-	// ErrPlaintextSecret 表示 JSON 扩展字段中包含明文凭据键或私钥 PEM（M3b Q3）。
+	// ErrPlaintextSecret 表示 JSON 扩展字段中包含明文凭据键或私钥 PEM。
 	ErrPlaintextSecret = errors.New("plaintext credentials are forbidden in JSON fields; store them in the secrets vault")
 	// ErrPlanExpired 表示待执行的 frp 配置变更计划不存在或已过期，需要重新预览。
 	ErrPlanExpired = errors.New("tunnel plan has expired or not found, please preview again")
@@ -147,13 +147,13 @@ func (e *ValidationError) Unwrap() error {
 	}
 }
 
-// DisabledFeatureInfo 描述一项在 Q1 中被运行期禁用的能力及其原因，供 UI 置灰展示。
+// DisabledFeatureInfo 描述一项运行期禁用的能力及其原因，供 UI 置灰展示。
 type DisabledFeatureInfo struct {
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
 }
 
-// CapabilitiesDTO 暴露本阶段 Q1 允许与禁用的协议、认证、代理类型、访问者类型和插件清单。
+// CapabilitiesDTO 暴露当前允许与禁用的协议、认证、代理类型、访问者类型和插件清单。
 type CapabilitiesDTO struct {
 	AllowedProtocols     []string              `json:"allowed_protocols"`
 	DisabledProtocols    []DisabledFeatureInfo `json:"disabled_protocols"`
@@ -167,7 +167,7 @@ type CapabilitiesDTO struct {
 	DisabledPlugins      []DisabledFeatureInfo `json:"disabled_plugins"`
 }
 
-// Capabilities 返回 M3b Q1 裁定后的运行期能力矩阵。
+// Capabilities 返回当前的运行期能力矩阵。
 func Capabilities() CapabilitiesDTO {
 	return CapabilitiesDTO{
 		AllowedProtocols: []string{"tcp", "websocket", "wss"},
@@ -263,7 +263,7 @@ type ServerInput struct {
 	AutoStart             *bool                   `json:"auto_start"`
 }
 
-// AgentLinkedServerSpec 描述从 VPS agent 派生的只读 frp_server 连接字段（M3c §5.1、Q1 #3、M3d §3）。
+// AgentLinkedServerSpec 描述从 VPS agent 派生的只读 frp_server 连接字段。
 type AgentLinkedServerSpec struct {
 	AgentID         string
 	AgentName       string
@@ -279,7 +279,7 @@ type AgentLinkedServerSpec struct {
 	FRPSCAChangedAt string
 }
 
-// AgentTCPProxyTarget 描述关联了 VPS agent 的 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测（§4.2）。
+// AgentTCPProxyTarget 描述关联了 VPS agent 的 frp_server 上已启用的 TCP 代理端口，供 netdiag 执行 frps_port 探测。
 type AgentTCPProxyTarget struct {
 	AgentID    string `json:"agent_id"`
 	ServerID   string `json:"server_id"`
@@ -490,7 +490,7 @@ type ImportPreviewResponse struct {
 	Warnings []ImportWarning        `json:"warnings"`
 }
 
-// ImportConflictMode 描述导入遇到同名 server/proxy/visitor 时的处理策略（M3b §6 仅允许 skip 或 rename，禁止 overwrite）。
+// ImportConflictMode 描述导入遇到同名 server/proxy/visitor 时的处理策略（仅允许 skip 或 rename，禁止 overwrite）。
 type ImportConflictMode string
 
 const (
@@ -524,7 +524,7 @@ type ImportConfirmResult struct {
 	Warnings         []ImportWarning `json:"warnings"`
 }
 
-// serverUnsupportedReason 计算服务器是否存在 Q1 运行期禁用项，返回人类可读说明（空字符串表示支持运行）。
+// serverUnsupportedReason 计算服务器是否存在运行期禁用项，返回人类可读说明（空字符串表示支持运行）。
 func serverUnsupportedReason(authMethod string, transport frpengine.TransportSpec) string {
 	var reasons []string
 	proto := strings.ToLower(strings.TrimSpace(transport.Protocol))
@@ -547,7 +547,7 @@ func serverUnsupportedReason(authMethod string, transport frpengine.TransportSpe
 	return strings.Join(reasons, "; ")
 }
 
-// proxyUnsupportedReason 计算代理是否存在 Q1 运行期禁用项。
+// proxyUnsupportedReason 计算代理是否存在运行期禁用项。
 func proxyUnsupportedReason(proxyType, localIP string, plugin map[string]any) string {
 	var reasons []string
 	pt := strings.ToLower(strings.TrimSpace(proxyType))
@@ -583,7 +583,7 @@ func proxyUnsupportedReason(proxyType, localIP string, plugin map[string]any) st
 	return strings.Join(reasons, "; ")
 }
 
-// visitorUnsupportedReason 计算访问者是否存在 Q1 运行期禁用项。
+// visitorUnsupportedReason 计算访问者是否存在运行期禁用项。
 func visitorUnsupportedReason(visitorType, bindAddr string) string {
 	var reasons []string
 	vt := strings.ToLower(strings.TrimSpace(visitorType))

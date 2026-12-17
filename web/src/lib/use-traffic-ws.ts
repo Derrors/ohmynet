@@ -1,12 +1,12 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/lib/websocket.ts
- * Adapted for ohmynet (M2b §2.5 & §7.4):
+ * Adapted for ohmynet:
  *   - Issues one-time ticket via POST /api/traffic/ws-ticket
  *   - Passes ticket ONLY in Sec-WebSocket-Protocol: ohmynet-ticket.<ticket> (never in URL)
  *   - Re-issues a fresh ticket on every full-jitter exponential-backoff reconnect
- *   - Uses effect-local disposal state so StrictMode double-mount and instance switches never leak sockets (B1)
- *   - Resets backoff counter only after stable open window (S8)
+ *   - Uses effect-local disposal state so StrictMode double-mount and instance switches never leak sockets
+ *   - Resets backoff counter only after stable open window
  *   - Handles close code 4003 by stopping reconnect and redirecting to /login
  *   - Throttles message delivery to <= 2 renders/sec (500ms) and pauses while document.hidden
  *   - Stops immediately when disabled or logged out
@@ -46,7 +46,7 @@ const SUMMARY_FIELD_SET = new Set<SummaryField>([
 
 export const WS_CLOSE_UNAUTHORIZED = 4003;
 export const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
-export const WS_THROTTLE_INTERVAL_MS = 500; // <= 2 renders/sec (M2b §7.4)
+export const WS_THROTTLE_INTERVAL_MS = 500; // <= 2 renders/sec
 export const WS_INITIAL_BACKOFF_MS = 1000;
 export const WS_MAX_BACKOFF_MS = 30_000;
 export const WS_MIN_JITTER_MS = 250;
@@ -162,7 +162,7 @@ export function computeReconnectDelayMs(
     WS_INITIAL_BACKOFF_MS * Math.pow(2, safeAttempt),
     WS_MAX_BACKOFF_MS,
   );
-  // Full jitter in [WS_MIN_JITTER_MS, cap] to avoid thundering-herd 429s on restart (M6)
+  // Full jitter in [WS_MIN_JITTER_MS, cap] to avoid thundering-herd 429s on restart
   const sample = rng();
   const clampedSample = Number.isFinite(sample)
     ? Math.min(1, Math.max(0, sample))
@@ -346,7 +346,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     (payload: StatsSummary) => {
       pendingPayloadRef.current = payload;
 
-      // 标签页处于后台时暂停渲染，仅保留最新帧等待恢复可见时刷出（M2b §7.4）
+      // 标签页处于后台时暂停渲染，仅保留最新帧等待恢复可见时刷出
       if (typeof document !== "undefined" && document.hidden) {
         return;
       }
@@ -397,7 +397,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     }
   }, [subscribePayload]);
 
-  // 连接生命周期管理：使用 effect 局部变量 disposed / activeWS / timers 隔离每一轮挂载与实例切换（B1）
+  // 连接生命周期管理：使用 effect 局部变量 disposed / activeWS / timers 隔离每一轮挂载与实例切换
   useEffect(() => {
     let disposed = false;
     let activeWS: WebSocketLike | null = null;
@@ -526,7 +526,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       }
 
       const url = buildTrafficWSUrl();
-      // 票据仅通过 Sec-WebSocket-Protocol 传递，严禁出现在 URL 中（M2b §2.5）
+      // 票据仅通过 Sec-WebSocket-Protocol 传递，严禁出现在 URL 中
       const protocols = [`${WS_TICKET_SUBPROTOCOL_PREFIX}${ticketRes.ticket}`];
 
       let ws: WebSocketLike;
@@ -556,7 +556,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
 
       ws.onopen = () => {
         if (disposed || activeWS !== ws) return;
-        // 连接需保持稳定打开至少 WS_STABLE_OPEN_RESET_MS 后才重置退避计数，避免「接受即关闭」循环（S8）
+        // 连接需保持稳定打开至少 WS_STABLE_OPEN_RESET_MS 后才重置退避计数，避免「接受即关闭」循环
         if (stabilityTimer) {
           clearTimeout(stabilityTimer);
         }

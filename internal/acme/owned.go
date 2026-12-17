@@ -19,7 +19,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// OwnedCertChangeState 存储在 Exposure 聚合 Plan 的 acme Change.Before/After 中（绝不含私钥，M3d §3 / C6）。
+// OwnedCertChangeState 存储在 Exposure 聚合 Plan 的 acme Change.Before/After 中（绝不含私钥）。
 type OwnedCertChangeState struct {
 	Owner         string   `json:"owned_by"`
 	CertID        string   `json:"certificate_id,omitempty"`
@@ -30,7 +30,7 @@ type OwnedCertChangeState struct {
 	Reused        bool     `json:"reused,omitempty"`
 }
 
-// RegisterAccountRefChecker 注册删除 ACME 账户前的跨模块引用检查器（如 exposure 引用，M3d）。
+// RegisterAccountRefChecker 注册删除 ACME 账户前的跨模块引用检查器（如 exposure 引用）。
 func (s *Service) RegisterAccountRefChecker(fn func(ctx context.Context, accountID string) ([]string, error)) {
 	if fn == nil {
 		return
@@ -41,7 +41,7 @@ func (s *Service) RegisterAccountRefChecker(fn func(ctx context.Context, account
 }
 
 // FindCoveringCertificate 查找已存在的有效证书（status=valid、deploy_ingress=true、未过期），
-// 其叶子证书实际 SAN（DNSNames）覆盖目标 hostname（支持精确匹配和单层通配符，任何所有者均算，M3d D6 / §3）。
+// 其叶子证书实际 SAN（DNSNames）覆盖目标 hostname（支持精确匹配和单层通配符，任何所有者均算）。
 // 精确匹配优先于单层通配符，同级别优先有效期最晚者。
 func (s *Service) FindCoveringCertificate(ctx context.Context, hostname string) (*CertificateDTO, error) {
 	target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
@@ -117,7 +117,7 @@ func (s *Service) FindCoveringCertificate(ctx context.Context, hostname string) 
 	return &dto, nil
 }
 
-// CertificateCoversHostname 校验指定证书 ID 当前是否仍处于 valid、deploy_ingress=true、未过期且叶子 SAN 覆盖 hostname（供 Exposure 健康检查，M3d §6）。
+// CertificateCoversHostname 校验指定证书 ID 当前是否仍处于 valid、deploy_ingress=true、未过期且叶子 SAN 覆盖 hostname（供 Exposure 健康检查）。
 func (s *Service) CertificateCoversHostname(_ context.Context, certID, hostname string) (valid bool, notAfter string, reason string) {
 	target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 	rec, err := s.findCertRecord(strings.TrimSpace(certID))
@@ -151,7 +151,7 @@ func (s *Service) CertificateCoversHostname(_ context.Context, certID, hostname 
 }
 
 // EnsureOwnedCertificate 幂等创建或复用属于指定所有者的证书记录（owned_by=owner, deploy_ingress=true）。
-// 仅准备记录而不自动触发首次签发；首次签发由 Exposure 的 Apply（经 Reconciler ApplyChange）触发（M3d §3）。
+// 仅准备记录而不自动触发首次签发；首次签发由 Exposure 的 Apply（经 Reconciler ApplyChange）触发。
 func (s *Service) EnsureOwnedCertificate(ctx context.Context, owner string, domains []string, accountID, dnsProviderID string) (*CertificateDTO, error) {
 	dto, _, err := s.ensureOwnedCertificate(ctx, owner, domains, accountID, dnsProviderID)
 	return dto, err
@@ -245,7 +245,7 @@ func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, doma
 	return &dto, true, nil
 }
 
-// ReleaseOwnedCertificate 幂等删除指定所有者持有的证书及其私钥并热重载 ingress（M3d §3）。
+// ReleaseOwnedCertificate 幂等删除指定所有者持有的证书及其私钥并热重载 ingress。
 // 当 certID 非空时仅删除该证书（若属于其他所有者返回 ErrOwnerConflict）；当 certID 为空时删除该所有者的全部证书。
 func (s *Service) ReleaseOwnedCertificate(ctx context.Context, owner string, certID string) error {
 	cleanOwner := strings.TrimSpace(owner)
@@ -415,7 +415,7 @@ func (s *Service) applyOwnedChangeIfApplicable(ctx context.Context, change recon
 		return true, nil
 	}
 
-	// 1. 先清除同 key 的历史跟踪，仅当本步新建了证书记录时才登记供回滚释放（M3d M2）。
+	// 1. 先清除同 key 的历史跟踪，仅当本步新建了证书记录时才登记供回滚释放。
 	trackKey := ownedCertTrackKey(after.Owner, change.Target)
 	s.ownedCertMu.Lock()
 	delete(s.ownedAppliedCerts, trackKey)
@@ -466,7 +466,7 @@ func (s *Service) revertOwnedChangeIfApplicable(ctx context.Context, change reco
 		return true, nil
 	}
 
-	// M3d M2：只有本步新建了该证书记录时才释放；本步未新建（复用既有 valid/failed/expired 证书）回滚时必须保留。
+	// 只有本步新建了该证书记录时才释放；本步未新建（复用既有 valid/failed/expired 证书）回滚时必须保留。
 	trackKey := ownedCertTrackKey(after.Owner, change.Target)
 	s.ownedCertMu.Lock()
 	certID, wasCreatedByThisStep := s.ownedAppliedCerts[trackKey]

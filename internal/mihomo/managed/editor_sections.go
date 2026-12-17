@@ -8,7 +8,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ProxyManagedKeys 定义 M4a 接管的 5 个顶层键及其固定插入顺序（D1）。
+// ProxyManagedKeys 定义代理配置全量接管的 5 个顶层键及其固定插入顺序。
 var ProxyManagedKeys = []string{
 	"proxies",
 	"proxy-providers",
@@ -39,12 +39,12 @@ type keySpan struct {
 }
 
 // ReplaceTopLevelSections 在原始 YAML 字节上整体替换 5 个受管顶层键的值节点，
-// 保证所有非接管顶层键（含注释、空行、CRLF、UTF-8 BOM、块标量等）字节原样保留（M4a D1、§5 #2）。
+// 保证所有非接管顶层键（含注释、空行、CRLF、UTF-8 BOM、块标量等）字节原样保留。
 //
 // 行为约束：
-//   - 拒绝多文档 YAML、流式根映射以及文档中任何 YAML 锚点/别名（§9 #7）；
+//   - 拒绝多文档 YAML、流式根映射以及文档中任何 YAML 锚点/别名；
 //   - 文件中存在的受管键在原位替换为新 YAML 块（若 sectionPresent[k]==false 则移除该键）；
-//   - 文件中缺失但 sectionPresent[k]==true 的受管键：若文件末尾是无尾换行的块标量（M3a review-3 建议 1），
+//   - 文件中缺失但 sectionPresent[k]==true 的受管键：若文件末尾是无尾换行的块标量，
 //     则插到首个顶层键之前，避免破坏末尾块标量的语义值；否则追加到文件末尾；
 //   - 写回前强制执行双重不变量校验：所有非接管行文本与相对顺序完全一致 + 重解析后所有非接管顶层键语义完全一致。
 func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sectionPresent map[string]bool) (*ReplaceSectionsResult, error) {
@@ -62,7 +62,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	}
 	lineIdx := buildASTLineIndex(root)
 
-	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且不存在重复顶层键（S1）。
+	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且不存在重复顶层键。
 	existingSpans := make(map[string]keySpan)
 	seenTopKeys := make(map[string]bool, len(root.Content)/2)
 	firstTopKeyLineIdx := -1
@@ -131,7 +131,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	eofBlockScalar := endsWithUnterminatedBlockScalarAny(root, lines, lineIdx)
 	prependMissing := len(missingLines) > 0 && eofBlockScalar && firstTopKeyLineIdx >= 0
 
-	// S2：若文件末尾存在 YAML 文档结束标记 `...`，将缺失的受管键插在 `...` 之前，避免在 `...` 后追加产生多文档错误。
+	// 若文件末尾存在 YAML 文档结束标记 `...`，将缺失的受管键插在 `...` 之前，避免在 `...` 后追加产生多文档错误。
 	docEndLineIdx := -1
 	if !prependMissing && len(missingLines) > 0 {
 		for i := len(lines) - 1; i >= 0; i-- {
@@ -225,7 +225,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	}, nil
 }
 
-// ExtractTopLevelSections 从一份 YAML 配置文件中精确提取指定的顶层键原始文本块（供历史快照按 5 键回滚使用，A4 #2）。
+// ExtractTopLevelSections 从一份 YAML 配置文件中精确提取指定的顶层键原始文本块（供历史快照按 5 键回滚使用）。
 func ExtractTopLevelSections(raw []byte, keys []string) (map[string]string, map[string]bool, error) {
 	doc, lines, _, err := parseSingleYAMLDoc(raw)
 	if err != nil {
