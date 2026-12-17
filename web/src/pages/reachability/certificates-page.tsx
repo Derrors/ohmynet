@@ -28,6 +28,7 @@ import {
   type CertificateInput,
   type CertificateIssuePreview,
   type CertificateStatus,
+  type ReconcileExecutionResult,
   type WarningItem,
 } from "@/lib/m3a-api";
 import { formatTimestamp } from "@/lib/utils";
@@ -203,10 +204,34 @@ export function CertificatesPage() {
     setDialogOpen(true);
   };
 
+  const collectStepWarningCodes = (
+    res?: ReconcileExecutionResult | null,
+  ): WarningItem[] => {
+    const out: WarningItem[] = [];
+    for (const step of res?.steps ?? []) {
+      if (step.warning_codes && step.warning_codes.length > 0) {
+        out.push(...step.warning_codes);
+      }
+    }
+    return out;
+  };
+
+  const syncOperationWarnings = (warnings?: WarningItem[]) => {
+    if (warnings && warnings.length > 0) {
+      setOperationWarnings(warnings);
+      for (const w of warnings) {
+        toast.warning(formatM3aWarning(t, w));
+      }
+    } else {
+      setOperationWarnings([]);
+    }
+  };
+
   const createMutation = useMutation({
     mutationFn: (body: CertificateInput) => m3aApi.createCertificate(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
+      setOperationWarnings([]);
       toast.success(t("certificates.createdToast"));
       setDialogOpen(false);
     },
@@ -227,14 +252,7 @@ export function CertificatesPage() {
       } else {
         toast.success(t("certificates.updatedToast"));
       }
-      if (updated.warnings && updated.warnings.length > 0) {
-        setOperationWarnings(updated.warnings);
-        for (const w of updated.warnings) {
-          toast.warning(formatM3aWarning(t, w));
-        }
-      } else {
-        setOperationWarnings([]);
-      }
+      syncOperationWarnings(updated.warnings);
       setDialogOpen(false);
     },
     onError: (err) => {
@@ -256,14 +274,7 @@ export function CertificatesPage() {
       } else {
         toast.success(t("certificates.deletedToast"));
       }
-      if (res.warnings && res.warnings.length > 0) {
-        setOperationWarnings(res.warnings);
-        for (const w of res.warnings) {
-          toast.warning(formatM3aWarning(t, w));
-        }
-      } else {
-        setOperationWarnings([]);
-      }
+      syncOperationWarnings(res.warnings);
       setDeleting(null);
     },
     onError: (err) => {
@@ -274,10 +285,11 @@ export function CertificatesPage() {
   const applyIssueMutation = useMutation({
     mutationFn: ({ id, planId }: { id: string; planId: string }) =>
       m3aApi.applyCertificateIssue(id, planId),
-    onSuccess: () => {
+    onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("certificates.issuedToast"));
+      syncOperationWarnings(collectStepWarningCodes(res));
       setPreview(null);
     },
     onError: (err) => {
@@ -300,10 +312,11 @@ export function CertificatesPage() {
   const handleRenewNow = async (certId: string) => {
     setRenewingId(certId);
     try {
-      await m3aApi.renewCertificateNow(certId);
+      const res = await m3aApi.renewCertificateNow(certId);
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("certificates.renewedToast"));
+      syncOperationWarnings(collectStepWarningCodes(res));
     } catch (err) {
       toast.error(err instanceof APIError ? err.message : String(err));
     } finally {

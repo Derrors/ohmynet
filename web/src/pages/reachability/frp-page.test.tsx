@@ -545,6 +545,27 @@ describe("FRPPage", () => {
             ],
           },
         ],
+      })
+      .mockResolvedValueOnce({
+        plan_id: "plan-3",
+        expires_at: "2026-12-16T02:20:00Z",
+        noop: false,
+        has_changes: true,
+        servers: [
+          {
+            server_id: "srv1",
+            server_name: "edge-frps",
+            op: "update",
+            items: [
+              {
+                resource_kind: "server",
+                resource_id: "srv1",
+                name: "edge-frps",
+                action: "update",
+              },
+            ],
+          },
+        ],
       });
 
     const applySpy = vi
@@ -557,8 +578,9 @@ describe("FRPPage", () => {
       )
       .mockRejectedValueOnce(
         new APIError("apply frp configuration changes failed", 500, undefined, {
-          code: 500,
-          error: "tunnel_apply_failed",
+          code: "tunnel_apply_failed",
+          message: "apply frp configuration changes failed",
+          error: "apply frp configuration changes failed",
           plan_id: "plan-2",
           success: false,
           servers_applied: 0,
@@ -650,9 +672,18 @@ describe("FRPPage", () => {
     expect(
       screen.queryByRole("button", { name: /确认应用/ }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /重新预览/ }),
-    ).toBeInTheDocument();
+    const rePreviewBtn = screen.getByRole("button", { name: /重新预览/ });
+    expect(rePreviewBtn).toBeInTheDocument();
+
+    // 点击「重新预览」生成新计划后，「确认应用」按钮必须恢复可点状态
+    fireEvent.click(rePreviewBtn);
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledTimes(3);
+    });
+    const confirmApplyRestored = await screen.findByRole("button", {
+      name: /确认应用/,
+    });
+    expect(confirmApplyRestored).not.toBeDisabled();
   });
 
   it("discards pending changes with scope param, refetches, and clears banner", async () => {
@@ -1268,10 +1299,7 @@ describe("FRPPage", () => {
       ],
     });
     vi.spyOn(tunnelApi, "listServerSnapshots").mockResolvedValue({ items: [] });
-    vi.spyOn(tunnelApi, "deleteServer").mockResolvedValue({
-      deleted: true,
-      pending_delete: true,
-    } as never);
+    vi.spyOn(tunnelApi, "deleteServer").mockResolvedValue(undefined);
 
     renderFRPPage();
     await screen.findByText("proxy-removing");
@@ -1495,5 +1523,73 @@ describe("FRPPage", () => {
     expect(
       await screen.findByText(/本地监听端口已被访问者「vis-existing」占用/),
     ).toBeInTheDocument();
+  });
+
+  it("displays published_unsupported_reason in server card body when desired draft is supported", async () => {
+    mockAdminAuth();
+    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
+      total_instances: 1,
+      managed_instances: 1,
+      unmanaged_instances: 0,
+      pending_instances: 0,
+      has_any_pending_changes: false,
+      instances: [],
+    });
+    vi.spyOn(tunnelApi, "listServers").mockResolvedValue({
+      pending_changes_count: 1,
+      items: [
+        {
+          id: "srv-pub-unsup",
+          name: "edge-quic-published",
+          server_addr: "198.51.100.30",
+          server_port: 7000,
+          user: "",
+          auth_method: "none",
+          auth_secret: "",
+          auth_config: {},
+          transport: { protocol: "tcp" },
+          log_config: {},
+          metadatas: {},
+          tls_client_key: "",
+          tls_client_cert: "",
+          tls_trusted_ca: "",
+          tls_insecure_skip_verify: false,
+          tls_unverified: false,
+          description: "",
+          enabled: true,
+          published_enabled: true,
+          auto_start: true,
+          status: "stopped",
+          last_error: "",
+          resolved_ips: [],
+          resolved_at: "",
+          bound_local_ip: "",
+          proxy_count: 0,
+          online_proxy_count: 0,
+          visitor_count: 0,
+          published: true,
+          pending_action: "update",
+          unsupported_reason: "",
+          published_unsupported_reason:
+            "transport protocol quic is not supported at runtime",
+          created: "2026-12-16T00:00:00Z",
+          updated: "2026-12-16T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tunnelApi, "listProxies").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "listVisitors").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "listServerSnapshots").mockResolvedValue({ items: [] });
+
+    renderFRPPage();
+    expect(
+      await screen.findByText(
+        "transport protocol quic is not supported at runtime",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTitle("transport protocol quic is not supported at runtime"),
+    ).toBeDisabled();
   });
 });

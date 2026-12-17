@@ -1032,9 +1032,11 @@ export function FRPPage() {
                       </div>
                     )}
 
-                  {srv.unsupported_reason && (
+                  {(srv.unsupported_reason ||
+                    srv.published_unsupported_reason) && (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">
-                      {srv.unsupported_reason}
+                      {srv.unsupported_reason ||
+                        srv.published_unsupported_reason}
                     </div>
                   )}
 
