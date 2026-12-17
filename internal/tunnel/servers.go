@@ -107,9 +107,20 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 	rec.Set("applied", "")
 	rec.Set("pending_delete", false)
 
-	if err := s.app.Save(rec); err != nil {
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
+			return err
+		}
+		if err := s.ensureUniqueServerNameForPlan(txApp, norm.Name, "", nil); err != nil {
+			return err
+		}
+		if err := txApp.Save(rec); err != nil {
+			return mapSaveError(err, "server name already exists")
+		}
+		return nil
+	}); err != nil {
 		unlockLink()
-		return nil, mapSaveError(err, "server name already exists")
+		return nil, err
 	}
 	unlockLink()
 
@@ -222,10 +233,21 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 	addrChanged := !strings.EqualFold(prevAddr, norm.ServerAddr)
 	// 仅更新期望配置列，不覆写已生效的 resolved_ips / applied 与运行态字段。
 	configCols := serverConfigCols(norm, enabled, autoStart, false)
-	if err := updateServerColsTx(s.app, rec.Id, configCols); err != nil {
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
+			return err
+		}
+		if err := s.ensureUniqueServerNameForPlan(txApp, norm.Name, rec.Id, nil); err != nil {
+			return err
+		}
+		if err := updateServerColsTx(txApp, rec.Id, configCols); err != nil {
+			return mapSaveError(err, "server name already exists")
+		}
+		return nil
+	}); err != nil {
 		unlockLink()
 		unlock()
-		return nil, mapSaveError(err, "server name already exists")
+		return nil, err
 	}
 	unlockLink()
 

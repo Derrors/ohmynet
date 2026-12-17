@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 
@@ -948,4 +949,314 @@ func TestPreviewPendingChangesRejectedDuringInFlightPublish(t *testing.T) {
 	if !errors.Is(globalErr, tunnel.ErrConflict) {
 		t.Fatalf("expected global PreviewPendingChanges during in-flight publish to return ErrConflict, got err=%v noop=%v", globalErr, globalNoop)
 	}
+}
+
+// TestDiscardPendingChangesBlockedDuringInFlightOpDelete 验证在途 OpDelete 物理删库到回滚窗口内，
+// 无论单机放弃其他服务器、全局放弃还是单机放弃待删服务器自身，均返回 ErrConflict（409），
+// 防止放弃操作抢占保留服务器名导致回滚唯一约束失败、原服务器及子行永久丢失。
+func TestDiscardPendingChangesBlockedDuringInFlightOpDelete(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	s1 := newTestTunnelServer(t, svc, "s1-orig", false)
+	s2 := newTestTunnelServer(t, svc, "alpha", false)
+	en := true
+	if _, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", s1.ID, tunnel.ProxyInput{
+		Name: "biz-proxy", ProxyType: "tcp", LocalIP: "127.0.0.1", LocalPort: 19011, RemotePort: 29011, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, "")
+
+	// S2 草稿改名为 s2-draft（原 applied.Name 仍为 "alpha"），S1 草稿改名为 "alpha" 并标记待删除。
+	dis := false
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", s2.ID, tunnel.ServerInput{
+		Name:       "s2-draft",
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Enabled:    &dis,
+	}); err != nil {
+		t.Fatalf("UpdateServer s2: %v", err)
+	}
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", s1.ID, tunnel.ServerInput{
+		Name:       "alpha",
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Enabled:    &dis,
+	}); err != nil {
+		t.Fatalf("UpdateServer s1: %v", err)
+	}
+	if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", s1.ID); err != nil {
+		t.Fatalf("DeleteServer s1: %v", err)
+	}
+
+	delPlan, err := svc.PreviewPendingChanges(ctx, "admin", s1.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges(s1): %v", err)
+	}
+
+	var (
+		discardS2Err     error
+		discardGlobalErr error
+		discardS1Err     error
+	)
+	svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+		if sid != s1.ID {
+			return
+		}
+		_, discardS2Err = svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", s2.ID)
+		_, discardGlobalErr = svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", "")
+		_, discardS1Err = svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", s1.ID)
+	})
+	svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+		if sid == s1.ID {
+			return errors.New("simulated post-delete failure forcing revert")
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+	})
+
+	_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", delPlan.PlanID)
+
+	if !errors.Is(discardS2Err, tunnel.ErrConflict) {
+		t.Fatalf("expected DiscardPendingChanges(s2) during in-flight OpDelete to return ErrConflict, got: %v", discardS2Err)
+	}
+	if !errors.Is(discardGlobalErr, tunnel.ErrConflict) {
+		t.Fatalf("expected global DiscardPendingChanges during in-flight OpDelete to return ErrConflict, got: %v", discardGlobalErr)
+	}
+	if !errors.Is(discardS1Err, tunnel.ErrConflict) {
+		t.Fatalf("expected DiscardPendingChanges(s1) during in-flight OpDelete to return ErrConflict (not ErrNotFound), got: %v", discardS1Err)
+	}
+
+	// 验证 S1 及其业务代理完整回滚重建，未被永久丢失。
+	recreatedS1, err := env.app.FindRecordById(collections.CollectionFRPServers, s1.ID)
+	if err != nil {
+		t.Fatalf("S1 was permanently lost after revert: %v", err)
+	}
+	if recreatedS1.GetString("name") != "alpha" {
+		t.Fatalf("expected recreated S1 name=alpha, got %q", recreatedS1.GetString("name"))
+	}
+	pxies, err := svc.ListProxies(ctx, s1.ID)
+	if err != nil || len(pxies) != 1 || pxies[0].Name != "biz-proxy" {
+		t.Fatalf("expected S1 proxy biz-proxy restored on revert, got %+v err=%v", pxies, err)
+	}
+}
+
+// TestInFlightManualPublishProtectsReferencedAgentAndSecrets 验证在途手动发布与回滚窗口内，
+// CheckAgentReferences 与 FindSecretReferences 均纳入本 Plan Before/After 引用的 Agent 与密钥，
+// 阻止间隙内删除导致回滚外键失败丢服务器或重启失败留悬空密钥。
+func TestInFlightManualPublishProtectsReferencedAgentAndSecrets(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("op_delete_protects_linked_agent_until_revert", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		tokID := env.createFRPSecret(t, "agent-tok-guard", "tok-secret-value")
+		caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+		agentsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentRec := core.NewRecord(agentsCol)
+		agentRec.Set("name", "VPS-InFlight-Guard")
+		agentRec.Set("url", "https://127.0.0.1:9443")
+		agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		agentRec.Set("enabled", true)
+		agentRec.Set("status", "online")
+		if err := env.app.Save(agentRec); err != nil {
+			t.Fatal(err)
+		}
+		agentID := agentRec.Id
+
+		prov := &stubAgentProvider{
+			spec: &tunnel.AgentLinkedServerSpec{
+				AgentID:        agentID,
+				AgentName:      "VPS-InFlight-Guard",
+				ServerAddr:     "127.0.0.1",
+				ServerPort:     7000,
+				AuthSecretID:   tokID,
+				FRPSCACertPEM:  caPEM,
+				FRPSServerName: "frps.example.com",
+			},
+		}
+		svc := setupLoopbackTunnelService(t, env, prov)
+
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:    "agent-srv-guard",
+			AgentID: agentID,
+			Enabled: &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			t.Fatal(err)
+		}
+		delPlan, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			refsDuringGap []string
+			refCheckErr   error
+			agentDeleted  bool
+		)
+		svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+			if sid != srv.ID {
+				return
+			}
+			refsDuringGap, refCheckErr = svc.CheckAgentReferences(ctx, agentID)
+			if refCheckErr == nil && len(refsDuringGap) == 0 {
+				if rec, fErr := env.app.FindRecordById(collections.CollectionAgents, agentID); fErr == nil {
+					if dErr := env.app.Delete(rec); dErr == nil {
+						agentDeleted = true
+					}
+				}
+			}
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+			if sid == srv.ID {
+				return errors.New("simulated failure forcing OpDelete revert")
+			}
+			return nil
+		})
+		t.Cleanup(func() {
+			svc.SetAfterManualApplyDBHookForTest(nil)
+			svc.SetBeforeManualApplyReloadHookForTest(nil)
+		})
+
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", delPlan.PlanID)
+
+		if refCheckErr != nil {
+			t.Fatalf("CheckAgentReferences returned error: %v", refCheckErr)
+		}
+		if len(refsDuringGap) == 0 {
+			t.Fatalf("expected CheckAgentReferences to protect linked agent %s during in-flight OpDelete, got 0 refs (agentDeleted=%v)", agentID, agentDeleted)
+		}
+		if _, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID); err != nil {
+			t.Fatalf("expected server %s recreated on revert, got err=%v", srv.ID, err)
+		}
+	})
+
+	t.Run("op_update_and_op_delete_protect_before_secrets_until_revert", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+		env.secretSvc.RegisterNamedRefChecker("tunnel", svc.FindSecretReferences)
+
+		secOld := env.createFRPSecret(t, "srv-tok-old", "old-token")
+		secNew := env.createFRPSecret(t, "srv-tok-new", "new-token")
+		pxySec := env.createFRPSecret(t, "pxy-sk-old", "pxy-secret")
+
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:       "secret-guard-srv",
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+			AuthMethod: "token",
+			AuthSecret: secOld,
+			Enabled:    &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		en := true
+		if _, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+			Name:      "stcp-sec",
+			ProxyType: "stcp",
+			LocalIP:   "127.0.0.1",
+			LocalPort: 19022,
+			SecretKey: pxySec,
+			Enabled:   &en,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 场景 1：OpUpdate 替换服务器密钥 secOld -> secNew，在途窗口内不得允许删除 secOld。
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+			Name:       "secret-guard-srv",
+			ServerAddr: "127.0.0.1",
+			ServerPort: 7000,
+			AuthMethod: "token",
+			AuthSecret: secNew,
+			Enabled:    &dis,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		updPlan, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var updDelErr error
+		svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+			if sid == srv.ID {
+				updDelErr = env.secretSvc.Delete(ctx, "admin", "127.0.0.1", secOld)
+			}
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+			if sid == srv.ID {
+				return errors.New("simulated OpUpdate reload failure forcing revert")
+			}
+			return nil
+		})
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", updPlan.PlanID)
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+
+		if !errors.Is(updDelErr, secret.ErrInUse) {
+			t.Fatalf("expected secretSvc.Delete(secOld) during in-flight OpUpdate to fail with ErrInUse, got: %v", updDelErr)
+		}
+		if _, err := env.secretSvc.Get(ctx, secOld); err != nil {
+			t.Fatalf("secOld must still exist after OpUpdate revert: %v", err)
+		}
+
+		// 场景 2：OpDelete 物理删库后、回滚前，secOld 与 pxySec 均受保护不得被删。
+		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			t.Fatal(err)
+		}
+		delPlan, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var delSrvSecErr, delPxySecErr error
+		svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+			if sid == srv.ID {
+				delSrvSecErr = env.secretSvc.Delete(ctx, "admin", "127.0.0.1", secOld)
+				delPxySecErr = env.secretSvc.Delete(ctx, "admin", "127.0.0.1", pxySec)
+			}
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+			if sid == srv.ID {
+				return errors.New("simulated OpDelete reload failure forcing revert")
+			}
+			return nil
+		})
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", delPlan.PlanID)
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+
+		if !errors.Is(delSrvSecErr, secret.ErrInUse) {
+			t.Fatalf("expected secretSvc.Delete(secOld) during in-flight OpDelete to fail with ErrInUse, got: %v", delSrvSecErr)
+		}
+		if !errors.Is(delPxySecErr, secret.ErrInUse) {
+			t.Fatalf("expected secretSvc.Delete(pxySec) during in-flight OpDelete to fail with ErrInUse, got: %v", delPxySecErr)
+		}
+		if _, err := env.secretSvc.Get(ctx, secOld); err != nil {
+			t.Fatalf("secOld must still exist after OpDelete revert: %v", err)
+		}
+		if _, err := env.secretSvc.Get(ctx, pxySec); err != nil {
+			t.Fatalf("pxySec must still exist after OpDelete revert: %v", err)
+		}
+	})
 }

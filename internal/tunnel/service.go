@@ -120,13 +120,16 @@ type Service struct {
 	serverLocksMu sync.Mutex
 	serverLocks   map[string]*refMutex
 
-	// publishMu 保护正在执行 Reconciler 手动发布的全局互斥与保留名称集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
+	// publishMu 保护正在执行 Reconciler 手动发布的全局互斥与保留资源集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
 	// 同一时刻仅允许一个手动 Plan 处于在途发布与潜在回滚窗口，阻止跨服务器并发发布+回滚竞态，
-	// 保护涉及服务器的 Before/After 名称免被抢占，并隔离同服务器系统写路径与延迟的 Agent 同步。
+	// 保护涉及服务器的 Before/After 名称、关联 Agent 与引用密钥免被抢占或提前删除，并隔离同服务器系统写路径与延迟的 Agent 同步。
 	publishMu             sync.Mutex
+	publishGen            uint64
 	activeManualPlanID    string
 	publishingServers     map[string]string
 	publishingServerNames map[string]string
+	publishingAgentIDs    map[string]string
+	publishingSecretIDs   map[string]string
 	pendingAgentSync      map[string]struct{}
 
 	schedRunner schedule.Runner
@@ -203,7 +206,14 @@ func (s *Service) serverLockCount() int {
 	return len(s.serverLocks)
 }
 
-func (s *Service) acquireManualPublish(planID string, serverIDs []string, reservedNames []string) error {
+type manualPublishReservations struct {
+	ServerIDs []string
+	Names     []string
+	AgentIDs  []string
+	SecretIDs []string
+}
+
+func (s *Service) acquireManualPublish(planID string, res manualPublishReservations) error {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	if s.activeManualPlanID != "" && s.activeManualPlanID != planID {
@@ -215,7 +225,13 @@ func (s *Service) acquireManualPublish(planID string, serverIDs []string, reserv
 	if s.publishingServerNames == nil {
 		s.publishingServerNames = make(map[string]string)
 	}
-	for _, sid := range serverIDs {
+	if s.publishingAgentIDs == nil {
+		s.publishingAgentIDs = make(map[string]string)
+	}
+	if s.publishingSecretIDs == nil {
+		s.publishingSecretIDs = make(map[string]string)
+	}
+	for _, sid := range res.ServerIDs {
 		clean := strings.TrimSpace(sid)
 		if clean == "" {
 			continue
@@ -224,15 +240,26 @@ func (s *Service) acquireManualPublish(planID string, serverIDs []string, reserv
 			return fmt.Errorf("%w: frp server %s has an active publish in progress", ErrConflict, clean)
 		}
 	}
+	s.publishGen++
 	s.activeManualPlanID = planID
-	for _, sid := range serverIDs {
+	for _, sid := range res.ServerIDs {
 		if clean := strings.TrimSpace(sid); clean != "" {
 			s.publishingServers[clean] = planID
 		}
 	}
-	for _, name := range reservedNames {
-		if lower := strings.ToLower(strings.TrimSpace(name)); lower != "" {
-			s.publishingServerNames[lower] = planID
+	for _, name := range res.Names {
+		if clean := strings.TrimSpace(name); clean != "" {
+			s.publishingServerNames[clean] = planID
+		}
+	}
+	for _, aid := range res.AgentIDs {
+		if clean := strings.TrimSpace(aid); clean != "" {
+			s.publishingAgentIDs[clean] = planID
+		}
+	}
+	for _, secID := range res.SecretIDs {
+		if clean := strings.TrimSpace(secID); clean != "" {
+			s.publishingSecretIDs[clean] = planID
 		}
 	}
 	return nil
@@ -241,6 +268,7 @@ func (s *Service) acquireManualPublish(planID string, serverIDs []string, reserv
 func (s *Service) releaseManualPublish(planID string) []string {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
+	s.publishGen++
 	if s.activeManualPlanID == planID {
 		s.activeManualPlanID = ""
 	}
@@ -254,6 +282,16 @@ func (s *Service) releaseManualPublish(planID string) []string {
 			delete(s.publishingServerNames, name)
 		}
 	}
+	for aid, owner := range s.publishingAgentIDs {
+		if owner == planID {
+			delete(s.publishingAgentIDs, aid)
+		}
+	}
+	for secID, owner := range s.publishingSecretIDs {
+		if owner == planID {
+			delete(s.publishingSecretIDs, secID)
+		}
+	}
 	if s.activeManualPlanID != "" || len(s.pendingAgentSync) == 0 {
 		return nil
 	}
@@ -264,6 +302,24 @@ func (s *Service) releaseManualPublish(planID string) []string {
 	s.pendingAgentSync = nil
 	sort.Strings(agentIDs)
 	return agentIDs
+}
+
+func (s *Service) agentPublishingState(agentID string) (uint64, string) {
+	clean := strings.TrimSpace(agentID)
+	s.publishMu.Lock()
+	gen := s.publishGen
+	activePlan := s.publishingAgentIDs[clean]
+	s.publishMu.Unlock()
+	return gen, activePlan
+}
+
+func (s *Service) secretPublishingState(secretID string) (uint64, string) {
+	clean := strings.TrimSpace(secretID)
+	s.publishMu.Lock()
+	gen := s.publishGen
+	activePlan := s.publishingSecretIDs[clean]
+	s.publishMu.Unlock()
+	return gen, activePlan
 }
 
 func (s *Service) ensureNoManualPublishActive() error {
@@ -288,26 +344,26 @@ func (s *Service) ensureServerNotPublishing(serverID string) error {
 }
 
 func (s *Service) ensureServerNameNotPublishing(name string) error {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
 		return nil
 	}
 	s.publishMu.Lock()
-	activePlan := s.publishingServerNames[lower]
+	activePlan := s.publishingServerNames[clean]
 	s.publishMu.Unlock()
 	if activePlan != "" {
-		return fmt.Errorf("%w: frp server name %q is reserved by an active publish", ErrConflict, strings.TrimSpace(name))
+		return fmt.Errorf("%w: frp server name %q is reserved by an active publish", ErrConflict, clean)
 	}
 	return nil
 }
 
 func (s *Service) isServerNamePublishing(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
 		return false
 	}
 	s.publishMu.Lock()
-	activePlan := s.publishingServerNames[lower]
+	activePlan := s.publishingServerNames[clean]
 	s.publishMu.Unlock()
 	return activePlan != ""
 }
@@ -426,6 +482,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		lastTargetIP:          make(map[string]netip.Addr),
 		publishingServers:     make(map[string]string),
 		publishingServerNames: make(map[string]string),
+		publishingAgentIDs:    make(map[string]string),
+		publishingSecretIDs:   make(map[string]string),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
@@ -489,6 +547,29 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if cleanID == "" {
 		return nil, nil
 	}
+	for {
+		genBefore, activePlan := s.secretPublishingState(cleanID)
+		if activePlan != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.secret(%s)", activePlan, cleanID)}, nil
+		}
+		refs, err := s.findSecretDBReferences(cleanID)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) > 0 {
+			return refs, nil
+		}
+		genAfter, activePlanAfter := s.secretPublishingState(cleanID)
+		if activePlanAfter != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.secret(%s)", activePlanAfter, cleanID)}, nil
+		}
+		if genAfter == genBefore {
+			return refs, nil
+		}
+	}
+}
+
+func (s *Service) findSecretDBReferences(cleanID string) ([]string, error) {
 	var refs []string
 
 	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {

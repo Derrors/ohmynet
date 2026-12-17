@@ -421,6 +421,12 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 	// 4. 在单事务中将快照载入手动行的期望配置（绝不修改 applied，绝不触碰 owned 代理），
 	// 服务器记录走 PocketBase Save 以保留 relation 校验。
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		if err := s.ensureServerNameNotPublishing(normSrvInput.Name); err != nil {
+			return err
+		}
+		if err := s.ensureUniqueServerNameForPlan(txApp, normSrvInput.Name, srv.Id, map[string]bool{srv.Id: true}); err != nil {
+			return err
+		}
 		txSrv, fErr := txApp.FindRecordById(collections.CollectionFRPServers, srv.Id)
 		if fErr != nil {
 			return fErr

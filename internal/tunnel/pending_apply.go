@@ -38,7 +38,7 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		if p == nil || now.After(p.ExpiresAt) {
 			return ErrPlanExpired
 		}
-		return s.acquireManualPublish(cleanID, p.ServerIDs, collectManualPlanReservedServerNames(p.Plan.Changes))
+		return s.acquireManualPublish(cleanID, collectManualPlanReservations(p.ServerIDs, p.Plan.Changes))
 	})
 	if err != nil {
 		if errors.Is(err, planstore.ErrNotFound) {
@@ -46,16 +46,20 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		}
 		return nil, err
 	}
-	defer func() {
-		deferredAgents := s.releaseManualPublish(cleanID)
-		if len(deferredAgents) > 0 {
-			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			for _, aid := range deferredAgents {
-				s.OnAgentFRPSConfigApplied(syncCtx, aid)
+	var releaseOnce sync.Once
+	releasePublish := func() {
+		releaseOnce.Do(func() {
+			deferredAgents := s.releaseManualPublish(cleanID)
+			if len(deferredAgents) > 0 {
+				syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				for _, aid := range deferredAgents {
+					s.OnAgentFRPSConfigApplied(syncCtx, aid)
+				}
 			}
-		}
-	}()
+		})
+	}
+	defer releasePublish()
 
 	// 执行前预检所有服务器的期望与已发布双指纹，任一漂移则立即返回 409，不启动部分写入。
 	for _, sid := range pending.ServerIDs {
@@ -91,6 +95,9 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 
 	res, execErr := s.reconciler.Execute(ctx, actor, pending.Plan)
 	planSuccess := execErr == nil && res != nil && res.Success
+	// 整个 Plan 已执行完毕（全部提交或全部回滚），先释放在途保留集合并补重放延迟 Agent 同步，
+	// 再清理已脱离引用的旧密钥，避免在途保留集合拦住本步成功后的合法孤儿密钥清理。
+	releasePublish()
 	if planSuccess && len(deferredSecrets) > 0 {
 		// 仅在整个 Plan 全部步骤成功后才执行不可逆的脱离引用密钥清理，避免后续步骤失败回滚后出现悬空密钥引用。
 		s.cleanupUnreferencedSecrets(ctx, actor, ip, dedupeNonEmpty(deferredSecrets))
@@ -116,25 +123,53 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 	return resp, nil
 }
 
-func collectManualPlanReservedServerNames(changes []reconcile.Change) []string {
-	var names []string
+func collectManualPlanReservations(serverIDs []string, changes []reconcile.Change) manualPublishReservations {
+	var names, agentIDs, secretIDs []string
+	appendServerCfg := func(cfg *AppliedServerConfig) {
+		if cfg == nil {
+			return
+		}
+		if name := strings.TrimSpace(cfg.Name); name != "" {
+			names = append(names, name)
+		}
+		if aid := strings.TrimSpace(cfg.Agent); aid != "" {
+			agentIDs = append(agentIDs, aid)
+		}
+		secretIDs = append(secretIDs, cfg.AuthSecret, cfg.TLSClientKey)
+	}
+	appendProxyCfg := func(cfg AppliedProxyConfig) {
+		secretIDs = append(secretIDs, cfg.SecretKey, cfg.HTTPPassword, cfg.PluginPassword, cfg.PluginTLSKey)
+	}
 	appendState := func(raw any) {
 		st, isManual, _ := decodeManualServerChangeState(raw)
 		if !isManual || st == nil {
 			return
 		}
-		if st.Server != nil && strings.TrimSpace(st.Server.Name) != "" {
-			names = append(names, st.Server.Name)
+		appendServerCfg(st.Server)
+		appendServerCfg(st.DesiredServer)
+		for _, p := range st.Proxies {
+			appendProxyCfg(p.Config)
+			if p.DesiredConfig != nil {
+				appendProxyCfg(*p.DesiredConfig)
+			}
 		}
-		if st.DesiredServer != nil && strings.TrimSpace(st.DesiredServer.Name) != "" {
-			names = append(names, st.DesiredServer.Name)
+		for _, v := range st.Visitors {
+			secretIDs = append(secretIDs, v.Config.SecretKey)
+			if v.DesiredConfig != nil {
+				secretIDs = append(secretIDs, v.DesiredConfig.SecretKey)
+			}
 		}
 	}
 	for _, ch := range changes {
 		appendState(ch.Before)
 		appendState(ch.After)
 	}
-	return names
+	return manualPublishReservations{
+		ServerIDs: dedupeNonEmpty(serverIDs),
+		Names:     dedupeNonEmpty(names),
+		AgentIDs:  dedupeNonEmpty(agentIDs),
+		SecretIDs: dedupeNonEmpty(secretIDs),
+	}
 }
 
 func decodeManualServerChangeState(v any) (*ManualServerChangeState, bool, error) {

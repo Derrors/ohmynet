@@ -65,6 +65,9 @@ func twoPhaseRenameVisitorsTx(txApp core.App, pairs []renamePair) error {
 //   - owned_by 非空的代理不受影响；
 //   - 多服务器范围时先按 serverID 升序加锁并完成全部校验，再在单个数据库事务内原子提交。
 func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID string) (*DiscardPendingResult, error) {
+	if err := s.ensureNoManualPublishActive(); err != nil {
+		return nil, err
+	}
 	scopeID := strings.TrimSpace(serverID)
 	var srvIDs []string
 	if scopeID != "" {
@@ -125,6 +128,9 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 	var orphanSecrets []string
 
 	// 1. 先对全部目标服务器完成发布态、JSON 完整性与删除引用校验，任一失败则整批中止不写库。
+	if err := s.ensureNoManualPublishActive(); err != nil {
+		return nil, err
+	}
 	for _, sid := range srvIDs {
 		if err := s.ensureServerNotPublishing(sid); err != nil {
 			return nil, err
@@ -243,6 +249,9 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 	//    先删除所有未发布服务器（释放其占用的服务器名），再核对范围外服务器名冲突并对需恢复的已发布服务器执行两阶段改名，
 	//    最后恢复每台服务器的代理与访问者，避免服务器互换改名或新建草稿重用原名触发唯一索引 500 错误。
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		if err := s.ensureNoManualPublishActive(); err != nil {
+			return err
+		}
 		deletedServerIDs := make(map[string]bool)
 		restoringServerIDs := make(map[string]bool)
 

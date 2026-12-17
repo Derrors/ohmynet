@@ -55,29 +55,44 @@ func (s *Service) applyAgentDerivedInput(ctx context.Context, in ServerInput) (S
 	return in, nil
 }
 
-// CheckAgentReferences 列出所有在期望配置或已发布（applied）配置中关联了指定 agentID 的 frp_servers，供 agent 删除前强制检查（返回 409）。
+// CheckAgentReferences 列出所有在期望配置、已发布（applied）配置或在途手动发布 Plan 中关联了指定 agentID 的 frp_servers，供 agent 删除前强制检查（返回 409）。
 func (s *Service) CheckAgentReferences(_ context.Context, agentID string) ([]string, error) {
 	cleanID := strings.TrimSpace(agentID)
 	if cleanID == "" {
 		return nil, nil
 	}
-	recs, err := s.app.FindAllRecords(collections.CollectionFRPServers)
-	if err != nil {
-		return nil, err
-	}
-	refs := make([]string, 0)
-	for _, r := range recs {
-		desiredMatch := strings.TrimSpace(r.GetString("agent")) == cleanID
-		ap, decErr := decodeAppliedServer(r)
-		if decErr != nil {
-			return nil, decErr
+	for {
+		genBefore, activePlan := s.agentPublishingState(cleanID)
+		if activePlan != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.agent(%s)", activePlan, cleanID)}, nil
 		}
-		appliedMatch := ap != nil && ap.Agent == cleanID
-		if desiredMatch || appliedMatch {
-			refs = append(refs, fmt.Sprintf("frp_server:%s (%s)", r.GetString("name"), r.Id))
+		recs, err := s.app.FindAllRecords(collections.CollectionFRPServers)
+		if err != nil {
+			return nil, err
+		}
+		refs := make([]string, 0)
+		for _, r := range recs {
+			desiredMatch := strings.TrimSpace(r.GetString("agent")) == cleanID
+			ap, decErr := decodeAppliedServer(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			appliedMatch := ap != nil && ap.Agent == cleanID
+			if desiredMatch || appliedMatch {
+				refs = append(refs, fmt.Sprintf("frp_server:%s (%s)", r.GetString("name"), r.Id))
+			}
+		}
+		if len(refs) > 0 {
+			return refs, nil
+		}
+		genAfter, activePlanAfter := s.agentPublishingState(cleanID)
+		if activePlanAfter != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.agent(%s)", activePlanAfter, cleanID)}, nil
+		}
+		if genAfter == genBefore {
+			return refs, nil
 		}
 	}
-	return refs, nil
 }
 
 // ListServerStatuses 只读返回所有 FrpServer 的当前状态、脱敏后的 last_error 与最近一次状态变化时间。

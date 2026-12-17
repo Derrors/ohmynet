@@ -1536,7 +1536,7 @@ func (s *Service) allocateUniqueServerName(base string) string {
 		}
 	}
 	for _, reserved := range s.snapshotPublishingServerNames() {
-		used[reserved] = true
+		used[strings.ToLower(strings.TrimSpace(reserved))] = true
 	}
 	if !used[strings.ToLower(strings.TrimSpace(base))] {
 		return base
