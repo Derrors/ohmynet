@@ -335,6 +335,10 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 	}
 
 	unlock := s.lockServer(cleanSrvID)
+	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
+		unlock()
+		return nil, err
+	}
 	srv, err := s.findServerRecord(cleanSrvID)
 	if err != nil {
 		unlock()
@@ -345,16 +349,9 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		unlock()
 		return nil, err
 	}
-	if appliedSrv == nil || srv.GetBool("pending_delete") || s.isPublishingDeletingServer(srv.Id) {
+	if appliedSrv == nil || srv.GetBool("pending_delete") {
 		unlock()
 		return nil, fmt.Errorf("%w: server %s is not published or is pending deletion", ErrServerUnavailable, srv.Id)
-	}
-	if s.isPublishingDeletedProxyName(srv.Id, norm.Name) {
-		unlock()
-		return nil, &OwnerConflictError{
-			Resource: "frp_proxy",
-			Detail:   fmt.Sprintf("frp proxy name %q on server %s is currently being deleted by an active publish", norm.Name, srv.Id),
-		}
 	}
 	for _, d := range spec.CustomDomains {
 		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, d, cleanOwner); cErr != nil {
@@ -539,6 +536,10 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 
 	if cleanName != "" && srvID != "" {
 		unlock := s.lockServer(srvID)
+		if err := s.ensureServerNotPublishing(srvID); err != nil {
+			unlock()
+			return err
+		}
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"server": srvID, "name": cleanName}).Limit(1).All(&recs); err != nil {
 			unlock()
@@ -597,6 +598,10 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 
 	for _, sid := range serverIDs {
 		unlock := s.lockServer(sid)
+		if err := s.ensureServerNotPublishing(sid); err != nil {
+			unlock()
+			return err
+		}
 		var srvRecs []*core.Record
 		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"owned_by": cleanOwner, "server": sid}).All(&srvRecs); err != nil {
 			unlock()

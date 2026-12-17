@@ -196,6 +196,10 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 		s.logger.Warn("resolve linked agent frps config failed during hot-sync", "agent_id", cleanID, "error", err)
 		return
 	}
+	// 若当前存在在途手动发布（含可能已暂时物理删除后又将回滚重建的关联服务器），
+	// 先登记待补同步，待手动发布释放后再重放一次同步，确保不丢失任何 Agent 配置更新。
+	s.recordDeferredAgentSyncIfManualPublishActive(cleanID)
+
 	srvs, err := s.app.FindAllRecords(collections.CollectionFRPServers)
 	if err != nil {
 		return
@@ -213,6 +217,10 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 		}
 
 		unlock := s.lockServer(srv.Id)
+		if s.deferAgentSyncIfServerPublishing(srv.Id, cleanID) {
+			unlock()
+			continue
+		}
 		fresh, fErr := s.findServerRecord(srv.Id)
 		if fErr != nil {
 			unlock()

@@ -88,6 +88,10 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		unlockLink()
 		return nil, err
 	}
+	if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
+		unlockLink()
+		return nil, err
+	}
 	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, "", nil); err != nil {
 		unlockLink()
 		return nil, err
@@ -203,6 +207,11 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
+	if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
+		unlockLink()
+		unlock()
+		return nil, err
+	}
 	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, rec.Id, nil); err != nil {
 		unlockLink()
 		unlock()

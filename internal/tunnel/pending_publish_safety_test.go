@@ -452,3 +452,412 @@ func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
 		t.Fatalf("invalid preview JSON: %v", err)
 	}
 }
+
+// TestInFlightPublishIsolatesSystemWritePaths 验证手动发布在途期间，同服务器的系统写路径
+// （UpsertOwnedProxy 与 OnAgentFRPSConfigApplied）不会在 DB 提交到热加载间隙造成回滚后双启用同名/同域名代理或覆盖新 Agent 配置。
+func TestInFlightPublishIsolatesSystemWritePaths(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("rename_manual_proxy_gap_blocks_owned_upsert", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+		srv := newTestTunnelServer(t, svc, "sys-iso-rename", false)
+		en := true
+		pxy, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+			Name:          "old-name",
+			ProxyType:     "https",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     18443,
+			CustomDomains: []string{"old.example.com"},
+			Enabled:       &en,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 改名并改域名，使 DB 提交后旧名/旧域名空出
+		if _, err := svc.UpdateProxy(ctx, "admin", "127.0.0.1", pxy.ID, tunnel.ProxyInput{
+			Name:          "new-name",
+			ProxyType:     "https",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     18443,
+			CustomDomains: []string{"new.example.com"},
+			Enabled:       &en,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var ownedErr error
+		svc.SetAfterManualApplyDBHookForTest(func(string) {
+			_, ownedErr = svc.UpsertOwnedProxy(ctx, "exposure:exp-gap-rename", srv.ID, tunnel.OwnedProxySpec{
+				Name:          "old-name",
+				ProxyType:     "https",
+				LocalIP:       "127.0.0.1",
+				LocalPort:     18443,
+				CustomDomains: []string{"old.example.com"},
+				Enabled:       true,
+			})
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(string) error {
+			return errors.New("simulated reload failure forcing revert")
+		})
+		t.Cleanup(func() {
+			svc.SetAfterManualApplyDBHookForTest(nil)
+			svc.SetBeforeManualApplyReloadHookForTest(nil)
+		})
+
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
+
+		if !errors.Is(ownedErr, tunnel.ErrConflict) {
+			t.Fatalf("expected UpsertOwnedProxy during in-flight publish rejected with ErrConflict, got: %v", ownedErr)
+		}
+		pubProxies, err := svc.ListPublishedProxies(ctx, srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pubProxies) != 1 || pubProxies[0].Name != "old-name" {
+			t.Fatalf("expected only reverted manual proxy old-name in applied, got %+v", pubProxies)
+		}
+	})
+
+	t.Run("delete_manual_proxy_gap_blocks_owned_same_domain", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+		srv := newTestTunnelServer(t, svc, "sys-iso-domain", false)
+		en := true
+		pxy, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+			Name:          "manual-blog",
+			ProxyType:     "https",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     18443,
+			CustomDomains: []string{"blog.example.com"},
+			Enabled:       &en,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		if err := svc.DeleteProxy(ctx, "admin", "127.0.0.1", pxy.ID); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var ownedErr error
+		svc.SetAfterManualApplyDBHookForTest(func(string) {
+			_, ownedErr = svc.UpsertOwnedProxy(ctx, "exposure:exp-gap-domain", srv.ID, tunnel.OwnedProxySpec{
+				Name:          "different-owned-name",
+				ProxyType:     "https",
+				LocalIP:       "127.0.0.1",
+				LocalPort:     18443,
+				CustomDomains: []string{"blog.example.com"},
+				Enabled:       true,
+			})
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(string) error {
+			return errors.New("simulated reload failure forcing revert")
+		})
+		t.Cleanup(func() {
+			svc.SetAfterManualApplyDBHookForTest(nil)
+			svc.SetBeforeManualApplyReloadHookForTest(nil)
+		})
+
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
+
+		if !errors.Is(ownedErr, tunnel.ErrConflict) {
+			t.Fatalf("expected UpsertOwnedProxy claiming pending-deleted domain rejected with ErrConflict, got: %v", ownedErr)
+		}
+		pubProxies, err := svc.ListPublishedProxies(ctx, srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pubProxies) != 1 || pubProxies[0].Name != "manual-blog" {
+			t.Fatalf("expected only reverted manual-blog in applied, got %+v", pubProxies)
+		}
+	})
+
+	t.Run("agent_hot_sync_during_inflight_publish_survives_manual_revert", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		oldTok := env.createFRPSecret(t, "agent-tok-old", "old-agent-tok")
+		newTok := env.createFRPSecret(t, "agent-tok-new", "new-agent-tok")
+		caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+		agentCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentRec := core.NewRecord(agentCol)
+		agentRec.Set("name", "VPS-Gap")
+		agentRec.Set("url", "https://127.0.0.1:9443")
+		agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		agentRec.Set("enabled", true)
+		agentRec.Set("status", "online")
+		if err := env.app.Save(agentRec); err != nil {
+			t.Fatal(err)
+		}
+		agentID := agentRec.Id
+
+		prov := &stubAgentProvider{
+			spec: &tunnel.AgentLinkedServerSpec{
+				AgentID:        agentID,
+				AgentName:      "VPS-Gap",
+				ServerAddr:     "127.0.0.1",
+				ServerPort:     7000,
+				AuthSecretID:   oldTok,
+				FRPSCACertPEM:  caPEM,
+				FRPSServerName: "frps.example.com",
+			},
+		}
+		svc := setupLoopbackTunnelService(t, env, prov)
+
+		en := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:    "agent-linked-srv",
+			AgentID: agentID,
+			Enabled: &en,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 发起一次手动修改（修改描述），并在 DB 提交后、热加载失败回滚前触发 OnAgentFRPSConfigApplied（端口 7443 + 新 token）。
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+			Name:        "agent-linked-srv",
+			AgentID:     agentID,
+			Description: "trigger manual plan",
+			Enabled:     &en,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		prev, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		svc.SetAfterManualApplyDBHookForTest(func(string) {
+			prov.mu.Lock()
+			prov.spec.ServerPort = 7443
+			prov.spec.AuthSecretID = newTok
+			prov.mu.Unlock()
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(string) error {
+			return errors.New("simulated reload failure forcing revert")
+		})
+		t.Cleanup(func() {
+			svc.SetAfterManualApplyDBHookForTest(nil)
+			svc.SetBeforeManualApplyReloadHookForTest(nil)
+		})
+
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
+
+		// 回滚完成后，服务器期望列与已发布 applied 必须都保持最新 Agent 配置（7443 / newTok），不得被回滚覆盖回 7000 / oldTok。
+		pubSrv, err := svc.GetPublishedServer(ctx, srv.ID)
+		if err != nil {
+			t.Fatalf("GetPublishedServer: %v", err)
+		}
+		if pubSrv.ServerPort != 7443 {
+			t.Fatalf("manual revert clobbered synced agent applied port: got %d, want 7443", pubSrv.ServerPort)
+		}
+		rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.GetInt("server_port") != 7443 || rec.GetString("auth_secret") != newTok {
+			t.Fatalf("expected desired server_port=7443 auth_secret=%s, got port=%d secret=%s", newTok, rec.GetInt("server_port"), rec.GetString("auth_secret"))
+		}
+
+		// 再覆盖 OpDelete 路径：物理删除服务器后、回滚重建前触发 OnAgentFRPSConfigApplied（端口 8443），回滚重建后同样同步至 8443。
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
+			t.Fatal(err)
+		}
+		delPrev, err := svc.PreviewPendingChanges(ctx, "admin", srv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.SetAfterManualApplyDBHookForTest(func(string) {
+			prov.mu.Lock()
+			prov.spec.ServerPort = 8443
+			prov.mu.Unlock()
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+		})
+		svc.SetBeforeManualApplyReloadHookForTest(func(string) error {
+			return errors.New("simulated delete reload failure forcing recreate revert")
+		})
+		_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", delPrev.PlanID)
+
+		recAfterDel, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+		if err != nil {
+			t.Fatalf("FindRecordById after delete revert: %v", err)
+		}
+		if recAfterDel.GetInt("server_port") != 8443 {
+			t.Fatalf("expected desired server_port=8443 after delete revert, got %d", recAfterDel.GetInt("server_port"))
+		}
+		var appliedMap map[string]any
+		if err := json.Unmarshal([]byte(recAfterDel.GetString("applied")), &appliedMap); err != nil {
+			t.Fatalf("unmarshal applied after delete revert: %v", err)
+		}
+		if gotPort, _ := appliedMap["server_port"].(float64); int(gotPort) != 8443 {
+			t.Fatalf("manual delete revert clobbered synced agent applied port: got %v, want 8443", appliedMap["server_port"])
+		}
+	})
+}
+
+// TestInFlightServerDeleteProtectsServerNameFromCreateUpdateAndImport 验证待删服务器在物理删除到回滚窗口内保留其名称，
+// 禁止并发 CreateServer、UpdateServer 改名或 ConfirmPoduxImport 抢占，从而确保失败时可无冲突重建原服务器。
+func TestInFlightServerDeleteProtectsServerNameFromCreateUpdateAndImport(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	srvDel := newTestTunnelServer(t, svc, "protected-edge", false)
+	srvOther := newTestTunnelServer(t, svc, "other-edge", false)
+	en := true
+	if _, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srvDel.ID, tunnel.ProxyInput{
+		Name: "keep-me", ProxyType: "tcp", LocalIP: "127.0.0.1", LocalPort: 19001, RemotePort: 29001, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, "")
+
+	if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", srvDel.ID); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := svc.PreviewPendingChanges(ctx, "admin", srvDel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var createErr, renameErr, importErr error
+	svc.SetAfterManualApplyDBHookForTest(func(string) {
+		tlsOff := false
+		dis := false
+		_, createErr = svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name: "protected-edge", ServerAddr: "127.0.0.1", ServerPort: 7001, AuthMethod: "none",
+			Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}}, Enabled: &dis,
+		})
+		_, renameErr = svc.UpdateServer(ctx, "admin", "127.0.0.1", srvOther.ID, tunnel.ServerInput{
+			Name: "protected-edge", ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+			Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: &tlsOff}}, Enabled: &dis,
+		})
+		tomlBody := []byte("serverAddr = \"127.0.0.1\"\nserverPort = 7002\n")
+		_, importErr = svc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", tomlBody, "protected-edge.toml", tunnel.ImportConfirmOptions{
+			ServerNameOverride: "protected-edge",
+			ConflictMode:       tunnel.ConflictSkip,
+		})
+	})
+	svc.SetBeforeManualApplyReloadHookForTest(func(string) error {
+		return errors.New("simulated failure forcing delete revert")
+	})
+	t.Cleanup(func() {
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+	})
+
+	resp, _ := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID)
+
+	if !errors.Is(createErr, tunnel.ErrConflict) {
+		t.Fatalf("expected CreateServer during in-flight OpDelete rejected with ErrConflict, got: %v", createErr)
+	}
+	if !errors.Is(renameErr, tunnel.ErrConflict) {
+		t.Fatalf("expected UpdateServer rename during in-flight OpDelete rejected with ErrConflict, got: %v", renameErr)
+	}
+	if !errors.Is(importErr, tunnel.ErrConflict) {
+		t.Fatalf("expected ConfirmPoduxImport(skip) during in-flight OpDelete rejected with ErrConflict, got: %v", importErr)
+	}
+	if resp == nil || resp.Result == nil || len(resp.Result.Steps) == 0 || resp.Result.Steps[0].Status != "reverted" {
+		t.Fatalf("expected clean revert of deleted server, got resp=%+v", resp)
+	}
+	restored, err := svc.GetServer(ctx, srvDel.ID)
+	if err != nil || restored.Name != "protected-edge" {
+		t.Fatalf("deleted server was not restored cleanly after revert: dto=%+v err=%v", restored, err)
+	}
+}
+
+// TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap 验证跨服务器手动发布采用模块级互斥，
+// 防止 S1 释放端口后尚未热加载即回滚的窗口内，S2 并发发布占用了 S1 回滚要恢复的同一访问者端口。
+func TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	s1 := newTestTunnelServer(t, svc, "cross-s1", false)
+	s2 := newTestTunnelServer(t, svc, "cross-s2", false)
+	sk := env.createFRPSecret(t, "cross-vis-sk", "cross-secret-key")
+	en := true
+
+	v1, err := svc.CreateVisitor(ctx, "admin", "127.0.0.1", s1.ID, tunnel.VisitorInput{
+		Name: "v1", VisitorType: "stcp", ServerName: "svc-a", SecretKey: sk,
+		BindAddr: "127.0.0.1", BindPort: 16200, Enabled: &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishTunnelChanges(t, svc, "")
+
+	// S1 将 v1 端口改为 16201，S2 新建占用 16200 的 v2（在编辑期 S1 期望已为 16201，所以 S2 创建成功）。
+	if _, err := svc.UpdateVisitor(ctx, "admin", "127.0.0.1", v1.ID, tunnel.VisitorInput{
+		Name: "v1", VisitorType: "stcp", ServerName: "svc-a", SecretKey: sk,
+		BindAddr: "127.0.0.1", BindPort: 16201, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateVisitor(ctx, "admin", "127.0.0.1", s2.ID, tunnel.VisitorInput{
+		Name: "v2", VisitorType: "stcp", ServerName: "svc-b", SecretKey: sk,
+		BindAddr: "127.0.0.1", BindPort: 16200, Enabled: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	planA, err := svc.PreviewPendingChanges(ctx, "admin", s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var planBPreviewErr, planBApplyErr error
+	var planBApplied bool
+	svc.SetAfterManualApplyDBHookForTest(func(sid string) {
+		if sid != s1.ID {
+			return
+		}
+		prevB, pErr := svc.PreviewPendingChanges(ctx, "admin", s2.ID)
+		planBPreviewErr = pErr
+		if pErr == nil && prevB != nil && prevB.PlanID != "" {
+			respB, aErr := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prevB.PlanID)
+			planBApplyErr = aErr
+			if aErr == nil && respB != nil && respB.Success {
+				planBApplied = true
+			}
+		}
+	})
+	svc.SetBeforeManualApplyReloadHookForTest(func(sid string) error {
+		if sid == s1.ID {
+			return errors.New("simulated S1 reload failure forcing revert to 16200")
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		svc.SetAfterManualApplyDBHookForTest(nil)
+		svc.SetBeforeManualApplyReloadHookForTest(nil)
+	})
+
+	_, _ = svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", planA.PlanID)
+
+	if planBApplied {
+		t.Fatalf("concurrent cross-server Plan B applied while Plan A was in-flight and later reverted to 16200 (dual applied listeners on 127.0.0.1:16200)")
+	}
+	if !errors.Is(planBPreviewErr, tunnel.ErrConflict) && !errors.Is(planBApplyErr, tunnel.ErrConflict) {
+		t.Fatalf("expected ErrConflict blocking concurrent cross-server publish/preview, got previewErr=%v applyErr=%v", planBPreviewErr, planBApplyErr)
+	}
+}

@@ -38,7 +38,7 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		if p == nil || now.After(p.ExpiresAt) {
 			return ErrPlanExpired
 		}
-		return nil
+		return s.acquireManualPublish(cleanID, p.ServerIDs, collectManualPlanReservedServerNames(p.Plan.Changes))
 	})
 	if err != nil {
 		if errors.Is(err, planstore.ErrNotFound) {
@@ -46,35 +46,16 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		}
 		return nil, err
 	}
-
-	// 预先收集待删除服务器与待物理删除代理名，在整个 Plan（含回滚）完成前锁定发布态，
-	// 阻止并发手动编辑与并发二次发布，并防止 owned 代理在 DB 提交到热加载间隙抢占被删代理名。
-	deletingServers := make(map[string]bool)
-	deletedProxyNames := make(map[string][]string)
-	for _, ch := range pending.Plan.Changes {
-		beforeSt, isManual, _ := decodeManualServerChangeState(ch.Before)
-		if !isManual || beforeSt == nil {
-			continue
-		}
-		sid := strings.TrimSpace(beforeSt.ServerID)
-		if ch.Op == reconcile.OpDelete {
-			deletingServers[sid] = true
-		}
-		for _, p := range beforeSt.Proxies {
-			if ch.Op == reconcile.OpDelete || p.PendingDelete {
-				if p.Config.Name != "" {
-					deletedProxyNames[sid] = append(deletedProxyNames[sid], p.Config.Name)
-				}
-				if p.DesiredConfig != nil && p.DesiredConfig.Name != "" {
-					deletedProxyNames[sid] = append(deletedProxyNames[sid], p.DesiredConfig.Name)
-				}
+	defer func() {
+		deferredAgents := s.releaseManualPublish(cleanID)
+		if len(deferredAgents) > 0 {
+			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			for _, aid := range deferredAgents {
+				s.OnAgentFRPSConfigApplied(syncCtx, aid)
 			}
 		}
-	}
-	if err := s.acquirePublishingServers(cleanID, pending.ServerIDs, deletingServers, deletedProxyNames); err != nil {
-		return nil, err
-	}
-	defer s.releasePublishingServers(cleanID, pending.ServerIDs)
+	}()
 
 	// 执行前预检所有服务器的期望与已发布双指纹，任一漂移则立即返回 409，不启动部分写入。
 	for _, sid := range pending.ServerIDs {
@@ -133,6 +114,27 @@ func (s *Service) ApplyPendingPlan(ctx context.Context, actor, ip, planID string
 		return resp, execErr
 	}
 	return resp, nil
+}
+
+func collectManualPlanReservedServerNames(changes []reconcile.Change) []string {
+	var names []string
+	appendState := func(raw any) {
+		st, isManual, _ := decodeManualServerChangeState(raw)
+		if !isManual || st == nil {
+			return
+		}
+		if st.Server != nil && strings.TrimSpace(st.Server.Name) != "" {
+			names = append(names, st.Server.Name)
+		}
+		if st.DesiredServer != nil && strings.TrimSpace(st.DesiredServer.Name) != "" {
+			names = append(names, st.DesiredServer.Name)
+		}
+	}
+	for _, ch := range changes {
+		appendState(ch.Before)
+		appendState(ch.After)
+	}
+	return names
 }
 
 func decodeManualServerChangeState(v any) (*ManualServerChangeState, bool, error) {

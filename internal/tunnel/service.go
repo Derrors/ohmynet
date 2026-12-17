@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,12 +115,14 @@ type Service struct {
 	serverLocksMu sync.Mutex
 	serverLocks   map[string]*refMutex
 
-	// publishMu 保护正在执行 Reconciler 发布的服务器集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
-	// 同一服务器在发布开始到热加载与潜在回滚结束前，阻止并发手动编辑与二次发布，并保留待物理删除代理名以防 owned 并发撞名。
-	publishMu                sync.Mutex
-	publishingServers        map[string]string
-	publishingDeletingServer map[string]string
-	publishingDeletedNames   map[string]map[string]struct{}
+	// publishMu 保护正在执行 Reconciler 手动发布的全局互斥与保留名称集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
+	// 同一时刻仅允许一个手动 Plan 处于在途发布与潜在回滚窗口，阻止跨服务器并发发布+回滚竞态，
+	// 保护涉及服务器的 Before/After 名称免被抢占，并隔离同服务器系统写路径与延迟的 Agent 同步。
+	publishMu             sync.Mutex
+	activeManualPlanID    string
+	publishingServers     map[string]string
+	publishingServerNames map[string]string
+	pendingAgentSync      map[string]struct{}
 
 	schedRunner schedule.Runner
 
@@ -194,83 +197,146 @@ func (s *Service) serverLockCount() int {
 	return len(s.serverLocks)
 }
 
-func (s *Service) acquirePublishingServers(planID string, serverIDs []string, deletingServers map[string]bool, deletedProxyNames map[string][]string) error {
+func (s *Service) acquireManualPublish(planID string, serverIDs []string, reservedNames []string) error {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
+	if s.activeManualPlanID != "" && s.activeManualPlanID != planID {
+		return fmt.Errorf("%w: another frp publish plan is currently in progress", ErrConflict)
+	}
 	if s.publishingServers == nil {
 		s.publishingServers = make(map[string]string)
 	}
-	if s.publishingDeletingServer == nil {
-		s.publishingDeletingServer = make(map[string]string)
-	}
-	if s.publishingDeletedNames == nil {
-		s.publishingDeletedNames = make(map[string]map[string]struct{})
+	if s.publishingServerNames == nil {
+		s.publishingServerNames = make(map[string]string)
 	}
 	for _, sid := range serverIDs {
-		if activePlan, busy := s.publishingServers[sid]; busy && activePlan != "" {
-			return fmt.Errorf("%w: frp server %s has an active publish in progress", ErrConflict, sid)
+		clean := strings.TrimSpace(sid)
+		if clean == "" {
+			continue
+		}
+		if activePlan, busy := s.publishingServers[clean]; busy && activePlan != "" && activePlan != planID {
+			return fmt.Errorf("%w: frp server %s has an active publish in progress", ErrConflict, clean)
 		}
 	}
+	s.activeManualPlanID = planID
 	for _, sid := range serverIDs {
-		s.publishingServers[sid] = planID
-		if deletingServers[sid] {
-			s.publishingDeletingServer[sid] = planID
+		if clean := strings.TrimSpace(sid); clean != "" {
+			s.publishingServers[clean] = planID
 		}
-		if names := deletedProxyNames[sid]; len(names) > 0 {
-			set := make(map[string]struct{}, len(names))
-			for _, n := range names {
-				if clean := strings.TrimSpace(n); clean != "" {
-					set[clean] = struct{}{}
-				}
-			}
-			if len(set) > 0 {
-				s.publishingDeletedNames[sid] = set
-			}
+	}
+	for _, name := range reservedNames {
+		if lower := strings.ToLower(strings.TrimSpace(name)); lower != "" {
+			s.publishingServerNames[lower] = planID
 		}
 	}
 	return nil
 }
 
-func (s *Service) releasePublishingServers(planID string, serverIDs []string) {
+func (s *Service) releaseManualPublish(planID string) []string {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	for _, sid := range serverIDs {
-		if s.publishingServers[sid] == planID {
+	if s.activeManualPlanID == planID {
+		s.activeManualPlanID = ""
+	}
+	for sid, owner := range s.publishingServers {
+		if owner == planID {
 			delete(s.publishingServers, sid)
-			delete(s.publishingDeletedNames, sid)
-		}
-		if s.publishingDeletingServer[sid] == planID {
-			delete(s.publishingDeletingServer, sid)
 		}
 	}
+	for name, owner := range s.publishingServerNames {
+		if owner == planID {
+			delete(s.publishingServerNames, name)
+		}
+	}
+	if s.activeManualPlanID != "" || len(s.pendingAgentSync) == 0 {
+		return nil
+	}
+	agentIDs := make([]string, 0, len(s.pendingAgentSync))
+	for aid := range s.pendingAgentSync {
+		agentIDs = append(agentIDs, aid)
+	}
+	s.pendingAgentSync = nil
+	sort.Strings(agentIDs)
+	return agentIDs
 }
 
 func (s *Service) ensureServerNotPublishing(serverID string) error {
+	clean := strings.TrimSpace(serverID)
 	s.publishMu.Lock()
-	activePlan := s.publishingServers[strings.TrimSpace(serverID)]
+	activePlan := s.publishingServers[clean]
 	s.publishMu.Unlock()
 	if activePlan != "" {
-		return fmt.Errorf("%w: frp server %s is currently publishing changes", ErrConflict, strings.TrimSpace(serverID))
+		return fmt.Errorf("%w: frp server %s is currently publishing changes", ErrConflict, clean)
 	}
 	return nil
 }
 
-func (s *Service) isPublishingDeletingServer(serverID string) bool {
+func (s *Service) ensureServerNameNotPublishing(name string) error {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return nil
+	}
 	s.publishMu.Lock()
-	activePlan := s.publishingDeletingServer[strings.TrimSpace(serverID)]
+	activePlan := s.publishingServerNames[lower]
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: frp server name %q is reserved by an active publish", ErrConflict, strings.TrimSpace(name))
+	}
+	return nil
+}
+
+func (s *Service) isServerNamePublishing(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	s.publishMu.Lock()
+	activePlan := s.publishingServerNames[lower]
 	s.publishMu.Unlock()
 	return activePlan != ""
 }
 
-func (s *Service) isPublishingDeletedProxyName(serverID, name string) bool {
+func (s *Service) snapshotPublishingServerNames() []string {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	set := s.publishingDeletedNames[strings.TrimSpace(serverID)]
-	if len(set) == 0 {
-		return false
+	if len(s.publishingServerNames) == 0 {
+		return nil
 	}
-	_, ok := set[strings.TrimSpace(name)]
-	return ok
+	out := make([]string, 0, len(s.publishingServerNames))
+	for name := range s.publishingServerNames {
+		out = append(out, name)
+	}
+	return out
+}
+
+func (s *Service) recordDeferredAgentSyncIfManualPublishActive(agentID string) {
+	clean := strings.TrimSpace(agentID)
+	if clean == "" {
+		return
+	}
+	s.publishMu.Lock()
+	if s.activeManualPlanID != "" {
+		if s.pendingAgentSync == nil {
+			s.pendingAgentSync = make(map[string]struct{})
+		}
+		s.pendingAgentSync[clean] = struct{}{}
+	}
+	s.publishMu.Unlock()
+}
+
+func (s *Service) deferAgentSyncIfServerPublishing(serverID, agentID string) bool {
+	cleanSrv := strings.TrimSpace(serverID)
+	cleanAgent := strings.TrimSpace(agentID)
+	s.publishMu.Lock()
+	busy := s.publishingServers[cleanSrv] != ""
+	if busy && cleanAgent != "" {
+		if s.pendingAgentSync == nil {
+			s.pendingAgentSync = make(map[string]struct{})
+		}
+		s.pendingAgentSync[cleanAgent] = struct{}{}
+	}
+	s.publishMu.Unlock()
+	return busy
 }
 
 // NewService 初始化 tunnel 服务与底层 PocketBase 无关的 frpengine.Engine。
@@ -338,12 +404,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		streamGuard: streamguard.New(streamguard.Config{
 			UserLookup: userLookup,
 		}),
-		serverLastState:          make(map[string]frpengine.ServerState),
-		serverStateChangedAt:     make(map[string]time.Time),
-		lastTargetIP:             make(map[string]netip.Addr),
-		publishingServers:        make(map[string]string),
-		publishingDeletingServer: make(map[string]string),
-		publishingDeletedNames:   make(map[string]map[string]struct{}),
+		serverLastState:       make(map[string]frpengine.ServerState),
+		serverStateChangedAt:  make(map[string]time.Time),
+		lastTargetIP:          make(map[string]netip.Addr),
+		publishingServers:     make(map[string]string),
+		publishingServerNames: make(map[string]string),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{

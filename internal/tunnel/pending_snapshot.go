@@ -360,6 +360,9 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		}
 	}
 
+	if err := s.ensureServerNameNotPublishing(normSrvInput.Name); err != nil {
+		return nil, err
+	}
 	if err := s.ensureUniqueServerNameForPlan(s.app, normSrvInput.Name, srv.Id, map[string]bool{srv.Id: true}); err != nil {
 		return nil, err
 	}

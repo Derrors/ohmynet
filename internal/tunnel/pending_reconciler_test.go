@@ -1159,8 +1159,10 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 场景 A（确定性钩子交错）：手动 Plan 预览完成后，在手动 Apply 获取 serverLock 之前，
-	// 并发执行 Exposure UpsertOwnedProxy；两者共用 per-server 锁且互不触发误报 409，双方变更全部生效。
+	// 场景 A（确定性钩子交错）：手动 Plan 预览完成后、Apply 进入在途发布窗口前，
+	// Exposure UpsertOwnedProxy 正常生效且不破坏手动 Plan 的双指纹；
+	// 当手动 Apply 进入在途发布窗口（含 beforeManualApplyLockHook 与 afterManualApplyDBHook 间隙），
+	// 同服务器并发 UpsertOwnedProxy 被安全隔离返回 ErrConflict，待手动 Apply 完成后重试立即成功。
 	if _, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
 		Name: "manual-c1", ProxyType: "tcp", LocalIP: "127.0.0.1", LocalPort: 14001, RemotePort: 24001, Enabled: &en,
 	}); err != nil {
@@ -1171,6 +1173,13 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 1. 预览完成之后、手动 Apply 之前：Exposure 写入 owned 代理互不干扰且不使手动 Plan 漂移。
+	if _, err := svc.UpsertOwnedProxy(ctx, "exposure:conc1", srv.ID, tunnel.OwnedProxySpec{
+		Name: "exp-conc1", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"conc1.example.com"}, Enabled: true,
+	}); err != nil {
+		t.Fatalf("Exposure UpsertOwnedProxy before manual Apply failed unexpectedly: %v", err)
+	}
+
 	manualPaused := make(chan struct{})
 	resumeManual := make(chan struct{})
 	svc.SetBeforeManualApplyLockHookForTest(func(string) {
@@ -1179,7 +1188,7 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	})
 
 	var wg sync.WaitGroup
-	var manualErr, ownedErr error
+	var manualErr, ownedDuringLockErr error
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -1188,8 +1197,8 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-manualPaused
-		_, ownedErr = svc.UpsertOwnedProxy(ctx, "exposure:conc1", srv.ID, tunnel.OwnedProxySpec{
-			Name: "exp-conc1", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"conc1.example.com"}, Enabled: true,
+		_, ownedDuringLockErr = svc.UpsertOwnedProxy(ctx, "exposure:conc2", srv.ID, tunnel.OwnedProxySpec{
+			Name: "exp-conc2", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"conc2.example.com"}, Enabled: true,
 		})
 		close(resumeManual)
 	}()
@@ -1199,11 +1208,12 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	if manualErr != nil {
 		t.Fatalf("concurrent manual Apply failed unexpectedly: %v", manualErr)
 	}
-	if ownedErr != nil {
-		t.Fatalf("concurrent Exposure UpsertOwnedProxy failed unexpectedly: %v", ownedErr)
+	if !errors.Is(ownedDuringLockErr, tunnel.ErrConflict) {
+		t.Fatalf("expected Exposure UpsertOwnedProxy during in-flight manual Apply rejected with ErrConflict, got: %v", ownedDuringLockErr)
 	}
 
-	// 场景 B（确定性钩子交错）：手动 Apply 提交 DB 后停在重载前，Exposure 同时更新第二个 owned 代理，无竞争且双方都保留。
+	// 场景 B（确定性钩子交错）：手动 Apply 提交 DB 后停在重载前，同服务器 Exposure 写入同样被隔离（ErrConflict）；
+	// 手动 Apply 释放发布态后，Exposure 写入立即可正常生效且双方均保留。
 	if _, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
 		Name: "manual-c2", ProxyType: "tcp", LocalIP: "127.0.0.1", LocalPort: 14002, RemotePort: 24002, Enabled: &en,
 	}); err != nil {
@@ -1221,6 +1231,7 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 		<-resumeReload
 	})
 
+	var ownedDuringGapErr error
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -1229,7 +1240,7 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-afterDBPaused
-		_, ownedErr = svc.UpsertOwnedProxy(ctx, "exposure:conc2", srv.ID, tunnel.OwnedProxySpec{
+		_, ownedDuringGapErr = svc.UpsertOwnedProxy(ctx, "exposure:conc2", srv.ID, tunnel.OwnedProxySpec{
 			Name: "exp-conc2", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"conc2.example.com"}, Enabled: true,
 		})
 		close(resumeReload)
@@ -1240,8 +1251,13 @@ func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
 	if manualErr != nil {
 		t.Fatalf("phase B manual Apply failed: %v", manualErr)
 	}
-	if ownedErr != nil {
-		t.Fatalf("phase B Exposure UpsertOwnedProxy failed: %v", ownedErr)
+	if !errors.Is(ownedDuringGapErr, tunnel.ErrConflict) {
+		t.Fatalf("phase B expected Exposure UpsertOwnedProxy during DB-to-reload gap rejected with ErrConflict, got: %v", ownedDuringGapErr)
+	}
+	if _, err := svc.UpsertOwnedProxy(ctx, "exposure:conc2", srv.ID, tunnel.OwnedProxySpec{
+		Name: "exp-conc2", ProxyType: "https", LocalIP: "127.0.0.1", LocalPort: 18443, CustomDomains: []string{"conc2.example.com"}, Enabled: true,
+	}); err != nil {
+		t.Fatalf("Exposure UpsertOwnedProxy retry after manual Apply finished failed: %v", err)
 	}
 
 	waitProxyOnlineState(t, svc, srv.ID, "manual-c1", true, 5*time.Second)

@@ -314,9 +314,12 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			targetServerName = s.allocateUniqueServerName(bundle.server.name)
 			res.ServerAction = "renamed"
 		}
-	} else if nameConflictSrv != nil {
+	} else if nameConflictSrv != nil || s.isServerNamePublishing(bundle.server.name) {
 		switch mode {
 		case ConflictSkip:
+			if s.isServerNamePublishing(bundle.server.name) {
+				return nil, fmt.Errorf("%w: server name %q is reserved by an active publish", ErrConflict, bundle.server.name)
+			}
 			return nil, fmt.Errorf("%w: server name %q already exists with a different address/port; use rename mode or choose another server_name_override", ErrConflict, bundle.server.name)
 		case ConflictRename:
 			targetServerName = s.allocateUniqueServerName(bundle.server.name)
@@ -583,6 +586,9 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if targetServerID == "" {
+			if err := s.ensureServerNameNotPublishing(targetServerName); err != nil {
+				return err
+			}
 			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
 			if err != nil {
 				return err
@@ -1525,11 +1531,23 @@ func (s *Service) allocateUniqueServerName(base string) string {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				used[r.GetString("name")] = true
+				used[strings.ToLower(strings.TrimSpace(r.GetString("name")))] = true
 			}
 		}
 	}
-	return allocateUniqueFromSet(base, used)
+	for _, reserved := range s.snapshotPublishingServerNames() {
+		used[reserved] = true
+	}
+	if !used[strings.ToLower(strings.TrimSpace(base))] {
+		return base
+	}
+	for i := 2; i < 10000; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !used[strings.ToLower(strings.TrimSpace(cand))] {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-import", base)
 }
 
 func (s *Service) allocateUniqueSecretName(ctx context.Context, base string) (string, error) {
