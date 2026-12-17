@@ -9,7 +9,10 @@ LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
 	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test test-ns-runner test-app lint dev clean
+.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test test-ns-runner test-app lint lint-deadcode dev clean
+
+LINT_MODFILE ?= $(CURDIR)/tools/lint/go.mod
+DEADCODE_DIR ?= .
 
 web/node_modules: web/package.json web/pnpm-lock.yaml
 	cd web && pnpm install --frozen-lockfile
@@ -56,20 +59,9 @@ test-app: web/node_modules
 
 test: test-ns-runner test-app
 
-lint: web/node_modules
+lint-deadcode:
 	@set -euo pipefail; \
-	unformatted=$$(gofmt -l cmd internal migrations tools); \
-	if [ -n "$$unformatted" ]; then \
-		echo "The following Go files are not formatted with gofmt:"; \
-		echo "$$unformatted"; \
-		exit 1; \
-	fi
-	CGO_ENABLED=0 go mod tidy -diff
-	CGO_ENABLED=0 go -C tools/lint mod tidy -diff
-	CGO_ENABLED=0 go vet ./...
-	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
-	@set -euo pipefail; \
-	if ! dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); then \
+	if ! dead=$$(cd "$(DEADCODE_DIR)" && CGO_ENABLED=0 go tool -modfile="$(LINT_MODFILE)" deadcode -test ./...); then \
 		exit 1; \
 	fi; \
 	if [ -n "$$dead" ]; then \
@@ -82,15 +74,19 @@ lint: web/node_modules
 		'internal/agentd/state.go: unreachable func: StateStore.RotateFRPSCACertForTest' \
 		'internal/netx/dial_guard.go: unreachable func: SetOutboundDialGuardForTest' \
 		'internal/traffic/importer/importer.go: unreachable func: SetStageHooksForTest'); \
-	if ! dead_prod=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode ./...); then \
+	if ! dead_prod=$$(cd "$(DEADCODE_DIR)" && CGO_ENABLED=0 go tool -modfile="$(LINT_MODFILE)" deadcode ./...); then \
 		exit 1; \
 	fi; \
 	unexpected=""; \
 	while IFS= read -r line; do \
 		[ -z "$$line" ] && continue; \
 		norm=$$(printf '%s' "$$line" | sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/'); \
+		file=$${norm%%:*}; \
+		dir=$${file%/*}; \
+		case "$$dir" in \
+			internal/testutil/igdmock|internal/testutil/netxguard|internal/testutil/pbtest) continue ;; \
+		esac; \
 		case "$$norm" in \
-			internal/testutil/igdmock/*|internal/testutil/netxguard/*|internal/testutil/pbtest/*) continue ;; \
 			*ForTest) ;; \
 			*) unexpected="$${unexpected}$${line}"$$'\n'; continue ;; \
 		esac; \
@@ -103,6 +99,20 @@ lint: web/node_modules
 		printf '%s' "$$unexpected"; \
 		exit 1; \
 	fi
+
+lint: web/node_modules
+	@set -euo pipefail; \
+	unformatted=$$(gofmt -l cmd internal migrations tools); \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Go files are not formatted with gofmt:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+	CGO_ENABLED=0 go mod tidy -diff
+	CGO_ENABLED=0 go -C tools/lint mod tidy -diff
+	CGO_ENABLED=0 go vet ./...
+	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
+	$(MAKE) --no-print-directory lint-deadcode
 	bash -n tools/ns-run.sh
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tools/ns-run.sh; fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .

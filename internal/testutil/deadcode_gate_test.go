@@ -1,89 +1,43 @@
 package testutil_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
 
-var deadcodeLinePosRe = regexp.MustCompile(`^([^:]+):[0-9]+:[0-9]+:`)
-
-var allowedProdDeadcodePrefixes = []string{
-	"internal/testutil/igdmock/",
-	"internal/testutil/netxguard/",
-	"internal/testutil/pbtest/",
-}
-
-var allowedProdDeadcodeSymbols = map[string]bool{
-	"internal/agentd/state.go: unreachable func: StateStore.RotateFRPSCACertForTest": true,
-	"internal/netx/dial_guard.go: unreachable func: SetOutboundDialGuardForTest":     true,
-	"internal/traffic/importer/importer.go: unreachable func: SetStageHooksForTest":  true,
-}
-
-func filterUnexpectedProdDeadcode(raw string) []string {
-	var unexpected []string
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		norm := deadcodeLinePosRe.ReplaceAllString(line, "$1:")
-		skip := false
-		for _, pfx := range allowedProdDeadcodePrefixes {
-			if strings.HasPrefix(norm, pfx) {
-				skip = true
-				break
-			}
-		}
-		if skip {
-			continue
-		}
-		if strings.HasSuffix(norm, "ForTest") && allowedProdDeadcodeSymbols[norm] {
-			continue
-		}
-		unexpected = append(unexpected, line)
-	}
-	return unexpected
-}
-
-// TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors 验证生产 deadcode 门禁：
-//   - Makefile 使用完整模块装载（deadcode ./...）而非仅入口子集，能够捕获「整包只被自身测试引用」的孤立生产包；
-//   - deadcode 工具自身执行失败时必须传播非 0 退出码，不得静默通过；
-//   - 仅放行明确登记的 3 个测试基础设施子包与 3 个跨包 *ForTest 符号，其余任何内部包或未登记符号均报错。
+// TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors 直接执行真实 Makefile 的 lint-deadcode 目标：
+//   - 验证 make lint 确实调用 lint-deadcode 共享规则；
+//   - 在离线临时模块上直接运行真实 Make 配方（GOPROXY=off，stdout/stderr 分离），覆盖：
+//     1) 整包只被自身测试引用的孤立生产包必须失败；
+//     2) deadcode 工具自身报错（如语法错误）必须向上传播非 0 退出码；
+//     3) 未登记的 *ForTest 符号必须失败；
+//     4) 已放行测试辅助包下的未登记嵌套子包必须失败；
+//     5) 仅包含已登记 3 个测试辅助包与 3 个精确 *ForTest 符号时必须通过。
 func TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors(t *testing.T) {
 	root := findRepoRoot(t)
+	makefilePath := filepath.Join(root, "Makefile")
 	lintMod := filepath.Join(root, "tools", "lint", "go.mod")
 
-	// 核对 Makefile 门禁配置确实装载 ./... 并启用错误传播。
-	makeRaw, err := os.ReadFile(filepath.Join(root, "Makefile"))
-	if err != nil {
-		t.Fatalf("read Makefile: %v", err)
+	// 核对 make lint 干跑计划直接包含 lint-deadcode，确保测试验证的正是 make lint 所用的共享规则。
+	dryCmd := exec.Command("make", "-n", "-f", makefilePath, "lint")
+	dryCmd.Dir = root
+	var dryOut, dryErr bytes.Buffer
+	dryCmd.Stdout = &dryOut
+	dryCmd.Stderr = &dryErr
+	if err := dryCmd.Run(); err != nil {
+		t.Fatalf("make -n lint failed: %v\nstdout:\n%s\nstderr:\n%s", err, dryOut.String(), dryErr.String())
 	}
-	makeText := string(makeRaw)
-	if !strings.Contains(makeText, "deadcode ./...") {
-		t.Fatalf("Makefile must run 'deadcode ./...' to catch orphaned whole packages")
-	}
-	if !strings.Contains(makeText, "if ! dead_prod=") || !strings.Contains(makeText, "if ! dead=") {
-		t.Fatalf("Makefile deadcode gates must explicitly propagate non-zero tool exit status")
-	}
-
-	runDeadcode := func(dir string, extraArgs ...string) (string, error) {
-		args := append([]string{"tool", "-modfile=" + lintMod, "deadcode"}, extraArgs...)
-		cmd := exec.Command("go", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-		out, runErr := cmd.CombinedOutput()
-		return string(out), runErr
+	if !strings.Contains(dryOut.String(), "lint-deadcode") {
+		t.Fatalf("make lint must invoke shared lint-deadcode target, dry-run output:\n%s", dryOut.String())
 	}
 
-	// 1. 孤立整包负例：internal/unused 的 Count 仅被 internal/unused/count_test.go 调用，无任何产品入口引用。
-	t.Run("orphaned_package_only_referenced_by_own_test", func(t *testing.T) {
-		modDir := t.TempDir()
-		writeFile := func(rel, body string) {
-			t.Helper()
+	writeModuleFiles := func(t *testing.T, modDir string, files map[string]string) {
+		t.Helper()
+		for rel, body := range files {
 			p := filepath.Join(modDir, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				t.Fatal(err)
@@ -92,63 +46,133 @@ func TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors(t *testi
 				t.Fatal(err)
 			}
 		}
-		writeFile("go.mod", "module example.com/deadtest\n\ngo 1.24\n")
-		writeFile("cmd/app/main.go", "package main\n\nfunc main() {}\n")
-		writeFile("internal/unused/count.go", "package unused\n\nfunc Count() int { return 1 }\n")
-		writeFile("internal/unused/count_test.go", "package unused\n\nimport \"testing\"\n\nfunc TestCount(t *testing.T) {\n\tif Count() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n")
+	}
 
-		// -test ./... 会把测试视为根，因而不报错；仅靠 -test 或仅传 ./cmd/... 都会漏掉此孤立包。
-		testOut, testErr := runDeadcode(modDir, "-test", "./...")
-		if testErr != nil {
-			t.Fatalf("deadcode -test ./... failed unexpectedly: %v\n%s", testErr, testOut)
+	runLintDeadcode := func(modDir string) (stdoutStr, stderrStr string, err error) {
+		cmd := exec.Command("make", "--no-print-directory",
+			"-f", makefilePath,
+			"LINT_MODFILE="+lintMod,
+			"DEADCODE_DIR="+modDir,
+			"lint-deadcode",
+		)
+		cmd.Dir = root
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		// 隔离测试内禁止任何网络下载，并保持 stdout / stderr 分离检查。
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "GOPROXY=") || strings.HasPrefix(kv, "CGO_ENABLED=") {
+				continue
+			}
+			env = append(env, kv)
 		}
-		if strings.TrimSpace(testOut) != "" {
-			t.Fatalf("expected deadcode -test ./... empty for self-tested orphan package, got:\n%s", testOut)
-		}
+		env = append(env, "CGO_ENABLED=0", "GOPROXY=off")
+		cmd.Env = env
+		runErr := cmd.Run()
+		return outBuf.String(), errBuf.String(), runErr
+	}
 
-		// 完整模块 deadcode ./... 必须精确检出 internal/unused/count.go 的 Count。
-		prodOut, prodErr := runDeadcode(modDir, "./...")
-		if prodErr != nil {
-			t.Fatalf("deadcode ./... failed unexpectedly: %v\n%s", prodErr, prodOut)
+	// 1. 孤立整包负例：internal/unused 的 Count 仅被自身测试调用，无任何产品入口引用。
+	// 同时包含 cmd/ 与 tools/ 可执行入口，确保回退为 ./cmd/... ./tools/... 时因漏检孤立包而直接变红。
+	t.Run("orphaned_package_only_referenced_by_own_test", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeModuleFiles(t, modDir, map[string]string{
+			"go.mod":                        "module example.com/deadtest\n\ngo 1.24\n",
+			"cmd/app/main.go":               "package main\n\nfunc main() {}\n",
+			"tools/noop/main.go":            "package main\n\nfunc main() {}\n",
+			"internal/unused/count.go":      "package unused\n\nfunc Count() int { return 1 }\n",
+			"internal/unused/count_test.go": "package unused\n\nimport \"testing\"\n\nfunc TestCount(t *testing.T) {\n\tif Count() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+		})
+		stdout, stderr, err := runLintDeadcode(modDir)
+		if err == nil {
+			t.Fatalf("expected lint-deadcode to fail on orphaned package internal/unused, got exit 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 		}
-		unexpected := filterUnexpectedProdDeadcode(prodOut)
-		if len(unexpected) != 1 || !strings.Contains(unexpected[0], "internal/unused/count.go:") || !strings.Contains(unexpected[0], "unreachable func: Count") {
-			t.Fatalf("expected production deadcode ./... to catch orphaned internal/unused.Count, got:\nraw=%s\nunexpected=%v", prodOut, unexpected)
+		if !strings.Contains(stdout, "internal/unused/count.go:") || !strings.Contains(stdout, "unreachable func: Count") {
+			t.Fatalf("expected orphaned Count diagnostic on stdout, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 		}
 	})
 
-	// 2. 工具自身报错必须向上传播（不得被管道或过滤吞掉）。
+	// 2. 工具自身失败（语法错误）必须返回非 0，不得被静默吞掉。
 	t.Run("tool_failure_propagates_nonzero", func(t *testing.T) {
 		modDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/brokentest\n\ngo 1.24\n"), 0o600); err != nil {
-			t.Fatal(err)
+		writeModuleFiles(t, modDir, map[string]string{
+			"go.mod":    "module example.com/brokentest\n\ngo 1.24\n",
+			"broken.go": "package broken\nfunc (\n",
+		})
+		stdout, stderr, err := runLintDeadcode(modDir)
+		if err == nil {
+			t.Fatalf("expected lint-deadcode to fail on syntax error, got exit 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 		}
-		if err := os.WriteFile(filepath.Join(modDir, "broken.go"), []byte("package broken\nfunc (\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := runDeadcode(modDir, "-test", "./..."); err == nil {
-			t.Fatalf("expected deadcode -test ./... to fail on broken syntax, got exit 0:\n%s", out)
-		}
-		if out, err := runDeadcode(modDir, "./..."); err == nil {
-			t.Fatalf("expected deadcode ./... to fail on broken syntax, got exit 0:\n%s", out)
+		if strings.TrimSpace(stderr) == "" {
+			t.Fatalf("expected compiler/tool error on stderr, got empty stderr (stdout=%q)", stdout)
 		}
 	})
 
-	// 3. 过滤白名单精确校验：只放行 3 个测试基础设施子包与 3 个精确符号。
-	t.Run("allowlist_precision", func(t *testing.T) {
-		sample := strings.Join([]string{
-			"internal/testutil/igdmock/igdmock.go:91:6: unreachable func: New",
-			"internal/testutil/netxguard/netxguard.go:37:6: unreachable func: InstallLoopbackOnlyDialGuardForTest",
-			"internal/testutil/pbtest/pbtest.go:112:6: unreachable func: NewApp",
-			"internal/agentd/state.go:522:22: unreachable func: StateStore.RotateFRPSCACertForTest",
-			"internal/netx/dial_guard.go:24:6: unreachable func: SetOutboundDialGuardForTest",
-			"internal/traffic/importer/importer.go:45:6: unreachable func: SetStageHooksForTest",
-			"internal/other/helper.go:10:6: unreachable func: UnlistedHelperForTest",
-			"internal/unused/count.go:3:6: unreachable func: Count",
-		}, "\n")
-		unexpected := filterUnexpectedProdDeadcode(sample)
-		if len(unexpected) != 2 {
-			t.Fatalf("expected exactly 2 unexpected entries (unlisted ForTest + orphaned internal/unused), got %d: %v", len(unexpected), unexpected)
+	// 3. 未登记的 *ForTest 符号必须失败。
+	t.Run("unlisted_fortest_symbol_rejected", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeModuleFiles(t, modDir, map[string]string{
+			"go.mod":                        "module example.com/fortestcheck\n\ngo 1.24\n",
+			"cmd/app/main.go":               "package main\n\nfunc main() {}\n",
+			"tools/noop/main.go":            "package main\n\nfunc main() {}\n",
+			"internal/other/helper.go":      "package other\n\nfunc UnlistedHelperForTest() int { return 1 }\n",
+			"internal/other/helper_test.go": "package other\n\nimport \"testing\"\n\nfunc TestHelper(t *testing.T) {\n\tif UnlistedHelperForTest() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+		})
+		stdout, stderr, err := runLintDeadcode(modDir)
+		if err == nil {
+			t.Fatalf("expected lint-deadcode to reject unlisted *ForTest symbol, got exit 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(stdout, "internal/other/helper.go:") || !strings.Contains(stdout, "UnlistedHelperForTest") {
+			t.Fatalf("expected UnlistedHelperForTest diagnostic on stdout, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+	})
+
+	// 4. 已放行测试基础设施包下的未登记嵌套子包必须失败（不得按前缀通配放行下级目录）。
+	t.Run("unlisted_nested_testutil_subpackage_rejected", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeModuleFiles(t, modDir, map[string]string{
+			"go.mod":             "module example.com/nestedcheck\n\ngo 1.24\n",
+			"cmd/app/main.go":    "package main\n\nfunc main() {}\n",
+			"tools/noop/main.go": "package main\n\nfunc main() {}\n",
+			"internal/testutil/igdmock/nested/leak.go":      "package nested\n\nfunc NestedUnused() int { return 1 }\n",
+			"internal/testutil/igdmock/nested/leak_test.go": "package nested\n\nimport \"testing\"\n\nfunc TestNested(t *testing.T) {\n\tif NestedUnused() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+		})
+		stdout, stderr, err := runLintDeadcode(modDir)
+		if err == nil {
+			t.Fatalf("expected lint-deadcode to reject nested subpackage under internal/testutil/igdmock/nested, got exit 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if !strings.Contains(stdout, "internal/testutil/igdmock/nested/leak.go:") || !strings.Contains(stdout, "NestedUnused") {
+			t.Fatalf("expected nested subpackage diagnostic on stdout, got:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+	})
+
+	// 5. 仅含已约定的 3 个精确测试辅助包与 3 个精确 *ForTest 符号时，真实 Make 规则必须放行通过。
+	t.Run("allowed_testutil_packages_and_exact_fortest_symbols_pass", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeModuleFiles(t, modDir, map[string]string{
+			"go.mod":                                     "module example.com/allowedcheck\n\ngo 1.24\n",
+			"cmd/app/main.go":                            "package main\n\nfunc main() {}\n",
+			"tools/noop/main.go":                         "package main\n\nfunc main() {}\n",
+			"internal/testutil/igdmock/mock.go":          "package igdmock\n\nfunc NewMock() int { return 1 }\n",
+			"internal/testutil/igdmock/mock_test.go":     "package igdmock\n\nimport \"testing\"\n\nfunc TestMock(t *testing.T) { _ = NewMock() }\n",
+			"internal/testutil/netxguard/guard.go":       "package netxguard\n\nfunc Install() int { return 1 }\n",
+			"internal/testutil/netxguard/guard_test.go":  "package netxguard\n\nimport \"testing\"\n\nfunc TestGuard(t *testing.T) { _ = Install() }\n",
+			"internal/testutil/pbtest/app.go":            "package pbtest\n\nfunc NewApp() int { return 1 }\n",
+			"internal/testutil/pbtest/app_test.go":       "package pbtest\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) { _ = NewApp() }\n",
+			"internal/agentd/state.go":                   "package agentd\n\ntype StateStore struct{}\n\nfunc (*StateStore) RotateFRPSCACertForTest() {}\n",
+			"internal/agentd/state_test.go":              "package agentd\n\nimport \"testing\"\n\nfunc TestRotate(t *testing.T) { (&StateStore{}).RotateFRPSCACertForTest() }\n",
+			"internal/netx/dial_guard.go":                "package netx\n\nfunc SetOutboundDialGuardForTest() {}\n",
+			"internal/netx/dial_guard_test.go":           "package netx\n\nimport \"testing\"\n\nfunc TestDialGuard(t *testing.T) { SetOutboundDialGuardForTest() }\n",
+			"internal/traffic/importer/importer.go":      "package importer\n\nfunc SetStageHooksForTest() {}\n",
+			"internal/traffic/importer/importer_test.go": "package importer\n\nimport \"testing\"\n\nfunc TestHooks(t *testing.T) { SetStageHooksForTest() }\n",
+		})
+		stdout, stderr, err := runLintDeadcode(modDir)
+		if err != nil {
+			t.Fatalf("expected lint-deadcode to pass for exact allowed testutil packages and *ForTest symbols, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if strings.TrimSpace(stdout) != "" {
+			t.Fatalf("expected empty stdout on passing lint-deadcode, got:\n%s", stdout)
 		}
 	})
 }
