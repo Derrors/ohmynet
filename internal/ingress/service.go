@@ -437,8 +437,7 @@ func (s *Service) reloadCertificates(ctx context.Context, fromRetry bool) error 
 		if s.isStopped() {
 			return err
 		}
-		isCtxAbort := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-		if (ctx.Err() != nil || fromRetry) && isCtxAbort {
+		if ctx.Err() != nil {
 			return err
 		}
 		s.setCertLoadError(err)

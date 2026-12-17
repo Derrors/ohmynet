@@ -1099,4 +1099,103 @@ func TestReloadCertificatesIsolatesCanceledCallerCtxAndStoppedState(t *testing.T
 			t.Fatalf("expected stopped service ReloadCertificates to short-circuit before provider query, got %d calls", got)
 		}
 	})
+
+	t.Run("retry_updates_cert_load_error_on_downstream_sub_timeout", func(t *testing.T) {
+		app, secSvc := newInternalTestApp(t)
+		var provErr atomic.Pointer[error]
+		initErr := errors.New("initial startup failure")
+		provErr.Store(&initErr)
+		provider := &hookCertProvider{
+			fn: func(ctx context.Context) ([]CertificateMaterial, error) {
+				if p := provErr.Load(); p != nil && *p != nil {
+					return nil, *p
+				}
+				return nil, nil
+			},
+		}
+		svc, err := NewService(ServiceConfig{
+			App:           app,
+			NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
+			Secrets:       secSvc,
+			CertProvider:  provider,
+			AdminHTTPAddr: "127.0.0.1:8787",
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 阻塞自动重试等待，手动触发一次 fromRetry=true 的同步校验。
+		svc.certRetryWaitFn = func(ctx context.Context, _ time.Duration) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Stop()
+
+		downstreamTimeout := fmt.Errorf("downstream certificate store timeout: %w", context.DeadlineExceeded)
+		provErr.Store(&downstreamTimeout)
+		if err := svc.reloadCertificates(context.Background(), true); err == nil {
+			t.Fatal("expected retry reload to fail with downstream timeout")
+		}
+		st, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != downstreamTimeout.Error() {
+			t.Fatalf("expected retry downstream sub-timeout to update CertLoadError to %q, got %q", downstreamTimeout.Error(), st.CertLoadError)
+		}
+	})
+
+	t.Run("mid_query_caller_cancel_with_unwrapped_driver_interrupt_preserves_healthy_status", func(t *testing.T) {
+		app, secSvc := newInternalTestApp(t)
+		certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"mid-cancel.example.com"})
+
+		var cancelMidQuery func()
+		var triggerInterrupt atomic.Bool
+		provider := &hookCertProvider{
+			fn: func(ctx context.Context) ([]CertificateMaterial, error) {
+				if triggerInterrupt.Load() {
+					if cancelMidQuery != nil {
+						cancelMidQuery()
+					}
+					return nil, errors.New("sqlite3: interrupted")
+				}
+				return []CertificateMaterial{{
+					ID:      "c1",
+					CertPEM: certPEM,
+					KeyPEM:  keyPEM,
+				}}, nil
+			},
+		}
+		svc, err := NewService(ServiceConfig{
+			App:           app,
+			NetMgr:        netx.NewManager(netx.Config{Sys: staticIngressInternalSysNet{}}),
+			Secrets:       secSvc,
+			CertProvider:  provider,
+			AdminHTTPAddr: "127.0.0.1:8787",
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Stop()
+
+		callerCtx, cancel := context.WithCancel(context.Background())
+		cancelMidQuery = cancel
+		triggerInterrupt.Store(true)
+		_ = svc.ReloadCertificates(callerCtx)
+
+		st, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CertLoadError != "" || st.LoadedCerts != 1 {
+			t.Fatalf("mid-query canceled callerCtx with unwrapped driver interrupt polluted healthy CertLoadError: %+v", st)
+		}
+	})
 }
