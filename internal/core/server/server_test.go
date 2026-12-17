@@ -15,14 +15,16 @@ import (
 	"testing/fstest"
 	"time"
 
+	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
+	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -448,7 +450,7 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 	defer srv.Close()
 
 	// 创建业务用户并签发登录 JWT
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +593,7 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +883,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 	// 强制将数据库里的 kind 改为空字符串，精确复现 M2a 之前自由文本留空的旧记录。
-	secRec, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	secRec, err := app.FindRecordById(collections.CollectionSecrets, legacySec.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -890,7 +892,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 
-	mihomoCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	mihomoCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -913,7 +915,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	dnsCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	dnsCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,14 +942,14 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatalf("upgrade RunAllMigrations failed: %v", err)
 	}
 
-	reloadedLegacy, err := app.FindRecordById(migrations.CollectionSecrets, legacySec.ID)
+	reloadedLegacy, err := app.FindRecordById(collections.CollectionSecrets, legacySec.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reloadedLegacy.GetString("kind") != secret.KindMihomo {
 		t.Fatalf("expected legacy empty-kind secret backfilled to mihomo, got %q", reloadedLegacy.GetString("kind"))
 	}
-	reloadedWrong, err := app.FindRecordById(migrations.CollectionSecrets, wrongSec.ID)
+	reloadedWrong, err := app.FindRecordById(collections.CollectionSecrets, wrongSec.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -977,7 +979,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	}
 
 	// 创建管理员 token 用于调用 API
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	adminRec := core.NewRecord(usersCol)
 	adminRec.SetEmail("r2-admin@example.com")
 	adminRec.SetPassword("StrongPass123!")
@@ -990,7 +992,9 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 
-	svcs.Traffic.Start(ctx)
+	if err := svcs.Traffic.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. 轮询验证：
 	//    - instRec（迁移补写后）正常建连并采到 4096B 下载流量；
@@ -1162,7 +1166,7 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	adminRec := core.NewRecord(usersCol)
 	adminRec.SetEmail("r2m1-admin@example.com")
 	adminRec.SetPassword("StrongPass123!")
@@ -1239,7 +1243,9 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	svcs.Traffic.Start(ctx)
+	if err := svcs.Traffic.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. 通过 HTTP API 动态创建并启用 mihomo 实例
 	createBody := `{"name":"API Created Mock","controller_url":"` + mockSrv.URL + `","enabled":true,"collect_traffic":true}`
@@ -1372,7 +1378,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	adminRec := core.NewRecord(usersCol)
 	adminRec.SetEmail("m3a-wire-admin@example.com")
 	adminRec.SetPassword("StrongPass123!")
@@ -1440,7 +1446,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	}
 
 	// 2. 创建 mihomo 实例、托管条目和快照，验证 S13 拦截删除 mihomoSec，以及 M3 删实例级联清理
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	instRec := core.NewRecord(instCol)
 	instRec.Set("name", "wire-mihomo")
 	instRec.Set("controller_url", "http://127.0.0.1:19999")
@@ -1449,7 +1455,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if err := app.Save(instRec); err != nil {
 		t.Fatal(err)
 	}
-	entryCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	entryCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	entRec := core.NewRecord(entryCol)
 	entRec.Set("instance", instRec.Id)
 	entRec.Set("kind", "rule_direct")
@@ -1477,7 +1483,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if rec := doJSON(http.MethodDelete, "/api/mihomo/instances/"+instRec.Id, ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("M3: DELETE mihomo instance failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := app.FindRecordById(migrations.CollectionMihomoManagedEntries, entRec.Id); err == nil {
+	if _, err := app.FindRecordById(collections.CollectionMihomoManagedEntries, entRec.Id); err == nil {
 		t.Fatalf("M3: expected managed entry deleted when mihomo instance is deleted")
 	}
 	snaps, err := svcs.Snapshot.List(ctx, "mihomo_config:"+instRec.Id)
@@ -1490,7 +1496,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	}
 
 	// 3. M12 + M11 + S13：DNS 服务商、ACME 账户、证书、待清理 TXT、Ingress 路由
-	provCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, _ := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	provRec := core.NewRecord(provCol)
 	provRec.Set("name", "wire-cf-provider")
 	provRec.Set("type", "cloudflare")
@@ -1499,7 +1505,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if err := app.Save(provRec); err != nil {
 		t.Fatal(err)
 	}
-	accCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	accRec := core.NewRecord(accCol)
 	accRec.Set("ca", "custom")
 	accRec.Set("directory_url", "https://127.0.0.1:14000/dir")
@@ -1508,7 +1514,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if err := app.Save(accRec); err != nil {
 		t.Fatal(err)
 	}
-	certCol, _ := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, _ := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	certRec := core.NewRecord(certCol)
 	certRec.Set("domains", `["wire.example.com"]`)
 	certRec.Set("account", accRec.Id)
@@ -1519,7 +1525,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if err := app.Save(certRec); err != nil {
 		t.Fatal(err)
 	}
-	routeCol, _ := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	routeCol, _ := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	routeRec := core.NewRecord(routeCol)
 	routeRec.Set("hostname", "wire.example.com")
 	routeRec.Set("upstream", "http://127.0.0.1:9099")
@@ -1560,7 +1566,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	if err := app.Delete(certRec); err != nil {
 		t.Fatal(err)
 	}
-	txtCol, _ := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	txtCol, _ := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	txtRec := core.NewRecord(txtCol)
 	txtRec.Set("provider", provRec.Id)
 	txtRec.Set("zone", "example.com")
@@ -1586,7 +1592,7 @@ func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	adminRec := core.NewRecord(usersCol)
 	adminRec.SetEmail("m3b-admin@example.com")
 	adminRec.SetPassword("StrongPass123!")

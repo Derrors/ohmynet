@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -33,7 +33,7 @@ func TestMarkSyncFailureRedactsCredentialsInLastErrorAndAudit(t *testing.T) {
 		now:   func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) },
 	}
 
-	provCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestMarkSyncFailureRedactsCredentialsInLastErrorAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srcCol, err := app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	srcCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestMarkSyncFailureRedactsCredentialsInLastErrorAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recCol, err := app.FindCollectionByNameOrId(migrations.CollectionDNSRecords)
+	recCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestMarkSyncFailureRedactsCredentialsInLastErrorAndAudit(t *testing.T) {
 	syncErr := errors.New("provider error https://user:" + probePass + "@dns.example.com/zones?token=" + probeToken)
 	svc.markSyncFailure(context.Background(), rec, "system:ddns", "127.0.0.1", syncErr)
 
-	saved, err := app.FindRecordById(migrations.CollectionDNSRecords, rec.Id)
+	saved, err := app.FindRecordById(collections.CollectionDNSRecords, rec.Id)
 	if err != nil {
 		t.Fatal(err)
 	}

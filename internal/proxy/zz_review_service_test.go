@@ -76,7 +76,8 @@ func zzSetupFull(t *testing.T, h *testProxyHarness, srvURLs map[string]string) m
 	if _, err := h.svc.ApplyPlan(ctx, "a", "192.0.2.1", h.instanceID, prev.PlanID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.UpdateInstanceSettings(ctx, "a", "192.0.2.1", h.instanceID, true); err != nil {
+	autoOn := true
+	if _, err := h.svc.ApplyInstanceSettings(ctx, "a", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatal(err)
 	}
 	return ids

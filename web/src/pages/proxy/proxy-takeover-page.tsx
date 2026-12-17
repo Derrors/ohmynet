@@ -30,7 +30,9 @@ import {
   type ConfigSnapshotSummary,
   type PreviewResponse,
 } from "@/lib/proxy-api";
+import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
 import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
+import { formatTimestamp } from "@/lib/utils";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -63,13 +65,15 @@ import {
 } from "@/components/ui/table";
 
 export function ProxyTakeoverPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, status, refetchStatus, isAdmin } = useProxyContext();
 
   const [stripForbidden, setStripForbidden] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [applyWarnings, setApplyWarnings] = useState<string[]>([]);
+  const [applyWarnings, setApplyWarnings] = useState<
+    Array<WarningItem | string>
+  >([]);
   const [fullFileTargetSnap, setFullFileTargetSnap] =
     useState<ConfigSnapshotSummary | null>(null);
   const [fullFileConfirmed, setFullFileConfirmed] = useState(false);
@@ -186,7 +190,16 @@ export function ProxyTakeoverPage() {
     mutationFn: (planId: string) => applyProxyPlan(instanceId, planId),
     onSuccess: (res) => {
       setPreview(null);
-      const warns = res.warnings ?? [];
+      const structuredWarnings: WarningItem[] =
+        (res.warning_codes?.length ?? 0) > 0
+          ? res.warning_codes!
+          : (res.reconcile_result?.steps ?? []).flatMap(
+              (s) => s.warning_codes ?? [],
+            );
+      const warns: Array<WarningItem | string> = [
+        ...structuredWarnings,
+        ...(res.warnings ?? []),
+      ];
       setApplyWarnings(warns);
       invalidateAll();
       if (warns.length > 0) {
@@ -215,6 +228,7 @@ export function ProxyTakeoverPage() {
 
   const manageEnabled = Boolean(status?.manage_config);
   const isFullMode = status?.proxy_mode === "full";
+  const persistedWarnings = status?.last_apply_warnings ?? [];
 
   const preventRedactedCopy = (e: React.ClipboardEvent) => {
     e.preventDefault();
@@ -223,6 +237,52 @@ export function ProxyTakeoverPage() {
 
   return (
     <div className="space-y-6">
+      {persistedWarnings.length > 0 && (
+        <Card
+          role="alert"
+          data-testid="proxy-persisted-apply-warnings"
+          className="border-amber-500/60 bg-amber-500/10"
+        >
+          <CardContent className="py-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-medium text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>{t("proxy.takeover.persistedWarningsTitle")}</span>
+              </div>
+              {status?.last_apply_warnings_at && (
+                <span className="text-xs font-mono text-amber-800/80 dark:text-amber-300/80">
+                  {t("proxy.takeover.persistedWarningsTime", {
+                    time: formatTimestamp(
+                      status.last_apply_warnings_at,
+                      i18n.language,
+                    ),
+                  })}
+                </span>
+              )}
+            </div>
+            <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
+              {persistedWarnings.map((w, idx) => (
+                <li key={`${w.code}-${idx}`}>{formatM3aWarning(t, w)}</li>
+              ))}
+            </ul>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
+                {!manageEnabled
+                  ? t("proxy.takeover.persistedWarningsHintUnmanaged")
+                  : isFullMode
+                    ? t("proxy.takeover.persistedWarningsHint")
+                    : t("proxy.takeover.persistedWarningsHintOffMode")}
+              </p>
+              {(!manageEnabled || !isFullMode) && (
+                <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                  <Link to="/settings/mihomo">{t("proxy.goMihomoSettings")}</Link>
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {!manageEnabled && status && (
         <Card className="border-amber-500/50 bg-amber-500/5">
           <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
@@ -588,7 +648,7 @@ export function ProxyTakeoverPage() {
               </div>
               <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
                 {applyWarnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
+                  <li key={idx}>{formatM3aWarning(t, w)}</li>
                 ))}
               </ul>
             </div>

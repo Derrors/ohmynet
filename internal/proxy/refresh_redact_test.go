@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -56,7 +56,7 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 		return nil, failingErr
 	})
 
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,15 +70,17 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 
 	now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       app,
-		MasterKey: mk,
-		NetMgr:    netMgr,
-		Secrets:   secretSvc,
-		Audit:     auditSvc,
-		Notifier:  notifier,
-		Fetcher:   fetcher,
-		Logger:    logger,
-		Now:       func() time.Time { return now },
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          netMgr,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		Notifier:        notifier,
+		Fetcher:         fetcher,
+		Logger:          logger,
+		Now:             func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +119,7 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 	}
 
 	// 2. proxy_sources.last_error 必须已脱敏且不含明文。
-	srcRec, err := app.FindRecordById(migrations.CollectionProxySources, src.ID)
+	srcRec, err := app.FindRecordById(collections.CollectionProxySources, src.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +134,7 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 	}
 
 	// 3. 失败快照 error 字段必须已脱敏且不含明文。
-	snaps, err := app.FindAllRecords(migrations.CollectionProxySnapshots)
+	snaps, err := app.FindAllRecords(collections.CollectionProxySnapshots)
 	if err != nil || len(snaps) == 0 {
 		t.Fatalf("expected failed snapshot records, got %d (err=%v)", len(snaps), err)
 	}
@@ -149,7 +151,7 @@ func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *tes
 	}
 
 	// 4. 审计日志 detail 不得含明文。
-	audRecs, err := app.FindAllRecords(migrations.CollectionAuditLogs)
+	audRecs, err := app.FindAllRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}

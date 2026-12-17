@@ -283,6 +283,7 @@ func (s *Service) callToolForToken(ctx context.Context, tok *authenticatedToken,
 
 	resultMap, auditArgs, execErr := tool.exec(ctx, cleanRaw)
 	if execErr != nil {
+		execErr = normalizeReaderError(execErr)
 		errCode := classifyToolErrorCode(execErr)
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Time:   s.now().UTC(),
@@ -361,6 +362,53 @@ func buildToolAuditDetail(prefix string, argKeys []string, safeArgs map[string]a
 		detail["error_code"] = errCode
 	}
 	return detail
+}
+
+func normalizeReaderError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrReaderUnavailable) {
+		return err
+	}
+	var nf interface{ IsNotFound() bool }
+	if errors.As(err, &nf) && nf.IsNotFound() {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	var inv interface{ IsInvalidInput() bool }
+	if errors.As(err, &inv) && inv.IsInvalidInput() {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return err
+}
+
+// StructToMap 将任意只读 DTO 结构序列化为通用 map 视图，供组合根薄适配器复用。
+func StructToMap(v any) (map[string]any, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m, nil
+}
+
+// StructsToMaps 将只读 DTO 切片转换为通用 map 切片，供组合根薄适配器复用。
+func StructsToMaps[T any](items []T) ([]map[string]any, error) {
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		m, err := StructToMap(it)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 func classifyToolErrorCode(err error) string {
@@ -649,6 +697,9 @@ func (s *Service) execGetInboundTraffic(ctx context.Context, raw json.RawMessage
 		return nil, nil, ErrReaderUnavailable
 	}
 	res, err := s.readers.Traffic.GetInboundTraffic(ctx, scope, strings.TrimSpace(args.ID), fromPtr, toPtr, limit)
+	if err == nil && res != nil {
+		res["scope"] = scope
+	}
 	return res, map[string]any{"scope": scope, "limit": limit}, err
 }
 

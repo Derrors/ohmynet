@@ -481,9 +481,11 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 
 	// 未注入 NetMgr 时必须闭环拒绝（403），且不污染限速器。
 	noNetSvc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       h.app,
-		MasterKey: h.masterKey,
-		Audit:     h.auditSvc,
+		App:             h.app,
+		MasterKey:       h.masterKey,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("new proxy service without netMgr: %v", err)
@@ -507,5 +509,89 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 		Template: "secret: leaked\n",
 	}); !errors.Is(err, proxy.ErrForbiddenField) {
 		t.Fatalf("expected ErrForbiddenField saving template with secret, got %v", err)
+	}
+}
+
+func TestDeviceSubscriptionLookupErrorDistinguishesInternalFromNotFound(t *testing.T) {
+	t.Parallel()
+	h := newConsoleTestHarness(t)
+
+	lookupErr := errors.New("simulated devices db failure")
+	svc, err := proxy.NewService(proxy.ServiceConfig{
+		App:             h.app,
+		MasterKey:       h.masterKey,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
+			if deviceID == "db-fail-id" {
+				return "", false, lookupErr
+			}
+			if deviceID == "existing-dev-id" {
+				return "Desk PC", true, nil
+			}
+			return "", false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.NewService: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+
+	// 1. 不存在的设备仍应返回 ErrInvalidInput（HTTP 400）
+	_, err = svc.CreateDeviceSubscription(context.Background(), "admin", "192.0.2.1", h.instanceID, proxy.DeviceSubscriptionInput{
+		Name:   "missing-dev",
+		Device: "missing-dev-id",
+		Format: proxy.DeviceSubFormatProfile,
+	})
+	if !errors.Is(err, proxy.ErrInvalidInput) {
+		t.Fatalf("missing device: expected ErrInvalidInput, got %v", err)
+	}
+
+	// 2. DeviceLookup 返回数据库故障时，CreateDeviceSubscription 必须保留底层错误而非伪装成 ErrInvalidInput (400)
+	_, err = svc.CreateDeviceSubscription(context.Background(), "admin", "192.0.2.1", h.instanceID, proxy.DeviceSubscriptionInput{
+		Name:   "db-err-create",
+		Device: "db-fail-id",
+		Format: proxy.DeviceSubFormatProfile,
+	})
+	if errors.Is(err, proxy.ErrInvalidInput) || !errors.Is(err, lookupErr) {
+		t.Fatalf("CreateDeviceSubscription DB error: expected wrapped lookupErr (non-ErrInvalidInput), got %v", err)
+	}
+
+	// 3. 先成功创建一条（不绑定设备），再在 UpdateDeviceSubscription 触发 DeviceLookup 故障，同样必须保留底层错误而非 ErrInvalidInput
+	created, err := svc.CreateDeviceSubscription(context.Background(), "admin", "192.0.2.1", h.instanceID, proxy.DeviceSubscriptionInput{
+		Name:   "valid-sub",
+		Format: proxy.DeviceSubFormatProfile,
+	})
+	if err != nil {
+		t.Fatalf("CreateDeviceSubscription valid: %v", err)
+	}
+	_, err = svc.UpdateDeviceSubscription(context.Background(), "admin", "192.0.2.1", created.ID, proxy.DeviceSubscriptionInput{
+		Name:   "valid-sub",
+		Device: "db-fail-id",
+		Format: proxy.DeviceSubFormatProfile,
+	})
+	if errors.Is(err, proxy.ErrInvalidInput) || !errors.Is(err, lookupErr) {
+		t.Fatalf("UpdateDeviceSubscription DB error: expected wrapped lookupErr (non-ErrInvalidInput), got %v", err)
+	}
+
+	// 4. DeviceLookup 未注入时，带非空 Device ID 的请求必须闭环返回 ErrDependencyMissing 而非静默跳过校验
+	noDevLookupSvc, err := proxy.NewService(proxy.ServiceConfig{
+		App:             h.app,
+		MasterKey:       h.masterKey,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+	})
+	if err != nil {
+		t.Fatalf("proxy.NewService without DeviceLookup: %v", err)
+	}
+	t.Cleanup(noDevLookupSvc.Stop)
+	if _, err := noDevLookupSvc.CreateDeviceSubscription(context.Background(), "admin", "192.0.2.1", h.instanceID, proxy.DeviceSubscriptionInput{
+		Name:   "no-lookup",
+		Device: "some-device-id",
+		Format: proxy.DeviceSubFormatProfile,
+	}); !errors.Is(err, proxy.ErrDependencyMissing) {
+		t.Fatalf("CreateDeviceSubscription without DeviceLookup: expected ErrDependencyMissing, got %v", err)
 	}
 }

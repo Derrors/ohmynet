@@ -178,21 +178,64 @@ func TestGuardRevalidatesUserAndGenAfterActivateAndReleasesSlots(t *testing.T) {
 	alive.Store(true)
 	var mu sync.Mutex
 	tokenKey := "tk-1"
+	var lookupErr error
 
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	g := streamguard.New(streamguard.Config{
-		UserLookup: func(userID string) (string, bool) {
-			if userID != "u1" || !alive.Load() {
-				return "", false
-			}
+		UserLookup: func(userID string) (string, bool, error) {
 			mu.Lock()
-			defer mu.Unlock()
-			return tokenKey, true
+			err := lookupErr
+			tk := tokenKey
+			mu.Unlock()
+			if err != nil {
+				return "", false, err
+			}
+			if userID != "u1" || !alive.Load() {
+				return "", false, nil
+			}
+			return tk, true, nil
 		},
 		Clock:           func() time.Time { return now },
 		MaxConnsPerUser: 2,
 	})
 	defer g.Close()
+
+	// 0. UserLookup 返回数据库故障时，AcquireTicket 与 Activate 都必须返回 ErrUserLookupFailed（非 ErrSessionRevoked）且不泄漏槽位。
+	dbErr := errors.New("sqlite disk I/O error")
+	tErr1, err := g.IssueTicket("u1", "tk-1", "inst-1")
+	if err != nil {
+		t.Fatalf("IssueTicket db-err-1: %v", err)
+	}
+	mu.Lock()
+	lookupErr = dbErr
+	mu.Unlock()
+	if _, err := g.AcquireTicket(tErr1.Ticket, "inst-1"); !errors.Is(err, streamguard.ErrUserLookupFailed) || errors.Is(err, streamguard.ErrSessionRevoked) {
+		t.Fatalf("AcquireTicket on DB error: want ErrUserLookupFailed (not ErrSessionRevoked), got %v", err)
+	}
+	mu.Lock()
+	lookupErr = nil
+	mu.Unlock()
+
+	tErr2, err := g.IssueTicket("u1", "tk-1", "inst-1")
+	if err != nil {
+		t.Fatalf("IssueTicket db-err-2: %v", err)
+	}
+	rErr2, err := g.AcquireTicket(tErr2.Ticket, "inst-1")
+	if err != nil {
+		t.Fatalf("AcquireTicket db-err-2: %v", err)
+	}
+	mu.Lock()
+	lookupErr = dbErr
+	mu.Unlock()
+	if h, err := rErr2.Activate(func(streamguard.CloseReason) {}); !errors.Is(err, streamguard.ErrUserLookupFailed) || errors.Is(err, streamguard.ErrSessionRevoked) || h != nil {
+		t.Fatalf("Activate on DB error: want ErrUserLookupFailed (not ErrSessionRevoked), got h=%v err=%v", h, err)
+	}
+	if got := g.ActiveConnCountForUser("u1"); got != 0 {
+		t.Fatalf("Activate DB error leaked slot: active=%d want 0", got)
+	}
+	mu.Lock()
+	lookupErr = nil
+	mu.Unlock()
 
 	// 1. 建连成功占据 1 个槽位；第二个连接在 Activate 时发现 DB 已删号，立即返回 ErrSessionRevoked 且不泄漏槽位。
 	t1, err := g.IssueTicket("u1", "tk-1", "inst-1")

@@ -26,6 +26,7 @@ import {
   type SourceDTO,
   type SourceInput,
 } from "@/lib/proxy-api";
+import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -424,13 +425,20 @@ export function ProxySourcesPage() {
                   : ""}
               </p>
             )}
-            {(lastRefresh.warnings?.length ?? 0) > 0 && (
-              <ul className="list-disc pl-4 text-amber-700 dark:text-amber-300 space-y-0.5">
-                {lastRefresh.warnings!.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            )}
+            {(() => {
+              const allWarnings: Array<WarningItem | string> = [
+                ...(lastRefresh.warnings ?? []),
+                ...(lastRefresh.auto_apply?.warning_codes ?? []),
+                ...(lastRefresh.auto_apply?.warnings ?? []),
+              ];
+              return allWarnings.length > 0 ? (
+                <ul className="list-disc pl-4 text-amber-700 dark:text-amber-300 space-y-0.5">
+                  {allWarnings.map((w, i) => (
+                    <li key={i}>{formatM3aWarning(t, w)}</li>
+                  ))}
+                </ul>
+              ) : null;
+            })()}
           </CardContent>
         </Card>
       )}

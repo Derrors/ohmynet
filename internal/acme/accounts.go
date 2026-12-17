@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -41,7 +41,7 @@ func (u *legoAccountUser) GetPrivateKey() crypto.PrivateKey        { return u.ke
 
 // ListAccounts 列出全部 ACME 账户元数据（不含私钥）。
 func (s *Service) ListAccounts(_ context.Context) ([]AccountDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func (s *Service) CreateAccount(ctx context.Context, actor, ip string, in Accoun
 		return nil, fmt.Errorf("%w: ca_bundle is only allowed for custom CA", ErrInvalidInput)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func (s *Service) DeleteAccount(ctx context.Context, actor, ip, id string) error
 	if err != nil {
 		return err
 	}
-	certCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err == nil {
 		var refs []*core.Record
 		if err := s.app.RecordQuery(certCol).Where(dbx.HashExp{"account": rec.Id}).Limit(1).All(&refs); err == nil && len(refs) > 0 {
@@ -249,7 +249,7 @@ func (s *Service) findAccountRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionACMEAccounts, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionACMEAccounts, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -258,7 +258,7 @@ func (s *Service) findAccountRecord(id string) (*core.Record, error) {
 
 func (s *Service) loadAccountCAMap() map[string]string {
 	out := make(map[string]string)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		return out
 	}

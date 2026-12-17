@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -552,7 +552,7 @@ func (s *Service) GetOwnedPortMapping(_ context.Context, owner string) (*PortMap
 
 // ListManagedPortMappings 只读列出全部受管端口映射记录（GET /api/device/port-mappings，零 SOAP 请求）。
 func (s *Service) ListManagedPortMappings(_ context.Context) ([]PortMappingDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
 		return nil, err
 	}
@@ -906,7 +906,7 @@ func (s *Service) auditAndNotifyPortMapping(ctx context.Context, owner, kind, se
 }
 
 func (s *Service) findPortMappingByTuple(igdHost string, extPort int, proto string) (*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
 		return nil, err
 	}
@@ -923,7 +923,7 @@ func (s *Service) findPortMappingByTuple(igdHost string, extPort int, proto stri
 }
 
 func (s *Service) findPortMappingRecordsByOwner(owner string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
 		return nil, err
 	}
@@ -933,7 +933,7 @@ func (s *Service) findPortMappingRecordsByOwner(owner string) ([]*core.Record, e
 }
 
 func (s *Service) listActiveOrDegradedPortMappingRecords() ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
 		return nil, err
 	}
@@ -946,7 +946,7 @@ func (s *Service) listActiveOrDegradedPortMappingRecords() ([]*core.Record, erro
 }
 
 func (s *Service) upsertPortMappingRecord(owner string, ep *upnpigd.GatewayEndpoint, entry *adapter.PortMappingEntry, leaseSec int, status string, now time.Time, lastErr string) error {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
 		return err
 	}

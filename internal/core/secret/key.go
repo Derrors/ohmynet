@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -52,7 +52,7 @@ type KeyConfig struct {
 // HasStoredSecrets 返回 secrets 集合中是否已存在加密记录。
 func HasStoredSecrets(app core.App) (bool, error) {
 	var count int
-	if err := app.DB().Select("COUNT(*)").From(migrations.CollectionSecrets).Row(&count); err != nil {
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionSecrets).Row(&count); err != nil {
 		return false, fmt.Errorf("count stored secrets: %w", err)
 	}
 	return count > 0, nil

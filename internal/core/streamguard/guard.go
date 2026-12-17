@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -69,6 +70,8 @@ var (
 	ErrForbiddenQueryTicket = errors.New("query ticket is forbidden for WebSocket; pass ticket via Sec-WebSocket-Protocol")
 	// ErrSessionRevoked 表示用户已被删除或登录会话已变更（登出/改密）。
 	ErrSessionRevoked = errors.New("stream session revoked")
+	// ErrUserLookupFailed 表示查询用户会话状态时底层存储发生故障，无法完成会话校验。
+	ErrUserLookupFailed = errors.New("stream session verification failed")
 	// ErrTooManyConns 表示单用户并发实时流连接数达到上限。
 	ErrTooManyConns = errors.New("too many concurrent stream connections for user")
 	// ErrClosed 表示服务端正在关闭，不再接受新连接。
@@ -100,7 +103,8 @@ const (
 )
 
 // UserLookupFunc 查询用户是否仍然存在及其当前会话 tokenKey。
-type UserLookupFunc func(userID string) (tokenKey string, exists bool)
+// 仅当用户确认不存在时返回 exists=false, err=nil；数据库或 I/O 故障必须返回非空 err，不得伪装为会话吊销。
+type UserLookupFunc func(userID string) (tokenKey string, exists bool, err error)
 
 // Config 配置 Guard 的安全限额、时钟、用户校验回调与保活参数。
 type Config struct {
@@ -762,7 +766,10 @@ func (g *Guard) AcquireSession(userID, tokenKey string) (*Reservation, error) {
 func (g *Guard) reserveForSession(userID, ticketTokenKey string) (*Reservation, error) {
 	currentTokenKey := ticketTokenKey
 	if g.userLookup != nil {
-		liveKey, exists := g.userLookup(userID)
+		liveKey, exists, lookupErr := g.userLookup(userID)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUserLookupFailed, lookupErr)
+		}
 		if !exists {
 			return nil, ErrSessionRevoked
 		}
@@ -865,9 +872,14 @@ func (r *Reservation) Activate(closeFn func(CloseReason)) (*ConnHandle, error) {
 	handle := &ConnHandle{guard: g, id: id}
 
 	// 加入连接集合后重新校验用户存在性、当前 tokenKey 与吊销代数：
-	// 若 DB 已删除用户或轮换 tokenKey 但异步钩子尚未执行，立刻注销句柄并拒绝。
+	// 若 DB 已删除用户或轮换 tokenKey 但异步钩子尚未执行，立刻注销句柄并拒绝；
+	// 若底层查询出错，则以 ErrUserLookupFailed 拒绝，不误报为会话已吊销。
 	if g.userLookup != nil {
-		liveKey, exists := g.userLookup(r.userID)
+		liveKey, exists, lookupErr := g.userLookup(r.userID)
+		if lookupErr != nil {
+			handle.Release()
+			return nil, fmt.Errorf("%w: %w", ErrUserLookupFailed, lookupErr)
+		}
 		if !exists || (r.tokenKey != "" && liveKey != r.tokenKey) {
 			handle.Release()
 			return nil, ErrSessionRevoked

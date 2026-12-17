@@ -275,7 +275,7 @@ func (c *Client) GetExternalIPv4OnEndpoint(ctx context.Context, ep *GatewayEndpo
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	ipStr := strings.TrimSpace(extractXMLElement(body, "NewExternalIPAddress"))
+	ipStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "NewExternalIPAddress"))
 	if ipStr == "" {
 		return netip.Addr{}, errors.New("empty NewExternalIPAddress in UPnP response")
 	}
@@ -309,17 +309,17 @@ func (c *Client) GetMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoint, 
 	if err != nil {
 		return nil, err
 	}
-	internalPort, _ := strconv.Atoi(strings.TrimSpace(extractXMLElement(body, "NewInternalPort")))
-	leaseDur, _ := strconv.Atoi(strings.TrimSpace(extractXMLElement(body, "NewLeaseDuration")))
-	enabledStr := strings.TrimSpace(extractXMLElement(body, "NewEnabled"))
+	internalPort, _ := strconv.Atoi(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewInternalPort")))
+	leaseDur, _ := strconv.Atoi(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewLeaseDuration")))
+	enabledStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "NewEnabled"))
 	return &adapter.PortMappingEntry{
 		RemoteHost:     "",
 		ExternalPort:   externalPort,
 		Protocol:       ProtocolTCP,
 		InternalPort:   internalPort,
-		InternalClient: strings.TrimSpace(extractXMLElement(body, "NewInternalClient")),
+		InternalClient: strings.TrimSpace(upnp.ExtractXMLElement(body, "NewInternalClient")),
 		Enabled:        enabledStr == "1" || strings.EqualFold(enabledStr, "true"),
-		Description:    strings.TrimSpace(extractXMLElement(body, "NewPortMappingDescription")),
+		Description:    strings.TrimSpace(upnp.ExtractXMLElement(body, "NewPortMappingDescription")),
 		LeaseDuration:  leaseDur,
 	}, nil
 }
@@ -352,18 +352,18 @@ func (c *Client) ListMappingsOnEndpoint(ctx context.Context, ep *GatewayEndpoint
 			}
 			return entries, err
 		}
-		extPort, _ := strconv.Atoi(strings.TrimSpace(extractXMLElement(body, "NewExternalPort")))
-		intPort, _ := strconv.Atoi(strings.TrimSpace(extractXMLElement(body, "NewInternalPort")))
-		leaseDur, _ := strconv.Atoi(strings.TrimSpace(extractXMLElement(body, "NewLeaseDuration")))
-		enabledStr := strings.TrimSpace(extractXMLElement(body, "NewEnabled"))
+		extPort, _ := strconv.Atoi(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewExternalPort")))
+		intPort, _ := strconv.Atoi(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewInternalPort")))
+		leaseDur, _ := strconv.Atoi(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewLeaseDuration")))
+		enabledStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "NewEnabled"))
 		entries = append(entries, adapter.PortMappingEntry{
-			RemoteHost:     strings.TrimSpace(extractXMLElement(body, "NewRemoteHost")),
+			RemoteHost:     strings.TrimSpace(upnp.ExtractXMLElement(body, "NewRemoteHost")),
 			ExternalPort:   extPort,
-			Protocol:       strings.ToUpper(strings.TrimSpace(extractXMLElement(body, "NewProtocol"))),
+			Protocol:       strings.ToUpper(strings.TrimSpace(upnp.ExtractXMLElement(body, "NewProtocol"))),
 			InternalPort:   intPort,
-			InternalClient: strings.TrimSpace(extractXMLElement(body, "NewInternalClient")),
+			InternalClient: strings.TrimSpace(upnp.ExtractXMLElement(body, "NewInternalClient")),
 			Enabled:        enabledStr == "1" || strings.EqualFold(enabledStr, "true"),
-			Description:    strings.TrimSpace(extractXMLElement(body, "NewPortMappingDescription")),
+			Description:    strings.TrimSpace(upnp.ExtractXMLElement(body, "NewPortMappingDescription")),
 			LeaseDuration:  leaseDur,
 		})
 	}
@@ -591,7 +591,7 @@ func (c *Client) CallSOAP(ctx context.Context, ep *GatewayEndpoint, action, args
 	if resp.StatusCode != http.StatusOK {
 		return nil, mapSOAPFault(action, resp.StatusCode, body)
 	}
-	if codeStr := strings.TrimSpace(extractXMLElement(body, "errorCode")); codeStr != "" {
+	if codeStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "errorCode")); codeStr != "" {
 		return nil, mapSOAPFault(action, resp.StatusCode, body)
 	}
 	return body, nil
@@ -618,11 +618,11 @@ func (c *Client) validateExternalPort(port int) error {
 
 // mapSOAPFault 按 M6b §3 #3 映射 UPnP SOAP 错误码并剥离原始 HTML/XML 正文。
 func mapSOAPFault(action string, httpStatus int, body []byte) error {
-	codeStr := strings.TrimSpace(extractXMLElement(body, "errorCode"))
+	codeStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "errorCode"))
 	code, _ := strconv.Atoi(codeStr)
-	rawDesc := strings.TrimSpace(extractXMLElement(body, "errorDescription"))
+	rawDesc := strings.TrimSpace(upnp.ExtractXMLElement(body, "errorDescription"))
 	if rawDesc == "" {
-		rawDesc = strings.TrimSpace(extractXMLElement(body, "faultstring"))
+		rawDesc = strings.TrimSpace(upnp.ExtractXMLElement(body, "faultstring"))
 	}
 	// 仅保留脱敏后的纯短文本描述，绝不透传路由器原始 HTML/XML 全文（§3 #3）。
 	shortDesc := redact.SanitizeDisplayString(rawDesc, 128)
@@ -714,26 +714,6 @@ func mapSOAPFault(action string, httpStatus int, body []byte) error {
 			Action:    action,
 			Code:      code,
 			ShortDesc: shortDesc,
-		}
-	}
-}
-
-func extractXMLElement(data []byte, localName string) string {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return ""
-		}
-		start, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(start.Name.Local, localName) {
-			var val string
-			if err := dec.DecodeElement(&val, &start); err == nil {
-				return strings.TrimSpace(val)
-			}
 		}
 	}
 }

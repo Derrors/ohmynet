@@ -5,10 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -30,10 +30,14 @@ func isSchedulerOrigin(ctx context.Context) bool {
 }
 
 // Start 启动 ACME 后台任务：
+// 0. 校验必需的跨模块依赖均已注入，缺失时拒绝启动；
 // 1. 启动时立即补清 acme_pending_txt 中因上次异常中断而残留的 TXT 记录；
-// 2. 启动约 1 分钟后先执行一次自动续签巡检（M5，防止频繁重启导致 12h ticker 永远不触发）；
-// 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理（S6）。
-func (s *Service) Start(ctx context.Context) {
+// 2. 启动约 1 分钟后先执行一次自动续签巡检；
+// 3. 随后按 renewCheckInterval（默认 12h）周期巡检续签并重试远端 TXT 残留清理。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	startedAt := s.now().UTC()
 	s.schedRunner.Start(ctx, "acme.renew", s.logger, func(runCtx context.Context) {
 		// 1. 启动时立即恢复已配置导出目录中可能残留的受管临时/备份文件（并在需要时重新导出有效证书）。
@@ -79,6 +83,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 // Stop 优雅停止后台续签调度器并等待其退出。
@@ -96,7 +101,7 @@ func (s *Service) RecoverStartupExports(ctx context.Context) int {
 	if s.exportRoot == "" {
 		return 0
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return 0
 	}
@@ -253,7 +258,7 @@ type RenewSummary struct {
 // M9：处理每张证书前在记录锁下重新读取最新数据库状态，防止覆盖并发续签或手工编辑。
 func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 	var summary RenewSummary
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return summary
 	}
@@ -300,7 +305,12 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 			continue
 		}
 		if markedExpired {
-			_ = s.notifyCertUpdated(ctx)
+			if reloadErr := s.notifyCertUpdated(ctx); reloadErr != nil {
+				s.logger.Warn("reload ingress certificates after marking certificate expired failed",
+					"cert_id", certID,
+					"error", reloadErr,
+				)
+			}
 		}
 		if !due {
 			summary.Skipped++

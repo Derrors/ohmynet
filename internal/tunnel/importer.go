@@ -18,9 +18,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -252,8 +252,6 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	}
 
 	var createdSecretIDs []string
-	var createdNewServerID string
-	var createdServerEnabled bool
 
 	createSecret := func(nameHint, value string) (string, error) {
 		val := strings.TrimSpace(value)
@@ -304,6 +302,9 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	if exactSrv != nil {
 		switch mode {
 		case ConflictSkip:
+			if exactSrv.GetBool("pending_delete") {
+				return nil, fmt.Errorf("%w: target server %q is pending deletion", ErrConflict, exactSrv.GetString("name"))
+			}
 			targetServerID = exactSrv.Id
 			targetServerName = exactSrv.GetString("name")
 			res.ServerID = targetServerID
@@ -313,9 +314,12 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			targetServerName = s.allocateUniqueServerName(bundle.server.name)
 			res.ServerAction = "renamed"
 		}
-	} else if nameConflictSrv != nil {
+	} else if nameConflictSrv != nil || s.isServerNamePublishing(bundle.server.name) {
 		switch mode {
 		case ConflictSkip:
+			if s.isServerNamePublishing(bundle.server.name) {
+				return nil, fmt.Errorf("%w: server name %q is reserved by an active publish", ErrConflict, bundle.server.name)
+			}
 			return nil, fmt.Errorf("%w: server name %q already exists with a different address/port; use rename mode or choose another server_name_override", ErrConflict, bundle.server.name)
 		case ConflictRename:
 			targetServerName = s.allocateUniqueServerName(bundle.server.name)
@@ -570,10 +574,25 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		plannedVisitors = append(plannedVisitors, pv)
 	}
 
-	// 2. 在单事务中原子写入 server、proxies、visitors 并回填 visitor fallback_to
+	// 2. 在单事务中原子写入 server、proxies、visitors 并回填 visitor fallback_to（全部以待发布状态写入，不直接生效）。
+	unlockTarget := func() {}
+	if targetServerID != "" {
+		unlockTarget = s.lockServer(targetServerID)
+		if err := s.ensureServerNotPublishing(targetServerID); err != nil {
+			unlockTarget()
+			rollbackSecrets()
+			return nil, err
+		}
+	}
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if targetServerID == "" {
-			srvCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+			if err := s.ensureServerNameNotPublishing(targetServerName); err != nil {
+				return err
+			}
+			if err := s.ensureUniqueServerNameForPlan(txApp, targetServerName, "", map[string]bool{"__import__": true}); err != nil {
+				return err
+			}
+			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
 			if err != nil {
 				return err
 			}
@@ -584,6 +603,8 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			srvRec.Set("resolved_ips", "[]")
 			srvRec.Set("resolved_at", "")
 			srvRec.Set("bound_local_ip", "")
+			srvRec.Set("applied", "")
+			srvRec.Set("pending_delete", false)
 			if bundle.server.willDisable {
 				srvRec.Set("last_error", truncateErr(strings.Join(bundle.server.disableReasons, "; ")))
 			} else {
@@ -593,13 +614,11 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 				return err
 			}
 			targetServerID = srvRec.Id
-			createdNewServerID = srvRec.Id
-			createdServerEnabled = srvEnabled
 			res.ServerID = srvRec.Id
 			res.ServerName = targetServerName
 		}
 
-		proxyCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+		proxyCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 		if err != nil {
 			return err
 		}
@@ -618,13 +637,15 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			applyProxyFields(pRec, pp.validated, pEnabled)
 			pRec.Set("boot_status", "offline")
 			pRec.Set("owned_by", "")
+			pRec.Set("applied", "")
+			pRec.Set("pending_delete", false)
 			if pp.item.willDisable {
 				pRec.Set("last_error", truncateErr(strings.Join(pp.item.disableReasons, "; ")))
 				res.ProxiesDisabled++
 			} else {
 				pRec.Set("last_error", "")
 			}
-			// 若与同服务器现有代理发生端口/域名冲突，导入自动降级为禁用而不丢记录（§6 不覆盖且不损坏）
+			// 若与同服务器现有代理发生端口/域名冲突，导入自动降级为禁用而不丢记录（不覆盖且不损坏）
 			if pEnabled {
 				if cerr := checkProxyConflicts(txApp, pRec); cerr != nil {
 					pRec.Set("enabled", false)
@@ -642,14 +663,14 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			}
 		}
 
-		visitorCol, err := txApp.FindCollectionByNameOrId(migrations.CollectionFRPVisitors)
+		visitorCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
 		if err != nil {
 			return err
 		}
 		createdVisitorRecs := make([]*core.Record, 0, len(plannedVisitors))
 		visitorIDByFinalName := make(map[string]string, len(plannedVisitors))
 		// 先收集目标服务器上已有访问者名 -> ID，供 fallback_to 解析
-		if existingVisitors, err := txApp.FindAllRecords(migrations.CollectionFRPVisitors, dbx.HashExp{"server": targetServerID}); err == nil {
+		if existingVisitors, err := txApp.FindAllRecords(collections.CollectionFRPVisitors, dbx.HashExp{"server": targetServerID}); err == nil {
 			for _, ev := range existingVisitors {
 				visitorIDByFinalName[ev.GetString("name")] = ev.Id
 			}
@@ -672,6 +693,8 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			vRec.Set("server", targetServerID)
 			vEnabled := !pv.item.willDisable
 			applyVisitorFields(vRec, pv.validated, vEnabled)
+			vRec.Set("applied", "")
+			vRec.Set("pending_delete", false)
 			if pv.item.willDisable {
 				res.VisitorsDisabled++
 			} else if cerr := checkVisitorConflicts(txApp, vRec); cerr != nil {
@@ -711,16 +734,11 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 		_ = createdVisitorRecs
 		return nil
 	}); err != nil {
+		unlockTarget()
 		rollbackSecrets()
-		return nil, err
+		return nil, mapSaveError(err, "imported frp resource conflicts with an existing record")
 	}
-
-	// 若新建了启用状态的服务器，立即按 Q4 执行 5s 解析与 TUN 排除同步
-	if createdNewServerID != "" && createdServerEnabled {
-		_ = s.refreshSingleServerByID(ctx, createdNewServerID, nil)
-	} else if targetServerID != "" && s.engine.IsRunning(targetServerID) && (res.ProxiesCreated+res.ProxiesRenamed+res.VisitorsCreated+res.VisitorsRenamed) > 0 {
-		s.engine.RequestReload(targetServerID)
-	}
+	unlockTarget()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -1487,9 +1505,9 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 	}
 }
 
-// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同）。
+// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同，含其他服务器已发布 applied.Name）。
 func (s *Service) findExistingServerForImport(name, addr string, port int) (exactMatch *core.Record, nameOnlyConflict *core.Record) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return nil, nil
 	}
@@ -1507,20 +1525,45 @@ func (s *Service) findExistingServerForImport(name, addr string, port int) (exac
 		One(&byName); err == nil {
 		return nil, &byName
 	}
+	var all []*core.Record
+	if err := s.app.RecordQuery(col).All(&all); err == nil {
+		cleanName := strings.TrimSpace(name)
+		for _, r := range all {
+			ap, decErr := decodeAppliedServer(r)
+			if decErr == nil && ap != nil && strings.TrimSpace(ap.Name) == cleanName {
+				return nil, r
+			}
+		}
+	}
 	return nil, nil
 }
 
 func (s *Service) allocateUniqueServerName(base string) string {
 	used := map[string]bool{}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				used[r.GetString("name")] = true
+				used[strings.ToLower(strings.TrimSpace(r.GetString("name")))] = true
+				if ap, decErr := decodeAppliedServer(r); decErr == nil && ap != nil && strings.TrimSpace(ap.Name) != "" {
+					used[strings.ToLower(strings.TrimSpace(ap.Name))] = true
+				}
 			}
 		}
 	}
-	return allocateUniqueFromSet(base, used)
+	for _, reserved := range s.snapshotPublishingServerNames() {
+		used[strings.ToLower(strings.TrimSpace(reserved))] = true
+	}
+	if !used[strings.ToLower(strings.TrimSpace(base))] {
+		return base
+	}
+	for i := 2; i < 10000; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !used[strings.ToLower(strings.TrimSpace(cand))] {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-import", base)
 }
 
 func (s *Service) allocateUniqueSecretName(ctx context.Context, base string) (string, error) {

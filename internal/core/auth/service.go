@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -102,7 +102,7 @@ func UserRole(r *core.Record) string {
 
 // RequireUser 要求请求已通过 ohmynet users 集合鉴权（拒绝未登录 401，拒绝 superuser 等其他集合 403）。
 func RequireUser() *hook.Handler[*core.RequestEvent] {
-	return apis.RequireAuth(migrations.CollectionUsers)
+	return apis.RequireAuth(collections.CollectionUsers)
 }
 
 // RequireRole 要求请求用户为 ohmynet users 集合且具备指定角色之一，否则返回 403。
@@ -113,7 +113,7 @@ func RequireRole(allowedRoles ...string) *hook.Handler[*core.RequestEvent] {
 			if e.Auth == nil {
 				return e.UnauthorizedError("The request requires valid record authorization token.", nil)
 			}
-			if e.Auth.Collection().Name != migrations.CollectionUsers {
+			if e.Auth.Collection().Name != collections.CollectionUsers {
 				return e.ForbiddenError("The authorized record is not allowed to perform this action.", nil)
 			}
 			role := UserRole(e.Auth)
@@ -156,6 +156,48 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		s.logger = logger
 	}
+}
+
+// LookupUserTokenKey 按用户 ID 查询 ohmynet users 集合当前 tokenKey。
+// 用户不存在（sql.ErrNoRows）返回 ("", false, nil)；数据库或其他查询故障返回 ("", false, err)。
+func (s *Service) LookupUserTokenKey(userID string) (string, bool, error) {
+	if s == nil || s.app == nil {
+		return "", false, errors.New("auth service app is nil")
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionUsers, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if rec == nil {
+		return "", false, nil
+	}
+	return rec.TokenKey(), true, nil
+}
+
+// LookupUserInfo 按用户 ID 查询最小只读用户展示信息（姓名、邮箱与角色），
+// 供其他模块将审计/快照中的用户记录 ID 转换为可读名称而不直接访问 users 表。
+func (s *Service) LookupUserInfo(userID string) (UserInfo, bool, error) {
+	if s == nil || s.app == nil {
+		return UserInfo{}, false, errors.New("auth service app is nil")
+	}
+	cleanID := strings.TrimSpace(userID)
+	if cleanID == "" {
+		return UserInfo{}, false, nil
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionUsers, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return UserInfo{}, false, nil
+		}
+		return UserInfo{}, false, err
+	}
+	if rec == nil {
+		return UserInfo{}, false, nil
+	}
+	return recordToUserInfo(rec), true, nil
 }
 
 // SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。
@@ -358,7 +400,7 @@ func (s *Service) Setup(ctx context.Context, ip string, in SetupInput) (*AuthRes
 			return ErrAlreadyInitialized
 		}
 
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionUsers)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionUsers)
 		if err != nil {
 			return fmt.Errorf("find users collection: %w", err)
 		}
@@ -438,7 +480,7 @@ func (s *Service) Login(ctx context.Context, ip string, in LoginInput) (*AuthRes
 		return nil, retryAfter, ErrRateLimited
 	}
 
-	rec, err := s.app.FindAuthRecordByEmail(migrations.CollectionUsers, email)
+	rec, err := s.app.FindAuthRecordByEmail(collections.CollectionUsers, email)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, fmt.Errorf("find user: %w", err)
@@ -521,7 +563,7 @@ func (s *Service) Logout(ctx context.Context, user *core.Record, ip string) erro
 
 func (s *Service) countUsers(app core.App) (int, error) {
 	var count int
-	if err := app.DB().Select("COUNT(*)").From(migrations.CollectionUsers).Row(&count); err != nil {
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionUsers).Row(&count); err != nil {
 		return 0, fmt.Errorf("count users: %w", err)
 	}
 	return count, nil

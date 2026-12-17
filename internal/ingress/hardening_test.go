@@ -25,10 +25,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 	proxyproto "github.com/pires/go-proxyproto"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -88,6 +88,7 @@ func setupInternalIngressServiceWithNow(t *testing.T, netMgr *netx.Manager, nowF
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  &dbInternalTestCertProvider{app: app},
 		AdminHTTPAddr: "127.0.0.1:8787",
 		Now:           nowFn,
 	})
@@ -135,7 +136,7 @@ func insertInternalTestCert(t *testing.T, app *core.BaseApp, secSvc *secret.Serv
 	if err != nil {
 		t.Fatal(err)
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}

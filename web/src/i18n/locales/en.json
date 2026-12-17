@@ -1787,6 +1787,7 @@
     "updatedEffectiveNextIssueToast": "Certificate updated; changes will take effect on the next issuance",
     "effectiveOnNextIssueTitle": "Changes Saved — Effective on Next Issuance",
     "effectiveOnNextIssueBody": "Updated domains, key type, or ACME account for ({{domains}}) will take effect on the next issuance. The existing valid certificate continues serving its covered domains until reissued.",
+    "operationWarningsTitle": "Certificate change saved with warning(s)",
     "reissueNow": "Reissue Now",
     "dismiss": "Dismiss",
     "deletedToast": "Certificate deleted",
@@ -1872,7 +1873,9 @@
     "lanOnlyHostNetworkNotice": "Note: lan_only shares direct-LAN checks with /sub (rejecting loopback, host addresses, virtual interface prefixes, container uplink default gateways, and frp listeners). Use network_mode: host or native installation; in Docker bridge mode, other containers on the same bridge network are treated as LAN peers.",
     "fallbackUplinkWarningTitle": "Container / LXC Network Namespace Warning (lan_only Boundary)",
     "fallbackUplinkWarningVeth": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Traffic forwarded via the default gateway (such as docker-proxy or a host reverse proxy) is rejected by lan_only, but other containers on the same bridge network cannot be distinguished from LAN peers and will be allowed; when LXC is bridged to the LAN, both LAN devices and other containers on the same bridge are allowed. Use network_mode: host or native installation if you rely on lan_only.",
-    "fallbackUplinkWarningL2Virtual": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Although {{kind}} preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible in this namespace: peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks."
+    "fallbackUplinkWarningL2Virtual": "Detected isolated container or LXC network namespace using fallback {{kind}} uplink ({{iface}}). Although {{kind}} preserves peer source IPs without NAT rewriting, host interfaces and bridges are not visible in this namespace: peers on the same segment are evaluated against this namespace topology and the uplink default gateway is denied for lan_only. Use network_mode: host or native installation for full host topology checks.",
+    "certLoadErrorTitle": "Failed to load TLS certificates",
+    "certLoadErrorHint": "Background retries will continue automatically until certificates load cleanly. Last error: {{error}}"
   },
   "m3aWarnings": {
     "mihomo": {
@@ -1888,6 +1891,8 @@
       "selector_query_failed": "Failed to query proxy groups after reload; could not restore selector choices: {{error}}",
       "selector_option_missing": "Previous option \"{{option}}\" in proxy group \"{{group}}\" no longer exists after reload; left unchanged.",
       "selector_restore_failed": "Failed to restore proxy group \"{{group}}\" to \"{{option}}\": {{error}}",
+      "proxy_apply_state_save_failed": "Configuration was written and reloaded, but saving the deployed proxy state failed ({{error}}). Subsequent checks may report false external modifications or drift; check database health, then preview and apply again to refresh the baseline.",
+      "proxy_apply_state_read_failed": "The rendered configuration matched the file on disk, but reading the deployed proxy state failed ({{error}}); check database health, then preview and apply again to verify the baseline.",
       "verify_missing_direct_rules": "Direct rules missing from mihomo after reload: {{missing}} (for Docker deployments, ensure the config directory—not a single file—is bind-mounted).",
       "manual_rollback_read_failed": "Could not read config file for automatic rollback; restore manually from encrypted snapshot {{snapshot_id}} ({{error}}).",
       "manual_rollback_external_edit": "Config file was modified externally after write; refusing automatic overwrite. Restore manually from encrypted snapshot {{snapshot_id}}.",
@@ -1900,12 +1905,18 @@
     "acme": {
       "le_production_rate_limit": "Using Let's Encrypt Production CA; mind rate limits (50 certs/registered domain/week, 5 duplicate certs/week). Use Staging or Pebble for testing.",
       "export_root_not_set": "Certificate specifies export directory \"{{export_dir}}\", but {{env_var}} is not configured on the server; files will not be exported.",
-      "ingress_reload_failed": "Certificate was stored, but hot-reloading ingress failed: {{error}}",
+      "ingress_reload_failed": "Certificate change was saved, but hot-reloading ingress failed: {{error}}",
       "export_failed": "Certificate was stored, but exporting files to \"{{export_dir}}\" failed: {{error}}"
     },
     "reconcile": {
       "manual_irreversible_failed": "Step failed during apply and cannot be rolled back automatically; inspect for partial changes.",
       "manual_irreversible": "This step is not reversible; manual intervention is required."
+    },
+    "proxy": {
+      "deployed_artifact_save_failed": "Proxy configuration was written and reloaded, but saving the deployed artifact snapshot failed ({{error}}). Future diffs may be inaccurate; preview and apply again to rebuild the baseline artifact."
+    },
+    "tunnel": {
+      "snapshot_save_failed": "Configuration for frp server {{server_id}} was applied, but saving the snapshot failed ({{error}}). Check database health and re-apply if needed to record a snapshot."
     }
   },
   "common": {
@@ -1970,6 +1981,11 @@
     "statusError": "Error",
     "statusDisabled": "Disabled",
     "start": "Start",
+    "startDisabledUnpublished": "Server is not published yet; preview and apply before starting",
+    "startDisabledPendingEnable": "Published state is currently disabled; preview and apply the enable change before starting",
+    "startDisabledNotEnabled": "Published state is disabled and cannot be started",
+    "enabledDiffersPublishedHint": "Desired config is enabled, while the active published config is still disabled. Preview and apply before starting.",
+    "disabledDiffersPublishedHint": "Desired config is disabled, while the active published config is still enabled. Preview and apply to stop it.",
     "stop": "Stop",
     "restart": "Restart",
     "resolveNow": "Resolve DNS Now",
@@ -2089,6 +2105,95 @@
       "wireBytesBadge": "Wire bytes (enc/comp)",
       "loadError": "Failed to load tunnel inbound traffic",
       "loadFailedShort": "Load failed"
+    },
+    "pending": {
+      "banner": "{{count}} pending frp configuration change(s). Preview and apply to publish them to running frpc instances.",
+      "previewAndApply": "Preview & Apply",
+      "discard": "Discard Changes",
+      "discardTitle": "Discard Pending Changes",
+      "discardDesc": "Discard all pending manual frp configuration changes? Unpublished additions will be removed and published rows restored to their active applied state (managed Exposure proxies are unaffected).",
+      "discardSuccess": "Discarded pending changes (restored {{restored}}, removed {{deleted}})",
+      "serverBadge": "{{count}} pending",
+      "serverPendingDeleteHint": "This server is marked for deletion and will be removed together with its proxies and visitors on apply. Discard the pending delete before modifying child resources.",
+      "serverPendingDeleteDisabledHint": "Parent server is pending deletion; discard the deletion first to modify proxies or visitors",
+      "itemPendingDeleteDisabledHint": "This item is pending deletion; discard changes or apply the plan first",
+      "badges": {
+        "create": "Pending Add",
+        "update": "Pending Edit",
+        "delete": "Pending Delete"
+      }
+    },
+    "errors": {
+      "ownerConflict": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\". Change the name, port, or domain and retry.",
+      "ownerConflictWithId": "Resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" (ID: {{conflictId}}). Change the name, port, or domain and retry.",
+      "rollbackOwnerConflict": "Snapshot resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" and cannot be loaded. Adjust or remove the conflicting managed exposure first, or choose another snapshot.",
+      "rollbackOwnerConflictWithId": "Snapshot resource \"{{resource}}\" conflicts with managed owner \"{{owner}}\" (ID: {{conflictId}}) and cannot be loaded. Adjust or remove the conflicting managed exposure first, or choose another snapshot.",
+      "validationPortConflict": "Remote port is already used by proxy \"{{name}}\". Choose another port or adjust load-balancing settings.",
+      "validationPortConflictGeneric": "Remote port is already used by another enabled proxy on this server. Choose another port and retry.",
+      "validationSubdomainConflict": "Subdomain is already used by proxy \"{{name}}\". Change the subdomain and retry.",
+      "validationSubdomainConflictGeneric": "Subdomain is already used by another enabled proxy on this server. Change the subdomain and retry.",
+      "validationDomainConflict": "Custom domain is already used by proxy \"{{name}}\". Change the domain and retry.",
+      "validationDomainConflictGeneric": "Custom domain is already used by another enabled proxy on this server. Change the domain and retry.",
+      "validationBindConflict": "Local bind port is already used by visitor \"{{name}}\". Change the bind address or port and retry.",
+      "validationBindConflictGeneric": "Local bind port is already used by another enabled visitor. Change the bind address or port and retry.",
+      "planExpired": "This plan has expired. Please re-preview before applying."
+    },
+    "plan": {
+      "title": "Preview frp Configuration Plan",
+      "description": "Review each change below before applying to running frpc instances. Failures roll back automatically.",
+      "driftedTitle": "Configuration changed since preview",
+      "driftedBody": "The desired or applied state has changed since this plan was generated. Re-preview to review the latest diff before applying.",
+      "invalidatedTitle": "Plan is no longer valid",
+      "invalidatedBody": "The plan was consumed when apply failed and the server list has been refreshed. Re-preview to review the latest diff before applying again.",
+      "manualActionTitle": "Apply failed and requires manual follow-up",
+      "stepRollbackFailed": "Automatic rollback failed for {{target}}: {{error}}",
+      "skippedBadge": "Skipped (Validation failed)",
+      "validationErrorTitle": "Validation failed for this server (skipped from plan; other valid servers remain previewable)",
+      "repreview": "Re-preview",
+      "confirmApply": "Confirm & Apply",
+      "applying": "Applying...",
+      "expiresAt": "Plan expires at",
+      "noop": "No pending frp configuration changes.",
+      "applySuccess": "Applied frp configuration changes to {{count}} server(s)",
+      "kinds": {
+        "server": "Server",
+        "proxy": "Proxy",
+        "visitor": "Visitor"
+      },
+      "actions": {
+        "create": "Add",
+        "update": "Update",
+        "delete": "Delete",
+        "enable": "Enable",
+        "disable": "Disable",
+        "noop": "No-op"
+      }
+    },
+    "snapshots": {
+      "tab": "Snapshots",
+      "empty": "No configuration snapshots yet for this server. Snapshots are created automatically on Apply.",
+      "time": "Time",
+      "summary": "Summary",
+      "type": "Type",
+      "actor": "Actor",
+      "actions": {
+        "baseline": "Baseline",
+        "applied": "Applied",
+        "deleted": "Deleted"
+      },
+      "actors": {
+        "admin": "Admin",
+        "adminNamed": "Admin ({{name}})",
+        "system": "System ({{module}})",
+        "deletedUser": "Deleted user",
+        "unknown": "Unknown actor"
+      },
+      "counts": "{{proxies}} proxies / {{visitors}} visitors",
+      "deletedMarker": "Deletion snapshot",
+      "rollback": "Rollback to Snapshot",
+      "rollbackTitle": "Load Snapshot into Desired State",
+      "rollbackDesc": "Load manual configuration from snapshot {{hash}} into desired state without affecting managed Exposure proxies. Review and apply the plan afterward to publish.",
+      "rollbackSuccess": "Snapshot loaded into desired state ({{count}} pending change(s)). Preview and apply to publish."
     }
   },
   "agents": {
@@ -2602,7 +2707,12 @@
       "fullFileConfirmCheckbox": "I understand this will overwrite unmanaged sections (dns / tun) and want to preview full-file rollback",
       "fullFileConfirmAction": "Preview Full-File Rollback",
       "applySuccessWithWarnings": "Configuration applied with warnings",
-      "applyWarningsTitle": "Apply Warnings"
+      "applyWarningsTitle": "Apply Warnings",
+      "persistedWarningsTitle": "Warnings from last background auto-apply",
+      "persistedWarningsTime": "Recorded at {{time}}",
+      "persistedWarningsHint": "Inspect database or config file status as indicated above, then preview and run a manual apply on this page; a clean apply clears this notice automatically.",
+      "persistedWarningsHintOffMode": "Full proxy takeover is currently off (proxy_mode=off), so applying from this page is disabled; inspect the status above and run an apply from the mihomo managed config settings (or enable full takeover first). A clean apply clears this notice automatically.",
+      "persistedWarningsHintUnmanaged": "Managed config is currently disabled for this instance (manage_config=false); review the instance configuration in mihomo settings and re-enable managed config before applying."
     },
     "sources": {
       "title": "Subscription & Node Sources",

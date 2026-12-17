@@ -1425,13 +1425,29 @@ func TestMihomoWriteClientIsolationGuard(t *testing.T) {
 		checkFile(filepath.Join(mihomoDir, entry.Name()))
 	}
 
-	// 3. internal/proxy 全目录（M4a D2 / A4：proxy 不得导入 mihomo 写客户端或引用 ConfigClient）
+	// 3. internal/proxy 目录：核心包不得导入 internal/mihomo/managed 或引用 ConfigClient；
+	//    桥接子包 internal/proxy/bridge 负责适配 managed.Service，允许导入 managed，但仍禁止直接引用 ConfigClient。
 	proxyDir := filepath.Join(repoRoot, "internal", "proxy")
+	proxyBridgeDir := filepath.Join(proxyDir, "bridge")
 	if err := filepath.WalkDir(proxyDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if filepath.Dir(path) == proxyBridgeDir {
+			fileAST, pErr := parser.ParseFile(fset, path, nil, 0)
+			if pErr != nil {
+				t.Errorf("parse %s: %v", path, pErr)
+				return nil
+			}
+			ast.Inspect(fileAST, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "ConfigClient" {
+					t.Errorf("%s:%d: forbidden reference to ConfigClient in proxy/bridge", path, fset.Position(id.Pos()).Line)
+				}
+				return true
+			})
 			return nil
 		}
 		checkFile(path)

@@ -2,13 +2,56 @@ package device
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
+
+// DeviceIPSummary 表示按规范化 IP 索引的设备只读摘要（供流量排行设备名关联使用）。
+type DeviceIPSummary struct {
+	ID   string
+	Name string
+	Kind string
+}
+
+// ListStoredIPIndex 从已存储的设备清单构建「规范化 IP -> 设备摘要」索引（零网络探测、不含凭据）。
+func (s *Service) ListStoredIPIndex(ctx context.Context) (map[string]DeviceIPSummary, error) {
+	devs, err := s.ListStored(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byIP := make(map[string]DeviceIPSummary, len(devs)*2)
+	for _, d := range devs {
+		summary := DeviceIPSummary{ID: d.ID, Name: d.Name, Kind: d.Kind}
+		for _, ip := range d.IPs {
+			if norm := canonicalDeviceIP(ip); norm != "" {
+				if _, exists := byIP[norm]; !exists {
+					byIP[norm] = summary
+				}
+			}
+		}
+		for _, dip := range d.DiscoveredIPs {
+			if norm := canonicalDeviceIP(dip.IP); norm != "" {
+				if _, exists := byIP[norm]; !exists {
+					byIP[norm] = summary
+				}
+			}
+		}
+	}
+	return byIP, nil
+}
+
+func canonicalDeviceIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip.Unmap().String()
+	}
+	return s
+}
 
 // ListStored 供 M6c MCP 只读工具读取已存储的设备清单（D4/D9）：
 // 仅读 devices 集合，剥离全部适配器凭据配置（仅保留只读 adapter_status 已存储状态），不发起任何网络探测或光猫登录。
@@ -46,11 +89,11 @@ func (s *Service) GetStored(ctx context.Context, id string, obsLimit int) (*Devi
 }
 
 func (s *Service) listObservationsStored(deviceID string, limit int) ([]ObservationDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, strings.TrimSpace(deviceID))
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, strings.TrimSpace(deviceID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	obsCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
 		return nil, err
 	}

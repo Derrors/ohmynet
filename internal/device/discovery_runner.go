@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -406,7 +406,7 @@ func (s *Service) collectPTRCandidateIPs(obs []ObservationInput) []string {
 	}
 
 	if s != nil && s.app != nil {
-		if devCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices); err == nil {
+		if devCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices); err == nil {
 			var recs []*core.Record
 			if err := s.app.RecordQuery(devCol).All(&recs); err == nil {
 				for _, rec := range recs {

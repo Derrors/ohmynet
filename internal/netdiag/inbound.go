@@ -20,8 +20,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/netx/ipclass"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -879,7 +879,7 @@ func (s *Service) persistCandidatePortsToLatestReport(report *CandidatePortsRepo
 	if s.app == nil || report == nil {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		return
 	}

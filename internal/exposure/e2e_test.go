@@ -262,20 +262,18 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	}); err != nil {
 		t.Fatalf("UpdateSettings ingress: %v", err)
 	}
-	if err := ingressSvc.Start(ctx); err != nil {
-		t.Fatalf("ingress.Start: %v", err)
-	}
-	t.Cleanup(ingressSvc.Stop)
 
 	caCert, caKey, caPool := generateTestRootCA(t)
 	acmeSvc, err := acme.NewService(acme.ServiceConfig{
-		App:        app,
-		NetMgr:     netMgr,
-		Secrets:    secSvc,
-		Audit:      auditSvc,
-		Reconciler: reconciler,
-		Registry:   reg,
-		Logger:     logger,
+		App:              app,
+		NetMgr:           netMgr,
+		Secrets:          secSvc,
+		Audit:            auditSvc,
+		Reconciler:       reconciler,
+		Registry:         reg,
+		DNSProviders:     testACMEDNSProviderAdapter{svc: ddnsSvc},
+		IngressHostnames: testACMEIngressHostnameAdapter{svc: ingressSvc},
+		Logger:           logger,
 		OnCertUpdated: func(c context.Context) error {
 			return ingressSvc.ReloadCertificates(c)
 		},
@@ -290,6 +288,11 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	ingressSvc.SetCertificateProvider(testIngressCertProviderAdapter{svc: acmeSvc})
+	if err := ingressSvc.Start(ctx); err != nil {
+		t.Fatalf("ingress.Start: %v", err)
+	}
+	t.Cleanup(ingressSvc.Stop)
 
 	agentSvc, err := agent.NewService(agent.ServiceConfig{
 		App:       app,
@@ -313,9 +316,11 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 		DataRootDir:         rootDir,
 		NetMgr:              netMgr,
 		Secrets:             secSvc,
+		Snapshots:           snapSvc,
 		AgentProvider:       &e2eTunnelAgentAdapter{svc: agentSvc},
 		Reconciler:          reconciler,
 		Audit:               auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		Logger:              logger,
 		ReloadDelay:         30 * time.Millisecond,
 		StartupStableWindow: 150 * time.Millisecond,
@@ -377,6 +382,13 @@ func TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup(t *tes
 	})
 	if err != nil {
 		t.Fatalf("CreateServer linked to agent: %v", err)
+	}
+	tunPlan, err := tunnelSvc.PreviewPendingChanges(ctx, "admin", frpSrv.ID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges: %v", err)
+	}
+	if _, err := tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", tunPlan.PlanID); err != nil {
+		t.Fatalf("ApplyPendingPlan: %v", err)
 	}
 	if _, err := tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", frpSrv.ID); err != nil {
 		t.Fatalf("StartServer: %v", err)

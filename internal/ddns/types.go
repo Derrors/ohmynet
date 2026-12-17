@@ -33,9 +33,14 @@ const (
 	PlanActionDelete = "delete"
 )
 
+type ddnsNotFoundError string
+
+func (e ddnsNotFoundError) Error() string  { return string(e) }
+func (ddnsNotFoundError) IsNotFound() bool { return true }
+
 var (
 	// ErrNotFound 表示目标服务商、IP 来源、记录或 Plan 不存在。
-	ErrNotFound = errors.New("ddns resource not found")
+	ErrNotFound error = ddnsNotFoundError("ddns resource not found")
 	// ErrInvalidInput 表示请求参数不合法。
 	ErrInvalidInput = errors.New("invalid ddns input")
 	// ErrConflict 表示存在唯一性冲突或资源正在被引用。
@@ -54,6 +59,8 @@ var (
 	ErrPlanDrifted = errors.New("remote DNS state drifted since preview, please preview again")
 	// ErrPlanLocalDrifted 表示本地记录配置在预览之后已发生变化或被删除，要求重新预览。
 	ErrPlanLocalDrifted = fmt.Errorf("%w: local record changed since preview", ErrPlanDrifted)
+	// ErrDependencyMissing 表示必需的跨模块引用检查器尚未注册。
+	ErrDependencyMissing = errors.New("ddns required dependency not configured")
 )
 
 // ReferenceError 表示尝试删除仍被 DDNS 记录或外部模块（如 ACME 证书、待清理 TXT）引用的服务商或 IP 来源。

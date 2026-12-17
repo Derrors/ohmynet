@@ -21,6 +21,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
@@ -30,7 +31,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -38,19 +38,36 @@ import (
 )
 
 type tunnelTestEnv struct {
-	app        *core.BaseApp
-	dataRoot   string
-	auditSvc   *audit.Service
-	authSvc    *auth.Service
-	secretSvc  *secret.Service
-	mihomoSvc  *mihomo.Service
-	managedSvc *managed.Service
-	tunnelSvc  *tunnel.Service
-	netMgr     *netx.Manager
+	app         *core.BaseApp
+	dataRoot    string
+	auditSvc    *audit.Service
+	authSvc     *auth.Service
+	secretSvc   *secret.Service
+	snapshotSvc *snapshot.Service
+	reconciler  *reconcile.Executor
+	mihomoSvc   *mihomo.Service
+	managedSvc  *managed.Service
+	tunnelSvc   *tunnel.Service
+	netMgr      *netx.Manager
 
 	dnsMu   sync.Mutex
 	dnsMap  map[string][]netip.Addr
 	dnsErrs map[string]error
+}
+
+type noopProxyStateBridge struct{}
+
+func (noopProxyStateBridge) GetProxyState(_ context.Context, _ string) (managed.ProxyInstanceState, error) {
+	return managed.ProxyInstanceState{ProxyMode: "off"}, nil
+}
+func (noopProxyStateBridge) AdvanceProxyApplySHA(_ context.Context, _, _, _ string) error {
+	return nil
+}
+func (noopProxyStateBridge) SaveProxyFullApplyState(_ context.Context, _, _ string, _ *managed.ProxyApplyState) error {
+	return nil
+}
+func (noopProxyStateBridge) RecordApplyWarnings(_ context.Context, _ string, _ []reconcile.StepWarning, _ managed.ApplyWarningsBaseline) error {
+	return nil
 }
 
 func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
@@ -95,20 +112,23 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		Snapshots:  snapSvc,
 		Audit:      auditSvc,
 		Reconciler: recExec,
+		ProxyState: noopProxyStateBridge{},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	env := &tunnelTestEnv{
-		app:        app,
-		dataRoot:   dataRoot,
-		auditSvc:   auditSvc,
-		authSvc:    authSvc,
-		secretSvc:  secSvc,
-		mihomoSvc:  mihomoSvc,
-		managedSvc: managedSvc,
-		netMgr:     netMgr,
+		app:         app,
+		dataRoot:    dataRoot,
+		auditSvc:    auditSvc,
+		authSvc:     authSvc,
+		secretSvc:   secSvc,
+		snapshotSvc: snapSvc,
+		reconciler:  recExec,
+		mihomoSvc:   mihomoSvc,
+		managedSvc:  managedSvc,
+		netMgr:      netMgr,
 		dnsMap: map[string][]netip.Addr{
 			"frps.example.test":  {netip.MustParseAddr("198.51.100.10")},
 			"frps2.example.test": {netip.MustParseAddr("198.51.100.20")},
@@ -122,8 +142,11 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		DataRootDir:         dataRoot,
 		NetMgr:              netMgr,
 		Secrets:             secSvc,
+		Snapshots:           snapSvc,
 		MihomoManaged:       managedSvc,
+		Reconciler:          recExec,
 		Audit:               auditSvc,
+		UserLookup:          authSvc.LookupUserTokenKey,
 		ResolveTimeout:      2 * time.Second,
 		ResolveInterval:     time.Hour,
 		StartupStableWindow: 150 * time.Millisecond,
@@ -158,6 +181,23 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 	secSvc.RegisterRefChecker(tunSvc.FindSecretReferences)
 
 	return env
+}
+
+func publishTunnelChanges(t *testing.T, svc *tunnel.Service, serverID string) *tunnel.TunnelPlanApplyResponse {
+	t.Helper()
+	ctx := context.Background()
+	preview, err := svc.PreviewPendingChanges(ctx, "admin", serverID)
+	if err != nil {
+		t.Fatalf("PreviewPendingChanges(%q): %v", serverID, err)
+	}
+	if preview.Noop {
+		return nil
+	}
+	resp, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", preview.PlanID)
+	if err != nil {
+		t.Fatalf("ApplyPendingPlan(%q): %v", preview.PlanID, err)
+	}
+	return resp
 }
 
 func (e *tunnelTestEnv) createFRPSecret(t *testing.T, name, value string) string {
@@ -442,8 +482,13 @@ func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
+	srv, err = env.tunnelSvc.GetServer(ctx, srv.ID)
+	if err != nil {
+		t.Fatalf("get server after apply: %v", err)
+	}
 	if len(srv.ResolvedIPs) != 1 || srv.ResolvedIPs[0] != "198.51.100.10" {
-		t.Fatalf("expected immediate resolved_ips=[198.51.100.10], got %v", srv.ResolvedIPs)
+		t.Fatalf("expected resolved_ips=[198.51.100.10] after apply, got %v", srv.ResolvedIPs)
 	}
 
 	entries, err := env.managedSvc.ListEntries(ctx, instManaged.ID)
@@ -470,8 +515,10 @@ func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
 		Transport: frpengine.TransportSpec{Protocol: "tcp", TLS: frpengine.TLSTransport{Enable: boolPtr(false)}},
 	})
 	if err != nil {
-		t.Fatalf("fake-ip resolution failure must not block CreateServer (Q4 #2): %v", err)
+		t.Fatalf("fake-ip resolution failure must not block CreateServer: %v", err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, fakeSrv.ID)
+	fakeSrv, _ = env.tunnelSvc.GetServer(ctx, fakeSrv.ID)
 	if len(fakeSrv.ResolvedIPs) != 0 || fakeSrv.LastError == "" {
 		t.Fatalf("expected empty resolved_ips and non-empty last_error for fake-ip, got ips=%v err=%q", fakeSrv.ResolvedIPs, fakeSrv.LastError)
 	}
@@ -529,6 +576,7 @@ func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
 	if err := env.tunnelSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 		t.Fatal(err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 	entries, _ = env.managedSvc.ListEntries(ctx, instManaged.ID)
 	if len(entries) != 1 || entries[0].OwnedBy != "frp_server:"+fakeSrv.ID {
 		t.Fatalf("expected deleted server entry removed, got %+v", entries)
@@ -835,6 +883,7 @@ func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
@@ -905,6 +954,7 @@ func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
 	if srv.TLSUnverified {
 		t.Fatalf("expected TLSUnverified=false when tls_insecure_skip_verify=false")
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); !errors.Is(err, frpengine.ErrTLSCAUnverified) {
 		t.Fatalf("Q5: expected ErrTLSCAUnverified on StartServer, got %v", err)
 	}
@@ -983,6 +1033,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		env.dnsMu.Lock()
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
@@ -997,7 +1048,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		<-done
 		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 		if got.ServerPort != 7443 {
-			t.Fatalf("B2: periodic refresh reverted server_port to %d (want 7443)", got.ServerPort)
+			t.Fatalf("periodic refresh reverted server_port to %d (want 7443)", got.ServerPort)
 		}
 	})
 
@@ -1010,6 +1061,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 		done := make(chan struct{})
@@ -1020,12 +1072,13 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			env.dnsMu.Unlock()
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		env.dnsMu.Unlock()
 		<-done
 		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 		n := countManagedOwnerEntries(t, env, inst.ID, "frp_server:"+srv.ID)
 		if got.Enabled || n != 0 {
-			t.Fatalf("B2: disable reverted: enabled=%v entries=%d", got.Enabled, n)
+			t.Fatalf("disable reverted: enabled=%v entries=%d", got.Enabled, n)
 		}
 	})
 
@@ -1039,6 +1092,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		owner := "frp_server:" + srv.ID
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
@@ -1049,13 +1103,14 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			env.dnsMu.Unlock()
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		env.dnsMu.Unlock()
 		<-done
 		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 0 {
-			t.Fatalf("B3: resurrected %d managed entries for deleted owner %s", n, owner)
+			t.Fatalf("resurrected %d managed entries for deleted owner %s", n, owner)
 		}
-		if _, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID); err == nil {
-			t.Fatalf("B3: deleted server record resurrected")
+		if _, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID); err == nil {
+			t.Fatalf("deleted server record resurrected")
 		}
 	})
 
@@ -1107,11 +1162,13 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		owner := "frp_server:" + srv.ID
 		in.Enabled = boolPtr(false)
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 0 {
 			t.Fatalf("expected 0 entries after disable, got %d", n)
 		}
@@ -1122,12 +1179,13 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		env.dnsMu.Lock()
 		delete(env.dnsErrs, "frps.example.test")
 		env.dnsMu.Unlock()
 		env.tunnelSvc.RefreshAllServers(ctx)
 		if n := countManagedOwnerEntries(t, env, inst.ID, owner); n != 1 {
-			t.Fatalf("M4: re-enabled server failed to restore TUN exclude entry after DNS recovery (got %d)", n)
+			t.Fatalf("re-enabled server failed to restore TUN exclude entry after DNS recovery (got %d)", n)
 		}
 	})
 
@@ -1143,19 +1201,21 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, "")
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", a.ID, tunnel.ServerInput{Name: "a", ServerAddr: "frps2.example.test", ServerPort: 7000, AuthMethod: "none"}); err != nil {
 			t.Fatal(err)
 		}
+		publishTunnelChanges(t, env.tunnelSvc, a.ID)
 		ents, _ := env.managedSvc.ListEntries(ctx, inst.ID)
 		vals := map[string]string{}
 		for _, e := range ents {
 			vals[e.Value] = e.OwnedBy
 		}
 		if vals["198.51.100.10/32"] != "frp_server:"+b.ID {
-			t.Fatalf("M5: expected shared IP 198.51.100.10/32 handed off to server b (%s), got map=%v", b.ID, vals)
+			t.Fatalf("expected shared IP 198.51.100.10/32 handed off to server b (%s), got map=%v", b.ID, vals)
 		}
 		if vals["198.51.100.20/32"] != "frp_server:"+a.ID {
-			t.Fatalf("M5: expected new IP 198.51.100.20/32 owned by server a (%s), got map=%v", a.ID, vals)
+			t.Fatalf("expected new IP 198.51.100.20/32 owned by server a (%s), got map=%v", a.ID, vals)
 		}
 	})
 }
@@ -1276,6 +1336,7 @@ func TestResolveServerFailureAuditRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 
 	env.dnsMu.Lock()
 	env.dnsErrs["frps.example.test"] = errors.New("doh lookup failed at https://dns:" + sentinelPass + "@doh.example.com/dns-query?token=" + sentinelTok)

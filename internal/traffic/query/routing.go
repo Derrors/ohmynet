@@ -28,11 +28,16 @@ const (
 	DefaultHourlyRetentionDays = 30
 )
 
+type queryInvalidInputError string
+
+func (e queryInvalidInputError) Error() string      { return string(e) }
+func (queryInvalidInputError) IsInvalidInput() bool { return true }
+
 var (
 	// ErrInvalidTimeRange 表示时间范围参数不完整或格式非法。
-	ErrInvalidTimeRange = errors.New("invalid time range")
+	ErrInvalidTimeRange error = queryInvalidInputError("invalid time range")
 	// ErrInboundInvalidQuery 表示入站流量查询参数非法（粒度、limit 超限或超出保留期）。
-	ErrInboundInvalidQuery = errors.New("invalid inbound traffic query")
+	ErrInboundInvalidQuery error = queryInvalidInputError("invalid inbound traffic query")
 )
 
 // TimeRange 表示经过校验的查询时间窗口。

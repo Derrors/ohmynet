@@ -6,7 +6,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError, type SecretMetadata } from "@/lib/api";
+import type { SecretMetadata } from "@/lib/api";
 import type { AgentDTO } from "@/lib/agent-api";
 import {
   tunnelApi,
@@ -33,6 +33,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  formatTunnelAPIError,
   SECRET_NONE,
   AGENT_NONE,
   extractHostFromAgentURL,
@@ -163,7 +164,7 @@ export function ServerFormDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatTunnelAPIError(err, t));
     },
   });
 

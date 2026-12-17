@@ -52,8 +52,6 @@ describe("/traffic/rules shared WebSocket multiplexing", () => {
           reload_path: "",
           manage_config: false,
           auto_apply_owned: false,
-          proxy_mode: "off",
-          auto_apply_subscriptions: false,
           collect_traffic: true,
           enabled: true,
           created: "2026-12-11T08:00:00Z",

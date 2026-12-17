@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -183,7 +183,7 @@ func TestApplyObservationsNeverReclassifiesONTBoundDeviceAsRouter(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestApplyObservationsNeverReclassifiesONTBoundDeviceAsRouter(t *testing.T) 
 		t.Fatalf("ApplyObservations: %v", err)
 	}
 
-	reloaded, err := app.FindRecordById(migrations.CollectionDevices, ontClientRec.Id)
+	reloaded, err := app.FindRecordById(collections.CollectionDevices, ontClientRec.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestApplyObservationsNeverReclassifiesONTBoundDeviceAsRouter(t *testing.T) 
 		t.Fatalf("ONT-bound record (adapter=zte-ont-web, kind=client) must not be reclassified as router, got %q", reloaded.GetString("kind"))
 	}
 
-	newMACRec, err := app.FindFirstRecordByData(migrations.CollectionDevices, "mac", "00:00:5e:00:53:9a")
+	newMACRec, err := app.FindFirstRecordByData(collections.CollectionDevices, "mac", "00:00:5e:00:53:9a")
 	if err != nil {
 		t.Fatalf("expected newly observed MAC on ONT IP to be saved: %v", err)
 	}

@@ -38,6 +38,7 @@ func TestListServerStatusesReadOnlyRedactsErrorAndTracksChangeTime(t *testing.T)
 	if err != nil {
 		t.Fatalf("CreateServer: %v", err)
 	}
+	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 
 	// 模拟 frpc 状态变更为 error 并包含含凭据的 URL 错误文本。
 	env.tunnelSvc.OnServerState(srv.ID, frpengine.ServerStateError, "198.51.100.2", "dial https://admin:topsecret@198.51.100.20:7000/auth?token=leak123 failed: timeout")

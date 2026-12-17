@@ -12,12 +12,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -51,6 +51,8 @@ type ServiceConfig struct {
 	Now        func() time.Time
 	// RedactKey 为安装级脱敏 HMAC 密钥（由组合根从 MasterKey 派生后注入，未注入时由 core/redact 回退进程随机密钥）。
 	RedactKey []byte
+	// ProxyState 为必需依赖：可在构造时传入，或在组合根装配完 proxy 服务后通过 SetProxyStateBridge 注入；缺失时校验返回 ErrDependencyMissing。
+	ProxyState ProxyStateBridge
 }
 
 func payloadActor(payload map[string]any) string {
@@ -67,7 +69,9 @@ type pendingPlan struct {
 	instanceID         string
 	instanceName       string
 	target             string // Change.Target（mihomo:<name>:config，仅用于展示与审计）
-	snapshotTarget     string // 快照归属键（mihomo_config:<instance_id>，M3）
+	snapshotTarget     string // 快照归属键（mihomo_config:<instance_id>）
+	configPath         string // 生成或执行该计划时对应的实例 config_path 基线
+	reloadPath         string // 生成或执行该计划时对应的实例 reload_path 基线
 	mode               string // apply | rollback
 	rollbackSnapshotID string
 	beforeSHA256       string
@@ -116,10 +120,12 @@ type Service struct {
 	activeWrites      map[string]*writtenState
 	activeProxyWrites map[string]*proxyWrittenState
 
-	fs FileSystem
+	fs        FileSystem
+	redactKey []byte
 
 	bridgeMu    sync.RWMutex
 	proxyBridge FullModeProxyBridge
+	proxyState  ProxyStateBridge
 
 	// 测试钩子：允许在写入后/回滚前确定性注入外部文件改动等故障场景。
 	beforeRevertHook func(configPath string)
@@ -164,6 +170,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		planTTL:       planTTL,
 		now:           nowFn,
 		fs:            osFileSystem{},
+		redactKey:     append([]byte(nil), cfg.RedactKey...),
+		proxyState:    cfg.ProxyState,
 		instanceLocks: make(map[string]*sync.Mutex),
 		plans: planstore.New(planstore.Config[*pendingPlan]{
 			TTL:           planTTL,
@@ -233,7 +241,7 @@ func (s *Service) CreateEntry(ctx context.Context, actor, ip, instanceID string,
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +418,7 @@ func (s *Service) OnAfterDeleteInstance(ctx context.Context, instanceID string, 
 	defer lock.Unlock()
 
 	entriesDeleted := 0
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"instance": id}).All(&recs); err != nil {
 			return fmt.Errorf("list managed entries for deleted instance %s: %w", id, err)
@@ -496,7 +504,7 @@ func (s *Service) findInstanceRecord(instanceID string) (*core.Record, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -507,7 +515,7 @@ func (s *Service) findInstanceRecord(instanceID string) (*core.Record, error) {
 }
 
 func (s *Service) findEntryRecord(instanceID, entryID string) (*core.Record, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoManagedEntries, strings.TrimSpace(entryID))
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoManagedEntries, strings.TrimSpace(entryID))
 	if err != nil || rec.GetString("instance") != instanceID {
 		return nil, ErrNotFound
 	}
@@ -515,7 +523,7 @@ func (s *Service) findEntryRecord(instanceID, entryID string) (*core.Record, err
 }
 
 func (s *Service) listEntriesByInstance(instanceID string) ([]Entry, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}

@@ -20,13 +20,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -160,7 +160,7 @@ rules:
 	if err != nil {
 		t.Fatalf("build mux: %v", err)
 	}
-	wrapped = server.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
+	wrapped = proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
 
 	ctx := context.Background()
 	secMeta, err := svcs.Secret.Create(ctx, "admin", "192.0.2.1", secret.CreateInput{
@@ -171,7 +171,7 @@ rules:
 	if err != nil {
 		t.Fatalf("create controller secret: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 	// 配置真实 TLS ingress 路由（allow_admin_ui=true）转发至管理监听。
 	const adminHost = "admin-sub.example.com"
 	certPEM, keyPEM, pool := makeStreamTestCert(t, adminHost)
-	certCol, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatalf("find certificates: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestSubForwardedViaIngressRejectedAndNoTokenLeak(t *testing.T) {
 	}
 
 	// token 未被解析/计数，且失败限速器未被本机转发请求污染。
-	rec, err := app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, sub.ID)
+	rec, err := app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, sub.ID)
 	if err != nil {
 		t.Fatalf("reload subscription: %v", err)
 	}
@@ -494,7 +494,7 @@ func TestSubDirectLANWorksAndLocalInterfaceOrForgedXFFHandled(t *testing.T) {
 	if keys := svcs.Proxy.SubRateLimiterKeyCount(); keys != 0 {
 		t.Fatalf("expected 0 rate limiter keys after local rejections, got %d", keys)
 	}
-	subRec, err := app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, sub.ID)
+	subRec, err := app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, sub.ID)
 	if err != nil {
 		t.Fatalf("reload sub: %v", err)
 	}

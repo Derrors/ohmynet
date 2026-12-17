@@ -376,6 +376,7 @@ func TestQueryRespectsTimeout(t *testing.T) {
 	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
 	svc, err := traffic.NewService(traffic.ServiceConfig{
 		DBPath:       ":memory:",
+		UserLookup:   func(string) (string, bool, error) { return "", true, nil },
 		Clock:        func() time.Time { return now },
 		QueryTimeout: 120 * time.Millisecond,
 	})

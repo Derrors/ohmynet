@@ -12,10 +12,6 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
-
-	"ganigeorgiev.com/pocketbase/dbx"
-	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 type loadedCertEntry struct {
@@ -32,8 +28,9 @@ type certSnapshot struct {
 
 // CertStore 维护 ingress 在内存中加载的 TLS 证书集合，支持原子热更新与严格 SNI 匹配（绝不提供默认证书）。
 type CertStore struct {
-	snap atomic.Pointer[certSnapshot]
-	now  func() time.Time
+	snap            atomic.Pointer[certSnapshot]
+	now             func() time.Time
+	beforeStoreHook func(total int) // 仅包内测试用于确定性卡住快照切换前窗口
 }
 
 // NewCertStore 创建空的内存证书存储。
@@ -57,48 +54,16 @@ type CertificateMaterial struct {
 	KeyPEM      string // 若 Provider 已解析明文私钥 PEM 则直接使用，否则由 ingress 通过 SecretStore 解析 KeySecretID
 }
 
-// CertificateProvider 抽象可部署到 ingress 的 TLS 证书列表查询能力（通常由 acme 模块实现）。
-// 为 nil 时，ingress 回退到内置数据库查询以保持兼容。
+// CertificateProvider 抽象可部署到 ingress 的 TLS 证书列表查询能力（通常由 acme 模块提供）。
+// 该接口为必需依赖，可通过 ServiceConfig 或 SetCertificateProvider 在启动前注入。
 type CertificateProvider interface {
 	ListIngressCertificates(ctx context.Context) ([]CertificateMaterial, error)
-}
-
-// Reload 从数据库重新加载所有 deploy_ingress=true、叶子证书未过期且 status ∈ {valid, pending, renewing} 的证书并原子切换内存快照（R2 裁定）。
-// 叶子证书 SAN 映射已保证绝不会把旧证书下发给它未覆盖的新域名。
-func (cs *CertStore) Reload(ctx context.Context, app core.App, secrets SecretStore, logger *slog.Logger) error {
-	if app == nil || secrets == nil {
-		return nil
-	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
-	if err != nil {
-		return err
-	}
-	var recs []*core.Record
-	if err := app.RecordQuery(col).
-		Where(dbx.HashExp{
-			"deploy_ingress": true,
-			"status":         []any{"valid", "pending", "renewing"},
-		}).
-		OrderBy("updated DESC", "id DESC").
-		All(&recs); err != nil {
-		return err
-	}
-
-	materials := make([]CertificateMaterial, 0, len(recs))
-	for _, rec := range recs {
-		materials = append(materials, CertificateMaterial{
-			ID:          rec.Id,
-			CertPEM:     strings.TrimSpace(rec.GetString("cert_pem")),
-			KeySecretID: strings.TrimSpace(rec.GetString("key")),
-		})
-	}
-	return cs.loadMaterials(ctx, materials, secrets, logger)
 }
 
 // ReloadFromProvider 通过注入的 CertificateProvider 重新加载可部署证书并原子切换内存快照。
 func (cs *CertStore) ReloadFromProvider(ctx context.Context, provider CertificateProvider, secrets SecretStore, logger *slog.Logger) error {
 	if provider == nil {
-		return nil
+		return fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
 	}
 	materials, err := provider.ListIngressCertificates(ctx)
 	if err != nil {
@@ -195,6 +160,9 @@ func (cs *CertStore) loadMaterials(ctx context.Context, materials []CertificateM
 		}
 	}
 
+	if cs.beforeStoreHook != nil {
+		cs.beforeStoreHook(next.total)
+	}
 	cs.snap.Store(next)
 	return nil
 }

@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -20,7 +20,7 @@ import (
 
 // ListProviders 列出所有 DNS 服务商元数据（绝不含凭据明文）。
 func (s *Service) ListProviders(ctx context.Context) ([]ProviderDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (s *Service) CreateProvider(ctx context.Context, actor, ip string, in Provi
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (s *Service) CreateProvider(ctx context.Context, actor, ip string, in Provi
 
 // UpdateProvider 更新 DNS 服务商配置（修改凭据引用后下次同步自然生效，无需 Plan）。
 func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in ProviderInput) (*ProviderDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -166,7 +166,7 @@ func (s *Service) UpdateProvider(ctx context.Context, actor, ip, id string, in P
 
 // DeleteProvider 删除 DNS 服务商；若仍被任何 dns_records 或外部模块（如 ACME 证书、待清理 TXT）引用，返回 409 ReferenceError。
 func (s *Service) DeleteProvider(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDNSProviders, id)
 	if err != nil {
 		return ErrNotFound
 	}
@@ -251,7 +251,7 @@ func (s *Service) validateProviderCredentialRef(ctx context.Context, pType, cred
 // buildProvider 每次按需经由 secret.Resolve(WithCaller(ctx, "ddns"), id) 获取明文并构造一次性客户端，
 // 明文生命周期绝不跨越单次同步/调用。
 func (s *Service) buildProvider(ctx context.Context, providerID string) (provider.Provider, error) {
-	provRec, err := s.app.FindRecordById(migrations.CollectionDNSProviders, providerID)
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, providerID)
 	if err != nil {
 		return nil, ErrNotFound
 	}

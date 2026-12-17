@@ -2,15 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionMCPTokens 存储由 internal/mcp 独占读写的只读 MCP 访问令牌（M6c §2）。
-	CollectionMCPTokens = "mcp_tokens"
 )
 
 func init() {
@@ -18,11 +14,11 @@ func init() {
 }
 
 func upM6cMCP(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionMCPTokens); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionMCPTokens); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionMCPTokens)
+	col := core.NewBaseCollection(collections.CollectionMCPTokens)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -82,15 +78,15 @@ func upM6cMCP(app core.App) error {
 	}
 
 	if err := app.Save(col); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionMCPTokens, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionMCPTokens, err)
 	}
 	return nil
 }
 
 func downM6cMCP(app core.App) error {
-	if col, err := app.FindCollectionByNameOrId(CollectionMCPTokens); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMCPTokens); err == nil {
 		if err := app.Delete(col); err != nil {
-			return fmt.Errorf("delete collection %s: %w", CollectionMCPTokens, err)
+			return fmt.Errorf("delete collection %s: %w", collections.CollectionMCPTokens, err)
 		}
 	}
 	return nil

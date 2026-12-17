@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -29,16 +29,31 @@ func (s *Service) ListProxies(_ context.Context, serverID string) ([]ProxyDTO, e
 	}
 	out := make([]ProxyDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToProxyDTO(r))
+		dto, dtoErr := s.recordToProxyDTO(r)
+		if dtoErr != nil {
+			return nil, dtoErr
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
 
-// CreateProxy 在指定服务器下新建一条代理，并在服务器运行时触发 300ms 合并热加载。
+// CreateProxy 在指定服务器下新建一条代理期望配置（不立即生效，需经预览与应用发布）。
 func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, in ProxyInput) (*ProxyDTO, error) {
-	srv, err := s.findServerRecord(serverID)
-	if err != nil {
+	cleanSrvID := strings.TrimSpace(serverID)
+	unlock := s.lockServer(cleanSrvID)
+	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
+		unlock()
 		return nil, err
+	}
+	srv, err := s.findServerRecord(cleanSrvID)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if srv.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
 	}
 	enabled := true
 	if in.Enabled != nil {
@@ -46,11 +61,13 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 	}
 	norm, err := s.validateProxyInput(ctx, in, enabled)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	rec := core.NewRecord(col)
@@ -59,6 +76,8 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 	rec.Set("boot_status", "offline")
 	rec.Set("last_error", "")
 	rec.Set("owned_by", "")
+	rec.Set("applied", "")
+	rec.Set("pending_delete", false)
 
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		if err := ensureUniqueProxyNameTx(txApp, srv.Id, norm.Name, ""); err != nil {
@@ -69,12 +88,10 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 		}
 		return txApp.Save(rec)
 	}); err != nil {
+		unlock()
 		return nil, mapSaveError(err, "proxy name already exists on this server")
 	}
-
-	if s.engine.IsRunning(srv.Id) {
-		s.engine.RequestReload(srv.Id)
-	}
+	unlock()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -89,27 +106,52 @@ func (s *Service) CreateProxy(ctx context.Context, actor, ip, serverID string, i
 		},
 		IP: ip,
 	})
-	dto := s.recordToProxyDTO(rec)
-	return &dto, nil
-}
-
-// UpdateProxy 更新单条代理配置，触发热加载，并清理被替换掉且不再被引用的旧密钥（Q3 #3）。
-// 拒绝手动修改 owned_by 非空的代理（M3d D4）。
-func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in ProxyInput) (*ProxyDTO, error) {
-	rec, err := s.findProxyRecord(id)
+	dto, err := s.recordToProxyDTO(rec)
 	if err != nil {
 		return nil, err
 	}
+	return &dto, nil
+}
+
+// UpdateProxy 更新单条代理期望配置（不立即热加载；清理已不再被期望或 applied 引用的旧密钥）。
+// 拒绝手动修改 owned_by 非空或待删除的代理。
+func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in ProxyInput) (*ProxyDTO, error) {
+	initialRec, err := s.findProxyRecord(id)
+	if err != nil {
+		return nil, err
+	}
+	serverID := initialRec.GetString("server")
+	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return nil, err
+	}
+
+	rec, err := s.findProxyRecord(id)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
 	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		unlock()
 		return nil, fmt.Errorf("%w: proxy %q is owned by %q and cannot be modified manually", ErrOwnedByReadOnly, rec.GetString("name"), owner)
 	}
-	serverID := rec.GetString("server")
+	if rec.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: proxy %q is pending deletion", ErrConflict, rec.GetString("name"))
+	}
+	if srv, serr := s.findServerRecord(serverID); serr == nil && srv.GetBool("pending_delete") {
+		unlock()
+		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
+	}
+
 	enabled := rec.GetBool("enabled")
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
 	norm, err := s.validateProxyInput(ctx, in, enabled)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
@@ -126,13 +168,15 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 		}
 		return updateProxyColsTx(txApp, rec.Id, proxyCols)
 	}); err != nil {
+		unlock()
 		return nil, mapSaveError(err, "proxy name already exists on this server")
 	}
 	if reloaded, rerr := s.findProxyRecord(rec.Id); rerr == nil {
 		rec = reloaded
 	}
+	unlock()
 
-	// 若某些密钥引用被解绑，清理孤儿密钥
+	// 若某些密钥引用从期望配置中解绑且未被 applied 引用，清理孤儿密钥。
 	newSecretSet := toStringSet(proxySecretIDs(rec))
 	detached := make([]string, 0)
 	for _, oldID := range oldSecrets {
@@ -142,10 +186,6 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 	}
 	if len(detached) > 0 {
 		s.cleanupUnreferencedSecrets(ctx, actor, ip, detached)
-	}
-
-	if s.engine.IsRunning(serverID) {
-		s.engine.RequestReload(serverID)
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -161,30 +201,58 @@ func (s *Service) UpdateProxy(ctx context.Context, actor, ip, id string, in Prox
 		},
 		IP: ip,
 	})
-	dto := s.recordToProxyDTO(rec)
+	dto, err := s.recordToProxyDTO(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &dto, nil
 }
 
-// DeleteProxy 删除单条代理（拒绝手动删除 owned_by 非空记录）并级联清理不再被引用的密钥（Q3 #3）。
+// DeleteProxy 删除单条手动代理：从未发布的行直接物理删除；已发布的行仅标记 pending_delete，发布后物理删除。
 func (s *Service) DeleteProxy(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.findProxyRecord(id)
+	initialRec, err := s.findProxyRecord(id)
 	if err != nil {
 		return err
 	}
+	serverID := initialRec.GetString("server")
+	unlock := s.lockServer(serverID)
+	if err := s.ensureServerNotPublishing(serverID); err != nil {
+		unlock()
+		return err
+	}
+
+	rec, err := s.findProxyRecord(id)
+	if err != nil {
+		unlock()
+		return err
+	}
 	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		unlock()
 		return fmt.Errorf("%w: owned by %q", ErrOwnedByReadOnly, owner)
 	}
-	serverID := rec.GetString("server")
 	name := rec.GetString("name")
 	secretIDs := proxySecretIDs(rec)
 
-	if err := s.app.Delete(rec); err != nil {
-		return fmt.Errorf("delete frp proxy: %w", err)
+	appliedProxy, decErr := decodeAppliedProxy(rec)
+	if decErr != nil {
+		unlock()
+		return decErr
 	}
-	s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
-
-	if s.engine.IsRunning(serverID) {
-		s.engine.RequestReload(serverID)
+	mode := "pending_delete"
+	if appliedProxy == nil {
+		mode = "immediate"
+		if err := s.app.Delete(rec); err != nil {
+			unlock()
+			return fmt.Errorf("delete frp proxy: %w", err)
+		}
+		unlock()
+		s.cleanupUnreferencedSecrets(ctx, actor, ip, secretIDs)
+	} else {
+		if err := updateProxyColsTx(s.app, rec.Id, map[string]any{"pending_delete": true}); err != nil {
+			unlock()
+			return fmt.Errorf("mark frp proxy pending_delete: %w", err)
+		}
+		unlock()
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -195,30 +263,71 @@ func (s *Service) DeleteProxy(ctx context.Context, actor, ip, id string) error {
 		Detail: map[string]any{
 			"server_id": serverID,
 			"name":      name,
+			"mode":      mode,
 		},
 		IP: ip,
 	})
 	return nil
 }
 
-// BatchSetProxiesEnabled 批量启用或禁用代理（全事务原子校验端口/域名冲突与 Q1 限制）。
+// BatchSetProxiesEnabled 批量启用或禁用手动代理的期望状态（不立即热加载，全事务原子校验冲突）。
 func (s *Service) BatchSetProxiesEnabled(ctx context.Context, actor, ip string, in BatchEnableInput) (*BatchEnableResult, error) {
 	ids := dedupeNonEmpty(in.IDs)
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("%w: ids is required", ErrInvalidInput)
 	}
 
-	affectedServers := make(map[string]struct{})
-	updated := 0
+	// 按排序后的 serverID 顺序加锁，避免与预览/应用/Exposure 并发交错。
+	serverSet := make(map[string]struct{})
+	for _, id := range ids {
+		rec, err := s.findProxyRecord(id)
+		if err != nil {
+			return nil, fmt.Errorf("%w: proxy %s", ErrNotFound, id)
+		}
+		serverSet[rec.GetString("server")] = struct{}{}
+	}
+	lockedServers := make([]string, 0, len(serverSet))
+	for sid := range serverSet {
+		lockedServers = append(lockedServers, sid)
+	}
+	// 保持升序加锁顺序，杜绝死锁。
+	for i := 0; i < len(lockedServers); i++ {
+		for j := i + 1; j < len(lockedServers); j++ {
+			if lockedServers[j] < lockedServers[i] {
+				lockedServers[i], lockedServers[j] = lockedServers[j], lockedServers[i]
+			}
+		}
+	}
+	unlocks := make([]func(), 0, len(lockedServers))
+	for _, sid := range lockedServers {
+		unlocks = append(unlocks, s.lockServer(sid))
+	}
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+	for _, sid := range lockedServers {
+		if err := s.ensureServerNotPublishing(sid); err != nil {
+			return nil, err
+		}
+	}
 
+	updated := 0
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
 		for _, id := range ids {
-			rec, err := txApp.FindRecordById(migrations.CollectionFRPProxies, id)
+			rec, err := txApp.FindRecordById(collections.CollectionFRPProxies, id)
 			if err != nil {
 				return fmt.Errorf("%w: proxy %s", ErrNotFound, id)
 			}
 			if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
 				return fmt.Errorf("%w: proxy %q is owned by %q and cannot be toggled manually", ErrOwnedByReadOnly, rec.GetString("name"), owner)
+			}
+			if rec.GetBool("pending_delete") {
+				return fmt.Errorf("%w: proxy %q is pending deletion", ErrConflict, rec.GetString("name"))
+			}
+			if srv, serr := txApp.FindRecordById(collections.CollectionFRPServers, rec.GetString("server")); serr == nil && srv.GetBool("pending_delete") {
+				return fmt.Errorf("%w: server %q is pending deletion", ErrConflict, srv.GetString("name"))
 			}
 			if in.Enabled {
 				if reason := proxyUnsupportedReason(rec.GetString("proxy_type"), rec.GetString("local_ip"), decodeJSONMap(rec, "plugin")); reason != "" {
@@ -229,28 +338,17 @@ func (s *Service) BatchSetProxiesEnabled(ctx context.Context, actor, ip string, 
 				continue
 			}
 			rec.Set("enabled", in.Enabled)
-			if !in.Enabled {
-				rec.Set("boot_status", "offline")
-				rec.Set("last_error", "")
-			}
 			if err := checkProxyConflicts(txApp, rec); err != nil {
 				return err
 			}
-			if err := txApp.Save(rec); err != nil {
+			if err := updateProxyColsTx(txApp, rec.Id, map[string]any{"enabled": in.Enabled}); err != nil {
 				return err
 			}
-			affectedServers[rec.GetString("server")] = struct{}{}
 			updated++
 		}
 		return nil
 	}); err != nil {
 		return nil, err
-	}
-
-	for srvID := range affectedServers {
-		if s.engine.IsRunning(srvID) {
-			s.engine.RequestReload(srvID)
-		}
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -444,7 +542,7 @@ func (s *Service) findProxyRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPProxies, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionFRPProxies, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -452,7 +550,7 @@ func (s *Service) findProxyRecord(id string) (*core.Record, error) {
 }
 
 func (s *Service) listProxyRecords(serverID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +569,7 @@ func ensureUniqueProxyNameTx(txApp core.App, serverID, name, excludeID string) e
 	if excludeID != "" {
 		exprs = append(exprs, dbx.Not(dbx.HashExp{"id": excludeID}))
 	}
-	recs, err := txApp.FindAllRecords(migrations.CollectionFRPProxies, exprs...)
+	recs, err := txApp.FindAllRecords(collections.CollectionFRPProxies, exprs...)
 	if err != nil {
 		return err
 	}
@@ -502,9 +600,9 @@ func applyProxyFields(rec *core.Record, in ProxyInput, enabled bool) {
 	rec.Set("enabled", enabled)
 }
 
-// proxyConfigCols 构造仅含配置列的 SQL 更新集（enabled=true 时不碰 boot_status / last_error，避免覆写 OnProxiesObserved 回调）。
+// proxyConfigCols 构造仅含配置列的 SQL 更新集（绝不覆盖运行态 boot_status / last_error）。
 func proxyConfigCols(in ProxyInput, enabled bool) map[string]any {
-	cols := map[string]any{
+	return map[string]any{
 		"name":            in.Name,
 		"proxy_type":      in.ProxyType,
 		"local_ip":        in.LocalIP,
@@ -524,18 +622,21 @@ func proxyConfigCols(in ProxyInput, enabled bool) map[string]any {
 		"description":     in.Description,
 		"enabled":         enabled,
 	}
-	if !enabled {
-		cols["boot_status"] = "offline"
-		cols["last_error"] = ""
-	}
-	return cols
 }
 
-func (s *Service) recordToProxyDTO(r *core.Record) ProxyDTO {
+func (s *Service) recordToProxyDTO(r *core.Record) (ProxyDTO, error) {
 	plug := frpengine.RedactPrivateKeyPEMInMap(decodeJSONMap(r, "plugin"))
 	boot := r.GetString("boot_status")
 	if boot == "" {
 		boot = "offline"
+	}
+	ap, err := decodeAppliedProxy(r)
+	if err != nil {
+		return ProxyDTO{}, err
+	}
+	pendingAction, err := proxyPendingAction(r)
+	if err != nil {
+		return ProxyDTO{}, err
 	}
 	return ProxyDTO{
 		ID:                r.Id,
@@ -561,8 +662,10 @@ func (s *Service) recordToProxyDTO(r *core.Record) ProxyDTO {
 		BootStatus:        boot,
 		LastError:         r.GetString("last_error"),
 		OwnedBy:           r.GetString("owned_by"),
+		Published:         ap != nil,
+		PendingAction:     pendingAction,
 		UnsupportedReason: proxyUnsupportedReason(r.GetString("proxy_type"), r.GetString("local_ip"), plug),
 		Created:           r.GetString("created"),
 		Updated:           r.GetString("updated"),
-	}
+	}, nil
 }

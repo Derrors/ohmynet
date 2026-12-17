@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 )
 
@@ -36,6 +37,16 @@ const (
 	CodePortConflict   = "validation_port_conflict"
 	CodeDomainConflict = "validation_domain_conflict"
 	CodeBindConflict   = "validation_bind_conflict"
+	CodePlanDrifted    = "plan_drifted"
+	CodePlanExpired    = "plan_expired"
+)
+
+// 待发布状态枚举。
+const (
+	PendingActionNone   = ""
+	PendingActionCreate = "create"
+	PendingActionUpdate = "update"
+	PendingActionDelete = "delete"
 )
 
 // 导入告警码。
@@ -57,6 +68,7 @@ const (
 	WarnTLSCAMissing              = "tls_ca_missing"
 	WarnObjectRejected            = "object_rejected"
 	WarnServerNameConflict        = "server_name_conflict"
+	WarnSnapshotSaveFailed        = "tunnel.snapshot_save_failed"
 )
 
 var (
@@ -78,7 +90,41 @@ var (
 	ErrFakeIPRejected = errors.New("resolved address is in fake-ip range")
 	// ErrPlaintextSecret 表示 JSON 扩展字段中包含明文凭据键或私钥 PEM（M3b Q3）。
 	ErrPlaintextSecret = errors.New("plaintext credentials are forbidden in JSON fields; store them in the secrets vault")
+	// ErrPlanExpired 表示待执行的 frp 配置变更计划不存在或已过期，需要重新预览。
+	ErrPlanExpired = errors.New("tunnel plan has expired or not found, please preview again")
+	// ErrPlanDrifted 表示预览之后服务器期望配置或已发布状态已发生变化，拒绝应用并要求重新预览。
+	ErrPlanDrifted = errors.New("tunnel configuration changed since preview, please preview again")
+	// ErrServerUnavailable 表示 frp 服务器尚未发布或正处于待删除状态，暂不可供外部模块使用。
+	ErrServerUnavailable = errors.New("frp server is not published or is pending deletion")
+	// ErrCorruptAppliedState 表示数据库中的 applied JSON 已损坏，绝不能当作「从未发布」放行。
+	ErrCorruptAppliedState = errors.New("corrupt applied frp state")
+	// ErrDependencyMissing 表示必需的跨模块依赖或引用检查器尚未注入。
+	ErrDependencyMissing = errors.New("tunnel required dependency not configured")
 )
+
+// PublishedServerView 描述 frp_servers 经 Reconciler 发布后的只读视图，供外部模块（如 exposure、traffic）消费。
+type PublishedServerView struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	AgentID    string `json:"agent_id,omitempty"`
+	ServerAddr string `json:"server_addr"`
+	ServerPort int    `json:"server_port"`
+	Enabled    bool   `json:"enabled"`
+	AutoStart  bool   `json:"auto_start"`
+}
+
+// PublishedProxyView 描述 frp_proxies 经 Reconciler 发布后的只读视图，供外部模块消费。
+type PublishedProxyView struct {
+	ID         string         `json:"id"`
+	ServerID   string         `json:"server_id"`
+	Name       string         `json:"name"`
+	ProxyType  string         `json:"proxy_type"`
+	Transport  map[string]any `json:"transport,omitempty"`
+	Encrypted  bool           `json:"encrypted,omitempty"`
+	Compressed bool           `json:"compressed,omitempty"`
+	Enabled    bool           `json:"enabled"`
+	OwnedBy    string         `json:"owned_by,omitempty"`
+}
 
 // ValidationError 携带字段名与错误码（如冲突的代理/访问者名），供前端精确高亮与翻译。
 type ValidationError struct {
@@ -154,40 +200,45 @@ func Capabilities() CapabilitiesDTO {
 
 // ServerDTO 描述对外返回的 frp_servers 视图（绝不包含密钥明文）。
 type ServerDTO struct {
-	ID                    string                  `json:"id"`
-	Name                  string                  `json:"name"`
-	ServerAddr            string                  `json:"server_addr"`
-	ServerPort            int                     `json:"server_port"`
-	User                  string                  `json:"user"`
-	AuthMethod            string                  `json:"auth_method"`
-	AuthSecret            string                  `json:"auth_secret"`
-	AuthConfig            map[string]any          `json:"auth_config"`
-	Transport             frpengine.TransportSpec `json:"transport"`
-	LogConfig             frpengine.LogSpec       `json:"log_config"`
-	Metadatas             map[string]string       `json:"metadatas"`
-	TLSClientKey          string                  `json:"tls_client_key"`
-	TLSClientCert         string                  `json:"tls_client_cert"`
-	TLSTrustedCA          string                  `json:"tls_trusted_ca"`
-	TLSInsecureSkipVerify bool                    `json:"tls_insecure_skip_verify"`
-	TLSUnverified         bool                    `json:"tls_unverified"`
-	Warnings              []string                `json:"warnings,omitempty"`
-	Description           string                  `json:"description"`
-	Enabled               bool                    `json:"enabled"`
-	AutoStart             bool                    `json:"auto_start"`
-	AgentID               string                  `json:"agent_id,omitempty"`
-	AgentName             string                  `json:"agent_name,omitempty"`
-	AgentFRPSCAChangedAt  string                  `json:"agent_frps_ca_changed_at,omitempty"`
-	Status                string                  `json:"status"`
-	LastError             string                  `json:"last_error"`
-	ResolvedIPs           []string                `json:"resolved_ips"`
-	ResolvedAt            string                  `json:"resolved_at"`
-	BoundLocalIP          string                  `json:"bound_local_ip"`
-	ProxyCount            int                     `json:"proxy_count"`
-	OnlineProxyCount      int                     `json:"online_proxy_count"`
-	VisitorCount          int                     `json:"visitor_count"`
-	UnsupportedReason     string                  `json:"unsupported_reason,omitempty"`
-	Created               string                  `json:"created"`
-	Updated               string                  `json:"updated"`
+	ID                         string                  `json:"id"`
+	Name                       string                  `json:"name"`
+	ServerAddr                 string                  `json:"server_addr"`
+	ServerPort                 int                     `json:"server_port"`
+	User                       string                  `json:"user"`
+	AuthMethod                 string                  `json:"auth_method"`
+	AuthSecret                 string                  `json:"auth_secret"`
+	AuthConfig                 map[string]any          `json:"auth_config"`
+	Transport                  frpengine.TransportSpec `json:"transport"`
+	LogConfig                  frpengine.LogSpec       `json:"log_config"`
+	Metadatas                  map[string]string       `json:"metadatas"`
+	TLSClientKey               string                  `json:"tls_client_key"`
+	TLSClientCert              string                  `json:"tls_client_cert"`
+	TLSTrustedCA               string                  `json:"tls_trusted_ca"`
+	TLSInsecureSkipVerify      bool                    `json:"tls_insecure_skip_verify"`
+	TLSUnverified              bool                    `json:"tls_unverified"`
+	Warnings                   []string                `json:"warnings,omitempty"`
+	Description                string                  `json:"description"`
+	Enabled                    bool                    `json:"enabled"`
+	AutoStart                  bool                    `json:"auto_start"`
+	AgentID                    string                  `json:"agent_id,omitempty"`
+	AgentName                  string                  `json:"agent_name,omitempty"`
+	AgentFRPSCAChangedAt       string                  `json:"agent_frps_ca_changed_at,omitempty"`
+	Status                     string                  `json:"status"`
+	LastError                  string                  `json:"last_error"`
+	ResolvedIPs                []string                `json:"resolved_ips"`
+	ResolvedAt                 string                  `json:"resolved_at"`
+	BoundLocalIP               string                  `json:"bound_local_ip"`
+	ProxyCount                 int                     `json:"proxy_count"`
+	OnlineProxyCount           int                     `json:"online_proxy_count"`
+	VisitorCount               int                     `json:"visitor_count"`
+	Published                  bool                    `json:"published"`
+	PublishedEnabled           bool                    `json:"published_enabled"`
+	PendingAction              string                  `json:"pending_action,omitempty"`
+	PendingChangesCount        int                     `json:"pending_changes_count"`
+	UnsupportedReason          string                  `json:"unsupported_reason,omitempty"`
+	PublishedUnsupportedReason string                  `json:"published_unsupported_reason,omitempty"`
+	Created                    string                  `json:"created"`
+	Updated                    string                  `json:"updated"`
 }
 
 // ServerInput 描述创建/更新 frp_servers 的输入参数。
@@ -263,6 +314,8 @@ type ProxyDTO struct {
 	BootStatus        string         `json:"boot_status"`
 	LastError         string         `json:"last_error"`
 	OwnedBy           string         `json:"owned_by"`
+	Published         bool           `json:"published"`
+	PendingAction     string         `json:"pending_action,omitempty"`
 	UnsupportedReason string         `json:"unsupported_reason,omitempty"`
 	Created           string         `json:"created"`
 	Updated           string         `json:"updated"`
@@ -307,6 +360,8 @@ type VisitorDTO struct {
 	Transport         map[string]any `json:"transport"`
 	Description       string         `json:"description"`
 	Enabled           bool           `json:"enabled"`
+	Published         bool           `json:"published"`
+	PendingAction     string         `json:"pending_action,omitempty"`
 	UnsupportedReason string         `json:"unsupported_reason,omitempty"`
 	Created           string         `json:"created"`
 	Updated           string         `json:"updated"`
@@ -541,4 +596,187 @@ func visitorUnsupportedReason(visitorType, bindAddr string) string {
 		}
 	}
 	return strings.Join(reasons, "; ")
+}
+
+// -----------------------------------------------------------------------------
+// 手动 frp 配置 Reconciler：已发布规范化配置、Plan 预览、应用、放弃与快照回滚类型
+// -----------------------------------------------------------------------------
+
+// AppliedServerConfig 保存 frp_servers.applied 中的规范化服务器配置（仅含密钥 ID，绝不含明文凭据）。
+type AppliedServerConfig struct {
+	Name                  string                  `json:"name"`
+	Agent                 string                  `json:"agent"`
+	ServerAddr            string                  `json:"server_addr"`
+	ServerPort            int                     `json:"server_port"`
+	User                  string                  `json:"user"`
+	AuthMethod            string                  `json:"auth_method"`
+	AuthSecret            string                  `json:"auth_secret"`
+	AuthConfig            map[string]any          `json:"auth_config"`
+	Transport             frpengine.TransportSpec `json:"transport"`
+	LogConfig             frpengine.LogSpec       `json:"log_config"`
+	Metadatas             map[string]string       `json:"metadatas"`
+	TLSClientKey          string                  `json:"tls_client_key"`
+	TLSClientCert         string                  `json:"tls_client_cert"`
+	TLSTrustedCA          string                  `json:"tls_trusted_ca"`
+	TLSInsecureSkipVerify bool                    `json:"tls_insecure_skip_verify"`
+	Description           string                  `json:"description"`
+	Enabled               bool                    `json:"enabled"`
+	AutoStart             bool                    `json:"auto_start"`
+}
+
+// AppliedProxyConfig 保存 frp_proxies.applied 中的规范化代理配置（仅含密钥 ID，绝不含明文凭据）。
+type AppliedProxyConfig struct {
+	Name           string         `json:"name"`
+	ProxyType      string         `json:"proxy_type"`
+	LocalIP        string         `json:"local_ip"`
+	LocalPort      int            `json:"local_port"`
+	RemotePort     int            `json:"remote_port"`
+	Subdomain      string         `json:"subdomain"`
+	CustomDomains  []string       `json:"custom_domains"`
+	Transport      map[string]any `json:"transport"`
+	Plugin         map[string]any `json:"plugin"`
+	SecretKey      string         `json:"secret_key"`
+	HTTPPassword   string         `json:"http_password"`
+	PluginPassword string         `json:"plugin_password"`
+	PluginTLSKey   string         `json:"plugin_tls_key"`
+	AllowUsers     []string       `json:"allow_users"`
+	HealthCheck    map[string]any `json:"health_check"`
+	Options        map[string]any `json:"options"`
+	Description    string         `json:"description"`
+	Enabled        bool           `json:"enabled"`
+}
+
+// AppliedVisitorConfig 保存 frp_visitors.applied 中的规范化访问者配置（仅含密钥 ID，绝不含明文凭据）。
+type AppliedVisitorConfig struct {
+	Name              string         `json:"name"`
+	VisitorType       string         `json:"visitor_type"`
+	ServerName        string         `json:"server_name"`
+	ServerUser        string         `json:"server_user"`
+	SecretKey         string         `json:"secret_key"`
+	BindAddr          string         `json:"bind_addr"`
+	BindPort          int            `json:"bind_port"`
+	KeepTunnelOpen    bool           `json:"keep_tunnel_open"`
+	FallbackTo        string         `json:"fallback_to"`
+	FallbackTimeoutMs int            `json:"fallback_timeout_ms"`
+	Transport         map[string]any `json:"transport"`
+	Description       string         `json:"description"`
+	Enabled           bool           `json:"enabled"`
+}
+
+// ManualProxySnapshotEntry 表示服务器快照或 Change 状态中的单条手动代理条目。
+type ManualProxySnapshotEntry struct {
+	ID            string              `json:"id"`
+	Config        AppliedProxyConfig  `json:"config"`
+	DesiredConfig *AppliedProxyConfig `json:"desired_config,omitempty"`
+	Unpublished   bool                `json:"unpublished,omitempty"`
+	PendingDelete bool                `json:"pending_delete,omitempty"`
+}
+
+// ManualVisitorSnapshotEntry 表示服务器快照或 Change 状态中的单条手动访问者条目。
+type ManualVisitorSnapshotEntry struct {
+	ID             string                `json:"id"`
+	Config         AppliedVisitorConfig  `json:"config"`
+	DesiredConfig  *AppliedVisitorConfig `json:"desired_config,omitempty"`
+	FallbackToName string                `json:"fallback_to_name,omitempty"`
+	Unpublished    bool                  `json:"unpublished,omitempty"`
+	PendingDelete  bool                  `json:"pending_delete,omitempty"`
+}
+
+// ManualServerChangeState 作为单台服务器手动配置变更的 reconcile.Change.Before / After 状态（仅含密钥 ID）。
+type ManualServerChangeState struct {
+	Kind                string                       `json:"kind"` // "manual_server"
+	ServerID            string                       `json:"server_id"`
+	Deleted             bool                         `json:"deleted,omitempty"`
+	Server              *AppliedServerConfig         `json:"server,omitempty"`
+	DesiredServer       *AppliedServerConfig         `json:"desired_server,omitempty"`
+	ServerPendingDelete bool                         `json:"server_pending_delete,omitempty"`
+	Proxies             []ManualProxySnapshotEntry   `json:"proxies"`
+	Visitors            []ManualVisitorSnapshotEntry `json:"visitors"`
+}
+
+// ServerSnapshotContent 为持久化到 core/snapshot 中的单台服务器手动配置快照载荷（仅含密钥 ID，不含明文）。
+type ServerSnapshotContent struct {
+	Version  int                          `json:"version"`
+	ServerID string                       `json:"server_id"`
+	Server   *AppliedServerConfig         `json:"server,omitempty"`
+	Proxies  []ManualProxySnapshotEntry   `json:"proxies"`
+	Visitors []ManualVisitorSnapshotEntry `json:"visitors"`
+}
+
+// ServerSnapshotSummary 描述单条服务器快照的摘要信息。
+type ServerSnapshotSummary struct {
+	ID           string `json:"id"`
+	Target       string `json:"target"`
+	ContentHash  string `json:"content_hash"`
+	Parent       string `json:"parent"`
+	CreatedBy    string `json:"created_by"`
+	ActorKind    string `json:"actor_kind"`
+	ActorLabel   string `json:"actor_label,omitempty"`
+	AppliedAt    string `json:"applied_at,omitempty"`
+	Note         string `json:"note"`
+	Action       string `json:"action"` // "baseline" | "applied" | "deleted"
+	Created      string `json:"created"`
+	ServerName   string `json:"server_name,omitempty"`
+	ProxyCount   int    `json:"proxy_count"`
+	VisitorCount int    `json:"visitor_count"`
+	Deleted      bool   `json:"deleted,omitempty"`
+}
+
+// TunnelFieldDiff 描述单项资源的字段级前后差异（凭据仅显示密钥 ID）。
+type TunnelFieldDiff struct {
+	Field  string `json:"field"`
+	Before any    `json:"before,omitempty"`
+	After  any    `json:"after,omitempty"`
+}
+
+// TunnelDiffItem 描述预览中单条服务器、代理或访问者的待发布差异。
+type TunnelDiffItem struct {
+	ResourceKind string            `json:"resource_kind"` // "server" | "proxy" | "visitor"
+	ResourceID   string            `json:"resource_id"`
+	Name         string            `json:"name"`
+	Action       string            `json:"action"` // "create" | "update" | "delete" | "enable" | "disable"
+	Fields       []TunnelFieldDiff `json:"fields,omitempty"`
+}
+
+// ServerPlanPreview 描述单台服务器在 Plan 预览中的差异清单。
+type ServerPlanPreview struct {
+	ServerID        string           `json:"server_id"`
+	ServerName      string           `json:"server_name"`
+	Op              string           `json:"op"` // "create" | "update" | "delete"
+	Items           []TunnelDiffItem `json:"items"`
+	ValidationError string           `json:"validation_error,omitempty"`
+}
+
+// TunnelPlanPreview 描述手动 frp 配置变更的预览结果。
+type TunnelPlanPreview struct {
+	PlanID     string              `json:"plan_id"`
+	ExpiresAt  string              `json:"expires_at"`
+	Noop       bool                `json:"noop"`
+	HasChanges bool                `json:"has_changes"`
+	Plan       *reconcile.Plan     `json:"plan"`
+	Servers    []ServerPlanPreview `json:"servers"`
+	Warnings   []string            `json:"warnings,omitempty"`
+}
+
+// TunnelPlanApplyResponse 描述执行手动 frp 配置变更计划的结果。
+type TunnelPlanApplyResponse struct {
+	PlanID         string            `json:"plan_id"`
+	Success        bool              `json:"success"`
+	ServersApplied int               `json:"servers_applied"`
+	SnapshotIDs    map[string]string `json:"snapshot_ids,omitempty"`
+	Result         *reconcile.Result `json:"result,omitempty"`
+}
+
+// DiscardPendingResult 描述放弃待发布变更的统计结果。
+type DiscardPendingResult struct {
+	DiscardedServers int `json:"discarded_servers"`
+	DeletedItems     int `json:"deleted_items"`
+	RestoredItems    int `json:"restored_items"`
+}
+
+// RollbackServerResult 描述将快照载入期望状态的结果。
+type RollbackServerResult struct {
+	ServerID            string `json:"server_id"`
+	SnapshotID          string `json:"snapshot_id"`
+	PendingChangesCount int    `json:"pending_changes_count"`
 }

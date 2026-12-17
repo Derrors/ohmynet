@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -24,13 +25,13 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/miekg/dns"
@@ -63,6 +64,69 @@ func (staticACMETestSysNet) RouteGet(netip.Addr, netip.Addr) (netx.RouteLookupRe
 	return netx.RouteLookupResult{LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1"), Src: netip.MustParseAddr("192.168.1.10"), Table: netx.RouteTableMain}, nil
 }
 func (staticACMETestSysNet) Neighbors(string, int) ([]netx.NeighInfo, error) { return nil, nil }
+
+type dbTestDNSProviderReader struct {
+	app core.App
+}
+
+func (r dbTestDNSProviderReader) GetDNSProviderInfo(_ context.Context, id string) (*acme.DNSProviderInfo, error) {
+	rec, err := r.app.FindRecordById(collections.CollectionDNSProviders, strings.TrimSpace(id))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, acme.ErrNotFound
+		}
+		return nil, err
+	}
+	return &acme.DNSProviderInfo{
+		ID:           rec.Id,
+		Name:         rec.GetString("name"),
+		Type:         rec.GetString("type"),
+		CredentialID: rec.GetString("credential"),
+	}, nil
+}
+
+func (r dbTestDNSProviderReader) ListDNSProviderInfos(_ context.Context) ([]acme.DNSProviderInfo, error) {
+	col, err := r.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := r.app.RecordQuery(col).All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]acme.DNSProviderInfo, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, acme.DNSProviderInfo{
+			ID:           rec.Id,
+			Name:         rec.GetString("name"),
+			Type:         rec.GetString("type"),
+			CredentialID: rec.GetString("credential"),
+		})
+	}
+	return out, nil
+}
+
+type dbTestIngressHostnameReader struct {
+	app core.App
+}
+
+func (r dbTestIngressHostnameReader) ListIngressHostnames(_ context.Context) ([]string, error) {
+	col, err := r.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := r.app.RecordQuery(col).OrderBy("hostname ASC").All(&recs); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		if h := strings.TrimSpace(rec.GetString("hostname")); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
 
 type acmeTestEnv struct {
 	app        *core.BaseApp
@@ -134,7 +198,7 @@ func (e *acmeTestEnv) setNow(ts time.Time) {
 
 func (e *acmeTestEnv) createFakeDNSProvider(t *testing.T, name string) string {
 	t.Helper()
-	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	col, err := e.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,19 +347,21 @@ func TestPendingTXTCleanupOnFailureAndStartup(t *testing.T) {
 	dnsProvID := env.createFakeDNSProvider(t, "fake-dns")
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, dirURL, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return dirURL + "/acct/1", nil
 		},
 		IssueFunc: func(ctx context.Context, req acme.IssueRequest) (*acme.IssueResult, error) {
 			// 模拟在失败路径上已写入 2 条同 FQDN TXT 且持久化了 pending 记录，随后签发失败
-			col, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+			col, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 			if err != nil {
 				return nil, err
 			}
@@ -357,7 +423,7 @@ func TestPendingTXTCleanupOnFailureAndStartup(t *testing.T) {
 		t.Fatalf("expected only keep-other-txt-value after failure cleanup, got %+v", snap)
 	}
 
-	pendingCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	var remPending []*core.Record
 	_ = env.app.RecordQuery(pendingCol).All(&remPending)
 	if len(remPending) != 0 {
@@ -472,14 +538,16 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 	)
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		OnCertUpdated: func(_ context.Context) error {
 			mu.Lock()
 			reloadCalls++
@@ -568,7 +636,7 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 
 	allAccs, _ := svc.ListAccounts(ctx)
 	allCerts, _ := svc.ListCertificates(ctx)
-	auditCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	auditCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	var auditRecs []*core.Record
 	_ = env.app.RecordQuery(auditCol).All(&auditRecs)
 	var auditSummaries []map[string]any
@@ -641,7 +709,7 @@ func TestRenewalSchedulerThresholdBackoffDailyLimitAndSentinel(t *testing.T) {
 	// 同日内再推进（仍未跨 UTC 日，虽然超过了退避？注意现在约 12:00 + 7h = 19:00 UTC，推进 4h = 23:00 UTC）
 	// 即使再手动推进到同一天 23:50 UTC，由于当日已有 4 次尝试，必须被每日上限阻断！
 	// 强制把 next_attempt_at 调早，专门验证 daily_attempts==4 单独拦截
-	certRec, _ := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	certRec, _ := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	certRec.Set("next_attempt_at", env.nowFn().Add(-time.Minute).UTC().Format(time.RFC3339))
 	_ = env.app.Save(certRec)
 	if sCap := svc.RenewDueCertificates(ctx); sCap.Attempted != 0 {
@@ -712,6 +780,8 @@ func TestSchedulerStartRunsInitialCheckWithoutWaiting12Hours(t *testing.T) {
 		Audit:              env.auditSvc,
 		Reconciler:         env.reconciler,
 		Registry:           env.registry,
+		DNSProviders:       dbTestDNSProviderReader{app: env.app},
+		IngressHostnames:   dbTestIngressHostnameReader{app: env.app},
 		Now:                env.nowFn,
 		InitialRenewDelay:  20 * time.Millisecond,
 		RenewCheckInterval: 12 * time.Hour,
@@ -762,8 +832,13 @@ func TestSchedulerStartRunsInitialCheckWithoutWaiting12Hours(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	svc.SetOnCertUpdated(func(context.Context) error { return nil })
+	svc.RegisterAccountRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+
 	runCtx, cancel := context.WithCancel(context.Background())
-	svc.Start(runCtx)
+	if err := svc.Start(runCtx); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 	defer func() {
 		cancel()
 		svc.Stop()
@@ -787,14 +862,16 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	var reloads atomic.Int32
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		OnCertUpdated: func(_ context.Context) error {
 			reloads.Add(1)
 			return nil
@@ -963,7 +1040,7 @@ func TestUpdateCertificateStatusResetPartialExportConcurrentEditAndStrictApply(t
 	if _, err := svc.DeleteCertificate(ctx, "admin", "127.0.0.1", cert.ID); err != nil {
 		t.Fatal(err)
 	}
-	pendingCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	ptRec := core.NewRecord(pendingCol)
 	ptRec.Set("provider", dnsProvID)
 	ptRec.Set("zone", "example.com")
@@ -1001,6 +1078,8 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 		Audit:              env.auditSvc,
 		Reconciler:         env.reconciler,
 		Registry:           env.registry,
+		DNSProviders:       dbTestDNSProviderReader{app: env.app},
+		IngressHostnames:   dbTestIngressHostnameReader{app: env.app},
 		PropagationTimeout: 2 * time.Minute,
 		Now:                env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
@@ -1045,7 +1124,7 @@ func TestPeriodicCleanupSkipsActiveIssueLockAndFreshTXT(t *testing.T) {
 		TTL:   60,
 	})
 
-	pendingCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	pendingCol, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1130,13 +1209,15 @@ func TestR2DomainChangeFailureKeyTypeRetentionAndConcurrentKeyChange(t *testing.
 	releaseIssue := make(chan struct{})
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.test/acct/r2", nil
 		},
@@ -1280,13 +1361,15 @@ func TestM9DeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 	releaseIssue := make(chan struct{})
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.test/acct/m9extra", nil
 		},
@@ -1415,13 +1498,15 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 	releaseIssue := make(chan struct{})
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.test/acct/startup-race", nil
 		},
@@ -1464,7 +1549,7 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1556,12 +1641,14 @@ func TestCreateAccountFailureAuditRedacted(t *testing.T) {
 		sentinelPEM  = "SENTINEL_ACME_PEM_203"
 	)
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		NetMgr:     env.netMgr,
+		App:              env.app,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		NetMgr:           env.netMgr,
 		RegisterAccountFunc: func(context.Context, string, string, string, crypto.PrivateKey) (string, error) {
 			pemBlock := "-----BEGIN " + "EC PRIVATE KEY-----\n" + sentinelPEM + "\n-----END " + "EC PRIVATE KEY-----"
 			return "", errors.New("ca failed at https://acme:" + sentinelPass + "@ca.example.com/dir?token=" + sentinelTok + " key=" + pemBlock)

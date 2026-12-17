@@ -1,5 +1,5 @@
 import { request as proxyRequest } from "./http-client";
-import type { ReconcileExecutionResult } from "./m3a-api";
+import type { ReconcileExecutionResult, WarningItem } from "./m3a-api";
 
 export type ProxyMode = "off" | "full";
 export type ProxySourceKind = "subscription" | "passthrough_http" | "local_file";
@@ -50,6 +50,8 @@ export interface InstanceProxyStatus {
   counts: ImportCounts;
   has_pending_changes: boolean;
   pending_error?: string;
+  last_apply_warnings?: WarningItem[];
+  last_apply_warnings_at?: string;
 }
 
 export interface RoundTripDiffItem {
@@ -170,6 +172,7 @@ export interface AutoApplyCheckResult {
   reason?: string;
   plan_id?: string;
   warnings?: string[];
+  warning_codes?: WarningItem[];
 }
 
 export interface RefreshResult {
@@ -349,6 +352,7 @@ export interface ApplyResponse {
   success: boolean;
   after_config_sha256: string;
   warnings?: string[];
+  warning_codes?: WarningItem[];
   reconcile_result?: ReconcileExecutionResult;
 }
 

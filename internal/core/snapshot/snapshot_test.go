@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 func newSnapshotTestSvc(t *testing.T) *snapshot.Service {
@@ -238,7 +238,7 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 	}
 
 	// 1. 直接读取数据库集合记录：content 必须不是明文、不含哨兵字符串，且有 nonce 与 encrypted=true
-	rawRec, err := app.FindRecordById(migrations.CollectionSnapshots, s1.ID)
+	rawRec, err := app.FindRecordById(collections.CollectionSnapshots, s1.ID)
 	if err != nil {
 		t.Fatalf("find raw record: %v", err)
 	}
@@ -347,5 +347,62 @@ func TestEncryptedSnapshotStorageRedactionAndDiffGuard(t *testing.T) {
 		Encrypted: true,
 	}); !errors.Is(err, snapshot.ErrEncryptionKeyRequired) {
 		t.Fatalf("expected ErrEncryptionKeyRequired without key, got %v", err)
+	}
+}
+
+func TestSnapshotDelete(t *testing.T) {
+	svc := newSnapshotTestSvc(t)
+	ctx := context.Background()
+
+	s1, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "tunnel",
+		Target:    "tunnel:server:s1",
+		Content:   `{"v":1}`,
+		CreatedBy: "admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := svc.Save(ctx, snapshot.SaveInput{
+		Module:    "tunnel",
+		Target:    "tunnel:server:s1",
+		Content:   `{"v":2}`,
+		CreatedBy: "admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 缺少 module/target 必须拒绝并返回 ErrInvalidInput。
+	if err := svc.Delete(ctx, "", "tunnel:server:s1", s2.ID); !errors.Is(err, snapshot.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty module, got %v", err)
+	}
+	if err := svc.Delete(ctx, "tunnel", "", s2.ID); !errors.Is(err, snapshot.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty target, got %v", err)
+	}
+	// 跨 module 或跨 target 删除必须拒绝并返回 ErrNotFound，且不删除目标快照。
+	if err := svc.Delete(ctx, "other_module", "tunnel:server:s1", s2.ID); !errors.Is(err, snapshot.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong module, got %v", err)
+	}
+	if err := svc.Delete(ctx, "tunnel", "tunnel:server:other", s2.ID); !errors.Is(err, snapshot.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong target, got %v", err)
+	}
+	if _, err := svc.Get(ctx, s2.ID); err != nil {
+		t.Fatalf("snapshot s2 must remain intact after cross-owner delete attempts: %v", err)
+	}
+
+	if err := svc.Delete(ctx, "tunnel", "tunnel:server:s1", s2.ID); err != nil {
+		t.Fatalf("Delete(s2): %v", err)
+	}
+	if _, err := svc.Get(ctx, s2.ID); !errors.Is(err, snapshot.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+	// 再次删除同一 ID 保持幂等返回 nil。
+	if err := svc.Delete(ctx, "tunnel", "tunnel:server:s1", s2.ID); err != nil {
+		t.Fatalf("idempotent Delete(s2): %v", err)
+	}
+	// 同目标下其他快照不受影响。
+	if got, err := svc.Get(ctx, s1.ID); err != nil || got.ID != s1.ID {
+		t.Fatalf("expected s1 intact, got %+v err=%v", got, err)
 	}
 }

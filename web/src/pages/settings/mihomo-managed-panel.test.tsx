@@ -351,6 +351,12 @@ describe("MihomoManagedPanel", () => {
                   error: "502 bad gateway",
                 },
               },
+              {
+                code: "mihomo.proxy_apply_state_save_failed",
+                params: {
+                  error: "sqlite busy",
+                },
+              },
             ],
           },
         ],
@@ -397,6 +403,12 @@ describe("MihomoManagedPanel", () => {
     expect(
       screen.getByText(/Failed to restore proxy group "ProxyGroup" to "NodeB": 502 bad gateway/i),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/saving the deployed proxy state failed \(sqlite busy\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/preview and apply again to refresh the baseline/i),
+    ).toBeInTheDocument();
 
     // 2. Apply fails with error_code + manual_actions -> translated English error + manual rollback guidance
     await user.click(screen.getByRole("button", { name: /Preview Changes/ }));
@@ -409,5 +421,66 @@ describe("MihomoManagedPanel", () => {
     expect(alert.textContent).toMatch(/Direct rules missing from mihomo after reload: r3\.example\.com/i);
     expect(alert.textContent).toMatch(/Restore manually from encrypted snapshot snap-xyz/i);
     expect(alert.textContent).not.toMatch(/[一-鿿]/);
+  });
+
+  it("allows applying noop preview to clear persisted warnings and invalidates proxy status", async () => {
+    const user = userEvent.setup();
+    await i18n.changeLanguage("en");
+
+    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      config_path: "/tmp/mihomo/config.yaml",
+      manage_config: true,
+      file_sha256: "aaaa1111bbbb2222",
+      file_entries: [],
+      drifts: [],
+      in_sync: true,
+    });
+    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(m3aApi, "previewManagedApply").mockResolvedValue({
+      plan_id: "plan-noop-clear",
+      instance_id: "inst-1",
+      instance_name: "test-mihomo",
+      target: "mihomo:test-mihomo:config",
+      mode: "apply",
+      before_sha256: "aaaa1111bbbb2222",
+      after_sha256: "aaaa1111bbbb2222",
+      noop: true,
+      changes: [],
+      warnings: [],
+    });
+    const applySpy = vi.spyOn(m3aApi, "applyManagedPlan").mockResolvedValue({
+      plan_id: "plan-noop-clear",
+      success: true,
+      steps: [{ status: "applied" }],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    render(
+      <QueryClientProvider client={qc}>
+        <MihomoManagedPanel instance={MOCK_INSTANCE} />
+      </QueryClientProvider>,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: /Preview Changes/ }),
+    );
+    const confirmBtn = await screen.findByRole("button", {
+      name: /Confirm Apply & Reload/,
+    });
+    expect(confirmBtn).toBeEnabled();
+
+    await user.click(confirmBtn);
+    await waitFor(() =>
+      expect(applySpy).toHaveBeenCalledWith("inst-1", "plan-noop-clear"),
+    );
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["proxy", "status", "inst-1"],
+    });
   });
 });

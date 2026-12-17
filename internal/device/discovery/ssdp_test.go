@@ -309,3 +309,214 @@ func TestSSDPGenericFriendlyNameFallsBackToModel(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestSSDPDiscoverPreservesPhysicalSourceAndInterfaceBinding 验证 SSDP 收敛到 upnp 后，
+// 设备发现仍严格绑定物理网卡源 IPv4 地址、支持显式多播网卡选择并把物理源地址传递给描述抓取客户端。
+func TestSSDPDiscoverPreservesPhysicalSourceAndInterfaceBinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<root><device><friendlyName>Office Printer</friendlyName><modelName>PR-100</modelName></device></root>`))
+	}))
+	defer srv.Close()
+	srvURL, _ := url.Parse(srv.URL)
+
+	sys := &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true},
+			{Index: 3, Name: "eth1", Type: "device", IsUp: true},
+			{Index: 9, Name: "utun0", Type: "tun", IsUp: true},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 25},
+			{LinkIndex: 3, LinkName: "eth1", IP: netip.MustParseAddr("192.168.1.130"), PrefixLen: 25},
+			{LinkIndex: 9, LinkName: "utun0", IP: netip.MustParseAddr("198.18.0.1"), PrefixLen: 16},
+		},
+	}
+
+	cases := []struct {
+		name         string
+		ifaceName    string
+		wantIface    string
+		wantSourceIP netip.Addr
+		responderIP  net.IP
+		responderStr string
+	}{
+		{
+			name:         "default_physical_egress_bypasses_tun",
+			ifaceName:    "",
+			wantIface:    "eth0",
+			wantSourceIP: netip.MustParseAddr("192.168.1.2"),
+			responderIP:  net.IPv4(192, 168, 1, 60),
+			responderStr: "192.168.1.60",
+		},
+		{
+			name:         "explicit_secondary_physical_interface",
+			ifaceName:    "eth1",
+			wantIface:    "eth1",
+			wantSourceIP: netip.MustParseAddr("192.168.1.130"),
+			responderIP:  net.IPv4(192, 168, 1, 160),
+			responderStr: "192.168.1.160",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			netMgr := netx.NewManager(netx.Config{Sys: sys})
+			var udpBoundIP, httpBoundIP netip.Addr
+			conn := &fakePacketConn{
+				local: &net.UDPAddr{IP: tc.wantSourceIP.AsSlice(), Port: 50300},
+				incoming: []fakePacket{
+					{
+						data: []byte("HTTP/1.1 200 OK\r\nLOCATION: http://" + tc.responderStr + ":8080/desc.xml\r\nSERVER: Printer/1.0\r\nST: ssdp:all\r\n\r\n"),
+						from: &net.UDPAddr{IP: tc.responderIP, Port: 1900},
+					},
+				},
+			}
+			cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+				CollectWindow: 50 * time.Millisecond,
+				OpenUDP4: func(srcIP netip.Addr) (net.PacketConn, error) {
+					udpBoundIP = srcIP
+					return conn, nil
+				},
+				HTTPClientFactory: func(srcIP netip.Addr) *http.Client {
+					httpBoundIP = srcIP
+					return &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							cloned := req.Clone(req.Context())
+							cloned.URL.Scheme = srvURL.Scheme
+							cloned.URL.Host = srvURL.Host
+							return srv.Client().Transport.RoundTrip(cloned)
+						}),
+					}
+				},
+			})
+
+			obs, stats, err := cli.Discover(context.Background(), tc.ifaceName, time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+			if err != nil {
+				t.Fatalf("Discover(%q): %v", tc.ifaceName, err)
+			}
+			if udpBoundIP != tc.wantSourceIP {
+				t.Fatalf("expected UDP multicast socket bound to %s, got %s", tc.wantSourceIP, udpBoundIP)
+			}
+			if httpBoundIP != tc.wantSourceIP {
+				t.Fatalf("expected HTTP description fetch bound to %s, got %s", tc.wantSourceIP, httpBoundIP)
+			}
+			if len(conn.sent) != 1 || !strings.Contains(string(conn.sent[0]), "ST: ssdp:all\r\n") {
+				t.Fatalf("expected 1 ssdp:all M-SEARCH sent, got %d (%q)", len(conn.sent), conn.sent)
+			}
+			if gotDst := conn.sentTo[0].String(); gotDst != "239.255.255.250:1900" {
+				t.Fatalf("expected multicast destination 239.255.255.250:1900, got %s", gotDst)
+			}
+			if stats.PacketsReceived != 1 || stats.FetchedXML != 1 || len(obs) != 1 {
+				t.Fatalf("unexpected discover stats/obs: stats=%+v obs=%+v", stats, obs)
+			}
+			if obs[0].Interface != tc.wantIface || obs[0].IP != tc.responderStr || obs[0].Hostname != "Office Printer" {
+				t.Fatalf("unexpected observation: %+v", obs[0])
+			}
+		})
+	}
+}
+
+type nonTimeoutErrPacketConn struct {
+	local net.Addr
+	err   error
+}
+
+func (c *nonTimeoutErrPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, c.err
+}
+func (c *nonTimeoutErrPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *nonTimeoutErrPacketConn) Close() error                              { return nil }
+func (c *nonTimeoutErrPacketConn) LocalAddr() net.Addr                       { return c.local }
+func (c *nonTimeoutErrPacketConn) SetDeadline(time.Time) error               { return nil }
+func (c *nonTimeoutErrPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *nonTimeoutErrPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
+func TestSSDPDiscoverNonTimeoutReadErrorReturnsEmptyNil(t *testing.T) {
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &nonTimeoutErrPacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50225},
+		err:   errors.New("simulated non-timeout udp read failure"),
+	}
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("expected nil error on non-timeout SSDP read failure, got %v", err)
+	}
+	if len(obs) != 0 || stats.PacketsReceived != 0 {
+		t.Fatalf("expected empty result on immediate non-timeout read failure, got obs=%+v stats=%+v", obs, stats)
+	}
+}
+
+type partialThenErrPacketConn struct {
+	local    net.Addr
+	packets  []fakePacket
+	idx      int
+	afterErr error
+}
+
+func (c *partialThenErrPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.idx < len(c.packets) {
+		pkt := c.packets[c.idx]
+		c.idx++
+		n := copy(p, pkt.data)
+		return n, pkt.from, nil
+	}
+	return 0, nil, c.afterErr
+}
+func (c *partialThenErrPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *partialThenErrPacketConn) Close() error                              { return nil }
+func (c *partialThenErrPacketConn) LocalAddr() net.Addr                       { return c.local }
+func (c *partialThenErrPacketConn) SetDeadline(time.Time) error               { return nil }
+func (c *partialThenErrPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *partialThenErrPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
+func TestSSDPDiscoverPreservesTwoValidPacketsBeforeNonTimeoutReadError(t *testing.T) {
+	sys := &fakeSysNet{
+		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
+		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
+		addrs:  []netx.IPAddrInfo{{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: sys})
+	conn := &partialThenErrPacketConn{
+		local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50226},
+		packets: []fakePacket{
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nSERVER: Linux/5.0 UPnP/1.1 NAS-A/1.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 21), Port: 1900},
+			},
+			{
+				data: []byte("HTTP/1.1 200 OK\r\nSERVER: Linux/5.0 UPnP/1.1 TV-B/2.0\r\nST: ssdp:all\r\n\r\n"),
+				from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 22), Port: 1900},
+			},
+		},
+		afterErr: errors.New("simulated third read non-timeout failure"),
+	}
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+
+	obs, stats, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("expected nil error after 2 valid packets + 3rd non-timeout read error, got: %v", err)
+	}
+	if stats.PacketsReceived != 2 || len(obs) != 2 {
+		t.Fatalf("expected 2 preserved observations and 2 received packets, got len(obs)=%d stats=%+v obs=%+v", len(obs), stats, obs)
+	}
+	if obs[0].IP != "192.168.1.21" || obs[1].IP != "192.168.1.22" {
+		t.Fatalf("expected observations for 192.168.1.21 and 192.168.1.22, got %+v", obs)
+	}
+}

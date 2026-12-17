@@ -8,8 +8,9 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -74,7 +75,7 @@ func (s *Service) OwnerSync(ctx context.Context, actor, owner string, entries []
 		return nil, err
 	}
 
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +116,7 @@ func (s *Service) ListOwnersByPrefix(_ context.Context, prefix string) ([]string
 	if p == "" {
 		return nil, fmt.Errorf("%w: owner prefix is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +181,7 @@ func (s *Service) syncOwnerForInstance(
 		InstanceName: inst.GetString("name"),
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -295,6 +296,7 @@ func (s *Service) syncOwnerForInstance(
 
 	m3aAutoApplied := false
 	m3aSkipped := false
+	var applyStepWarns []reconcile.StepWarning
 	if inst.GetBool("auto_apply_owned") && out.HasChanges {
 		allOwnedBySelf := len(preview.Changes) > 0
 		for _, ch := range preview.Changes {
@@ -307,19 +309,34 @@ func (s *Service) syncOwnerForInstance(
 			m3aSkipped = true
 			out.AutoApplySkipped = true
 			out.AutoApplySkipReason = "pending_unconfirmed_changes"
-		} else if _, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
+		} else if applyRes, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
 			out.ApplyError = applyErr.Error()
 		} else {
 			m3aAutoApplied = true
 			out.AutoApplied = true
 			out.HasChanges = false
+			if sw := collectReconcileStepWarnings(applyRes); len(sw) > 0 {
+				applyStepWarns = append(applyStepWarns, sw...)
+				for _, w := range sw {
+					out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
+				}
+			}
 		}
 	}
 
-	// M4a A5 #2 / B1：proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
-	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进 last_proxy_apply_sha256，
-	// 此处再通知 proxy 桥接完成 rule_direct 协同，并保证合并后的 AutoApplied / AutoApplySkipped 标志绝不自相矛盾。
-	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+	// proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
+	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进已部署哈希，
+	// 此处再经由 proxy 接口核对接管模式并通知桥接完成 rule_direct 协同，保证合并后的标志绝不自相矛盾。
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy mode for owner sync: %w", err)
+	}
+	proxyAutoApplied := false
+	if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
 		if bridge := s.getFullModeProxyBridge(); bridge != nil {
 			pRes, bErr := bridge.OnManagedDirectRulesChanged(ctx, actor, inst.Id, owner, inst.GetBool("auto_apply_owned"))
 			if bErr != nil {
@@ -334,12 +351,19 @@ func (s *Service) syncOwnerForInstance(
 				if pRes.ApplyError != "" && out.ApplyError == "" {
 					out.ApplyError = pRes.ApplyError
 				}
+				if len(pRes.WarningCodes) > 0 {
+					applyStepWarns = append(applyStepWarns, pRes.WarningCodes...)
+					for _, w := range pRes.WarningCodes {
+						out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
+					}
+				}
 				if pRes.HasChanges {
 					out.HasChanges = true
 					if pRes.PlanID != "" {
 						out.PlanID = pRes.PlanID
 					}
 				}
+				proxyAutoApplied = pRes.AutoApplied
 				proxySkipped := pRes.AutoApplySkipped
 				if proxySkipped {
 					out.AutoApplySkipped = true
@@ -347,7 +371,7 @@ func (s *Service) syncOwnerForInstance(
 						out.AutoApplySkipReason = pRes.AutoApplySkipReason
 					}
 				}
-				// B1：标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
+				// 标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
 				if m3aSkipped || proxySkipped || out.HasChanges || out.PlanError != "" || out.ApplyError != "" {
 					out.AutoApplied = false
 				} else if m3aAutoApplied || pRes.AutoApplied {
@@ -358,12 +382,24 @@ func (s *Service) syncOwnerForInstance(
 			}
 		}
 	}
+	// 当托管块与代理全量两段均执行了自动应用且存在步骤告警时，将合并后的结构化告警统一写入实例状态
+	//（0 告警时两段已在各自持锁执行内清过告警，不再在锁外做冗余清空），并附带路径及 full 模式基线防止覆盖并发复位或模式切换。
+	if m3aAutoApplied && proxyAutoApplied && len(applyStepWarns) > 0 {
+		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns, ApplyWarningsBaseline{
+			CheckPaths:      true,
+			ConfigPath:      strings.TrimSpace(inst.GetString("config_path")),
+			ReloadPath:      strings.TrimSpace(inst.GetString("reload_path")),
+			RequireFullMode: true,
+		}); recErr != nil {
+			s.logger.Warn("failed to persist merged auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
+		}
+	}
 	return out, nil
 }
 
 // ManagedStatusSummary 汇总全部 mihomo 实例的托管状态与待应用变更（只读，不修改配置文件也不产生额外 pendingPlan）。
 func (s *Service) ManagedStatusSummary(ctx context.Context) (*ManagedStatusSummary, error) {
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -424,11 +460,15 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 		wantKeys[entryKey{kind: e.kind, value: e.value}] = struct{}{}
 	}
 
-	instCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	ps, err := s.requireProxyStateBridge()
 	if err != nil {
 		return nil, err
 	}
-	entryCol, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoManagedEntries)
+	instCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+	if err != nil {
+		return nil, err
+	}
+	entryCol, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -498,46 +538,52 @@ func (s *Service) OwnerManagedStatus(ctx context.Context, owner string, expected
 				}
 			}
 		}
-		// M4a A5 #3 / M1：proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
+		// proxy_mode=full 时，buildApplyPlan 跳过了 rules 段，
 		// 因此需双向核对配置文件 rules：
-		//   1. 期望的 rule_direct 均已生效（若存在同名非托管用户规则，视同 M2 去重跳过不误报待确认）；
-		//   2. 配置文件中任何带 owner=<cleanOwner> 的托管 rule_direct 行，若已不在期望集合中（残留条目），均判为待确认！
-		if !ownerPending && strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
-			_, cfgPath, cfgErr := s.requireManagedInstance(inst.Id)
-			if cfgErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, cfgErr))
+		//   1. 期望的 rule_direct 均已生效（若存在同名非托管用户规则，视同去重跳过不误报待确认）；
+		//   2. 配置文件中任何带 owner=<cleanOwner> 的托管 rule_direct 行，若已不在期望集合中（残留条目），均判为待确认。
+		if !ownerPending {
+			proxyState, stateErr := ps.GetProxyState(ctx, inst.Id)
+			if stateErr != nil {
+				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, stateErr))
 				continue
 			}
-			rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath)
-			if rErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, rErr))
-				continue
-			}
-			inspected, iErr := InspectConfig(rawCfg)
-			if iErr != nil {
-				out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, iErr))
-				continue
-			}
-			presentDirect := make(map[string]bool)
-			for _, item := range inspected.ManagedItems {
-				if item.Kind != KindRuleDirect {
+			if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
+				_, cfgPath, cfgErr := s.requireManagedInstance(inst.Id)
+				if cfgErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, cfgErr))
 					continue
 				}
-				presentDirect[item.Value] = true
-				// M1：检查该 owner 在配置文件中是否存在已删除但尚未移除的残留托管行
-				if strings.TrimSpace(item.OwnedBy) == cleanOwner {
-					if _, stillWanted := wantKeys[entryKey{kind: KindRuleDirect, value: item.Value}]; !stillWanted {
-						ownerPending = true
-						break
+				rawCfg, _, rErr := ReadRegularConfigWithFS(s.getFS(), cfgPath)
+				if rErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, rErr))
+					continue
+				}
+				inspected, iErr := InspectConfig(rawCfg)
+				if iErr != nil {
+					out.ErrorInstances = append(out.ErrorInstances, fmt.Sprintf("%s: %v", instName, iErr))
+					continue
+				}
+				presentDirect := make(map[string]bool)
+				for _, item := range inspected.ManagedItems {
+					if item.Kind != KindRuleDirect {
+						continue
+					}
+					presentDirect[item.Value] = true
+					if strings.TrimSpace(item.OwnedBy) == cleanOwner {
+						if _, stillWanted := wantKeys[entryKey{kind: KindRuleDirect, value: item.Value}]; !stillWanted {
+							ownerPending = true
+							break
+						}
 					}
 				}
-			}
-			if !ownerPending {
-				unmanagedDirect := collectUnmanagedDirectRuleDomains(rawCfg)
-				for wk := range wantKeys {
-					if wk.kind == KindRuleDirect && !presentDirect[wk.value] && !unmanagedDirect[wk.value] {
-						ownerPending = true
-						break
+				if !ownerPending {
+					unmanagedDirect := collectUnmanagedDirectRuleDomains(rawCfg)
+					for wk := range wantKeys {
+						if wk.kind == KindRuleDirect && !presentDirect[wk.value] && !unmanagedDirect[wk.value] {
+							ownerPending = true
+							break
+						}
 					}
 				}
 			}

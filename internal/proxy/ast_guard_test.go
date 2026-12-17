@@ -28,6 +28,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 	}
 
 	forbiddenTables := map[string]bool{
+		"mihomo_instances":       true,
 		"mihomo_managed_entries": true,
 		"secrets":                true,
 		"snapshots":              true,
@@ -52,7 +53,6 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 	}
 
 	allowedMigrationConsts := map[string]bool{
-		"CollectionMihomoInstances":          true,
 		"CollectionProxySources":             true,
 		"CollectionProxySnapshots":           true,
 		"CollectionProxyNodesManual":         true,
@@ -61,6 +61,7 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 		"CollectionProxyRules":               true,
 		"CollectionProxyImports":             true,
 		"CollectionProxyDeviceSubscriptions": true,
+		"CollectionProxyInstanceSettings":    true,
 	}
 
 	fset := token.NewFileSet()
@@ -89,14 +90,14 @@ func TestProxyModuleBoundaryASTGuard(t *testing.T) {
 			}
 		}
 
-		// 2. 禁止引用外部表常量或字符串字面量（允许的 migrations.Collection* 仅限 proxy_* 与 mihomo_instances）
+		// 2. 禁止引用外部表常量或字符串字面量（允许的 collections.Collection* 仅限 proxy_* 与 mihomo_instances）
 		ast.Inspect(fileAST, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.SelectorExpr:
-				if id, ok := node.X.(*ast.Ident); ok && id.Name == "migrations" {
+				if id, ok := node.X.(*ast.Ident); ok && id.Name == "collections" {
 					if strings.HasPrefix(node.Sel.Name, "Collection") && !allowedMigrationConsts[node.Sel.Name] {
 						pos := fset.Position(node.Pos())
-						t.Errorf("%s:%d: forbidden external table constant migrations.%s in internal/proxy", name, pos.Line, node.Sel.Name)
+						t.Errorf("%s:%d: forbidden external table constant collections.%s in internal/proxy", name, pos.Line, node.Sel.Name)
 					}
 				}
 			case *ast.BasicLit:

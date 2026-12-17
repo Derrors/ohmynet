@@ -360,6 +360,24 @@ export function IngressPage() {
         </div>
       </div>
 
+      {status?.cert_load_error && (
+        <div
+          role="alert"
+          data-testid="ingress-cert-load-error"
+          className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1 min-w-0">
+            <p className="font-semibold">{t("ingress.certLoadErrorTitle")}</p>
+            <p className="break-words">
+              {t("ingress.certLoadErrorHint", {
+                error: status.cert_load_error,
+              })}
+            </p>
+          </div>
+        </div>
+      )}
+
       {fallbackUplinkWarning && (
         <div
           role="status"

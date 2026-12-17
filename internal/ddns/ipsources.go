@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -19,7 +19,7 @@ import (
 
 // ListIPSources 列出全部 IP 来源配置。
 func (s *Service) ListIPSources() ([]IPSourceDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +46,7 @@ func (s *Service) CreateIPSource(ctx context.Context, actor, ip string, in IPSou
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIPSources)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func (s *Service) CreateIPSource(ctx context.Context, actor, ip string, in IPSou
 
 // UpdateIPSource 更新 IP 来源配置（拒绝修改 owned_by 非空的托管来源，M3d A2）。
 func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in IPSourceInput) (*IPSourceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionIPSources, id)
+	rec, err := s.app.FindRecordById(collections.CollectionIPSources, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -173,7 +173,7 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 
 // DeleteIPSource 删除 IP 来源；拒绝删除 owned_by 非空的托管来源，若被任何 dns_records 或外部模块引用返回 409 ReferenceError。
 func (s *Service) DeleteIPSource(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionIPSources, id)
+	rec, err := s.app.FindRecordById(collections.CollectionIPSources, id)
 	if err != nil {
 		return ErrNotFound
 	}

@@ -1,9 +1,13 @@
 package traffic_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,5 +207,86 @@ func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
 	}
 	if tuns.RetentionMinuteDays <= 0 || tuns.RetentionHourlyDays <= 0 {
 		t.Fatalf("expected positive retention days in inbound response, got minute=%d hourly=%d", tuns.RetentionMinuteDays, tuns.RetentionHourlyDays)
+	}
+}
+
+func TestInboundLabelResolverLogsErrorsAndResolvesLabels(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 正常解析：Exposure 名称与策略回退、route 与 exposure 关联、tunnel 服务器与代理标签映射。
+	var okLogs bytes.Buffer
+	okLogger := slog.New(slog.NewTextHandler(&okLogs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	resolver := traffic.NewInboundLabelResolver(traffic.InboundLabelSources{
+		ListExposures: func(context.Context) ([]traffic.InboundExposureMeta, error) {
+			return []traffic.InboundExposureMeta{
+				{ID: "exp-a", ServiceName: "", Hostname: "fallback.example.com", Strategy: "frp", ResolvedStrategy: ""},
+			}, nil
+		},
+		ListRoutes: func(context.Context) ([]traffic.InboundRouteMeta, error) {
+			return []traffic.InboundRouteMeta{
+				{ID: "rt-a", Hostname: "fallback.example.com", OwnedBy: "exposure:exp-a"},
+			}, nil
+		},
+		ListPublishedServers: func(context.Context) ([]traffic.InboundTunnelServerMeta, error) {
+			return []traffic.InboundTunnelServerMeta{{ID: "srv-a", Name: "Edge-1"}}, nil
+		},
+		ListPublishedProxies: func(_ context.Context, serverID string) ([]traffic.InboundTunnelProxyMeta, error) {
+			if serverID != "srv-a" {
+				return nil, nil
+			}
+			return []traffic.InboundTunnelProxyMeta{
+				{ID: "p-1", Name: "web", ProxyType: "HTTPS", Encrypted: true, Compressed: true},
+			}, nil
+		},
+	}, okLogger)
+
+	snap := resolver.ResolveInboundLabels(ctx)
+	if snap.Exposures["exp-a"].ExposureName != "fallback.example.com" || snap.Exposures["exp-a"].Strategy != "frp" {
+		t.Fatalf("unexpected exposure label: %+v", snap.Exposures["exp-a"])
+	}
+	if snap.Routes["rt-a"].ExposureID != "exp-a" || snap.Routes["rt-a"].ExposureName != "fallback.example.com" {
+		t.Fatalf("unexpected route label: %+v", snap.Routes["rt-a"])
+	}
+	pLbl := snap.Proxies["srv-a\x00web"]
+	if pLbl.ProxyType != "https" || !pLbl.Encrypted || !pLbl.Compressed || len(snap.AllProxies) != 1 {
+		t.Fatalf("unexpected proxy label: %+v all=%+v", pLbl, snap.AllProxies)
+	}
+	if okLogs.Len() != 0 {
+		t.Fatalf("expected no warnings on happy path, got %q", okLogs.String())
+	}
+
+	// 2. 四类数据源报错均必须记录 Warn 日志，不得静默吞错。
+	var errLogs bytes.Buffer
+	errLogger := slog.New(slog.NewTextHandler(&errLogs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	failing := traffic.NewInboundLabelResolver(traffic.InboundLabelSources{
+		ListExposures: func(context.Context) ([]traffic.InboundExposureMeta, error) {
+			return nil, errors.New("exposure list failed")
+		},
+		ListRoutes: func(context.Context) ([]traffic.InboundRouteMeta, error) {
+			return nil, errors.New("route list failed")
+		},
+		ListPublishedServers: func(context.Context) ([]traffic.InboundTunnelServerMeta, error) {
+			return nil, errors.New("server list failed")
+		},
+	}, errLogger)
+	_ = failing.ResolveInboundLabels(ctx)
+	for _, want := range []string{"exposure list failed", "route list failed", "server list failed"} {
+		if !strings.Contains(errLogs.String(), want) {
+			t.Fatalf("expected Warn log containing %q, got %q", want, errLogs.String())
+		}
+	}
+
+	errLogs.Reset()
+	proxyFailing := traffic.NewInboundLabelResolver(traffic.InboundLabelSources{
+		ListPublishedServers: func(context.Context) ([]traffic.InboundTunnelServerMeta, error) {
+			return []traffic.InboundTunnelServerMeta{{ID: "srv-err", Name: "Edge-Err"}}, nil
+		},
+		ListPublishedProxies: func(context.Context, string) ([]traffic.InboundTunnelProxyMeta, error) {
+			return nil, errors.New("proxy list failed")
+		},
+	}, errLogger)
+	_ = proxyFailing.ResolveInboundLabels(ctx)
+	if !strings.Contains(errLogs.String(), "proxy list failed") {
+		t.Fatalf("expected Warn log containing proxy list failed, got %q", errLogs.String())
 	}
 }

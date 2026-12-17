@@ -10,12 +10,12 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -54,12 +54,15 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	secStore := &failingDeleteSecretStore{SecretStore: baseSecretSvc}
 
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:       app,
-		MasterKey: mk,
-		NetMgr:    newFakeProxyTestNetMgr(),
-		Secrets:   secStore,
-		Audit:     auditSvc,
-		Logger:    logger,
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          newFakeProxyTestNetMgr(),
+		Secrets:         secStore,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		DeviceLookup:    func(context.Context, string) (string, bool, error) { return "", false, nil },
+		Logger:          logger,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +70,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 
 	createInstanceWithData := func(name string) (instID string, secID string) {
 		t.Helper()
-		instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+		instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +82,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 			t.Fatal(err)
 		}
 
-		ruleCol, err := app.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		ruleCol, err := app.FindCollectionByNameOrId(collections.CollectionProxyRules)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +98,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 			t.Fatal(err)
 		}
 
-		grpCol, err := app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+		grpCol, err := app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +143,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 		t.Fatalf("RecoverPendingInstanceCleanups(live): %v", err)
 	}
 	var liveRules []*core.Record
-	ruleCol, _ := app.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+	ruleCol, _ := app.FindCollectionByNameOrId(collections.CollectionProxyRules)
 	if err := app.RecordQuery(ruleCol).Where(dbx.HashExp{"instance": liveID}).All(&liveRules); err != nil || len(liveRules) != 1 {
 		t.Fatalf("expected live instance rule preserved after stale marker recovery, got %d (err=%v)", len(liveRules), err)
 	}
@@ -156,7 +159,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	if err := svc.OnBeforeDeleteInstance(ctx, delID, false); err != nil {
 		t.Fatalf("OnBeforeDeleteInstance(del): %v", err)
 	}
-	instRec, err := app.FindRecordById(migrations.CollectionMihomoInstances, delID)
+	instRec, err := app.FindRecordById(collections.CollectionMihomoInstances, delID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +170,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	var failRuleDelete atomic.Bool
 	failRuleDelete.Store(true)
 	secStore.failDelete.Store(true)
-	app.OnRecordDelete(migrations.CollectionProxyRules).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordDelete(collections.CollectionProxyRules).BindFunc(func(e *core.RecordEvent) error {
 		if failRuleDelete.Load() && e.Record.GetString("instance") == delID {
 			return errors.New("injected proxy_rules delete failure")
 		}
@@ -184,7 +187,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	}
 
 	// 审计日志必须包含 ResultError 且脱敏了凭据。
-	audRecs, err := app.FindAllRecords(migrations.CollectionAuditLogs)
+	audRecs, err := app.FindAllRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +209,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 	}
 
 	// proxy_groups 已被尽力清理，proxy_rules 仍残留，待清理标记必须保留。
-	grpCol, _ := app.FindCollectionByNameOrId(migrations.CollectionProxyGroups)
+	grpCol, _ := app.FindCollectionByNameOrId(collections.CollectionProxyGroups)
 	var remGroups []*core.Record
 	if err := app.RecordQuery(grpCol).Where(dbx.HashExp{"instance": delID}).All(&remGroups); err != nil || len(remGroups) != 0 {
 		t.Fatalf("expected proxy_groups cleaned despite proxy_rules failure, got %d (err=%v)", len(remGroups), err)
@@ -240,7 +243,7 @@ func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *t
 		t.Fatalf("expected pending cleanup marker cleared after startup recovery, got %v", pending)
 	}
 
-	audRecs, err = app.FindAllRecords(migrations.CollectionAuditLogs)
+	audRecs, err = app.FindAllRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatal(err)
 	}

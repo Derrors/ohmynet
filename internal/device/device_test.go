@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -76,7 +76,7 @@ func setupDeviceTestEnv(t *testing.T) *deviceTestEnv {
 		t.Fatal(err)
 	}
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,5 +290,32 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 	}
 	if _, err := device.NormalizeIPs(tooMany); err == nil || !strings.Contains(err.Error(), "too many IPs") {
 		t.Fatalf("expected pre-parse too many IPs error, got %v", err)
+	}
+}
+
+func TestDeviceLookupName(t *testing.T) {
+	t.Parallel()
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+
+	created, err := env.svc.Create(ctx, "admin", "127.0.0.1", device.CreateInput{
+		Name: "LivingRoom-TV",
+		IPs:  []string{"192.0.2.42"},
+	})
+	if err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+
+	name, exists, err := env.svc.LookupName(ctx, created.ID)
+	if err != nil || !exists || name != "LivingRoom-TV" {
+		t.Fatalf("LookupName existing = (%q, %v, %v), want (\"LivingRoom-TV\", true, nil)", name, exists, err)
+	}
+	name, exists, err = env.svc.LookupName(ctx, "nonexistent-device-id")
+	if err != nil || exists || name != "" {
+		t.Fatalf("LookupName missing = (%q, %v, %v), want (\"\", false, nil)", name, exists, err)
+	}
+	name, exists, err = env.svc.LookupName(ctx, "   ")
+	if err != nil || exists || name != "" {
+		t.Fatalf("LookupName empty = (%q, %v, %v), want (\"\", false, nil)", name, exists, err)
 	}
 }

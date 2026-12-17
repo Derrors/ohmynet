@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -210,8 +210,18 @@ func (s *Service) handleConnectFailover(ctx context.Context, serverID string) {
 		return
 	}
 	unlock := s.lockServer(serverID)
-	rec, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
-	if err != nil || !rec.GetBool("enabled") {
+	rec, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
+	if err != nil {
+		unlock()
+		return
+	}
+	ap, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		s.logger.Error("skip failover for server with corrupt applied JSON", "server_id", serverID, "error", decErr)
+		unlock()
+		return
+	}
+	if ap == nil || !ap.Enabled {
 		unlock()
 		return
 	}
@@ -272,20 +282,19 @@ func (s *Service) chooseTargetAndSourceIP(serverID string, ips []netip.Addr) (ne
 	return netip.Addr{}, netip.Addr{}, errors.New("no resolved IP matched an available egress address family")
 }
 
-// RefreshAllServers 对所有已启用服务器执行一次定时重新解析（§3 #4、Q4 #2、review-1 B2/B3/M4）：
+// RefreshAllServers 对所有已发布且启用的服务器执行一次定时重新解析：
 //   - 解析成功后始终幂等同步 TUN 排除，地址变化时重启运行中的 frpc；
-//   - 结束时兜底清理所有不属于现存且启用服务器的孤儿 frp_server:* 托管条目（B3）。
+//   - 结束时兜底清理所有不属于现存且已发布启用服务器的孤儿 frp_server:* 托管条目。
 func (s *Service) RefreshAllServers(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"enabled": true}).
 		OrderBy("created ASC", "id ASC").
 		All(&recs); err != nil {
-		s.logger.Warn("list enabled frp servers for re-resolve failed", "error", err)
+		s.logger.Warn("list frp servers for re-resolve failed", "error", err)
 		return
 	}
 
@@ -295,6 +304,14 @@ func (s *Service) RefreshAllServers(ctx context.Context) {
 			return
 		default:
 		}
+		ap, decErr := decodeAppliedServer(rec)
+		if decErr != nil {
+			s.logger.Error("skip periodic DNS refresh for server with corrupt applied JSON", "server_id", rec.Id, "error", decErr)
+			continue
+		}
+		if ap == nil || !ap.Enabled {
+			continue
+		}
 		_ = s.refreshSingleServerByID(ctx, rec.Id, nil)
 	}
 	if ctx.Err() == nil {
@@ -302,10 +319,18 @@ func (s *Service) RefreshAllServers(ctx context.Context) {
 	}
 }
 
-// ResolveServer 手动触发单台服务器的重新解析与 TUN 排除同步。
+// ResolveServer 手动触发单台已发布服务器的重新解析与 TUN 排除同步。
 func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string) (*ServerDTO, error) {
-	if _, err := s.findServerRecord(serverID); err != nil {
+	rec, err := s.findServerRecord(serverID)
+	if err != nil {
 		return nil, err
+	}
+	ap, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		return nil, decErr
+	}
+	if ap == nil {
+		return nil, fmt.Errorf("%w: server %q has not been published yet; apply pending changes first", ErrConflict, rec.GetString("name"))
 	}
 	resolveErr := s.refreshSingleServerByID(ctx, serverID, nil)
 	reloaded, err := s.findServerRecord(serverID)
@@ -314,8 +339,8 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 	}
 	res := audit.ResultOK
 	detail := map[string]any{
-		"name":         reloaded.GetString("name"),
-		"server_addr":  reloaded.GetString("server_addr"),
+		"name":         ap.Name,
+		"server_addr":  ap.ServerAddr,
 		"resolved_ips": decodeStringSlice(reloaded, "resolved_ips"),
 	}
 	if resolveErr != nil {
@@ -330,39 +355,58 @@ func (s *Service) ResolveServer(ctx context.Context, actor, ip, serverID string)
 		Detail: detail,
 		IP:     ip,
 	})
-	dto := s.recordToServerDTO(reloaded)
+	dto, dtoErr := s.recordToServerDTO(reloaded)
+	if dtoErr != nil {
+		return nil, dtoErr
+	}
 	if resolveErr != nil {
 		return &dto, resolveErr
 	}
 	return &dto, nil
 }
 
-// refreshSingleServerByID 在锁外执行网络解析，并在 per-server 锁内重读最新记录：
-//   - 若解析期间记录已被删除、禁用或修改了 server_addr，直接丢弃本次结果（B2/B3）；
-//   - 若 ctx 已取消（如服务关停），不写入误导性的 context canceled 到 last_error（S2）；
-//   - 仅更新运行时列（resolved_ips/resolved_at/last_error），不覆盖用户并发修改的配置列（B2）；
-//   - 每次解析成功都幂等同步 TUN 排除并支持共享 IP 接管（M4/M5）。
+// refreshSingleServerByID 在锁外按已发布的 applied 配置执行网络解析，并在 per-server 锁内重读最新记录：
+//   - 若解析期间记录已被删除、未发布、禁用或已发布 server_addr 变化，直接丢弃本次结果；
+//   - 若 ctx 已取消（如服务关停），不写入误导性的 context canceled 到 last_error；
+//   - 仅更新运行时列（resolved_ips/resolved_at/last_error），不覆盖用户并发修改的配置列；
+//   - 每次解析成功都幂等同步 TUN 排除并支持共享 IP 接管。
 func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, prevIPsOverride []string) error {
 	unlock := s.lockServer(serverID)
 	snap, err := s.findServerRecord(serverID)
-	if err != nil || !snap.GetBool("enabled") {
+	if err != nil {
 		unlock()
 		return nil
 	}
-	addr := strings.TrimSpace(snap.GetString("server_addr"))
+	snapApplied, decErr := decodeAppliedServer(snap)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
+	if snapApplied == nil || !snapApplied.Enabled {
+		unlock()
+		return nil
+	}
+	addr := strings.TrimSpace(snapApplied.ServerAddr)
 	snapOldIPs := decodeStringSlice(snap, "resolved_ips")
 	unlock()
 
 	ips, resErr := s.resolveServerAddr(ctx, addr)
 	if ctx.Err() != nil {
-		// S2：服务关停/上下文取消期间不写库，避免将 context canceled 写入 last_error。
 		return ctx.Err()
 	}
 
 	unlock = s.lockServer(serverID)
-	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
-	if err != nil || !fresh.GetBool("enabled") || !strings.EqualFold(strings.TrimSpace(fresh.GetString("server_addr")), addr) {
-		// B2/B3：解析期间记录被删除、禁用或改地址，丢弃陈旧结果，绝不写回旧值也不复活托管条目。
+	fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
+	if err != nil {
+		unlock()
+		return nil
+	}
+	freshApplied, decErr := decodeAppliedServer(fresh)
+	if decErr != nil {
+		unlock()
+		return decErr
+	}
+	if freshApplied == nil || !freshApplied.Enabled || !strings.EqualFold(strings.TrimSpace(freshApplied.ServerAddr), addr) {
 		unlock()
 		return nil
 	}
@@ -409,10 +453,8 @@ func (s *Service) refreshSingleServerByID(ctx context.Context, serverID string, 
 		return err
 	}
 
-	// M5：把修改前/快照旧 IP 与当前旧 IP 合并，确保改地址后共享 IP 能交给同 IP 的其他服务器。
 	effectivePrev := dedupeNonEmpty(append(append(append([]string(nil), prevIPsOverride...), snapOldIPs...), freshOldIPs...))
-	// M4 + B3：在持有 per-server 锁期间始终幂等同步本 server 的 TUN 排除条目。
-	dropped := s.syncServerTUNExcludeOwnedLocked(ctx, serverID, fresh.GetString("name"), addr, true, newIPs, effectivePrev)
+	dropped := s.syncServerTUNExcludeOwnedLocked(ctx, serverID, freshApplied.Name, addr, true, newIPs, effectivePrev)
 	unlock()
 
 	if len(dropped) > 0 {
@@ -504,7 +546,7 @@ func (s *Service) syncServerTUNExcludeOwnedLocked(
 	return dropped
 }
 
-// reconcileOrphanTUNExcludeOwners 兜底扫描并清理所有不对应「现存且已启用 frp_servers」的 frp_server:* 托管条目（review-1 B3 / S4）。
+// reconcileOrphanTUNExcludeOwners 兜底扫描并清理所有不对应「现存且已发布启用 frp_servers」的 frp_server:* 托管条目。
 func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 	if s.mihomoManaged == nil {
 		return
@@ -517,17 +559,26 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 	if len(owners) == 0 {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
-	var enabledRecs []*core.Record
-	if err := s.app.RecordQuery(col).Where(dbx.HashExp{"enabled": true}).All(&enabledRecs); err != nil {
+	var allRecs []*core.Record
+	if err := s.app.RecordQuery(col).All(&allRecs); err != nil {
 		return
 	}
-	activeOwners := make(map[string]struct{}, len(enabledRecs))
-	for _, r := range enabledRecs {
-		activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
+	activeOwners := make(map[string]struct{}, len(allRecs))
+	for _, r := range allRecs {
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			// applied JSON 损坏时按保守策略视为活跃，绝不误删其 TUN 排除规则。
+			s.logger.Error("preserve TUN exclude owner for server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+			activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
+			continue
+		}
+		if ap != nil && ap.Enabled {
+			activeOwners[ownerKeyForServer(r.Id)] = struct{}{}
+		}
 	}
 	for _, owner := range owners {
 		if _, active := activeOwners[owner]; active {
@@ -536,9 +587,12 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 		srvID := strings.TrimPrefix(owner, OwnerPrefixFRPServer)
 		unlock := s.lockServer(srvID)
 		// 锁内再次核对，防止与刚刚重新启用的 server 竞态
-		if fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, srvID); err == nil && fresh.GetBool("enabled") {
-			unlock()
-			continue
+		if fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, srvID); err == nil {
+			ap, decErr := decodeAppliedServer(fresh)
+			if decErr != nil || (ap != nil && ap.Enabled) {
+				unlock()
+				continue
+			}
 		}
 		if _, err := s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, owner, nil); err != nil {
 			s.logger.Warn("cleanup orphan frp_server TUN exclude owner failed", "owner", owner, "error", err)
@@ -555,19 +609,22 @@ func (s *Service) handoffSharedIPs(ctx context.Context, excludeServerID string, 
 	for _, ip := range droppedIPs {
 		droppedSet[ip] = struct{}{}
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
 	var others []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"enabled": true}).
-		AndWhere(dbx.Not(dbx.HashExp{"id": excludeServerID})).
+		Where(dbx.Not(dbx.HashExp{"id": excludeServerID})).
 		OrderBy("created ASC", "id ASC").
 		All(&others); err != nil {
 		return
 	}
 	for _, other := range others {
+		ap, decErr := decodeAppliedServer(other)
+		if decErr != nil || ap == nil || !ap.Enabled {
+			continue
+		}
 		otherIPs := decodeStringSlice(other, "resolved_ips")
 		overlaps := false
 		for _, ip := range otherIPs {
@@ -577,36 +634,38 @@ func (s *Service) handoffSharedIPs(ctx context.Context, excludeServerID string, 
 			}
 		}
 		if overlaps {
-			entries := ipsToTUNExcludeEntries(other.GetString("name"), other.GetString("server_addr"), otherIPs)
+			entries := ipsToTUNExcludeEntries(ap.Name, ap.ServerAddr, otherIPs)
 			_, _ = s.mihomoManaged.OwnerSync(ctx, SystemActorTunnel, ownerKeyForServer(other.Id), entries)
 		}
 	}
 }
 
 // OnMihomoInstanceChanged 监听 mihomo 实例变更钩子：
-// 当实例 manage_config=true（含 false→true 切换）时，自动将所有已启用 frp 服务器的解析地址补齐到该实例（Q4 #1）。
+// 当实例 manage_config=true（含 false→true 切换）时，自动将所有已发布启用 frp 服务器的解析地址补齐到该实例。
 func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	if s.mihomoManaged == nil || !dto.ManageConfig {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"enabled": true}).
 		OrderBy("created ASC", "id ASC").
 		All(&recs); err != nil {
-		s.logger.Warn("list enabled frp servers for mihomo backfill failed", "instance_id", dto.ID, "error", err)
+		s.logger.Warn("list frp servers for mihomo backfill failed", "instance_id", dto.ID, "error", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	// S4：先兜底清理该实例/全局残留的已禁用或已删除 server 孤儿条目，再补齐所有已启用 server。
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 	for _, r := range recs {
-		entries := ipsToTUNExcludeEntries(r.GetString("name"), r.GetString("server_addr"), decodeStringSlice(r, "resolved_ips"))
+		ap, decErr := decodeAppliedServer(r)
+		if decErr != nil || ap == nil || !ap.Enabled {
+			continue
+		}
+		entries := ipsToTUNExcludeEntries(ap.Name, ap.ServerAddr, decodeStringSlice(r, "resolved_ips"))
 		if len(entries) == 0 {
 			continue
 		}

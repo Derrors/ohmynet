@@ -1,7 +1,7 @@
 package auth
 
 import (
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -15,12 +15,17 @@ func ActorFromEvent(e *core.RequestEvent) string {
 	return e.Auth.Id
 }
 
-// IsAdmin 判断当前请求的认证主体是否为具有 admin 角色的业务用户。
-func IsAdmin(e *core.RequestEvent) bool {
-	if e == nil || e.Auth == nil {
+// IsAuthenticatedUser 判断当前请求是否已通过 ohmynet users 集合完成认证（不区分角色，排除 superuser 等其他集合）。
+func IsAuthenticatedUser(e *core.RequestEvent) bool {
+	if e == nil || e.Auth == nil || e.Auth.Collection() == nil {
 		return false
 	}
-	if e.Auth.Collection().Name != migrations.CollectionUsers {
+	return e.Auth.Collection().Name == collections.CollectionUsers
+}
+
+// IsAdmin 判断当前请求的认证主体是否为具有 admin 角色的业务用户。
+func IsAdmin(e *core.RequestEvent) bool {
+	if !IsAuthenticatedUser(e) {
 		return false
 	}
 	return UserRole(e.Auth) == RoleAdmin

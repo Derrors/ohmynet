@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -66,7 +66,7 @@ func TestUpdateInstanceLockedRereadSkipsNotifyAndGatewayCacheAfterConcurrentDele
 	updateSavedCh := make(chan struct{})
 	deleteDoneCh := make(chan struct{})
 	var hookOnce sync.Once
-	app.OnRecordAfterUpdateSuccess(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterUpdateSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && e.Record.Id == inst.ID {
 			hookOnce.Do(func() {
 				close(updateSavedCh)
@@ -263,7 +263,7 @@ func TestSameInstanceNotifyLockSerializesUpdateAndDelete(t *testing.T) {
 		},
 	})
 
-	app.OnRecordAfterDeleteSuccess(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordAfterDeleteSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && e.Record.Id == inst.ID {
 			dbDelOnce.Do(func() { close(dbDeleted) })
 		}

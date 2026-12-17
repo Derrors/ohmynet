@@ -17,8 +17,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -469,7 +469,7 @@ func TestLoginLockoutExpiryAndLogoutRevokesToken(t *testing.T) {
 func TestRoleRBACFailClosedAndRejectsSuperuserOnBusinessAPI(t *testing.T) {
 	app, _, _, mux, _ := setupAuthTestEnv(t, nil)
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,5 +560,82 @@ func TestRoleRBACFailClosedAndRejectsSuperuserOnBusinessAPI(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("superuser on %s %s: expected 403, got %d: %s", ep.method, ep.path, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestAuthUserHelpersAndTokenKeyLookup(t *testing.T) {
+	app := pbtest.NewApp(t)
+	authSvc := auth.NewService(app, nil, nil)
+
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
+	if err != nil {
+		t.Fatalf("find users: %v", err)
+	}
+	viewer := core.NewRecord(usersCol)
+	viewer.SetEmail("viewer-helper@example.com")
+	viewer.SetPassword("StrongPass123!")
+	viewer.Set("role", auth.RoleViewer)
+	if err := app.Save(viewer); err != nil {
+		t.Fatalf("save viewer: %v", err)
+	}
+
+	admin := core.NewRecord(usersCol)
+	admin.SetEmail("admin-helper@example.com")
+	admin.SetPassword("StrongPass123!")
+	admin.Set("role", auth.RoleAdmin)
+	if err := app.Save(admin); err != nil {
+		t.Fatalf("save admin: %v", err)
+	}
+
+	suCol, err := app.FindCollectionByNameOrId(core.CollectionNameSuperusers)
+	if err != nil {
+		t.Fatalf("find superusers: %v", err)
+	}
+	su := core.NewRecord(suCol)
+	su.SetEmail("su-helper@example.com")
+	su.SetPassword("StrongPass123!")
+	if err := app.Save(su); err != nil {
+		t.Fatalf("save superuser: %v", err)
+	}
+
+	// IsAuthenticatedUser 接受 users 集合的 viewer 与 admin，拒绝未认证与 superuser。
+	if auth.IsAuthenticatedUser(nil) {
+		t.Fatal("nil event must not be authenticated user")
+	}
+	if auth.IsAuthenticatedUser(&core.RequestEvent{}) {
+		t.Fatal("nil auth must not be authenticated user")
+	}
+	if auth.IsAuthenticatedUser(&core.RequestEvent{Auth: su}) {
+		t.Fatal("superuser must not pass IsAuthenticatedUser")
+	}
+	if !auth.IsAuthenticatedUser(&core.RequestEvent{Auth: viewer}) {
+		t.Fatal("viewer must pass IsAuthenticatedUser")
+	}
+	if !auth.IsAuthenticatedUser(&core.RequestEvent{Auth: admin}) {
+		t.Fatal("admin must pass IsAuthenticatedUser")
+	}
+	if auth.IsAdmin(&core.RequestEvent{Auth: viewer}) || auth.IsAdmin(&core.RequestEvent{Auth: su}) {
+		t.Fatal("viewer and superuser must not pass IsAdmin")
+	}
+	if !auth.IsAdmin(&core.RequestEvent{Auth: admin}) {
+		t.Fatal("admin must pass IsAdmin")
+	}
+
+	// authSvc.LookupUserTokenKey 必须准确区分：已存在用户、不存在用户（sql.ErrNoRows -> exists=false, err=nil）与底层数据库故障（err!=nil）。
+	tk, ok, err := authSvc.LookupUserTokenKey(viewer.Id)
+	if err != nil || !ok || tk != viewer.TokenKey() {
+		t.Fatalf("lookup existing user: got (%q, %v, %v), want (%q, true, nil)", tk, ok, err, viewer.TokenKey())
+	}
+	if tk, ok, err := authSvc.LookupUserTokenKey("nonexistent-user-id"); err != nil || ok || tk != "" {
+		t.Fatalf("lookup missing user: got (%q, %v, %v), want (\"\", false, nil)", tk, ok, err)
+	}
+	if tk, ok, err := authSvc.LookupUserTokenKey(su.Id); err != nil || ok || tk != "" {
+		t.Fatalf("lookup superuser ID must not match users collection: got (%q, %v, %v)", tk, ok, err)
+	}
+
+	// nil receiver / 未初始化 app 必须返回明确错误，绝不伪装成「用户不存在/会话已吊销」。
+	var nilSvc *auth.Service
+	if _, ok, err := nilSvc.LookupUserTokenKey(viewer.Id); err == nil || ok {
+		t.Fatalf("nil auth service lookup must return error, got ok=%v err=%v", ok, err)
 	}
 }

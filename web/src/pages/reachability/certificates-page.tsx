@@ -28,6 +28,8 @@ import {
   type CertificateInput,
   type CertificateIssuePreview,
   type CertificateStatus,
+  type ReconcileExecutionResult,
+  type WarningItem,
 } from "@/lib/m3a-api";
 import { formatTimestamp } from "@/lib/utils";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
@@ -167,6 +169,9 @@ export function CertificatesPage() {
     id: string;
     domains: string[];
   } | null>(null);
+  const [operationWarnings, setOperationWarnings] = React.useState<
+    WarningItem[]
+  >([]);
   const [deleting, setDeleting] = React.useState<CertificateDTO | null>(null);
 
   const exportEnabled = Boolean(certsQuery.data?.export_enabled);
@@ -199,10 +204,34 @@ export function CertificatesPage() {
     setDialogOpen(true);
   };
 
+  const collectStepWarningCodes = (
+    res?: ReconcileExecutionResult | null,
+  ): WarningItem[] => {
+    const out: WarningItem[] = [];
+    for (const step of res?.steps ?? []) {
+      if (step.warning_codes && step.warning_codes.length > 0) {
+        out.push(...step.warning_codes);
+      }
+    }
+    return out;
+  };
+
+  const syncOperationWarnings = (warnings?: WarningItem[]) => {
+    if (warnings && warnings.length > 0) {
+      setOperationWarnings(warnings);
+      for (const w of warnings) {
+        toast.warning(formatM3aWarning(t, w));
+      }
+    } else {
+      setOperationWarnings([]);
+    }
+  };
+
   const createMutation = useMutation({
     mutationFn: (body: CertificateInput) => m3aApi.createCertificate(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
+      setOperationWarnings([]);
       toast.success(t("certificates.createdToast"));
       setDialogOpen(false);
     },
@@ -223,6 +252,7 @@ export function CertificatesPage() {
       } else {
         toast.success(t("certificates.updatedToast"));
       }
+      syncOperationWarnings(updated.warnings);
       setDialogOpen(false);
     },
     onError: (err) => {
@@ -244,6 +274,7 @@ export function CertificatesPage() {
       } else {
         toast.success(t("certificates.deletedToast"));
       }
+      syncOperationWarnings(res.warnings);
       setDeleting(null);
     },
     onError: (err) => {
@@ -254,10 +285,11 @@ export function CertificatesPage() {
   const applyIssueMutation = useMutation({
     mutationFn: ({ id, planId }: { id: string; planId: string }) =>
       m3aApi.applyCertificateIssue(id, planId),
-    onSuccess: () => {
+    onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("certificates.issuedToast"));
+      syncOperationWarnings(collectStepWarningCodes(res));
       setPreview(null);
     },
     onError: (err) => {
@@ -280,10 +312,11 @@ export function CertificatesPage() {
   const handleRenewNow = async (certId: string) => {
     setRenewingId(certId);
     try {
-      await m3aApi.renewCertificateNow(certId);
+      const res = await m3aApi.renewCertificateNow(certId);
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("certificates.renewedToast"));
+      syncOperationWarnings(collectStepWarningCodes(res));
     } catch (err) {
       toast.error(err instanceof APIError ? err.message : String(err));
     } finally {
@@ -365,6 +398,37 @@ export function CertificatesPage() {
           )}
         </div>
       </div>
+
+      {operationWarnings.length > 0 && (
+        <div
+          role="alert"
+          data-testid="certificate-operation-warnings"
+          className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold">
+                {t("certificates.operationWarningsTitle")}
+              </div>
+              {operationWarnings.map((w, idx) => (
+                <div key={`${w.code}-${idx}`} className="break-words">
+                  {formatM3aWarning(t, w)}
+                </div>
+              ))}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 text-xs shrink-0"
+            onClick={() => setOperationWarnings([])}
+          >
+            {t("certificates.dismiss")}
+          </Button>
+        </div>
+      )}
 
       {reissueNoticeCert && isAdmin && (
         <div

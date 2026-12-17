@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -418,22 +418,26 @@ func validateDeviceSubInput(in DeviceSubscriptionInput) (name, format string, in
 
 // ListDeviceSubscriptions 列出指定 mihomo 实例下的全部按设备订阅及已部署上下文。
 func (s *Service) ListDeviceSubscriptions(ctx context.Context, instanceID string) (*DeviceSubscriptionListResponse, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"instance": inst.Id}).
+		Where(dbx.HashExp{"instance": inst.ID}).
 		OrderBy("created ASC").
 		All(&recs); err != nil {
 		return nil, err
 	}
-	instName := inst.GetString("name")
+	instName := inst.Name
 	items := make([]DeviceSubscriptionDTO, 0, len(recs))
 	for _, r := range recs {
 		items = append(items, s.deviceSubRecordToDTO(ctx, r, instName))
@@ -441,12 +445,12 @@ func (s *Service) ListDeviceSubscriptions(ctx context.Context, instanceID string
 
 	resp := &DeviceSubscriptionListResponse{
 		Items:                 items,
-		ProxyMode:             normalizeProxyMode(inst.GetString("proxy_mode")),
+		ProxyMode:             instSettings.ProxyMode,
 		DeployedGroups:        []string{},
 		DefaultTemplate:       DefaultDeviceSubTemplate,
 		ForbiddenTemplateKeys: append([]string(nil), ForbiddenDeviceTemplateKeys...),
 	}
-	if art, drifted, lErr := s.LoadOrBackfillDeployedArtifact(ctx, inst.Id); lErr == nil && art != nil {
+	if art, drifted, lErr := s.LoadOrBackfillDeployedArtifact(ctx, inst.ID); lErr == nil && art != nil {
 		resp.HasDeployedArtifact = true
 		resp.DeployedAt = art.DeployedAt
 		if drifted {
@@ -459,13 +463,13 @@ func (s *Service) ListDeviceSubscriptions(ctx context.Context, instanceID string
 	return resp, nil
 }
 
-// ListDeviceSubscriptionsByDevice 返回关联到某台设备的最小非敏感订阅列表（供设备页展示，§5）。
-func (s *Service) ListDeviceSubscriptionsByDevice(_ context.Context, deviceID string) ([]DeviceLinkedSubscriptionDTO, error) {
+// ListDeviceSubscriptionsByDevice 返回关联到某台设备的最小非敏感订阅列表（供设备页展示）。
+func (s *Service) ListDeviceSubscriptionsByDevice(ctx context.Context, deviceID string) ([]DeviceLinkedSubscriptionDTO, error) {
 	devID := strings.TrimSpace(deviceID)
 	if devID == "" {
 		return nil, fmt.Errorf("%w: device id is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
@@ -482,8 +486,8 @@ func (s *Service) ListDeviceSubscriptionsByDevice(_ context.Context, deviceID st
 		instID := r.GetString("instance")
 		instName, ok := instNames[instID]
 		if !ok {
-			if inst, err := s.findInstance(instID); err == nil {
-				instName = inst.GetString("name")
+			if inst, err := s.getInstance(ctx, instID); err == nil {
+				instName = inst.Name
 			}
 			instNames[instID] = instName
 		}
@@ -502,9 +506,9 @@ func (s *Service) ListDeviceSubscriptionsByDevice(_ context.Context, deviceID st
 	return out, nil
 }
 
-// CreateDeviceSubscription 创建按设备订阅，仅本次返回明文 token（D7）。
+// CreateDeviceSubscription 创建按设备订阅，仅本次返回明文 token。
 func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, instanceID string, in DeviceSubscriptionInput) (*DeviceSubscriptionWithTokenDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -513,20 +517,27 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		return nil, err
 	}
 	devID := strings.TrimSpace(in.Device)
-	if devID != "" && s.deviceLookup != nil {
-		if _, exists, lErr := s.deviceLookup(ctx, devID); lErr != nil || !exists {
+	if devID != "" {
+		if s.deviceLookup == nil {
+			return nil, fmt.Errorf("%w: DeviceLookup", ErrDependencyMissing)
+		}
+		_, exists, lErr := s.deviceLookup(ctx, devID)
+		if lErr != nil {
+			return nil, fmt.Errorf("lookup device %q: %w", devID, lErr)
+		}
+		if !exists {
 			return nil, fmt.Errorf("%w: device %q not found", ErrInvalidInput, devID)
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		return nil, err
 	}
 	// 同实例名称唯一性校验
 	var dup []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"instance": inst.Id, "name": name}).
+		Where(dbx.HashExp{"instance": inst.ID, "name": name}).
 		Limit(1).
 		All(&dup); err == nil && len(dup) > 0 {
 		return nil, fmt.Errorf("%w: device subscription %q already exists on this instance", ErrConflict, name)
@@ -542,7 +553,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 	}
 
 	rec := core.NewRecord(col)
-	rec.Set("instance", inst.Id)
+	rec.Set("instance", inst.ID)
 	rec.Set("name", name)
 	rec.Set("device", devID)
 	rec.Set("token_hash", tokHash)
@@ -568,8 +579,8 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 		Target: rec.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id":           inst.Id,
-			"instance_name":         inst.GetString("name"),
+			"instance_id":           inst.ID,
+			"instance_name":         inst.Name,
 			"sub_name":              name,
 			"device_id":             devID,
 			"token_prefix":          tokPrefix,
@@ -581,7 +592,7 @@ func (s *Service) CreateDeviceSubscription(ctx context.Context, actor, ip, insta
 	})
 
 	return &DeviceSubscriptionWithTokenDTO{
-		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, rec, inst.GetString("name")),
+		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, rec, inst.Name),
 		Token:                 plainTok,
 	}, nil
 }
@@ -596,8 +607,15 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 	devID := strings.TrimSpace(in.Device)
-	if devID != "" && s.deviceLookup != nil {
-		if _, exists, lErr := s.deviceLookup(ctx, devID); lErr != nil || !exists {
+	if devID != "" {
+		if s.deviceLookup == nil {
+			return nil, fmt.Errorf("%w: DeviceLookup", ErrDependencyMissing)
+		}
+		_, exists, lErr := s.deviceLookup(ctx, devID)
+		if lErr != nil {
+			return nil, fmt.Errorf("lookup device %q: %w", devID, lErr)
+		}
+		if !exists {
 			return nil, fmt.Errorf("%w: device %q not found", ErrInvalidInput, devID)
 		}
 	}
@@ -618,18 +636,18 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		finalEn    bool
 	)
 	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		rec, fErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
+		rec, fErr := txApp.FindRecordById(collections.CollectionProxyDeviceSubscriptions, cleanID)
 		if fErr != nil {
 			return ErrNotFound
 		}
-		instRec, iErr := txApp.FindRecordById(migrations.CollectionMihomoInstances, rec.GetString("instance"))
+		instDTO, iErr := s.getInstanceInTx(ctx, txApp, rec.GetString("instance"))
 		if iErr != nil {
-			return ErrNotFound
+			return iErr
 		}
-		instID = instRec.Id
-		instName = instRec.GetString("name")
+		instID = instDTO.ID
+		instName = instDTO.Name
 
-		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+		col, cErr := txApp.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 		if cErr != nil {
 			return cErr
 		}
@@ -657,8 +675,8 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 			}
 		}
 
-		res, uErr := txApp.DB().NewQuery(`
-			UPDATE proxy_device_subscriptions
+		res, uErr := txApp.DB().NewQuery(
+			"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 			SET name = {:name},
 				device = {:device},
 				enabled = {:enabled},
@@ -692,7 +710,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 		if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
 			return ErrNotFound
 		}
-		fresh, rErr := txApp.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+		fresh, rErr := txApp.FindRecordById(collections.CollectionProxyDeviceSubscriptions, rec.Id)
 		if rErr != nil {
 			return rErr
 		}
@@ -726,7 +744,7 @@ func (s *Service) UpdateDeviceSubscription(ctx context.Context, actor, ip, subID
 
 // DeleteDeviceSubscription 删除按设备订阅（立即失效，旧 token 返回 404，§3.5）。
 func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -757,11 +775,11 @@ func (s *Service) DeleteDeviceSubscription(ctx context.Context, actor, ip, subID
 // 注意：本操作走定向 SQL UPDATE，不触发 PocketBase OnRecordUpdate 钩子与 realtime 事件。
 func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID string) (*DeviceSubscriptionWithTokenDTO, error) {
 	cleanID := strings.TrimSpace(subID)
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	inst, err := s.findInstance(rec.GetString("instance"))
+	inst, err := s.getInstance(ctx, rec.GetString("instance"))
 	if err != nil {
 		return nil, err
 	}
@@ -771,8 +789,8 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		return nil, err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	res, err := s.app.DB().NewQuery(`
-		UPDATE proxy_device_subscriptions
+	res, err := s.app.DB().NewQuery(
+		"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 		SET token_hash = {:hash},
 			token_prefix = {:prefix},
 			rotated_at = {:rotated_at},
@@ -791,7 +809,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 	if affected, rErr := res.RowsAffected(); rErr != nil || affected == 0 {
 		return nil, ErrNotFound
 	}
-	fresh, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, rec.Id)
+	fresh, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, rec.Id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -802,7 +820,7 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		Target: fresh.Id,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
-			"instance_id": inst.Id,
+			"instance_id": inst.ID,
 			"sub_name":    fresh.GetString("name"),
 			"old_prefix":  oldPrefix,
 			"new_prefix":  newPrefix,
@@ -810,26 +828,30 @@ func (s *Service) RotateDeviceSubscription(ctx context.Context, actor, ip, subID
 		IP: ip,
 	})
 	return &DeviceSubscriptionWithTokenDTO{
-		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, fresh, inst.GetString("name")),
+		DeviceSubscriptionDTO: s.deviceSubRecordToDTO(ctx, fresh, inst.Name),
 		Token:                 plainTok,
 	}, nil
 }
 
-// PreviewDeviceSubscription 生成按设备订阅的脱敏预览与全部 D5/§3.3/A3 告警（§5 / A3）。
+// PreviewDeviceSubscription 生成按设备订阅的脱敏预览与全部告警。
 func (s *Service) PreviewDeviceSubscription(ctx context.Context, subID string, override *DeviceSubscriptionPreviewInput) (*DeviceSubscriptionPreviewResponse, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, strings.TrimSpace(subID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	inst, err := s.findInstance(rec.GetString("instance"))
+	inst, err := s.getInstance(ctx, rec.GetString("instance"))
 	if err != nil {
 		return nil, err
 	}
-	if normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+	instSettings, err := s.getInstanceSettings(s.app, inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy instance settings: %w", err)
+	}
+	if instSettings.ProxyMode != ProxyModeFull {
 		return nil, fmt.Errorf("%w: 实例当前未处于代理全量接管模式（proxy_mode=full），无法下发设备订阅", ErrReadOnlyMode)
 	}
 
-	art, drifted, err := s.LoadOrBackfillDeployedArtifact(ctx, inst.Id)
+	art, drifted, err := s.LoadOrBackfillDeployedArtifact(ctx, inst.ID)
 	if err != nil {
 		if errors.Is(err, ErrDeployedArtifactMissing) {
 			return nil, fmt.Errorf("%w: 实例尚未生成已部署记录，需要先 Apply 一次", ErrDeployedArtifactMissing)
@@ -984,7 +1006,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	if err != nil {
 		fail()
 		return
@@ -1004,19 +1026,24 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	inst, err := s.findInstance(subRec.GetString("instance"))
-	if err != nil || !inst.GetBool("enabled") || normalizeProxyMode(inst.GetString("proxy_mode")) != ProxyModeFull {
+	ctx := r.Context()
+	inst, err := s.getInstance(ctx, subRec.GetString("instance"))
+	if err != nil || !inst.Enabled {
+		fail()
+		return
+	}
+	instSettings, sErr := s.getInstanceSettings(s.app, inst.ID)
+	if sErr != nil || instSettings.ProxyMode != ProxyModeFull {
 		fail()
 		return
 	}
 
-	ctx := r.Context()
-	applyState := decodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-	lastApplySHA := strings.TrimSpace(inst.GetString("last_proxy_apply_sha256"))
+	applyState := instSettings.LastApplyState
+	lastApplySHA := instSettings.LastApplySHA256
 	deployedRef := strings.TrimSpace(applyState.DeployedRef)
 
 	compileFn := func(loadCtx context.Context) (*DeviceSubCompileOutput, error) {
-		art, _, err := s.LoadOrBackfillDeployedArtifact(loadCtx, inst.Id)
+		art, _, err := s.LoadOrBackfillDeployedArtifact(loadCtx, inst.ID)
 		if err != nil || art == nil {
 			if err == nil {
 				err = ErrDeployedArtifactMissing
@@ -1039,12 +1066,12 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 			subRec.Id,
 			tokHash,
 			subRec.GetString("updated"),
-			inst.Id,
+			inst.ID,
 			lastApplySHA,
 			deployedRef,
 			strings.TrimSpace(applyState.DeployedAt),
 		}, "\x00")
-		compiled, _, err = s.subCache.GetOrLoad(ctx, cacheKey, inst.Id, subRec.Id, compileFn)
+		compiled, _, err = s.subCache.GetOrLoad(ctx, cacheKey, inst.ID, subRec.Id, compileFn)
 	} else {
 		compiled, err = compileFn(ctx)
 	}
@@ -1062,8 +1089,8 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 	if s.beforeSubFetchUpdate != nil {
 		s.beforeSubFetchUpdate(subRec.Id)
 	}
-	res, uErr := s.app.DB().NewQuery(`
-		UPDATE proxy_device_subscriptions
+	res, uErr := s.app.DB().NewQuery(
+		"UPDATE " + collections.CollectionProxyDeviceSubscriptions + `
 		SET fetch_count = fetch_count + 1,
 			last_fetched_at = {:at},
 			last_fetched_ip = {:ip}
@@ -1097,7 +1124,7 @@ func (s *Service) ServeDeviceSubscription(w http.ResponseWriter, r *http.Request
 		Detail: map[string]any{
 			"sub_id":       subRec.Id,
 			"sub_name":     subRec.GetString("name"),
-			"instance_id":  inst.Id,
+			"instance_id":  inst.ID,
 			"token_prefix": subRec.GetString("token_prefix"),
 			"format":       subRec.GetString("format"),
 			"user_agent":   ua,

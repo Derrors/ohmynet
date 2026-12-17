@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/device"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -19,7 +19,7 @@ import (
 // RefreshAllStatuses 按联动项只读刷新所有已启用 Exposure 的健康状态（每 5 分钟执行一次，M3d §6）。
 // 严格只读外部模块，绝不自动修复或自动切换策略（D5）。
 func (s *Service) RefreshAllStatuses(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return
 	}

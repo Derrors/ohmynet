@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"regexp"
 	"strings"
 
@@ -22,9 +23,9 @@ func init() {
 
 func upSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 	// 1. 为 secrets 新增只读系统所有者字段（system_owner，形如 "agent:<agentID>"）。
-	secCol, err := app.FindCollectionByNameOrId(CollectionSecrets)
+	secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
-		return fmt.Errorf("find %s: %w", CollectionSecrets, err)
+		return fmt.Errorf("find %s: %w", collections.CollectionSecrets, err)
 	}
 	if secCol.Fields.GetByName("system_owner") == nil {
 		secCol.Fields.Add(&core.TextField{
@@ -32,16 +33,16 @@ func upSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 			Max:  128,
 		})
 		if err := app.Save(secCol); err != nil {
-			return fmt.Errorf("add system_owner to %s: %w", CollectionSecrets, err)
+			return fmt.Errorf("add system_owner to %s: %w", collections.CollectionSecrets, err)
 		}
 	}
 
 	// 2. 存量回填：仅当同时满足命名格式、精确系统说明、且恰好被单一 agent 的 frps 配置引用时才回填 system_owner。
 	refsBySecret := make(map[string]map[string]struct{})
-	if cfgCol, cErr := app.FindCollectionByNameOrId(CollectionAgentFRPSConfigs); cErr == nil {
+	if cfgCol, cErr := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs); cErr == nil {
 		var cfgRecs []*core.Record
 		if err := app.RecordQuery(cfgCol).All(&cfgRecs); err != nil {
-			return fmt.Errorf("list %s for secret system_owner backfill: %w", CollectionAgentFRPSConfigs, err)
+			return fmt.Errorf("list %s for secret system_owner backfill: %w", collections.CollectionAgentFRPSConfigs, err)
 		}
 		for _, cfg := range cfgRecs {
 			agentID := strings.TrimSpace(cfg.GetString("agent"))
@@ -63,7 +64,7 @@ func upSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 
 	var secRecs []*core.Record
 	if err := app.RecordQuery(secCol).All(&secRecs); err != nil {
-		return fmt.Errorf("list %s for system_owner backfill: %w", CollectionSecrets, err)
+		return fmt.Errorf("list %s for system_owner backfill: %w", collections.CollectionSecrets, err)
 	}
 	for _, rec := range secRecs {
 		if strings.TrimSpace(rec.GetString("system_owner")) != "" {
@@ -90,7 +91,7 @@ func upSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 	}
 
 	// 3. 删除 frp_servers 与 frp_visitors 中永不被写入的 owned_by 字段（frp_proxies 保留 owned_by）。
-	for _, colName := range []string{CollectionFRPServers, CollectionFRPVisitors} {
+	for _, colName := range []string{collections.CollectionFRPServers, collections.CollectionFRPVisitors} {
 		col, err := app.FindCollectionByNameOrId(colName)
 		if err != nil {
 			return fmt.Errorf("find %s: %w", colName, err)
@@ -107,7 +108,7 @@ func upSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 }
 
 func downSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
-	for _, colName := range []string{CollectionFRPServers, CollectionFRPVisitors} {
+	for _, colName := range []string{collections.CollectionFRPServers, collections.CollectionFRPVisitors} {
 		if col, err := app.FindCollectionByNameOrId(colName); err == nil {
 			if col.Fields.GetByName("owned_by") == nil {
 				col.Fields.Add(&core.TextField{
@@ -120,11 +121,11 @@ func downSecretSystemOwnerAndTunnelOwnedBy(app core.App) error {
 			}
 		}
 	}
-	if secCol, err := app.FindCollectionByNameOrId(CollectionSecrets); err == nil {
+	if secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets); err == nil {
 		if secCol.Fields.GetByName("system_owner") != nil {
 			secCol.Fields.RemoveByName("system_owner")
 			if err := app.Save(secCol); err != nil {
-				return fmt.Errorf("remove system_owner from %s: %w", CollectionSecrets, err)
+				return fmt.Errorf("remove system_owner from %s: %w", collections.CollectionSecrets, err)
 			}
 		}
 	}

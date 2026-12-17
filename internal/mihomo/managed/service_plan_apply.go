@@ -9,8 +9,8 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -31,13 +31,21 @@ func (s *Service) PreviewApply(ctx context.Context, instanceID string) (*PlanPre
 
 // PreviewRollback 为指定实例生成「回滚到指定加密快照」的 Plan 预览（同样经由 Executor、审计与前置哈希校验）。
 func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID string) (*PlanPreviewResponse, error) {
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
 	inst, configPath, err := s.requireManagedInstance(instanceID)
 	if err != nil {
 		return nil, err
 	}
-	// M3：full 模式下禁用 M3a 整文件回滚（避免漏还原 provider 文件、跳过覆盖告警或破坏 last_proxy_apply_sha256），
-	// 请改用 proxy 配置快照回滚接口（支持 scope=proxy_keys 或 scope=full_file，A4 #2）。
-	if strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full") {
+	// full 模式下禁用整文件托管回滚（避免漏还原 provider 文件或破坏已部署状态），
+	// 请改用 proxy 配置快照回滚接口（支持 scope=proxy_keys 或 scope=full_file）。
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy mode before rollback preview: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
 		return nil, fmt.Errorf("%w: instance is in proxy_mode=full; use proxy snapshot rollback (scope=proxy_keys or full_file) instead", ErrConflict)
 	}
 	target := targetForInstance(inst.GetString("name"))
@@ -72,8 +80,10 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 
 	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
 	changes := diffManagedSnapshots(curInspected.ManagedItems, targetInspected.ManagedItems)
-	warnings := []WarningItem{
-		{Code: WarnReloadTunInterrupt},
+	noop := curInspected.SHA256 == targetInspected.SHA256
+	warnings := make([]WarningItem, 0, 4)
+	if !noop {
+		warnings = append(warnings, WarningItem{Code: WarnReloadTunInterrupt})
 	}
 	if !targetInspected.StoreSelected {
 		warnings = append(warnings, WarningItem{Code: WarnRollbackStoreSelectedOff})
@@ -94,7 +104,6 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		})
 	}
 
-	noop := curInspected.SHA256 == targetInspected.SHA256
 	if !noop {
 		warnings = append(warnings, WarningItem{Code: WarnRollbackDBOutOfSync})
 	}
@@ -133,6 +142,8 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		instanceName:       inst.GetString("name"),
 		target:             target,
 		snapshotTarget:     snapTarget,
+		configPath:         configPath,
+		reloadPath:         strings.TrimSpace(inst.GetString("reload_path")),
 		mode:               "rollback",
 		rollbackSnapshotID: snap.ID,
 		beforeSHA256:       curInspected.SHA256,
@@ -175,9 +186,17 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 }
 
 func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendingPlan, error) {
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return nil, err
+	}
 	inst, configPath, err := s.requireManagedInstance(instanceID)
 	if err != nil {
 		return nil, err
+	}
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy mode for managed plan: %w", err)
 	}
 	target := targetForInstance(inst.GetString("name"))
 	snapTarget := snapshotTargetForInstance(inst.Id)
@@ -192,7 +211,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 	}
 
 	editOpts := EditOptions{
-		SkipRules: strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full"),
+		SkipRules: strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full"),
 	}
 	editRes, err := EditConfigWithOptions(origBytes, entries, editOpts)
 	if err != nil {
@@ -210,6 +229,18 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 	addCount, removeCount := countChanges(editRes.Changes)
 	snapNote := fmt.Sprintf("backup before apply (+%d / -%d)", addCount, removeCount)
 
+	previewWarnings := editRes.Warnings
+	if noop {
+		filtered := make([]WarningItem, 0, len(editRes.Warnings))
+		for _, w := range editRes.Warnings {
+			if w.Code == WarnReloadTunInterrupt {
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		previewWarnings = filtered
+	}
+
 	preview := &PlanPreviewResponse{
 		PlanID:       planID,
 		InstanceID:   inst.Id,
@@ -220,7 +251,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		AfterSHA256:  editRes.AfterSHA256,
 		Noop:         noop,
 		Changes:      nonNilChanges(editRes.Changes),
-		Warnings:     editRes.Warnings,
+		Warnings:     previewWarnings,
 	}
 
 	pending := &pendingPlan{
@@ -229,6 +260,8 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		instanceName:       inst.GetString("name"),
 		target:             target,
 		snapshotTarget:     snapTarget,
+		configPath:         configPath,
+		reloadPath:         strings.TrimSpace(inst.GetString("reload_path")),
 		mode:               "apply",
 		beforeSHA256:       editRes.BeforeSHA256,
 		afterSHA256:        editRes.AfterSHA256,
@@ -261,7 +294,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		ID:      planID,
 		Source:  fmt.Sprintf("mihomo_config:apply:%s", inst.Id),
 		Changes: []reconcile.Change{change},
-		Warns:   FormatPlanWarns(editRes.Warnings),
+		Warns:   FormatPlanWarns(previewWarnings),
 	}
 	return pending, nil
 }
@@ -281,6 +314,49 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	lock.Lock()
 	defer lock.Unlock()
 
+	// 持实例锁后先复核实例托管状态、路径一致性以及 OpNoop 下的磁盘文件哈希，
+	// 防止 Executor 短路 OpNoop 导致过期/被篡改的计划返回 200 并误清并发新产生的告警。
+	var preErr error
+	inst, configPath, reqErr := s.requireManagedInstance(pending.instanceID)
+	if reqErr != nil {
+		preErr = reqErr
+	} else {
+		curReloadPath := strings.TrimSpace(inst.GetString("reload_path"))
+		if configPath != strings.TrimSpace(pending.configPath) || curReloadPath != strings.TrimSpace(pending.reloadPath) {
+			preErr = fmt.Errorf("%w: instance config path changed since preview, please re-preview plan", ErrConfigModifiedExternally)
+		} else if isPendingPlanNoop(pending) {
+			curHash, _, hErr := HashRegularConfigWithFS(s.getFS(), configPath)
+			if hErr != nil {
+				preErr = hErr
+			} else if curHash != pending.beforeSHA256 {
+				preErr = fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
+			}
+		}
+	}
+	if preErr != nil {
+		changesCount := 0
+		if pending.preview != nil {
+			changesCount = len(pending.preview.Changes)
+		}
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  actor,
+			Action: "mihomo.managed." + pending.mode,
+			Target: pending.target,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"plan_id":              pending.id,
+				"instance_id":          pending.instanceID,
+				"before_sha256":        pending.beforeSHA256,
+				"after_sha256":         pending.afterSHA256,
+				"changes_count":        changesCount,
+				"rollback_snapshot_id": pending.rollbackSnapshotID,
+				"error":                preErr.Error(),
+			},
+			IP: ip,
+		})
+		return nil, preErr
+	}
+
 	// 通过 reconcile.Change.Payload 显式传递运行时执行载荷与操作者，避免 context.WithValue 隐式旁路。
 	execPlan := *pending.plan
 	execChanges := make([]reconcile.Change, len(pending.plan.Changes))
@@ -294,6 +370,21 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	execPlan.Changes = execChanges
 
 	res, execErr := s.reconciler.Execute(ctx, actor, &execPlan)
+
+	// 托管块手动或自动应用成功时，持实例锁同步记录/清除结构化告警（无告警时清除历史告警），
+	// 并携带本次应用的路径基线防止覆盖并发实例复位。
+	if execErr == nil {
+		if ps, psErr := s.requireProxyStateBridge(); psErr == nil {
+			stepWarns := collectReconcileStepWarnings(res)
+			if recErr := ps.RecordApplyWarnings(ctx, pending.instanceID, stepWarns, ApplyWarningsBaseline{
+				CheckPaths: true,
+				ConfigPath: pending.configPath,
+				ReloadPath: pending.reloadPath,
+			}); recErr != nil {
+				s.logger.Warn("failed to persist managed apply warnings to proxy instance settings", "instance_id", pending.instanceID, "error", recErr)
+			}
+		}
+	}
 
 	// 额外记录一条含操作者 IP 的摘要审计（绝不含正文）
 	auditResult := audit.ResultOK
@@ -318,6 +409,24 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	return res, execErr
 }
 
+func isPendingPlanNoop(pending *pendingPlan) bool {
+	if pending == nil {
+		return false
+	}
+	if pending.preview != nil && pending.preview.Noop {
+		return true
+	}
+	if pending.plan == nil || len(pending.plan.Changes) == 0 {
+		return false
+	}
+	for _, ch := range pending.plan.Changes {
+		if ch.Op != reconcile.OpNoop {
+			return false
+		}
+	}
+	return true
+}
+
 // ApplyChange 实现 reconcile.Module：执行单步配置文件修改、加密快照、原子写回、重载、写后校验与策略组恢复。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	if proxyPayload, ok := c.Payload[payloadKeyProxyFull].(*proxyFullExecPayload); ok && proxyPayload != nil {
@@ -332,6 +441,8 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return err
 	}
+	pending.configPath = configPath
+	pending.reloadPath = strings.TrimSpace(inst.GetString("reload_path"))
 
 	// 第 1 步：前置哈希检查（同时读取权限与属主，拒绝符号链接 S11）
 	origBytes, origStat, err := readRegularConfigFile(configPath)
@@ -346,15 +457,23 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 		return fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
 	}
 
-	// 第 2 步：加密保存当前全文快照（D4，M3：按实例 ID 归档 mihomo_config:<instance_id>）；
+	ps, err := s.requireProxyStateBridge()
+	if err != nil {
+		return err
+	}
+	proxyState, err := ps.GetProxyState(ctx, inst.Id)
+	if err != nil {
+		return fmt.Errorf("read proxy state before managed apply: %w", err)
+	}
+
+	// 第 2 步：加密保存当前全文快照（按实例 ID 归档 mihomo_config:<instance_id>）；
 	// full 模式下连同当前 provider 文件一起打包为 Bundle 快照，保持与 proxy 回滚路径一致。
 	now := s.now().UTC()
 	snapContent := string(origBytes)
-	isFullMode := strings.EqualFold(strings.TrimSpace(inst.GetString("proxy_mode")), "full")
+	isFullMode := strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full")
 	if isFullMode {
 		if origProvs, _, pErr := ReadAllManagedProviderFiles(s.getFS(), configPath); pErr == nil {
-			prevSt := DecodeProxyApplyState(inst.GetRaw("last_proxy_apply_state"))
-			if bJSON, bErr := EncodeSnapshotBundleWithManaged(origBytes, origProvs, prevSt.ManagedProviderFiles); bErr == nil {
+			if bJSON, bErr := EncodeSnapshotBundleWithManaged(origBytes, origProvs, proxyState.LastApplyState.ManagedProviderFiles); bErr == nil {
 				snapContent = bJSON
 			}
 		}
@@ -433,16 +552,14 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	// 写入与校验全部通过，清理回滚暂存态
 	s.popWrittenState(stateKey)
 
-	// B1：full 模式下若托管块写入前的哈希等于 last_proxy_apply_sha256，同步推进 last_proxy_apply_sha256 到写入后哈希，
-	// 防止后续 A5 rule_direct 与 D6 订阅自动应用将其误判为「外部修改」而永久卡死。
+	// full 模式下若托管块写入前的哈希等于已部署哈希，经由 proxy 接口以 CAS 语义推进到写入后哈希，
+	// 防止后续漂移检测或自动应用误判为外部修改；若保存失败则返回结构化告警。
 	if isFullMode {
-		if freshInst, fErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id); fErr == nil {
-			if strings.TrimSpace(freshInst.GetString("last_proxy_apply_sha256")) == pending.beforeSHA256 {
-				freshInst.Set("last_proxy_apply_sha256", pending.afterSHA256)
-				if saveErr := s.app.Save(freshInst); saveErr != nil {
-					s.logger.Warn("failed to advance last_proxy_apply_sha256 after managed apply", "instance_id", inst.Id, "error", saveErr)
-				}
-			}
+		if saveErr := ps.AdvanceProxyApplySHA(ctx, inst.Id, pending.beforeSHA256, pending.afterSHA256); saveErr != nil {
+			s.logger.Warn("failed to advance proxy last_apply_sha256 after managed apply", "instance_id", inst.Id, "error", saveErr)
+			reconcile.AddStepWarningCode(ctx, WarnProxyApplyStateSaveFailed, map[string]any{
+				"error": redact.TextWithKey(s.redactKey, saveErr.Error()),
+			})
 		}
 	}
 

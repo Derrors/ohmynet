@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/ingress"
@@ -36,7 +37,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -351,7 +351,7 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certCol, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,6 +443,14 @@ func TestM7InboundFullIsolatedE2EAndD8Privacy(t *testing.T) {
 		LocalPort: tcpBackendPort,
 		Enabled:   &tlsFalse,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// 经 Reconciler 预览并应用后启动 frpc。
+	tunPreview, err := svcs.Tunnel.PreviewPendingChanges(ctx, adminRes.User.ID, srvDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcs.Tunnel.ApplyPendingPlan(ctx, adminRes.User.ID, "127.0.0.1", tunPreview.PlanID); err != nil {
 		t.Fatal(err)
 	}
 	// 直到即将启动 frpc 触发 frps 打开 remotePort 前才释放占位监听。

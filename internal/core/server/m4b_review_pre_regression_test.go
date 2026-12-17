@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -53,7 +53,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "b2-disjoint")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 1. 并发 Update 与 Rotate，验证彼此修改的列全部保留。
 	const wantTemplate = "mixed-port: 17890\nmode: rule\n"
@@ -80,7 +80,7 @@ func TestM4bB2UpdateAndRotateDisjointColumnsAndNoFetchAuditOnReject(t *testing.T
 	if rotErr != nil || updErr != nil {
 		t.Fatalf("concurrent rotate/update errors: rot=%v upd=%v", rotErr, updErr)
 	}
-	rec, err := e.app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, sub.ID)
+	rec, err := e.app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, sub.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m2-all-four")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	// 准备一个由本地 httptest 提供的 subscription 来源用于路径 3（订阅自动应用）。
 	var subBody atomic.Value
@@ -162,10 +162,11 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 		t.Fatalf("ApplyPlan init: %v", err)
 	}
 	// 开启 auto_apply_subscriptions 与 auto_apply_owned。
-	if _, err := e.svcs.Proxy.UpdateInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, true); err != nil {
+	autoOn := true
+	if _, err := e.svcs.Proxy.ApplyInstanceSettings(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatalf("enable auto_apply_subscriptions: %v", err)
 	}
-	instRec, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	instRec, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	instRec.Set("auto_apply_owned", true)
 	if err := e.app.Save(instRec); err != nil {
 		t.Fatal(err)
@@ -173,13 +174,13 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 
 	// 注入密钥库故障钩子（同时拦截 Update 与 Create，以覆盖已有与新建两种情况）。
 	var failArtifact atomic.Bool
-	e.app.OnRecordUpdate(migrations.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
+	e.app.OnRecordUpdate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
 		if failArtifact.Load() && strings.HasPrefix(ev.Record.GetString("name"), "proxy-deployed-") {
 			return errors.New("injected secret update failure")
 		}
 		return ev.Next()
 	})
-	e.app.OnRecordCreate(migrations.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
+	e.app.OnRecordCreate(collections.CollectionSecrets).BindFunc(func(ev *core.RecordEvent) error {
 		if failArtifact.Load() && strings.HasPrefix(ev.Record.GetString("name"), "proxy-deployed-") {
 			return errors.New("injected secret create failure")
 		}
@@ -188,8 +189,7 @@ func TestM4bDeployedArtifactSaveFailureAllFourPaths(t *testing.T) {
 
 	assertClearedAndAudited := func(pathName string, prevAudits int) {
 		t.Helper()
-		instNow, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
-		if ref := proxyApplyStateDeployedRef(instNow); ref != "" {
+		if ref := proxyApplyStateDeployedRef(e.app, e.instID); ref != "" {
 			t.Fatalf("%s: expected deployed_ref cleared on save failure, still got %q", pathName, ref)
 		}
 		if got := countAuditByAction(t, e.svcs, "proxy.deployed_artifact.save_failed"); got <= prevAudits {
@@ -302,7 +302,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
 	sub := zzM4bCreateSub(t, e, "m3-cas")
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 
 	const markerC1 = "m3-c1-older.example.com"
 	const markerC2 = "m3-c2-newer.example.com"
@@ -331,14 +331,14 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 			t.Errorf("write c2 in hook: %v", wErr)
 			return
 		}
-		instNow, fErr := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+		settingsNow, fErr := e.app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", e.instID)
 		if fErr != nil {
-			t.Errorf("find inst in hook: %v", fErr)
+			t.Errorf("find settings in hook: %v", fErr)
 			return
 		}
-		instNow.Set("last_proxy_apply_sha256", managed.SHA256Hex(c2Bytes))
-		if sErr := e.app.Save(instNow); sErr != nil {
-			t.Errorf("save inst sha in hook: %v", sErr)
+		settingsNow.Set("last_apply_sha256", managed.SHA256Hex(c2Bytes))
+		if sErr := e.app.Save(settingsNow); sErr != nil {
+			t.Errorf("save settings sha in hook: %v", sErr)
 		}
 	})
 	defer e.svcs.Proxy.SetBeforeSaveDeployedHookForTest(nil)
@@ -348,14 +348,13 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 		t.Fatalf("ApplyPlan: err=%v res=%+v", err, res)
 	}
 	if !hookFired.Load() {
-		t.Fatalf("expected M3 interleaving hook to fire")
+		t.Fatalf("expected interleaving hook to fire")
 	}
 	if len(res.Warnings) == 0 {
-		t.Fatalf("M3: expected warning when CAS rejected stale C1 deployed artifact")
+		t.Fatalf("expected warning when CAS rejected stale C1 deployed artifact")
 	}
-	instAfter, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
-	if ref := proxyApplyStateDeployedRef(instAfter); ref != "" {
-		t.Fatalf("M3: expected deployed_ref cleared on CAS mismatch, got %q", ref)
+	if ref := proxyApplyStateDeployedRef(e.app, e.instID); ref != "" {
+		t.Fatalf("expected deployed_ref cleared on CAS mismatch, got %q", ref)
 	}
 
 	// /sub 应通过哈希补建返回 C2，而非旧的 C1！
@@ -376,7 +375,7 @@ func TestM4bM3DeployedArtifactInterleavingCASGuard(t *testing.T) {
 func TestM4bM9SecretCountMatchesInstancesAndM10ReimportNoopApply(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	sub1 := zzM4bCreateSub(t, e, "m9-inst1")
 
 	if got := countDeployedSecrets(t, e.svcs); got != 1 {
@@ -402,7 +401,7 @@ rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	col, _ := e.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, _ := e.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst2 := core.NewRecord(col)
 	inst2.Set("name", "zz2")
 	inst2.Set("controller_url", ctrlSrv2.URL)
@@ -410,7 +409,6 @@ rules:
 	inst2.Set("config_path", cfgPath2)
 	inst2.Set("reload_path", cfgPath2)
 	inst2.Set("manage_config", true)
-	inst2.Set("proxy_mode", "off")
 	inst2.Set("enabled", true)
 	if err := e.app.Save(inst2); err != nil {
 		t.Fatal(err)
@@ -500,7 +498,7 @@ rules:
 func TestM4bS5RateLimiterDistinctIPv4ChurnAndIPv6Slash64Bucketing(t *testing.T) {
 	t.Parallel()
 	e := zzSetupFull(t)
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	hit := func(ip string) int {
 		req := httptest.NewRequest(http.MethodGet, "/sub/s5-unknown-token", nil)
 		if strings.Contains(ip, ":") {

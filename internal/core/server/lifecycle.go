@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -69,10 +70,102 @@ type Services struct {
 	auditDrain  schedule.Runner
 }
 
-// Start 按依赖顺序启动全部后台调度服务及自更新待补写审计恢复/排空协程。
-func (s *Services) Start(ctx context.Context) {
+const (
+	refModMihomo   = "mihomo"
+	refModDDNS     = "ddns"
+	refModACME     = "acme"
+	refModIngress  = "ingress"
+	refModTunnel   = "tunnel"
+	refModAgent    = "agent"
+	refModExposure = "exposure"
+	refModProxy    = "proxy"
+	refModDevice   = "device"
+	refModTraffic  = "traffic"
+)
+
+var (
+	requiredSecretRefModules = []string{
+		refModMihomo,
+		refModDDNS,
+		refModACME,
+		refModIngress,
+		refModTunnel,
+		refModAgent,
+		refModExposure,
+		refModProxy,
+		refModDevice,
+		refModTraffic,
+	}
+	requiredDDNSProviderRefModules = []string{
+		refModACME,
+		refModExposure,
+	}
+)
+
+// ValidateRequiredDeps 校验全部依赖延迟注入或引用检查器注册的子服务均已完成必需依赖装配。
+func (s *Services) ValidateRequiredDeps() error {
 	if s == nil {
-		return
+		return nil
+	}
+	var errs []error
+	if s.Secret != nil {
+		if err := s.Secret.ValidateNamedRefCheckers(requiredSecretRefModules...); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.DDNS != nil {
+		if err := s.DDNS.ValidateNamedProviderRefCheckers(requiredDDNSProviderRefModules...); err != nil {
+			errs = append(errs, err)
+		}
+		if err := s.DDNS.ValidateIPSourceRefChecker(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.ACME != nil {
+		if err := s.ACME.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Ingress != nil {
+		if err := s.Ingress.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Tunnel != nil {
+		if err := s.Tunnel.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Agent != nil {
+		if err := s.Agent.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.MihomoManaged != nil {
+		if err := s.MihomoManaged.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Proxy != nil {
+		if err := s.Proxy.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.Traffic != nil {
+		if err := s.Traffic.ValidateRequiredDeps(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Start 校验必需依赖并按依赖顺序启动全部后台调度服务及自更新待补写审计恢复/排空协程。
+func (s *Services) Start(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,48 +174,66 @@ func (s *Services) Start(ctx context.Context) {
 	s.schedMu.Lock()
 	if s.schedCancel != nil {
 		s.schedMu.Unlock()
-		return
+		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.schedCancel = cancel
 	s.schedMu.Unlock()
 
-	logger := s.log()
-
 	if s.Netdiag != nil {
 		s.Netdiag.Start(runCtx)
 	}
 	if s.DDNS != nil {
-		s.DDNS.Start(runCtx)
+		if err := s.DDNS.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Traffic != nil {
-		s.Traffic.Start(runCtx)
+		if err := s.Traffic.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.ACME != nil {
-		s.ACME.Start(runCtx)
+		if err := s.ACME.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Ingress != nil {
 		if startErr := s.Ingress.Start(runCtx); startErr != nil {
-			logger.Warn("ingress startup encountered error", "error", startErr)
+			s.Stop()
+			return startErr
 		}
 	}
 	if s.Tunnel != nil {
-		s.Tunnel.Start(runCtx)
+		if err := s.Tunnel.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Agent != nil {
-		s.Agent.Start(runCtx)
+		if err := s.Agent.Start(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Exposure != nil {
 		s.Exposure.Start(runCtx)
 	}
 	if s.Proxy != nil {
-		s.Proxy.StartScheduler(runCtx)
+		if err := s.Proxy.StartScheduler(runCtx); err != nil {
+			s.Stop()
+			return err
+		}
 	}
 	if s.Device != nil {
 		s.Device.Start(runCtx)
 	}
 
 	s.StartAuditDrain(runCtx)
+	return nil
 }
 
 // StartAuditDrain 在服务启动后恢复意外崩溃残留的 .draining-* 更新审计文件并受控周期排空待补写队列。

@@ -2,16 +2,12 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"slices"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionPortMappings 存储由 device 模块独占读写的受管 UPnP IGD 端口映射（M6b §2）。
-	CollectionPortMappings = "port_mappings"
 )
 
 func init() {
@@ -20,32 +16,32 @@ func init() {
 
 func upM6bPortMapping(app core.App) error {
 	if err := createPortMappingsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionPortMappings, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionPortMappings, err)
 	}
 	if err := upgradeExposuresForM6b(app); err != nil {
-		return fmt.Errorf("upgrade %s for M6b: %w", CollectionExposures, err)
+		return fmt.Errorf("upgrade %s for M6b: %w", collections.CollectionExposures, err)
 	}
 	return nil
 }
 
 func downM6bPortMapping(app core.App) error {
 	if err := downgradeExposuresForM6b(app); err != nil {
-		return fmt.Errorf("downgrade %s for M6b: %w", CollectionExposures, err)
+		return fmt.Errorf("downgrade %s for M6b: %w", collections.CollectionExposures, err)
 	}
-	if col, err := app.FindCollectionByNameOrId(CollectionPortMappings); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings); err == nil {
 		if err := app.Delete(col); err != nil {
-			return fmt.Errorf("delete collection %s: %w", CollectionPortMappings, err)
+			return fmt.Errorf("delete collection %s: %w", collections.CollectionPortMappings, err)
 		}
 	}
 	return nil
 }
 
 func createPortMappingsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionPortMappings); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionPortMappings)
+	col := core.NewBaseCollection(collections.CollectionPortMappings)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -140,7 +136,7 @@ func createPortMappingsCollection(app core.App) error {
 }
 
 func upgradeExposuresForM6b(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionExposures)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return err
 	}
@@ -178,7 +174,7 @@ func upgradeExposuresForM6b(app core.App) error {
 }
 
 func downgradeExposuresForM6b(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionExposures)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil
 	}

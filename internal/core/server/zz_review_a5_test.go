@@ -12,12 +12,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -64,7 +64,7 @@ func zzSetupFull(t *testing.T) *zzEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	col, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(col)
 	inst.Set("name", "zz")
 	inst.Set("controller_url", ctrlSrv.URL)
@@ -72,7 +72,6 @@ func zzSetupFull(t *testing.T) *zzEnv {
 	inst.Set("config_path", cfgPath)
 	inst.Set("reload_path", cfgPath)
 	inst.Set("manage_config", true)
-	inst.Set("proxy_mode", "off")
 	inst.Set("enabled", true)
 	if err := app.Save(inst); err != nil {
 		t.Fatal(err)
@@ -100,7 +99,7 @@ func zzSetupFull(t *testing.T) *zzEnv {
 }
 
 func (e *zzEnv) set(t *testing.T, field string, v any) {
-	r, _ := e.app.FindRecordById(migrations.CollectionMihomoInstances, e.instID)
+	r, _ := e.app.FindRecordById(collections.CollectionMihomoInstances, e.instID)
 	r.Set(field, v)
 	if err := e.app.Save(r); err != nil {
 		t.Fatal(err)

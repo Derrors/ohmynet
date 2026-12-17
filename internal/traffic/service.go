@@ -17,6 +17,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/geoip"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -54,6 +55,7 @@ type ServiceConfig struct {
 	NetMgr      *netx.Manager
 	Secrets     geoip.SecretResolver
 	Audit       audit.Recorder
+	UserLookup  streamguard.UserLookupFunc
 	Logger      *slog.Logger
 	Clock       func() time.Time
 
@@ -117,6 +119,7 @@ type Service struct {
 	mihomo         InstanceProvider
 	secrets        geoip.SecretResolver
 	audit          audit.Recorder
+	userLookup     streamguard.UserLookupFunc
 	logger         *slog.Logger
 	clock          func() time.Time
 
@@ -129,6 +132,7 @@ type Service struct {
 	inboundRouteSrc  InboundRouteDrainSource
 	inboundTunnelSrc InboundTunnelDrainSource
 	inboundLabels    InboundLabelResolver
+	deviceIPIndex    DeviceIPIndexReader
 	inboundFlushMu   sync.Mutex
 	inboundPending   *inboundPendingBuffer
 
@@ -432,6 +436,9 @@ func (s *Service) withConsistentRead(
 
 // NewService 初始化流量服务及其内部组件（打开独立的 traffic.db 并完成迁移）。
 func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.UserLookup == nil {
+		return nil, errors.New("traffic service requires UserLookup")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -530,6 +537,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		mihomo:               cfg.Mihomo,
 		secrets:              cfg.Secrets,
 		audit:                cfg.Audit,
+		userLookup:           cfg.UserLookup,
 		logger:               logger,
 		clock:                clock,
 		flushInterval:        cfg.FlushInterval,
@@ -591,12 +599,15 @@ func (s *Service) GeoIP() *geoip.Service { return s.geo }
 // WS 返回 WebSocket 推送与一次性票据服务。
 func (s *Service) WS() *WSServer { return s.ws }
 
-// Start 启动所有已启用采集的 mihomo 实例采集器以及分层保留清理后台任务。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖后启动所有已启用采集的 mihomo 实例采集器以及分层保留清理后台任务。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	s.colMu.Lock()
 	if s.started || s.stopped {
 		s.colMu.Unlock()
-		return
+		return nil
 	}
 	s.started = true
 	s.colMu.Unlock()
@@ -615,6 +626,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	}
+	return nil
 }
 
 func (s *Service) recoverPendingInstanceCleanups(ctx context.Context, existingInstances []mihomo.InstanceDTO) {

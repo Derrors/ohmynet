@@ -10,9 +10,9 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/tlsutil"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -105,7 +105,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 
 	var agentRec *core.Record
 	err = s.app.RunInTransaction(func(txApp core.App) error {
-		agCol, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionAgents)
+		agCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgents)
 		if cErr != nil {
 			return cErr
 		}
@@ -137,7 +137,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 			return mapSaveError(err, "agent name already exists")
 		}
 
-		cfgCol, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+		cfgCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 		if cErr != nil {
 			return cErr
 		}
@@ -190,7 +190,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 
 // ListAgents 列出所有已配对 VPS agent（不含凭据明文）。
 func (s *Service) ListAgents(_ context.Context) ([]AgentDTO, error) {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents)
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
 		return nil, err
 	}
@@ -406,18 +406,20 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 		return err
 	}
 
-	// Q4 #1：存在关联 frp_server 时一律返回 409 Conflict（强制删除同样受限）。
+	// 存在关联 frp_server 时一律返回 409 Conflict（强制删除同样受限）；
+	// 缺少引用检查器时闭环拒绝，绝不静默放行删除。
 	s.hooksMu.RLock()
 	refChecker := s.frpServerRefChecker
 	s.hooksMu.RUnlock()
-	if refChecker != nil {
-		refs, refErr := refChecker(ctx, agentID)
-		if refErr != nil {
-			return fmt.Errorf("check referencing frp servers: %w", refErr)
-		}
-		if len(refs) > 0 {
-			return &InUseError{AgentID: agentID, References: refs}
-		}
+	if refChecker == nil {
+		return fmt.Errorf("%w: FRPServerRefChecker", ErrDependencyMissing)
+	}
+	refs, refErr := refChecker(ctx, agentID)
+	if refErr != nil {
+		return fmt.Errorf("check referencing frp servers: %w", refErr)
+	}
+	if len(refs) > 0 {
+		return &InUseError{AgentID: agentID, References: refs}
 	}
 
 	baseURL := rec.GetString("url")

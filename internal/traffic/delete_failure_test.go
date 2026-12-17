@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/traffic"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/coder/websocket"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -98,11 +98,15 @@ func setupDeleteLifecycleEnv(t *testing.T) *testDeleteEnv {
 		DataRootDir:   rootDir,
 		NetMgr:        netMgr,
 		Mihomo:        mihomoSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
 	t.Cleanup(trafficSvc.Stop)
 
 	return &testDeleteEnv{
@@ -193,7 +197,9 @@ func TestDeleteMihomoInstanceFailurePreservesHistoryAndRestoresCollection(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 
 	// 1. 写入第一批流量（删除前置刷盘会将其落库）
@@ -202,7 +208,7 @@ func TestDeleteMihomoInstanceFailurePreservesHistoryAndRestoresCollection(t *tes
 	// 2. 注入 app.Delete 失败，模拟删除 mihomo 实例记录失败
 	var failDelete atomic.Bool
 	failDelete.Store(true)
-	env.app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	env.app.OnRecordDelete(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		if failDelete.Load() {
 			return errors.New("injected delete failure")
 		}
@@ -261,14 +267,16 @@ func TestDeleteMihomoInstanceCleanupCompletesWhenRequestCtxCanceled(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 	env.pushAndWaitRealtime(t, inst.ID, "ctx-cancel", 500, 1200)
 
 	// 在 app.Delete 刚提交成功、进入 OnAfterDelete 之前立即取消请求 ctx（模拟客户端断开）。
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
-	env.app.OnRecordAfterDeleteSuccess(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	env.app.OnRecordAfterDeleteSuccess(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		reqCancel()
 		return e.Next()
 	})
@@ -314,7 +322,9 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.trafficSvc.Start(ctx)
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	env.waitForConnCount(t, 1)
 	env.pushAndWaitRealtime(t, instDel.ID, "fail-cleanup", 500, 1200)
 
@@ -357,7 +367,7 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 	}
 
 	// 实例记录已从 PocketBase 删除，但历史与待清理标记均留在 traffic.db 中。
-	if _, err := env.app.FindRecordById(migrations.CollectionMihomoInstances, instDel.ID); err == nil {
+	if _, err := env.app.FindRecordById(collections.CollectionMihomoInstances, instDel.ID); err == nil {
 		t.Fatal("expected mihomo instance record to be deleted from PocketBase")
 	}
 	if up, down := queryStoredDomainTraffic(t, env.trafficSvc, instDel.ID); up != 500 || down != 1200 {
@@ -382,14 +392,20 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 		DataRootDir:   env.rootDir,
 		NetMgr:        env.netMgr,
 		Mihomo:        env.mihomoSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	trafficSvc2.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
 	defer trafficSvc2.Stop()
 
-	trafficSvc2.Start(ctx)
+	if err := trafficSvc2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// 重启恢复后：已删实例的历史与标记均已彻底清掉；存活实例的陈旧标记已丢弃且历史完好。
 	if up, down := queryStoredDomainTraffic(t, trafficSvc2, instDel.ID); up != 0 || down != 0 {
@@ -423,14 +439,16 @@ func TestDeleteMihomoInstanceConcurrentUpdateLeavesNoCollectorAndAbortReloadsFre
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.trafficSvc.Start(ctx)
+		if err := env.trafficSvc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 		env.waitForConnCount(t, 1)
 
 		// 在 OnBeforeDelete 停止采集器后、app.Delete 提交前，模拟并发 UpdateInstance 重新开启/触发采集器，
 		// 同时并发拉起后台协程持续 UpdateInstance，验证删除完成后绝不残留采集器。
 		var updateOnce sync.Once
 		var wg sync.WaitGroup
-		env.app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+		env.app.OnRecordDelete(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 			updateOnce.Do(func() {
 				_, _ = env.mihomoSvc.UpdateInstance(ctx, "admin", "127.0.0.1", inst.ID, mihomo.InstanceInput{
 					Name:           "race-del-upd-renamed",
@@ -476,12 +494,14 @@ func TestDeleteMihomoInstanceConcurrentUpdateLeavesNoCollectorAndAbortReloadsFre
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.trafficSvc.Start(ctx)
+		if err := env.trafficSvc.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 		env.waitForConnCount(t, 1)
 
 		// 在删除窗口内并发把该实例更新为 collect_traffic=false，随后让 app.Delete 失败；
 		// OnDeleteAborted 必须重读数据库最新记录（collect_traffic=false），而不是按删除前快照重新拉起采集器。
-		env.app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+		env.app.OnRecordDelete(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 			if _, updErr := env.mihomoSvc.UpdateInstance(ctx, "admin", "127.0.0.1", inst.ID, mihomo.InstanceInput{
 				Name:           "abort-fresh-reload",
 				ControllerURL:  env.wsSrv.URL,

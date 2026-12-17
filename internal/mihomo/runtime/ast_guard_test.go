@@ -11,10 +11,10 @@ import (
 	"testing"
 )
 
-// TestRuntimeClientIsolationASTGuard 静态守卫（M4b D2 / §6 #1）：
+// TestRuntimeClientIsolationASTGuard 静态守卫：
 //  1. 只有 internal/mihomo/runtime 包能直接构造 runtime.Client 结构体（Client{} / new(Client)）；
-//  2. 仅允许 internal/mihomo/runtime 本身及组合根 internal/core/server 导入 internal/mihomo/runtime，
-//     internal/proxy 及其他所有业务模块禁止导入，只能通过注入的接口调用。
+//  2. 仅允许 internal/mihomo/runtime 本身、组合根 internal/core/server 及代理桥接子包 internal/proxy/bridge
+//     导入 internal/mihomo/runtime，internal/proxy 核心业务包及其他业务模块禁止导入，只能通过注入接口调用。
 func TestRuntimeClientIsolationASTGuard(t *testing.T) {
 	_, thisFile, _, ok := goruntime.Caller(0)
 	if !ok {
@@ -23,6 +23,7 @@ func TestRuntimeClientIsolationASTGuard(t *testing.T) {
 	runtimeDir := filepath.Dir(thisFile)
 	repoRoot := filepath.Clean(filepath.Join(runtimeDir, "..", "..", ".."))
 	serverDir := filepath.Join(repoRoot, "internal", "core", "server")
+	proxyBridgeDir := filepath.Join(repoRoot, "internal", "proxy", "bridge")
 
 	fset := token.NewFileSet()
 	for _, root := range []string{filepath.Join(repoRoot, "cmd"), filepath.Join(repoRoot, "internal")} {
@@ -50,9 +51,9 @@ func TestRuntimeClientIsolationASTGuard(t *testing.T) {
 			for _, imp := range fileAST.Imports {
 				impPath := strings.Trim(imp.Path.Value, `"`)
 				if impPath == "github.com/Derrors/ohmynet/internal/mihomo/runtime" {
-					if dir != serverDir {
+					if dir != serverDir && dir != proxyBridgeDir {
 						rel, _ := filepath.Rel(repoRoot, path)
-						t.Errorf("%s: forbidden import of internal/mihomo/runtime outside composition root (D2)", rel)
+						t.Errorf("%s: forbidden import of internal/mihomo/runtime outside composition root or proxy/bridge", rel)
 					}
 					alias := "runtime"
 					if imp.Name != nil && imp.Name.Name != "" {

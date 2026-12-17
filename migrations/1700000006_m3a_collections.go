@@ -2,23 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionMihomoManagedEntries 存储受管 mihomo 配置文件中的声明式托管条目。
-	CollectionMihomoManagedEntries = "mihomo_managed_entries"
-	// CollectionACMEAccounts 存储 ACME 账户元数据（私钥仅存 secrets 引用）。
-	CollectionACMEAccounts = "acme_accounts"
-	// CollectionCertificates 存储 ACME 证书记录与续签状态（私钥仅存 secrets 引用）。
-	CollectionCertificates = "certificates"
-	// CollectionACMEPendingTXT 持久化待清理的 DNS-01 挑战 TXT 记录，供失败路径与重启补清使用。
-	CollectionACMEPendingTXT = "acme_pending_txt"
-	// CollectionIngressRoutes 存储统一 HTTPS 入口路由与访问控制规则。
-	CollectionIngressRoutes = "ingress_routes"
 )
 
 func init() {
@@ -27,36 +15,36 @@ func init() {
 
 func upM3aCollections(app core.App) error {
 	if err := upgradeSnapshotsForEncryption(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionSnapshots, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionSnapshots, err)
 	}
 	if err := upgradeMihomoInstancesForManagedConfig(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionMihomoInstances, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionMihomoInstances, err)
 	}
 	if err := createMihomoManagedEntriesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionMihomoManagedEntries, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionMihomoManagedEntries, err)
 	}
 	if err := createACMEAccountsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionACMEAccounts, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionACMEAccounts, err)
 	}
 	if err := createCertificatesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionCertificates, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionCertificates, err)
 	}
 	if err := createACMEPendingTXTCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionACMEPendingTXT, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionACMEPendingTXT, err)
 	}
 	if err := createIngressRoutesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionIngressRoutes, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionIngressRoutes, err)
 	}
 	return nil
 }
 
 func downM3aCollections(app core.App) error {
 	for _, name := range []string{
-		CollectionIngressRoutes,
-		CollectionACMEPendingTXT,
-		CollectionCertificates,
-		CollectionACMEAccounts,
-		CollectionMihomoManagedEntries,
+		collections.CollectionIngressRoutes,
+		collections.CollectionACMEPendingTXT,
+		collections.CollectionCertificates,
+		collections.CollectionACMEAccounts,
+		collections.CollectionMihomoManagedEntries,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -67,26 +55,26 @@ func downM3aCollections(app core.App) error {
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances); err == nil {
 		col.Fields.RemoveByName("manage_config")
 		col.Fields.RemoveByName("reload_path")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionMihomoInstances, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionMihomoInstances, err)
 		}
 	}
-	if col, err := app.FindCollectionByNameOrId(CollectionSnapshots); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionSnapshots); err == nil {
 		col.Fields.RemoveByName("encrypted")
 		col.Fields.RemoveByName("nonce")
 		col.Fields.RemoveByName("key_version")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionSnapshots, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionSnapshots, err)
 		}
 	}
 	return nil
 }
 
 func upgradeSnapshotsForEncryption(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionSnapshots)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		return err
 	}
@@ -119,7 +107,7 @@ func upgradeSnapshotsForEncryption(app core.App) error {
 }
 
 func upgradeMihomoInstancesForManagedConfig(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionMihomoInstances)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return err
 	}
@@ -142,11 +130,11 @@ func upgradeMihomoInstancesForManagedConfig(app core.App) error {
 }
 
 func createMihomoManagedEntriesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionMihomoManagedEntries); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionMihomoManagedEntries); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionMihomoManagedEntries)
+	col := core.NewBaseCollection(collections.CollectionMihomoManagedEntries)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -199,11 +187,11 @@ func createMihomoManagedEntriesCollection(app core.App) error {
 }
 
 func createACMEAccountsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionACMEAccounts); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionACMEAccounts)
+	col := core.NewBaseCollection(collections.CollectionACMEAccounts)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -256,11 +244,11 @@ func createACMEAccountsCollection(app core.App) error {
 }
 
 func createCertificatesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionCertificates); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionCertificates); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionCertificates)
+	col := core.NewBaseCollection(collections.CollectionCertificates)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -364,11 +352,11 @@ func createCertificatesCollection(app core.App) error {
 }
 
 func createACMEPendingTXTCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionACMEPendingTXT); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionACMEPendingTXT)
+	col := core.NewBaseCollection(collections.CollectionACMEPendingTXT)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -412,11 +400,11 @@ func createACMEPendingTXTCollection(app core.App) error {
 }
 
 func createIngressRoutesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionIngressRoutes); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionIngressRoutes)
+	col := core.NewBaseCollection(collections.CollectionIngressRoutes)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

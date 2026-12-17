@@ -12,8 +12,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -31,7 +32,7 @@ func setupAuditTestApp(t *testing.T) (core.App, *audit.Service, http.Handler) {
 		t.Fatalf("new router: %v", err)
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	svc.RegisterRoutes(se)
+	svc.RegisterRoutes(se, auth.RequireUser())
 
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
@@ -42,7 +43,7 @@ func setupAuditTestApp(t *testing.T) (core.App, *audit.Service, http.Handler) {
 
 func createTestUserToken(t *testing.T, app core.App) string {
 	t.Helper()
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users: %v", err)
 	}
@@ -328,4 +329,21 @@ func TestAuditRecordHandlesUnserializableDetailWithoutPlaintextLeak(t *testing.T
 	if page.Items[0].Detail["loss_ratio"] != "[unserializable]" {
 		t.Fatalf("expected unserializable placeholder for loss_ratio, got %v", page.Items[0].Detail["loss_ratio"])
 	}
+}
+
+func TestAuditRegisterRoutesPanicsOnNilAuthMiddleware(t *testing.T) {
+	app := pbtest.NewApp(t)
+	svc := audit.NewService(app, nil)
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected RegisterRoutes(se, nil) to panic rather than expose unauthenticated /api/audit")
+		}
+	}()
+	svc.RegisterRoutes(se, nil)
 }

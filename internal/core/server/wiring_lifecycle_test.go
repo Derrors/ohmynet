@@ -13,19 +13,25 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/settings"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo"
+	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
+	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -227,7 +233,7 @@ func TestCrossModuleAdaptersWiredInServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create acme account key secret: %v", err)
 	}
-	certCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	certCol, err := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		t.Fatalf("find acme_accounts collection: %v", err)
 	}
@@ -386,7 +392,9 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	svcs.Exposure.Stop()
 	svcs.Exposure = expSvc
 
-	svcs.Start(ctx)
+	if err := svcs.Start(ctx); err != nil {
+		t.Fatalf("svcs.Start: %v", err)
+	}
 
 	stBefore, err := svcs.Ingress.Status(ctx)
 	if err != nil || len(stBefore.Listeners) == 0 {
@@ -425,6 +433,13 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	if err != nil {
 		t.Fatalf("create frp server: %v", err)
 	}
+	tunPlan, err := svcs.Tunnel.PreviewPendingChanges(ctx, "admin-1", frpSrv.ID)
+	if err != nil {
+		t.Fatalf("preview frp server: %v", err)
+	}
+	if _, err := svcs.Tunnel.ApplyPendingPlan(ctx, "admin-1", "127.0.0.1", tunPlan.PlanID); err != nil {
+		t.Fatalf("apply frp server: %v", err)
+	}
 
 	accKeySec, err := svcs.Secret.Create(ctx, "admin-1", "127.0.0.1", secret.CreateInput{
 		Name:  "stop-order-acme-key",
@@ -434,7 +449,7 @@ func TestServicesStopCompletesExposureRollbackBeforeStoppingDependents(t *testin
 	if err != nil {
 		t.Fatalf("create acme key secret: %v", err)
 	}
-	accCol, err := app.FindCollectionByNameOrId(migrations.CollectionACMEAccounts)
+	accCol, err := app.FindCollectionByNameOrId(collections.CollectionACMEAccounts)
 	if err != nil {
 		t.Fatalf("find acme_accounts collection: %v", err)
 	}
@@ -573,7 +588,7 @@ func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
 
 	// 注入可控删库失败钩子，验证删库中止时组合根装配的 OnDeleteAborted 撤销待清理标记。
 	var failDBDelete atomic.Bool
-	app.OnRecordDelete(migrations.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordDelete(collections.CollectionMihomoInstances).BindFunc(func(e *core.RecordEvent) error {
 		if e.Record != nil && e.Record.Id == inst.ID && failDBDelete.Load() {
 			return errors.New("injected mihomo_instances DB delete failure")
 		}
@@ -614,5 +629,473 @@ func TestWiringProxyDeleteBeforeAndAbortHooksManagePendingMarker(t *testing.T) {
 	}
 	if containsID(pendingAfterSuccess, inst.ID) {
 		t.Fatalf("expected %s cleared after successful delete cleanup, got %v", pendingKey, pendingAfterSuccess)
+	}
+}
+
+// TestServicesStartFailsWhenRequiredDependencyMissing 验证组合根装配后若缺少任一必需的跨模块延迟依赖或引用检查器，
+// Services.Start 必须返回明确错误并中止启动，不得静默降级或回退直查数据库。
+func TestServicesStartFailsWhenRequiredDependencyMissing(t *testing.T) {
+	noopUserLookup := func(string) (string, bool, error) { return "", true, nil }
+	cases := []struct {
+		name       string
+		breakFn    func(t *testing.T, svcs *server.Services, mk *secret.MasterKey)
+		wantErr    error
+		wantSubstr string
+	}{
+		{
+			name: "missing_acme_dns_provider_reader",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.ACME.SetDNSProviderInfoReader(nil)
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "DNSProviderInfoReader",
+		},
+		{
+			name: "missing_acme_ingress_hostname_reader",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.ACME.SetIngressHostnameReader(nil)
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "IngressHostnameReader",
+		},
+		{
+			name: "missing_acme_on_cert_updated",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.ACME.SetOnCertUpdated(nil)
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "OnCertUpdated",
+		},
+		{
+			name: "missing_acme_account_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareACME, err := acme.NewService(acme.ServiceConfig{
+					App:           svcs.App,
+					NetMgr:        svcs.Netx,
+					Secrets:       svcs.Secret,
+					Audit:         svcs.Audit,
+					Reconciler:    reconcile.NewExecutor(svcs.Audit),
+					Registry:      svcs.DDNS.Registry(),
+					OnCertUpdated: svcs.Ingress.ReloadCertificates,
+				})
+				if err != nil {
+					t.Fatalf("acme.NewService: %v", err)
+				}
+				t.Cleanup(bareACME.Stop)
+				svcs.ACME = bareACME
+			},
+			wantErr:    acme.ErrDependencyMissing,
+			wantSubstr: "AccountRefChecker",
+		},
+		{
+			name: "missing_ingress_certificate_provider",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Ingress.SetCertificateProvider(nil)
+			},
+			wantErr:    ingress.ErrDependencyMissing,
+			wantSubstr: "CertificateProvider",
+		},
+		{
+			name: "missing_mihomo_managed_proxy_state_bridge",
+			breakFn: func(_ *testing.T, s *server.Services, _ *secret.MasterKey) {
+				s.MihomoManaged.SetProxyStateBridge(nil)
+			},
+			wantErr:    managed.ErrDependencyMissing,
+			wantSubstr: "proxy state bridge",
+		},
+		{
+			name: "missing_agent_frp_server_ref_checker",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Agent.SetFRPServerRefChecker(nil)
+			},
+			wantErr:    agent.ErrDependencyMissing,
+			wantSubstr: "FRPServerRefChecker",
+		},
+		{
+			name: "missing_agent_on_frps_config_applied",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Agent.SetOnFRPSConfigApplied(nil)
+			},
+			wantErr:    agent.ErrDependencyMissing,
+			wantSubstr: "OnFRPSConfigApplied",
+		},
+		{
+			name: "missing_proxy_device_lookup",
+			breakFn: func(t *testing.T, svcs *server.Services, mk *secret.MasterKey) {
+				bareProxy, err := proxy.NewService(proxy.ServiceConfig{
+					App:             svcs.App,
+					MasterKey:       mk,
+					Audit:           svcs.Audit,
+					MihomoInstances: svcs.Mihomo,
+					UserLookup:      noopUserLookup,
+				})
+				if err != nil {
+					t.Fatalf("proxy.NewService: %v", err)
+				}
+				t.Cleanup(bareProxy.Stop)
+				svcs.Proxy = bareProxy
+			},
+			wantErr:    proxy.ErrDependencyMissing,
+			wantSubstr: "DeviceLookup",
+		},
+		{
+			name: "missing_secret_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, mk *secret.MasterKey) {
+				bareSecret, err := secret.NewService(svcs.App, mk, svcs.Audit)
+				if err != nil {
+					t.Fatalf("secret.NewService: %v", err)
+				}
+				svcs.Secret = bareSecret
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "RefChecker",
+		},
+		{
+			name: "missing_ddns_provider_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareDDNS, err := ddns.NewService(ddns.ServiceConfig{
+					App:        svcs.App,
+					NetMgr:     svcs.Netx,
+					Secrets:    svcs.Secret,
+					Audit:      svcs.Audit,
+					Reconciler: reconcile.NewExecutor(svcs.Audit),
+				})
+				if err != nil {
+					t.Fatalf("ddns.NewService: %v", err)
+				}
+				t.Cleanup(bareDDNS.Stop)
+				bareDDNS.RegisterIPSourceRefChecker(svcs.Exposure.CheckIPSourceReferences)
+				svcs.DDNS = bareDDNS
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "ProviderRefChecker",
+		},
+		{
+			name: "missing_ddns_ip_source_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareDDNS, err := ddns.NewService(ddns.ServiceConfig{
+					App:        svcs.App,
+					NetMgr:     svcs.Netx,
+					Secrets:    svcs.Secret,
+					Audit:      svcs.Audit,
+					Reconciler: reconcile.NewExecutor(svcs.Audit),
+				})
+				if err != nil {
+					t.Fatalf("ddns.NewService: %v", err)
+				}
+				t.Cleanup(bareDDNS.Stop)
+				if err := bareDDNS.RegisterNamedProviderRefChecker("acme", func(context.Context, string) ([]ddns.RefRecord, error) { return nil, nil }); err != nil {
+					t.Fatalf("register acme provider ref checker: %v", err)
+				}
+				if err := bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register exposure provider ref checker: %v", err)
+				}
+				svcs.DDNS = bareDDNS
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "IPSourceRefChecker",
+		},
+		{
+			name: "missing_one_secret_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, mk *secret.MasterKey) {
+				bareSecret, err := secret.NewService(svcs.App, mk, svcs.Audit)
+				if err != nil {
+					t.Fatalf("secret.NewService: %v", err)
+				}
+				// 仅注册 10 个必需模块中的 9 个（刻意漏掉 traffic）
+				for _, reg := range []struct {
+					mod string
+					fn  secret.RefChecker
+				}{
+					{"mihomo", svcs.Mihomo.FindSecretReferences},
+					{"ddns", svcs.DDNS.FindSecretReferences},
+					{"acme", svcs.ACME.FindSecretReferences},
+					{"ingress", svcs.Ingress.FindSecretReferences},
+					{"tunnel", svcs.Tunnel.FindSecretReferences},
+					{"agent", svcs.Agent.CheckSecretReferences},
+					{"exposure", svcs.Exposure.FindSecretReferences},
+					{"proxy", svcs.Proxy.FindSecretReferences},
+					{"device", svcs.Device.CheckSecretReferences},
+				} {
+					if err := bareSecret.RegisterNamedRefChecker(reg.mod, reg.fn); err != nil {
+						t.Fatalf("register secret ref checker %s: %v", reg.mod, err)
+					}
+				}
+				svcs.Secret = bareSecret
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "traffic",
+		},
+		{
+			name: "duplicate_secret_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.Secret.RegisterNamedRefChecker("mihomo", svcs.Mihomo.FindSecretReferences); err != nil {
+					t.Fatalf("register duplicate mihomo ref checker: %v", err)
+				}
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "duplicate RefChecker",
+		},
+		{
+			name: "missing_one_ddns_provider_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareDDNS, err := ddns.NewService(ddns.ServiceConfig{
+					App:        svcs.App,
+					NetMgr:     svcs.Netx,
+					Secrets:    svcs.Secret,
+					Audit:      svcs.Audit,
+					Reconciler: reconcile.NewExecutor(svcs.Audit),
+				})
+				if err != nil {
+					t.Fatalf("ddns.NewService: %v", err)
+				}
+				t.Cleanup(bareDDNS.Stop)
+				if err := bareDDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register exposure provider ref checker: %v", err)
+				}
+				bareDDNS.RegisterIPSourceRefChecker(svcs.Exposure.CheckIPSourceReferences)
+				svcs.DDNS = bareDDNS
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "acme",
+		},
+		{
+			name: "duplicate_ddns_provider_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.DDNS.RegisterNamedProviderRefChecker("exposure", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register duplicate exposure provider ref checker: %v", err)
+				}
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "duplicate ProviderRefChecker",
+		},
+		{
+			name: "extra_undeclared_secret_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.Secret.RegisterNamedRefChecker("undeclared_extra", svcs.Mihomo.FindSecretReferences); err != nil {
+					t.Fatalf("register extra secret ref checker: %v", err)
+				}
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "undeclared_extra",
+		},
+		{
+			name: "unnamed_secret_ref_checker_mixed_with_named",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Secret.RegisterRefChecker(svcs.Mihomo.FindSecretReferences)
+			},
+			wantErr:    secret.ErrDependencyMissing,
+			wantSubstr: "unnamed",
+		},
+		{
+			name: "extra_undeclared_ddns_provider_ref_checker_module",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				if err := svcs.DDNS.RegisterNamedProviderRefChecker("undeclared_extra", svcs.Exposure.CheckDNSProviderReferences); err != nil {
+					t.Fatalf("register extra ddns provider ref checker: %v", err)
+				}
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "undeclared_extra",
+		},
+		{
+			name: "unnamed_ddns_provider_ref_checker_mixed_with_named",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.DDNS.RegisterProviderRefChecker(svcs.Exposure.CheckDNSProviderReferences)
+			},
+			wantErr:    ddns.ErrDependencyMissing,
+			wantSubstr: "unnamed",
+		},
+		{
+			name: "missing_traffic_device_ip_index_reader",
+			breakFn: func(_ *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				svcs.Traffic.SetDeviceIPIndexReader(nil)
+			},
+			wantErr:    traffic.ErrDependencyMissing,
+			wantSubstr: "DeviceIPIndexReader",
+		},
+		{
+			name: "missing_tunnel_server_ref_checker",
+			breakFn: func(t *testing.T, svcs *server.Services, _ *secret.MasterKey) {
+				bareTunnel, err := tunnel.NewService(tunnel.ServiceConfig{
+					App:         svcs.App,
+					DataRootDir: t.TempDir(),
+					NetMgr:      svcs.Netx,
+					Secrets:     svcs.Secret,
+					Snapshots:   svcs.Snapshot,
+					Reconciler:  reconcile.NewExecutor(svcs.Audit),
+					Audit:       svcs.Audit,
+					UserLookup:  noopUserLookup,
+				})
+				if err != nil {
+					t.Fatalf("tunnel.NewService: %v", err)
+				}
+				t.Cleanup(bareTunnel.Stop)
+				svcs.Tunnel = bareTunnel
+			},
+			wantErr:    tunnel.ErrDependencyMissing,
+			wantSubstr: "ServerRefChecker",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := pbtest.NewApp(t)
+			mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("load master key: %v", err)
+			}
+			svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+				DataRootDir: t.TempDir(),
+				SysNet:      staticMCPTestSysNet{},
+			})
+			if err != nil {
+				t.Fatalf("NewServicesWithOptions: %v", err)
+			}
+			t.Cleanup(svcs.Stop)
+
+			tc.breakFn(t, svcs, mk)
+
+			err = svcs.Start(context.Background())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected Services.Start error %v, got %v", tc.wantErr, err)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("expected Services.Start error to mention %q, got %v", tc.wantSubstr, err)
+			}
+			if tc.name == "duplicate_ddns_provider_ref_checker_module" {
+				if cnt := strings.Count(err.Error(), "duplicate ProviderRefChecker"); cnt != 1 {
+					t.Fatalf("expected DDNS duplicate error once without duplication, got count=%d err=%v", cnt, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamServicesRequireUserLookup(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("load master key: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	secretSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatalf("secret.NewService: %v", err)
+	}
+	snapSvc := snapshot.NewService(app)
+	rec := reconcile.NewExecutor(auditSvc)
+	netMgr := netx.NewManager(netx.Config{Sys: staticMCPTestSysNet{}})
+	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{App: app, Audit: auditSvc})
+	if err != nil {
+		t.Fatalf("mihomo.NewService: %v", err)
+	}
+
+	t.Run("traffic_nil_user_lookup", func(t *testing.T) {
+		svc, err := traffic.NewService(traffic.ServiceConfig{
+			App:         app,
+			DataRootDir: t.TempDir(),
+			Mihomo:      mihomoSvc,
+			NetMgr:      netMgr,
+			Audit:       auditSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected traffic.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
+
+	t.Run("tunnel_nil_user_lookup", func(t *testing.T) {
+		svc, err := tunnel.NewService(tunnel.ServiceConfig{
+			App:         app,
+			DataRootDir: t.TempDir(),
+			NetMgr:      netMgr,
+			Secrets:     secretSvc,
+			Snapshots:   snapSvc,
+			Reconciler:  rec,
+			Audit:       auditSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected tunnel.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
+
+	t.Run("proxy_nil_user_lookup", func(t *testing.T) {
+		svc, err := proxy.NewService(proxy.ServiceConfig{
+			App:             app,
+			MasterKey:       mk,
+			Audit:           auditSvc,
+			MihomoInstances: mihomoSvc,
+		})
+		if err == nil {
+			svc.Stop()
+			t.Fatalf("expected proxy.NewService to reject nil UserLookup, got nil error")
+		}
+		if !strings.Contains(err.Error(), "UserLookup") {
+			t.Fatalf("expected UserLookup error, got %v", err)
+		}
+	})
+}
+
+// TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails 验证端到端 Apply 链路：
+// 当文件写盘与重载均成功，但持久化 proxy_instance_settings 失败时，ApplyPlan 响应返回结构化告警码
+// mihomo.proxy_apply_state_save_failed（同时存在于 warning_codes 与 reconcile_result.steps[].warning_codes）。
+func TestProxyApplyPlanSurfacesStructuredWarningWhenStateSaveFails(t *testing.T) {
+	t.Parallel()
+	e := zzSetupFull(t)
+
+	if _, err := e.svcs.Proxy.CreateRule(e.ctx, "admin1", "192.0.2.1", e.instID, proxy.RuleInput{
+		Raw: "DOMAIN-SUFFIX,warn-state-save.example.com,DIRECT",
+	}); err != nil {
+		t.Fatalf("CreateRule: %v", err)
+	}
+	prev, err := e.svcs.Proxy.PreviewApply(e.ctx, e.instID)
+	if err != nil {
+		t.Fatalf("PreviewApply: %v", err)
+	}
+
+	var failSettings atomic.Bool
+	failSettings.Store(true)
+	e.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(ev *core.RecordEvent) error {
+		if failSettings.Load() {
+			return errors.New("injected proxy_instance_settings write error")
+		}
+		return ev.Next()
+	})
+	defer failSettings.Store(false)
+
+	res, err := e.svcs.Proxy.ApplyPlan(e.ctx, "admin1", "192.0.2.1", e.instID, prev.PlanID)
+	if err != nil || !res.Success {
+		t.Fatalf("ApplyPlan should succeed on config write with structured warning, got err=%v res=%+v", err, res)
+	}
+	foundTop := false
+	for _, w := range res.WarningCodes {
+		if w.Code == managed.WarnProxyApplyStateSaveFailed {
+			foundTop = true
+			break
+		}
+	}
+	if !foundTop {
+		t.Fatalf("expected %q in ApplyResponse.WarningCodes, got %+v", managed.WarnProxyApplyStateSaveFailed, res.WarningCodes)
+	}
+	foundStep := false
+	if res.ReconcileResult != nil {
+		for _, st := range res.ReconcileResult.Steps {
+			for _, w := range st.WarningCodes {
+				if w.Code == managed.WarnProxyApplyStateSaveFailed {
+					foundStep = true
+				}
+			}
+		}
+	}
+	if !foundStep {
+		t.Fatalf("expected %q in ReconcileResult.Steps[].WarningCodes, got %+v", managed.WarnProxyApplyStateSaveFailed, res.ReconcileResult)
 	}
 }

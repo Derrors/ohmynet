@@ -36,10 +36,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
+	proxybridge "github.com/Derrors/ohmynet/internal/proxy/bridge"
 	"github.com/Derrors/ohmynet/internal/traffic"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/upnp"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -233,10 +233,23 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		DataRootDir:   dataRootDir,
 		NetMgr:        netMgr,
 		Secrets:       secretSvc,
+		Snapshots:     snapshotSvc,
 		MihomoManaged: mihomoManagedSvc,
 		Reconciler:    reconciler,
 		Audit:         auditSvc,
-		Logger:        logger,
+		UserLookup:    authSvc.LookupUserTokenKey,
+		ActorDisplayLookup: func(userID string) (string, string, bool, error) {
+			info, found, err := authSvc.LookupUserInfo(userID)
+			if err != nil || !found {
+				return "", "", found, err
+			}
+			label := strings.TrimSpace(info.Name)
+			if label == "" {
+				label = strings.TrimSpace(info.Email)
+			}
+			return label, info.Role, true, nil
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init tunnel service: %w", err)
@@ -279,6 +292,7 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		NetMgr:      netMgr,
 		Secrets:     secretSvc,
 		Audit:       auditSvc,
+		UserLookup:  authSvc.LookupUserTokenKey,
 		Logger:      logger,
 	})
 	if err != nil {
@@ -316,11 +330,8 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		&trafficIngressInboundAdapter{svc: ingressSvc},
 		&trafficTunnelInboundAdapter{svc: tunnelSvc},
 	)
-	trafficSvc.SetInboundLabelResolver(&trafficInboundLabelResolver{
-		ingressSvc:  ingressSvc,
-		exposureSvc: exposureSvc,
-		tunnelSvc:   tunnelSvc,
-	})
+	trafficSvc.SetInboundLabelResolver(newTrafficInboundLabelResolver(ingressSvc, exposureSvc, tunnelSvc, logger))
+	trafficSvc.SetDeviceIPIndexReader(newTrafficDeviceIPIndexReader(deviceSvc))
 
 	// M5 §3.1 / D10：接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
 	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
@@ -338,56 +349,44 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	})
 	addCleanup(mihomoLogHub.Close)
 
-	// M4a/M4b/M9：初始化代理配置接管与实时控制台服务，经由组合根适配器与共享 Notifier 桥接。
+	// 初始化代理配置接管与实时控制台服务，经由桥接与共享 Notifier 装配。
 	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
-		App:               app,
-		MasterKey:         masterKey,
-		NetMgr:            netMgr,
-		Secrets:           secretSvc,
-		Audit:             auditSvc,
-		Notifier:          notifier,
-		MihomoConfig:      &proxyMihomoConfigAdapter{svc: mihomoManagedSvc},
-		ClearImportLayout: mihomoSvc.ClearImportLayout,
-		RuntimeConsole: &proxyRuntimeConsoleAdapter{
-			mihomoSvc: mihomoSvc,
-			client:    mihomoRuntimeClient,
-			logHub:    mihomoLogHub,
-			logger:    logger,
-		},
-		UserLookup: func(userID string) (string, bool) {
-			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
-			if err != nil || rec == nil {
-				return "", false
-			}
-			return rec.TokenKey(), true
-		},
-		DeviceLookup: func(_ context.Context, deviceID string) (string, bool, error) {
-			rec, err := app.FindRecordById(migrations.CollectionDevices, deviceID)
-			if err != nil || rec == nil {
-				return "", false, nil
-			}
-			return rec.GetString("name"), true, nil
-		},
-		Logger: logger,
+		App:             app,
+		MasterKey:       masterKey,
+		NetMgr:          netMgr,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		Notifier:        notifier,
+		MihomoInstances: mihomoSvc,
+		MihomoConfig:    proxybridge.NewMihomoConfigBridge(mihomoManagedSvc),
+		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(mihomoSvc, mihomoRuntimeClient, mihomoLogHub, logger),
+		UserLookup:      authSvc.LookupUserTokenKey,
+		DeviceLookup:    deviceSvc.LookupName,
+		Logger:          logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init proxy service: %w", err)
 	}
 	addCleanup(proxySvc.Stop)
-	mihomoManagedSvc.SetFullModeProxyBridge(&managedFullModeProxyAdapter{svc: proxySvc})
+	mihomoManagedSvc.SetProxyStateBridge(proxybridge.NewManagedProxyStateBridge(proxySvc))
+	mihomoManagedSvc.SetFullModeProxyBridge(proxybridge.NewManagedFullModeProxyBridge(proxySvc))
 
-	// M3a M3 / 建议 3 / M4a / M4b：删除 mihomo 实例成功后再经由 InstanceHooks 级联清理该实例的托管条目、加密快照、日志流与代理接管配置。
-	// M3b Q4 / M3c D7 / M3d D3：当 mihomo 实例 manage_config 切换为 true 时，自动补齐所有已启用 frp 服务器、VPS agent 与 Exposure 的托管条目（仅生成 Plan）。
+	// 注册 mihomo 实例生命周期钩子：
+	//   - 事务内钩子：关闭 manage_config 或修改路径时在同事务内复位 proxy_instance_settings 与导入记录有效性；
+	//   - 提交后钩子：刷新日志 Hub、下游托管条目与 proxy 内存缓存失效；
+	//   - 删除钩子：先登记可逆准备，删库成功后级联清理托管条目、快照、日志流与代理数据。
 	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+		OnInstanceUpdatedInTx: proxySvc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceUpdated:     proxySvc.OnMihomoInstanceUpdated,
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
 			mihomoLogHub.NotifyInstanceChanged(dto.ID)
+			proxySvc.OnMihomoInstanceChanged(dto)
 			tunnelSvc.OnMihomoInstanceChanged(dto)
 			agentSvc.OnMihomoInstanceChanged(context.Background())
 			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
-		OnConfigPathChanged: proxySvc.OnInstanceConfigPathChanged,
-		OnBeforeDelete:      proxySvc.OnBeforeDeleteInstance,
-		OnDeleteAborted:     proxySvc.OnDeleteAbortedInstance,
+		OnBeforeDelete:  proxySvc.OnBeforeDeleteInstance,
+		OnDeleteAborted: proxySvc.OnDeleteAbortedInstance,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
 			mihomoLogHub.DisconnectInstance(instanceID)
 			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
@@ -396,39 +395,62 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		},
 	})
 
-	// M3a M12 / M3d：删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
-	ddnsSvc.RegisterProviderRefChecker(func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
-		acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
-		if err != nil {
-			return nil, err
+	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 design §9 模块边界）。
+	ddnsProviderRefRegistrations := []struct {
+		module  string
+		checker ddns.ProviderRefChecker
+	}{
+		{
+			module: refModACME,
+			checker: func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
+				acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]ddns.RefRecord, 0, len(acmeRefs))
+				for _, r := range acmeRefs {
+					out = append(out, ddns.RefRecord{
+						ID:   r.ID,
+						Zone: r.Zone,
+						Name: r.Name,
+						Type: r.Type,
+					})
+				}
+				return out, nil
+			},
+		},
+		{module: refModExposure, checker: exposureSvc.CheckDNSProviderReferences},
+	}
+	for _, reg := range ddnsProviderRefRegistrations {
+		if err := ddnsSvc.RegisterNamedProviderRefChecker(reg.module, reg.checker); err != nil {
+			return nil, fmt.Errorf("register ddns provider ref checker %q: %w", reg.module, err)
 		}
-		out := make([]ddns.RefRecord, 0, len(acmeRefs))
-		for _, r := range acmeRefs {
-			out = append(out, ddns.RefRecord{
-				ID:   r.ID,
-				Zone: r.Zone,
-				Name: r.Name,
-				Type: r.Type,
-			})
-		}
-		return out, nil
-	})
-	ddnsSvc.RegisterProviderRefChecker(exposureSvc.CheckDNSProviderReferences)
+	}
 	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
 	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
 	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
 
-	// M3a S13 / M3b Q3 / M3c §5.1 / M3d / M4a / M9 P0 #4：删除密钥前检查所有业务模块（含 traffic GeoIP MaxMind 密钥）的引用关系，有引用时返回 409。
-	secretSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(ddnsSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(acmeSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(ingressSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
-	secretSvc.RegisterRefChecker(exposureSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(proxySvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(deviceSvc.CheckSecretReferences)
-	secretSvc.RegisterRefChecker(trafficSvc.FindSecretReferences)
+	// 删除密钥前具名注册全部 10 个业务模块的引用检查器（含 traffic GeoIP MaxMind 密钥），有引用时返回 409。
+	secretRefRegistrations := []struct {
+		module  string
+		checker secret.RefChecker
+	}{
+		{module: refModMihomo, checker: mihomoSvc.FindSecretReferences},
+		{module: refModDDNS, checker: ddnsSvc.FindSecretReferences},
+		{module: refModACME, checker: acmeSvc.FindSecretReferences},
+		{module: refModIngress, checker: ingressSvc.FindSecretReferences},
+		{module: refModTunnel, checker: tunnelSvc.FindSecretReferences},
+		{module: refModAgent, checker: agentSvc.CheckSecretReferences},
+		{module: refModExposure, checker: exposureSvc.FindSecretReferences},
+		{module: refModProxy, checker: proxySvc.FindSecretReferences},
+		{module: refModDevice, checker: deviceSvc.CheckSecretReferences},
+		{module: refModTraffic, checker: trafficSvc.FindSecretReferences},
+	}
+	for _, reg := range secretRefRegistrations {
+		if err := secretSvc.RegisterNamedRefChecker(reg.module, reg.checker); err != nil {
+			return nil, fmt.Errorf("register secret ref checker %q: %w", reg.module, err)
+		}
+	}
 
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
 		App:       app,
@@ -491,11 +513,14 @@ type acmeDNSProviderAdapter struct {
 
 func (a *acmeDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id string) (*acme.DNSProviderInfo, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ddns service unavailable", acme.ErrDependencyMissing)
 	}
 	dto, err := a.svc.GetProvider(ctx, id)
-	if err != nil || dto == nil {
+	if err != nil {
 		return nil, err
+	}
+	if dto == nil {
+		return nil, nil
 	}
 	return &acme.DNSProviderInfo{
 		ID:           dto.ID,
@@ -507,7 +532,7 @@ func (a *acmeDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id stri
 
 func (a *acmeDNSProviderAdapter) ListDNSProviderInfos(ctx context.Context) ([]acme.DNSProviderInfo, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ddns service unavailable", acme.ErrDependencyMissing)
 	}
 	list, err := a.svc.ListProviders(ctx)
 	if err != nil {
@@ -531,7 +556,7 @@ type acmeIngressHostnameAdapter struct {
 
 func (a *acmeIngressHostnameAdapter) ListIngressHostnames(ctx context.Context) ([]string, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: ingress service unavailable", acme.ErrDependencyMissing)
 	}
 	routes, err := a.svc.ListRoutes(ctx)
 	if err != nil {
@@ -552,7 +577,7 @@ type ingressCertProviderAdapter struct {
 
 func (a *ingressCertProviderAdapter) ListIngressCertificates(ctx context.Context) ([]ingress.CertificateMaterial, error) {
 	if a == nil || a.svc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w: acme service unavailable", ingress.ErrDependencyMissing)
 	}
 	certs, err := a.svc.ListDeployableCertificates(ctx)
 	if err != nil {
@@ -693,44 +718,31 @@ func (a *deviceNetdiagAdapter) LatestTopologySnapshot(ctx context.Context) (*dev
 	if a == nil || a.svc == nil {
 		return nil, nil
 	}
-	prof, err := a.svc.Latest(ctx)
-	if err != nil || prof == nil {
+	sum, err := a.svc.LatestTopologySummary(ctx)
+	if err != nil || sum == nil {
 		return nil, err
 	}
-	var (
-		pfAvail  bool
-		pfCode   string
-		pfReason string
-	)
-	for _, p := range prof.ExposurePaths {
-		if p.Path == netdiag.PathPortForward {
-			pfAvail = p.Available
-			pfCode = p.ReasonCode
-			pfReason = p.Reason
-			break
-		}
-	}
 	return &device.NetdiagTopologySnapshot{
-		Available:             true,
-		GeneratedAt:           prof.GeneratedAt,
-		Interface:             prof.Egress.Interface,
-		NASIPv4:               prof.Egress.IPv4,
-		NASIPv4Prefix:         prof.Egress.IPv4Prefix,
-		GatewayV4:             prof.Egress.GatewayV4,
-		NASIPv6:               prof.Egress.IPv6,
-		GatewayV6:             prof.Egress.GatewayV6,
-		NATType:               prof.NAT.Type,
-		HasPublicIPv4:         prof.NAT.HasPublicIPv4,
-		PublicIPv4:            prof.PublicIPv4.IP,
-		PublicIPv4Consistent:  prof.PublicIPv4.Consistent,
-		PortForwardAvailable:  pfAvail,
-		PortForwardReasonCode: pfCode,
-		PortForwardReason:     pfReason,
-		RouterFound:           prof.Router.Discovered,
-		RouterModel:           prof.Router.ModelName,
-		RouterVendor:          prof.Router.Manufacturer,
-		RouterFriendly:        prof.Router.FriendlyName,
-		RouterWANIPv4:         prof.Router.WANIPv4,
-		RouterIsGW:            prof.Router.IsDefaultGateway,
+		Available:             sum.Available,
+		GeneratedAt:           sum.GeneratedAt,
+		Interface:             sum.Interface,
+		NASIPv4:               sum.NASIPv4,
+		NASIPv4Prefix:         sum.NASIPv4Prefix,
+		GatewayV4:             sum.GatewayV4,
+		NASIPv6:               sum.NASIPv6,
+		GatewayV6:             sum.GatewayV6,
+		NATType:               sum.NATType,
+		HasPublicIPv4:         sum.HasPublicIPv4,
+		PublicIPv4:            sum.PublicIPv4,
+		PublicIPv4Consistent:  sum.PublicIPv4Consistent,
+		PortForwardAvailable:  sum.PortForwardAvailable,
+		PortForwardReasonCode: sum.PortForwardReasonCode,
+		PortForwardReason:     sum.PortForwardReason,
+		RouterFound:           sum.RouterFound,
+		RouterModel:           sum.RouterModel,
+		RouterVendor:          sum.RouterVendor,
+		RouterFriendly:        sum.RouterFriendly,
+		RouterWANIPv4:         sum.RouterWANIPv4,
+		RouterIsGW:            sum.RouterIsGW,
 	}, nil
 }

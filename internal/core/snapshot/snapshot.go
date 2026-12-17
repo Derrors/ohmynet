@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -63,6 +63,7 @@ type Store interface {
 	Get(ctx context.Context, id string) (*Snapshot, error)
 	GetDecrypted(ctx context.Context, id string) (*Snapshot, string, error)
 	List(ctx context.Context, target string) ([]Snapshot, error)
+	Delete(ctx context.Context, module, target, id string) error
 	DeleteByTarget(ctx context.Context, module, target string) (int, error)
 	Diff(a, b Snapshot) string
 }
@@ -113,7 +114,7 @@ func (s *Service) Save(_ context.Context, in SaveInput) (*Snapshot, bool, error)
 	var created bool
 
 	err := s.app.RunInTransaction(func(txApp core.App) error {
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionSnapshots)
 		if err != nil {
 			return fmt.Errorf("find snapshots collection: %w", err)
 		}
@@ -186,7 +187,7 @@ func (s *Service) Get(_ context.Context, id string) (*Snapshot, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSnapshots, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -203,7 +204,7 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	if id == "" {
 		return nil, "", ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSnapshots, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", ErrNotFound
@@ -224,7 +225,38 @@ func (s *Service) GetDecrypted(_ context.Context, id string) (*Snapshot, string,
 	return &snap, plain, nil
 }
 
-// DeleteByTarget 删除指定 (module, target) 下的全部快照（供实例删除时级联清理，M3）。
+// Delete 按 (module, target, id) 删除单条快照（用于撤销已逆序回滚步骤产生的 applied 快照）。
+// 强制校验记录归属 (module, target)，防止跨模块或跨目标误删历史快照。
+func (s *Service) Delete(_ context.Context, module, target, id string) error {
+	module = strings.TrimSpace(module)
+	target = strings.TrimSpace(target)
+	if module == "" || target == "" {
+		return fmt.Errorf("%w: module and target are required", ErrInvalidInput)
+	}
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	rec, err := s.app.FindRecordById(collections.CollectionSnapshots, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("find snapshot %q for deletion: %w", cleanID, err)
+	}
+	if rec.GetString("module") != module || rec.GetString("target") != target {
+		return fmt.Errorf("%w: snapshot %q does not belong to (%s, %s)", ErrNotFound, cleanID, module, target)
+	}
+	if err := s.app.Delete(rec); err != nil {
+		return fmt.Errorf("delete snapshot %q: %w", cleanID, err)
+	}
+	return nil
+}
+
+// DeleteByTarget 删除指定 (module, target) 下的全部快照（供实例删除时级联清理）。
 func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int, error) {
 	module = strings.TrimSpace(module)
 	target = strings.TrimSpace(target)
@@ -236,7 +268,7 @@ func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int,
 
 	deleted := 0
 	err := s.app.RunInTransaction(func(txApp core.App) error {
-		col, err := txApp.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+		col, err := txApp.FindCollectionByNameOrId(collections.CollectionSnapshots)
 		if err != nil {
 			return fmt.Errorf("find snapshots collection: %w", err)
 		}
@@ -262,7 +294,7 @@ func (s *Service) DeleteByTarget(_ context.Context, module, target string) (int,
 
 // List 按 target 查询全部历史快照（按最新在前排序；加密快照的 Content 始终为空）。
 func (s *Service) List(_ context.Context, target string) ([]Snapshot, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSnapshots)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSnapshots)
 	if err != nil {
 		return nil, fmt.Errorf("find snapshots collection: %w", err)
 	}

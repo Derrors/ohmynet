@@ -1,8 +1,12 @@
 package mihomo
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
@@ -10,6 +14,64 @@ import (
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
+
+const maxInstanceRequestBodyBytes = 1 << 20 // 1 MiB
+
+var rejectedProxyInstanceFields = []string{
+	"proxy_mode",
+	"auto_apply_subscriptions",
+	"last_proxy_apply_sha256",
+	"last_proxy_apply_state",
+	"speedtest_url",
+	"proxy_import_layout",
+}
+
+// bindInstanceInput 解析实例创建/更新请求体，显式拒绝已迁出至 proxy_instance_settings 的字段，
+// 返回 400 并提示改用 proxy 的模式与设置接口（绝不静默忽略）。
+func bindInstanceInput(e *core.RequestEvent) (InstanceInput, error) {
+	var in InstanceInput
+	if e.Request == nil || e.Request.Body == nil {
+		return in, fmt.Errorf("%w: invalid request body", ErrInvalidInput)
+	}
+	raw, err := io.ReadAll(io.LimitReader(e.Request.Body, maxInstanceRequestBodyBytes+1))
+	if err != nil {
+		return in, fmt.Errorf("%w: failed to read request body", ErrInvalidInput)
+	}
+	if len(raw) > maxInstanceRequestBodyBytes {
+		return in, fmt.Errorf("%w: request body too large", ErrInvalidInput)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return in, fmt.Errorf("%w: invalid request body", ErrInvalidInput)
+	}
+	rejectedSet := make(map[string]struct{}, len(rejectedProxyInstanceFields))
+	for _, key := range rejectedProxyInstanceFields {
+		rejectedSet[strings.ToLower(key)] = struct{}{}
+	}
+	var rejected []string
+	seenRejected := make(map[string]struct{})
+	for rawKey := range fields {
+		lower := strings.ToLower(rawKey)
+		if _, exists := rejectedSet[lower]; exists {
+			if _, dup := seenRejected[lower]; !dup {
+				seenRejected[lower] = struct{}{}
+				rejected = append(rejected, lower)
+			}
+		}
+	}
+	sort.Strings(rejected)
+	if len(rejected) > 0 {
+		return in, fmt.Errorf(
+			"%w: field(s) %s are managed by proxy instance settings; use /api/proxy/instances/{id}/mode or /api/proxy/instances/{id}/settings instead",
+			ErrInvalidInput,
+			strings.Join(rejected, ", "),
+		)
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return in, fmt.Errorf("%w: invalid request body", ErrInvalidInput)
+	}
+	return in, nil
+}
 
 // RegisterRoutes 注册 mihomo 实例管理 HTTP 路由。
 // 读接口需登录（RequireUser），写接口与测试接口需管理员（RequireRole(RoleAdmin)）。
@@ -48,9 +110,9 @@ func (s *Service) handleGetInstance(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleCreateInstance(e *core.RequestEvent) error {
-	var in InstanceInput
-	if err := e.BindBody(&in); err != nil {
-		return e.BadRequestError("invalid request body", nil)
+	in, err := bindInstanceInput(e)
+	if err != nil {
+		return s.writeMihomoError(e, err)
 	}
 	item, err := s.CreateInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
 	if err != nil {
@@ -61,9 +123,9 @@ func (s *Service) handleCreateInstance(e *core.RequestEvent) error {
 
 func (s *Service) handleUpdateInstance(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	var in InstanceInput
-	if err := e.BindBody(&in); err != nil {
-		return e.BadRequestError("invalid request body", nil)
+	in, err := bindInstanceInput(e)
+	if err != nil {
+		return s.writeMihomoError(e, err)
 	}
 	item, err := s.UpdateInstance(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), id, in)
 	if err != nil {

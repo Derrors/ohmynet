@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mcp"
@@ -24,7 +26,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -162,7 +163,7 @@ func setupFullMCPServerEnv(t *testing.T, onOutbound func(netx.TraceEvent)) (core
 		t.Fatalf("build mux: %v", err)
 	}
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -297,8 +298,8 @@ func snapshotBusinessCollections(t *testing.T, app core.App) map[string]string {
 	for _, col := range cols {
 		// D3/§7 #3：排除系统表、audit_logs（每次调用写审计）与 mcp_tokens（last_used_at 按分钟更新）。
 		if strings.HasPrefix(col.Name, "_") ||
-			col.Name == migrations.CollectionAuditLogs ||
-			col.Name == migrations.CollectionMCPTokens {
+			col.Name == collections.CollectionAuditLogs ||
+			col.Name == collections.CollectionMCPTokens {
 			continue
 		}
 		recs, err := app.FindAllRecords(col.Name)
@@ -366,7 +367,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 
 	// 2. 预置 6 类样本数据（仅用保留地址与 example.com）
 	// 2a. diagnostics: netdiag_reports
-	ndCol, _ := app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	ndCol, _ := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	ndRec := core.NewRecord(ndCol)
 	ndRec.Set("nat_type", "double_nat")
 	ndRec.Set("has_public_ipv4", false)
@@ -406,7 +407,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 
 	// 2b. link: link_probe_targets + link_probe_samples
-	ltCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeTargets)
+	ltCol, _ := app.FindCollectionByNameOrId(collections.CollectionLinkProbeTargets)
 	ltRec := core.NewRecord(ltCol)
 	ltRec.Set("name", "AliDNS")
 	ltRec.Set("kind", "dns")
@@ -418,7 +419,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if err := app.Save(ltRec); err != nil {
 		t.Fatalf("seed link_probe_target: %v", err)
 	}
-	lsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionLinkProbeSamples)
+	lsCol, _ := app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples)
 	lsRec := core.NewRecord(lsCol)
 	lsRec.Set("target", ltRec.Id)
 	lsRec.Set("path", "direct")
@@ -432,7 +433,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 
 	// 2c. mihomo_instances (collect_traffic=false, zero connection!) + traffic SQLite sample rows + proxy source & device sub canaries
-	miCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	miCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	miRec := core.NewRecord(miCol)
 	miRec.Set("name", "sample-mihomo")
 	miRec.Set("controller_url", "http://127.0.0.1:9090")
@@ -479,7 +480,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 
 	// 2d. proxy subscription URL & device subscription token canaries in DB
 	subURLSecID := createSec("proxy-sub-url", secret.KindGeneric, "https://sub.example.com/feed?token="+secretCanaries[5])
-	psCol, _ := app.FindCollectionByNameOrId(migrations.CollectionProxySources)
+	psCol, _ := app.FindCollectionByNameOrId(collections.CollectionProxySources)
 	psRec := core.NewRecord(psCol)
 	psRec.Set("instance", miRec.Id)
 	psRec.Set("name", "sub-canary")
@@ -489,7 +490,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if err := app.Save(psRec); err != nil {
 		t.Fatalf("seed proxy_source canary: %v", err)
 	}
-	dsubCol, _ := app.FindCollectionByNameOrId(migrations.CollectionProxyDeviceSubscriptions)
+	dsubCol, _ := app.FindCollectionByNameOrId(collections.CollectionProxyDeviceSubscriptions)
 	dsubRec := core.NewRecord(dsubCol)
 	dsubRec.Set("instance", miRec.Id)
 	dsubRec.Set("name", "phone-sub")
@@ -502,7 +503,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 
 	// 2e. devices + observations + ONT stored status (with adapter_config holding ontSecID + password canary in URL test)
-	devCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, _ := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	laptopRec := core.NewRecord(devCol)
 	laptopRec.Set("name", "Workstation-42")
 	laptopRec.Set("kind", "host")
@@ -525,7 +526,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if err := app.Save(ontRec); err != nil {
 		t.Fatalf("seed ont device: %v", err)
 	}
-	obsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+	obsCol, _ := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	obsRec := core.NewRecord(obsCol)
 	obsRec.Set("mac", "00:00:5e:00:53:42")
 	obsRec.Set("ip", "192.168.1.42")
@@ -537,7 +538,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	}
 
 	// 2f. exposure + service + dns_provider + frp_server + frp_proxy (including credential canary in server last_error!)
-	dpCol, _ := app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	dpCol, _ := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	dpRec := core.NewRecord(dpCol)
 	dpRec.Set("name", "fake-dns")
 	dpRec.Set("type", "fake")
@@ -547,7 +548,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if err := app.Save(dpRec); err != nil {
 		t.Fatalf("seed dns_provider: %v", err)
 	}
-	fsCol, _ := app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	fsCol, _ := app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	fsRec := core.NewRecord(fsCol)
 	fsRec.Set("name", "vps-hk")
 	fsRec.Set("server_addr", "198.51.100.20")
@@ -558,10 +559,12 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	fsRec.Set("enabled", false)
 	fsRec.Set("status", "error")
 	fsRec.Set("last_error", "dial https://admin:"+secretCanaries[0]+"@198.51.100.20:7000/auth?token="+secretCanaries[0]+" failed")
+	fsRec.Set("applied", fmt.Sprintf(`{"name":"vps-hk","server_addr":"198.51.100.20","server_port":7000,"auth_method":"token","auth_secret":%q,"auth_config":{},"transport":{"protocol":"tcp"},"log_config":{"level":"info","max_days":3},"metadatas":{},"enabled":false,"auto_start":false}`, frpSecID))
+	fsRec.Set("pending_delete", false)
 	if err := app.Save(fsRec); err != nil {
 		t.Fatalf("seed frp_server: %v", err)
 	}
-	fpCol, _ := app.FindCollectionByNameOrId(migrations.CollectionFRPProxies)
+	fpCol, _ := app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
 	fpRec := core.NewRecord(fpCol)
 	fpRec.Set("server", fsRec.Id)
 	fpRec.Set("name", "nas-https")
@@ -571,10 +574,12 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	fpRec.Set("custom_domains", `["nas.example.com"]`)
 	fpRec.Set("enabled", true)
 	fpRec.Set("boot_status", "online")
+	fpRec.Set("applied", `{"name":"nas-https","proxy_type":"https","local_ip":"127.0.0.1","local_port":18443,"remote_port":0,"custom_domains":["nas.example.com"],"transport":{},"plugin":{},"allow_users":[],"health_check":{},"options":{},"enabled":true}`)
+	fpRec.Set("pending_delete", false)
 	if err := app.Save(fpRec); err != nil {
 		t.Fatalf("seed frp_proxy: %v", err)
 	}
-	svcCol, _ := app.FindCollectionByNameOrId(migrations.CollectionServices)
+	svcCol, _ := app.FindCollectionByNameOrId(collections.CollectionServices)
 	svcRec := core.NewRecord(svcCol)
 	svcRec.Set("name", "nas-ui")
 	svcRec.Set("scheme", "http")
@@ -583,7 +588,7 @@ func TestMCPAll14ToolsZeroOutboundDBImmutableRedactedAndOfficialSDKClientE2E(t *
 	if err := app.Save(svcRec); err != nil {
 		t.Fatalf("seed service: %v", err)
 	}
-	expCol, _ := app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	expCol, _ := app.FindCollectionByNameOrId(collections.CollectionExposures)
 	expRec := core.NewRecord(expCol)
 	expRec.Set("service", svcRec.Id)
 	expRec.Set("hostname", "nas.example.com")
@@ -917,7 +922,7 @@ func TestMCPListNetworkReportsSanitizesTypedProfileSlices(t *testing.T) {
 	app, svcs, _, mux, _, _ := setupFullMCPServerEnv(t, nil)
 
 	syntheticPEM := "-----BEGIN " + "PRIVATE KEY-----\nADAPTER_PEM_SECRET_771\n-----END " + "PRIVATE KEY-----"
-	ndCol, err := app.FindCollectionByNameOrId(migrations.CollectionNetdiagReports)
+	ndCol, err := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
 	if err != nil {
 		t.Fatalf("find netdiag_reports: %v", err)
 	}

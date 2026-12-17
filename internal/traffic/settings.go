@@ -29,13 +29,18 @@ const (
 	trafficDBFilename = "traffic.db"
 )
 
+type trafficNotFoundError string
+
+func (e trafficNotFoundError) Error() string  { return string(e) }
+func (trafficNotFoundError) IsNotFound() bool { return true }
+
 var (
 	// ErrInvalidSettings 表示流量或 GeoIP 设置校验失败。
 	ErrInvalidSettings = errors.New("invalid traffic settings")
 	// ErrMissingMMDBFiles 表示切到 strict local 模式时必需的本地 MMDB 文件缺失。
 	ErrMissingMMDBFiles = errors.New("required local MMDB files are missing")
 	// ErrInstanceNotFound 表示请求的 mihomo 实例不存在或未配置。
-	ErrInstanceNotFound = errors.New("no mihomo instance specified or active")
+	ErrInstanceNotFound error = trafficNotFoundError("no mihomo instance specified or active")
 )
 
 // MissingMMDBError 携带缺失的 MMDB 文件清单，供 HTTP 层返回 400 结构化提示。

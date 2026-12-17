@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -36,7 +36,7 @@ func updateServerColsTx(dbApp core.App, serverID string, cols map[string]any) er
 		params[k] = v
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
-	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPServers, strings.Join(sets, ", "))
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", collections.CollectionFRPServers, strings.Join(sets, ", "))
 	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }
@@ -60,7 +60,7 @@ func updateProxyColsTx(dbApp core.App, proxyID string, cols map[string]any) erro
 		params[k] = v
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
-	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionFRPProxies, strings.Join(sets, ", "))
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", collections.CollectionFRPProxies, strings.Join(sets, ", "))
 	_, err := dbApp.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }
@@ -74,16 +74,19 @@ func (s *Service) updateProxyRuntimeCols(proxyID string, cols map[string]any) er
 func (s *Service) ResetRuntimeStatus() error {
 	upd := time.Now().UTC().Format("2006-01-02 15:04:05.000Z")
 	_, _ = s.app.DB().NewQuery(
-		fmt.Sprintf("UPDATE {{%s}} SET [[status]] = {:st}, [[bound_local_ip]] = '', [[updated]] = {:upd} WHERE [[status]] != {:st} OR [[bound_local_ip]] != ''", migrations.CollectionFRPServers),
+		fmt.Sprintf("UPDATE {{%s}} SET [[status]] = {:st}, [[bound_local_ip]] = '', [[updated]] = {:upd} WHERE [[status]] != {:st} OR [[bound_local_ip]] != ''", collections.CollectionFRPServers),
 	).Bind(dbx.Params{"st": string(frpengine.ServerStateStopped), "upd": upd}).Execute()
 	_, _ = s.app.DB().NewQuery(
-		fmt.Sprintf("UPDATE {{%s}} SET [[boot_status]] = 'offline', [[updated]] = {:upd} WHERE [[boot_status]] != 'offline'", migrations.CollectionFRPProxies),
+		fmt.Sprintf("UPDATE {{%s}} SET [[boot_status]] = 'offline', [[updated]] = {:upd} WHERE [[boot_status]] != 'offline'", collections.CollectionFRPProxies),
 	).Bind(dbx.Params{"upd": upd}).Execute()
 	return nil
 }
 
-// Start 重置运行状态、兜底清理孤儿 TUN 排除条目与残留证书目录、启动定时重新解析循环，并异步监管启动所有 auto_start=true 的已启用服务器。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖、重置运行状态、兜底清理孤儿 TUN 排除条目与残留证书目录、启动定时重新解析循环，并异步监管启动所有 auto_start=true 的已启用服务器。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	if err := s.ResetRuntimeStatus(); err != nil {
 		s.logger.Warn("reset tunnel runtime status failed", "error", err)
 	}
@@ -104,10 +107,11 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 func (s *Service) cleanupOrphanServerDirs() {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
@@ -140,13 +144,12 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) autoStartServers(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"enabled": true, "auto_start": true}).
 		OrderBy("created ASC", "id ASC").
 		All(&recs); err != nil {
 		s.logger.Warn("query auto_start frp servers failed", "error", err)
@@ -158,10 +161,18 @@ func (s *Service) autoStartServers(ctx context.Context) {
 			return
 		default:
 		}
+		applied, decErr := decodeAppliedServer(r)
+		if decErr != nil {
+			s.logger.Error("skip auto-start for frp server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+			continue
+		}
+		if applied == nil || !applied.Enabled || !applied.AutoStart {
+			continue
+		}
 		if err := s.engine.StartSupervised(r.Id); err != nil {
 			s.logger.Warn("auto-start supervised frp server failed",
 				"server_id", r.Id,
-				"name", r.GetString("name"),
+				"name", applied.Name,
 				"error", err,
 			)
 		}
@@ -205,7 +216,7 @@ func (s *Service) OnProxiesObserved(serverID string, states []frpengine.ProxyRun
 		if st.ID == "" {
 			continue
 		}
-		rec, err := s.app.FindRecordById(migrations.CollectionFRPProxies, st.ID)
+		rec, err := s.app.FindRecordById(collections.CollectionFRPProxies, st.ID)
 		if err != nil {
 			continue
 		}
@@ -309,20 +320,30 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		}
 		return nil, err
 	}
-	if !rec.GetBool("enabled") {
+	appliedSrv, decErr := decodeAppliedServer(rec)
+	if decErr != nil {
+		unlock()
+		return nil, decErr
+	}
+	if appliedSrv == nil {
 		name := rec.GetString("name")
+		unlock()
+		return nil, fmt.Errorf("%w: server %q has not been published yet", ErrConflict, name)
+	}
+	if !appliedSrv.Enabled {
+		name := appliedSrv.Name
 		unlock()
 		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, name)
 	}
-	transportSpec := decodeTransportSpec(rec)
-	authMethod := strings.ToLower(strings.TrimSpace(rec.GetString("auth_method")))
+	transportSpec := appliedSrv.Transport
+	authMethod := strings.ToLower(strings.TrimSpace(appliedSrv.AuthMethod))
 	if reason := serverUnsupportedReason(authMethod, transportSpec); reason != "" {
 		_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(reason)})
 		unlock()
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedAtRuntime, reason)
 	}
-	// Q5 / review-1 B1：开启 TLS（含 wss）但无 CA 且未显式开启不校验时拒绝启动
-	if isServerTLSMissingCA(transportSpec, rec.GetString("tls_trusted_ca"), rec.GetBool("tls_insecure_skip_verify")) {
+	// 开启 TLS（含 wss）但无 CA 且未显式开启不校验时拒绝启动。
+	if isServerTLSMissingCA(transportSpec, appliedSrv.TLSTrustedCA, appliedSrv.TLSInsecureSkipVerify) {
 		_ = s.updateServerRuntimeCols(serverID, map[string]any{
 			"status":     string(frpengine.ServerStateError),
 			"last_error": frpengine.ErrTLSCAUnverified.Error(),
@@ -330,28 +351,38 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		unlock()
 		return nil, frpengine.ErrTLSCAUnverified
 	}
-	addr := strings.TrimSpace(rec.GetString("server_addr"))
+	addr := strings.TrimSpace(appliedSrv.ServerAddr)
 	oldIPs := decodeStringSlice(rec, "resolved_ips")
 	unlock()
 
-	// 在锁外执行网络 DNS 解析（§3 #4），拒绝 fake-ip。
+	// 在锁外执行网络 DNS 解析，拒绝 fake-ip。
 	resolvedAddrs, resErr := s.resolveServerAddr(ctx, addr)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 
 	unlock = s.lockServer(serverID)
-	fresh, err := s.app.FindRecordById(migrations.CollectionFRPServers, serverID)
+	fresh, err := s.app.FindRecordById(collections.CollectionFRPServers, serverID)
 	if err != nil {
 		unlock()
 		return nil, errors.Join(fmt.Errorf("%w: server deleted during startup", ErrNotFound), frpengine.ErrServerDeleted)
 	}
-	if !fresh.GetBool("enabled") {
+	freshApplied, decErr := decodeAppliedServer(fresh)
+	if decErr != nil {
+		unlock()
+		return nil, decErr
+	}
+	if freshApplied == nil {
 		name := fresh.GetString("name")
+		unlock()
+		return nil, fmt.Errorf("%w: server %q has not been published yet", ErrConflict, name)
+	}
+	if !freshApplied.Enabled {
+		name := freshApplied.Name
 		unlock()
 		return nil, fmt.Errorf("%w: server %q is disabled", ErrConflict, name)
 	}
-	if !strings.EqualFold(strings.TrimSpace(fresh.GetString("server_addr")), addr) {
+	if !strings.EqualFold(strings.TrimSpace(freshApplied.ServerAddr), addr) {
 		unlock()
 		return nil, fmt.Errorf("%w: server_addr changed during resolution", ErrConflict)
 	}
@@ -364,7 +395,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 			unlock()
 			return nil, resErr
 		}
-		// 瞬时解析失败时，如已有上次有效且非 fake-ip 的缓存地址，沿用并告警（§3 #4）
+		// 瞬时解析失败时，如已有上次有效且非 fake-ip 的缓存地址，沿用并告警。
 		cachedAddrs := parseNonFakeIPs(freshOldIPs)
 		if len(cachedAddrs) == 0 {
 			_ = s.updateServerRuntimeCols(serverID, map[string]any{"last_error": truncateErr(resErr.Error())})
@@ -385,10 +416,10 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 			"resolved_at":  time.Now().UTC().Format(time.RFC3339),
 		})
 		effectivePrev := dedupeNonEmpty(append(append([]string(nil), oldIPs...), freshOldIPs...))
-		droppedIPs = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, fresh.GetString("name"), addr, true, newIPs, effectivePrev)
+		droppedIPs = s.syncServerTUNExcludeOwnedLocked(ctx, serverID, freshApplied.Name, addr, true, newIPs, effectivePrev)
 	}
-	rec = fresh
-	transportSpec = decodeTransportSpec(rec)
+	appliedSrv = freshApplied
+	transportSpec = appliedSrv.Transport
 	unlock()
 
 	if len(droppedIPs) > 0 {
@@ -402,7 +433,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 
 	sentinels := make([]string, 0, 8)
-	authSpec, authSecretVal, err := s.buildAuthSpec(ctx, rec, true)
+	authSpec, authSecretVal, err := s.buildAuthSpecFromApplied(ctx, *appliedSrv, true)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +442,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 
 	tlsKeyPEM := ""
-	if keyID := strings.TrimSpace(rec.GetString("tls_client_key")); keyID != "" {
+	if keyID := strings.TrimSpace(appliedSrv.TLSClientKey); keyID != "" {
 		val, err := s.resolveFRPSecret(ctx, keyID)
 		if err != nil {
 			return nil, fmt.Errorf("resolve tls_client_key: %w", err)
@@ -421,19 +452,19 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	}
 
 	serverSpec := frpengine.ServerSpec{
-		OriginalAddr:          strings.TrimSpace(rec.GetString("server_addr")),
+		OriginalAddr:          strings.TrimSpace(appliedSrv.ServerAddr),
 		ResolvedIP:            targetIP.String(),
 		ConnectLocalIP:        sourceIP.String(),
-		ServerPort:            rec.GetInt("server_port"),
-		User:                  strings.TrimSpace(rec.GetString("user")),
+		ServerPort:            appliedSrv.ServerPort,
+		User:                  strings.TrimSpace(appliedSrv.User),
 		Auth:                  authSpec,
 		Transport:             transportSpec,
-		Log:                   decodeLogSpec(rec),
-		Metadatas:             decodeStringMap(rec, "metadatas"),
-		TLSClientCert:         rec.GetString("tls_client_cert"),
+		Log:                   appliedSrv.LogConfig,
+		Metadatas:             appliedSrv.Metadatas,
+		TLSClientCert:         appliedSrv.TLSClientCert,
 		TLSClientKey:          tlsKeyPEM,
-		TLSTrustedCA:          rec.GetString("tls_trusted_ca"),
-		TLSInsecureSkipVerify: rec.GetBool("tls_insecure_skip_verify"),
+		TLSTrustedCA:          appliedSrv.TLSTrustedCA,
+		TLSInsecureSkipVerify: appliedSrv.TLSInsecureSkipVerify,
 	}
 
 	commonCfg, err := frpengine.BuildClientCommonConfig(serverSpec)
@@ -441,7 +472,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		return nil, err
 	}
 
-	// 加载已启用代理：遇到 Q1 禁用项或单项非法配置时仅跳过该代理并写 last_error，不阻塞整路 frpc（Q1）。
+	// 仅按已发布的 applied 加载代理：pending_delete 行在发布前照常按 applied 运行；从未发布行不进入引擎。
 	proxyRecs, err := s.listProxyRecords(serverID)
 	if err != nil {
 		return nil, err
@@ -449,15 +480,18 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 	proxyItems := make([]frpengine.ProxyItem, 0, len(proxyRecs))
 	monitored := make([]frpengine.ProxyIdentity, 0, len(proxyRecs))
 	for _, p := range proxyRecs {
-		if !p.GetBool("enabled") {
+		ap, pErr := decodeAppliedProxy(p)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if ap == nil || !ap.Enabled {
 			continue
 		}
-		pluginMap := decodeJSONMap(p, "plugin")
-		if reason := proxyUnsupportedReason(p.GetString("proxy_type"), p.GetString("local_ip"), pluginMap); reason != "" {
+		if reason := proxyUnsupportedReason(ap.ProxyType, ap.LocalIP, ap.Plugin); reason != "" {
 			s.markProxyRuntimeError(p, reason)
 			continue
 		}
-		pSpec, pSentinels, err := s.buildProxySpec(ctx, p, true, false)
+		pSpec, pSentinels, err := s.buildProxySpecFromApplied(ctx, p.Id, *ap, true, false)
 		if err != nil {
 			s.markProxyRuntimeError(p, err.Error())
 			continue
@@ -472,30 +506,40 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 		monitored = append(monitored, frpengine.ProxyIdentity{ID: p.Id, Name: pSpec.Name, Enabled: true})
 	}
 
-	// 加载已启用访问者：同样对 Q1 禁用项（如 xtcp）仅跳过该条。
+	// 仅按已发布的 applied 加载访问者。
 	visitorRecs, err := s.listVisitorRecords(serverID)
 	if err != nil {
 		return nil, err
 	}
 	visitorNameByID := make(map[string]string, len(visitorRecs))
 	for _, v := range visitorRecs {
-		visitorNameByID[v.Id] = strings.TrimSpace(v.GetString("name"))
+		av, vErr := decodeAppliedVisitor(v)
+		if vErr != nil {
+			return nil, vErr
+		}
+		if av != nil {
+			visitorNameByID[v.Id] = strings.TrimSpace(av.Name)
+		}
 	}
 	visitorCfgs := make([]v1.VisitorConfigurer, 0, len(visitorRecs))
 	for _, v := range visitorRecs {
-		if !v.GetBool("enabled") {
+		av, vErr := decodeAppliedVisitor(v)
+		if vErr != nil {
+			return nil, vErr
+		}
+		if av == nil || !av.Enabled {
 			continue
 		}
-		if reason := visitorUnsupportedReason(v.GetString("visitor_type"), v.GetString("bind_addr")); reason != "" {
+		if reason := visitorUnsupportedReason(av.VisitorType, av.BindAddr); reason != "" {
 			s.logger.Warn("skipping disabled visitor type at runtime",
 				"server_id", serverID,
 				"visitor_id", v.Id,
-				"name", v.GetString("name"),
+				"name", av.Name,
 				"reason", reason,
 			)
 			continue
 		}
-		vSpec, vSentinels, err := s.buildVisitorSpec(ctx, v, visitorNameByID, true, false)
+		vSpec, vSentinels, err := s.buildVisitorSpecFromApplied(ctx, v.Id, *av, visitorNameByID, true, false)
 		if err != nil {
 			s.logger.Warn("skipping invalid visitor at runtime", "server_id", serverID, "visitor_id", v.Id, "error", err)
 			continue
@@ -511,7 +555,7 @@ func (s *Service) loadRuntimeBundle(ctx context.Context, serverID string) (*frpe
 
 	return &frpengine.RuntimeBundle{
 		ServerID:        rec.Id,
-		ServerName:      rec.GetString("name"),
+		ServerName:      appliedSrv.Name,
 		Common:          commonCfg,
 		CommonHash:      frpengine.CommonConfigHash(commonCfg),
 		BoundLocalIP:    sourceIP.String(),
@@ -579,6 +623,9 @@ func (s *Service) ExportServerToml(ctx context.Context, actor, ip, serverID stri
 	}
 	proxySpecs := make([]frpengine.ProxySpec, 0, len(proxyRecs))
 	for _, p := range proxyRecs {
+		if p.GetBool("pending_delete") {
+			continue
+		}
 		spec, _, err := s.buildProxySpec(ctx, p, includeSecrets, true)
 		if err != nil {
 			return nil, err
@@ -592,10 +639,15 @@ func (s *Service) ExportServerToml(ctx context.Context, actor, ip, serverID stri
 	}
 	visitorNameByID := make(map[string]string, len(visitorRecs))
 	for _, v := range visitorRecs {
-		visitorNameByID[v.Id] = strings.TrimSpace(v.GetString("name"))
+		if !v.GetBool("pending_delete") {
+			visitorNameByID[v.Id] = strings.TrimSpace(v.GetString("name"))
+		}
 	}
 	visitorSpecs := make([]frpengine.VisitorSpec, 0, len(visitorRecs))
 	for _, v := range visitorRecs {
+		if v.GetBool("pending_delete") {
+			continue
+		}
 		spec, _, err := s.buildVisitorSpec(ctx, v, visitorNameByID, includeSecrets, true)
 		if err != nil {
 			return nil, err
@@ -739,7 +791,7 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 
 func (s *Service) serverNameMap() map[string]string {
 	out := make(map[string]string)
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
 		return out
 	}
@@ -754,11 +806,15 @@ func (s *Service) serverNameMap() map[string]string {
 }
 
 func (s *Service) buildAuthSpec(ctx context.Context, rec *core.Record, resolveSecrets bool) (frpengine.AuthSpec, string, error) {
-	am := strings.ToLower(strings.TrimSpace(rec.GetString("auth_method")))
+	return s.buildAuthSpecFromApplied(ctx, desiredServerConfigFromRecord(rec), resolveSecrets)
+}
+
+func (s *Service) buildAuthSpecFromApplied(ctx context.Context, srv AppliedServerConfig, resolveSecrets bool) (frpengine.AuthSpec, string, error) {
+	am := strings.ToLower(strings.TrimSpace(srv.AuthMethod))
 	if am == "" {
 		am = "token"
 	}
-	cfg := decodeJSONMap(rec, "auth_config")
+	cfg := srv.AuthConfig
 	spec := frpengine.AuthSpec{
 		Method: am,
 	}
@@ -784,7 +840,7 @@ func (s *Service) buildAuthSpec(ctx context.Context, rec *core.Record, resolveSe
 	}
 
 	secVal := ""
-	secID := strings.TrimSpace(rec.GetString("auth_secret"))
+	secID := strings.TrimSpace(srv.AuthSecret)
 	if secID != "" && am != "none" {
 		if resolveSecrets {
 			val, err := s.resolveFRPSecret(ctx, secID)
@@ -805,9 +861,13 @@ func (s *Service) buildAuthSpec(ctx context.Context, rec *core.Record, resolveSe
 }
 
 func (s *Service) buildProxySpec(ctx context.Context, p *core.Record, resolveSecrets, forExport bool) (frpengine.ProxySpec, []string, error) {
+	return s.buildProxySpecFromApplied(ctx, p.Id, desiredProxyConfigFromRecord(p), resolveSecrets, forExport)
+}
+
+func (s *Service) buildProxySpecFromApplied(ctx context.Context, proxyID string, p AppliedProxyConfig, resolveSecrets, forExport bool) (frpengine.ProxySpec, []string, error) {
 	var sentinels []string
-	getSec := func(field string) (string, error) {
-		id := strings.TrimSpace(p.GetString(field))
+	getSec := func(field, id string) (string, error) {
+		id = strings.TrimSpace(id)
 		if id == "" {
 			return "", nil
 		}
@@ -822,49 +882,53 @@ func (s *Service) buildProxySpec(ctx context.Context, p *core.Record, resolveSec
 		return val, nil
 	}
 
-	secKey, err := getSec("secret_key")
+	secKey, err := getSec("secret_key", p.SecretKey)
 	if err != nil {
 		return frpengine.ProxySpec{}, nil, err
 	}
-	httpPwd, err := getSec("http_password")
+	httpPwd, err := getSec("http_password", p.HTTPPassword)
 	if err != nil {
 		return frpengine.ProxySpec{}, nil, err
 	}
-	plugPwd, err := getSec("plugin_password")
+	plugPwd, err := getSec("plugin_password", p.PluginPassword)
 	if err != nil {
 		return frpengine.ProxySpec{}, nil, err
 	}
-	plugKey, err := getSec("plugin_tls_key")
+	plugKey, err := getSec("plugin_tls_key", p.PluginTLSKey)
 	if err != nil {
 		return frpengine.ProxySpec{}, nil, err
 	}
 
 	return frpengine.ProxySpec{
-		ID:             p.Id,
-		Name:           strings.TrimSpace(p.GetString("name")),
-		ProxyType:      strings.TrimSpace(p.GetString("proxy_type")),
-		LocalIP:        strings.TrimSpace(p.GetString("local_ip")),
-		LocalPort:      p.GetInt("local_port"),
-		RemotePort:     p.GetInt("remote_port"),
-		Subdomain:      strings.TrimSpace(p.GetString("subdomain")),
-		CustomDomains:  decodeStringSlice(p, "custom_domains"),
-		Transport:      decodeJSONMap(p, "transport"),
-		Plugin:         decodeJSONMap(p, "plugin"),
+		ID:             proxyID,
+		Name:           strings.TrimSpace(p.Name),
+		ProxyType:      strings.TrimSpace(p.ProxyType),
+		LocalIP:        strings.TrimSpace(p.LocalIP),
+		LocalPort:      p.LocalPort,
+		RemotePort:     p.RemotePort,
+		Subdomain:      strings.TrimSpace(p.Subdomain),
+		CustomDomains:  p.CustomDomains,
+		Transport:      p.Transport,
+		Plugin:         p.Plugin,
 		SecretKey:      secKey,
 		HTTPPassword:   httpPwd,
 		PluginPassword: plugPwd,
 		PluginTLSKey:   plugKey,
-		AllowUsers:     decodeStringSlice(p, "allow_users"),
-		HealthCheck:    decodeJSONMap(p, "health_check"),
-		Options:        decodeJSONMap(p, "options"),
+		AllowUsers:     p.AllowUsers,
+		HealthCheck:    p.HealthCheck,
+		Options:        p.Options,
 		ForExport:      forExport,
 	}, sentinels, nil
 }
 
 func (s *Service) buildVisitorSpec(ctx context.Context, v *core.Record, visitorNameByID map[string]string, resolveSecrets, forExport bool) (frpengine.VisitorSpec, []string, error) {
+	return s.buildVisitorSpecFromApplied(ctx, v.Id, desiredVisitorConfigFromRecord(v), visitorNameByID, resolveSecrets, forExport)
+}
+
+func (s *Service) buildVisitorSpecFromApplied(ctx context.Context, visitorID string, v AppliedVisitorConfig, visitorNameByID map[string]string, resolveSecrets, forExport bool) (frpengine.VisitorSpec, []string, error) {
 	var sentinels []string
 	secKey := ""
-	if id := strings.TrimSpace(v.GetString("secret_key")); id != "" {
+	if id := strings.TrimSpace(v.SecretKey); id != "" {
 		if resolveSecrets {
 			val, err := s.resolveFRPSecret(ctx, id)
 			if err != nil {
@@ -878,23 +942,23 @@ func (s *Service) buildVisitorSpec(ctx context.Context, v *core.Record, visitorN
 	}
 
 	fallbackName := ""
-	if fbID := strings.TrimSpace(v.GetString("fallback_to")); fbID != "" {
+	if fbID := strings.TrimSpace(v.FallbackTo); fbID != "" {
 		fallbackName = visitorNameByID[fbID]
 	}
 
 	return frpengine.VisitorSpec{
-		ID:                v.Id,
-		Name:              strings.TrimSpace(v.GetString("name")),
-		VisitorType:       strings.TrimSpace(v.GetString("visitor_type")),
-		ServerName:        strings.TrimSpace(v.GetString("server_name")),
-		ServerUser:        strings.TrimSpace(v.GetString("server_user")),
+		ID:                visitorID,
+		Name:              strings.TrimSpace(v.Name),
+		VisitorType:       strings.TrimSpace(v.VisitorType),
+		ServerName:        strings.TrimSpace(v.ServerName),
+		ServerUser:        strings.TrimSpace(v.ServerUser),
 		SecretKey:         secKey,
-		BindAddr:          strings.TrimSpace(v.GetString("bind_addr")),
-		BindPort:          v.GetInt("bind_port"),
-		KeepTunnelOpen:    v.GetBool("keep_tunnel_open"),
+		BindAddr:          strings.TrimSpace(v.BindAddr),
+		BindPort:          v.BindPort,
+		KeepTunnelOpen:    v.KeepTunnelOpen,
 		FallbackToName:    fallbackName,
-		FallbackTimeoutMs: v.GetInt("fallback_timeout_ms"),
-		Transport:         decodeJSONMap(v, "transport"),
+		FallbackTimeoutMs: v.FallbackTimeoutMs,
+		Transport:         v.Transport,
 		ForExport:         forExport,
 	}, sentinels, nil
 }

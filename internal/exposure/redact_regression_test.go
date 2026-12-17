@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/exposure"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -66,7 +66,7 @@ func TestStartupRecoveryCompensationFailureRedactsCredentials(t *testing.T) {
 		t.Fatalf("seed partial ingress change: %v", err)
 	}
 
-	jobCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, err := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestStartupRecoveryCompensationFailureRedactsCredentials(t *testing.T) {
 	if err := env.app.Save(crashJob); err != nil {
 		t.Fatal(err)
 	}
-	expRec, err := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	expRec, err := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

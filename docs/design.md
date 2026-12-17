@@ -126,7 +126,8 @@ Snapshot · AuditLog · Job · Notification
 | `Service` | device, name, scheme, host, port | 内网中的一个服务 |
 | `Exposure` | service, hostname, strategy, tls_mode, access, status | **核心实体**，见 §5.6 |
 | `FrpServer` / `FrpProxy` | 与 podux 一致 | 由共享的 frp 引擎包管理 |
-| `MihomoInstance` | config_path, controller_url, secret→Secret, managed_blocks | 被 proxy、exposure、traffic 三个模块共同引用 |
+| `MihomoInstance` | config_path, controller_url, secret→Secret, managed_blocks | 被 proxy、exposure、traffic 三个模块共同引用；其他模块只经 mihomo 模块的接口读取 |
+| `ProxyInstanceSettings` | instance→MihomoInstance（一对一）, proxy_mode, auto_apply_subscriptions, speedtest_url, import_layout, last_apply_state, last_apply_sha256 | proxy 模块自有的实例级接管设置与已部署状态，见 §5.9 |
 | `Snapshot` | module, target, content, parent, applied_at | 配置版本，支持 diff 与回滚 |
 
 ### Reconciler 接口
@@ -223,6 +224,7 @@ IPv4 访客 ──► VPS frps:443 ──frp──┘     （frp 使用 https �
 - 监听器要有资源上限：每个监听器限制并发连接总数，并限制每个来源的并发连接数（direct 监听按 TCP 对端计，IPv6 按 /64 聚合，并另按 /56 聚合限制为单来源上限的 2 倍，因为家庭宽带通常分到 /56 或 /60，单个用户就拥有多个 /64；frp 监听按 PROXY 协议头中的源地址计，规则相同）；名额用满时，优先关闭最早进入空闲的保持连接来腾出名额。direct 监听在 Accept 前等待名额，多出的连接留在内核队列中；frp 监听必须先读 PROXY 协议头才能知道来源，因此在 Accept 后等待，「读头中」与「等名额中」的连接合计不超过总上限的 4 倍，超出的直接关闭，等待受请求头读取超时约束，到期即关闭。设置请求头读取超时和空闲超时，HTTP/2 限制单连接的并发流数。不设整体读写超时，以免切断 WebSocket 和大文件传输。
 - 修改监听设置时，只停止被移除的地址、启动新增的地址，未变化的监听器保持运行，不得断开其上的连接。
 - Basic Auth：所有请求先过失败限流，再校验凭据；不得因为提交的凭据命中验证缓存就跳过限流，否则被限流的来源仍能无限次猜测。为避免与攻击者共用出口地址的合法用户被拒，凭据校验成功后下发签名 Cookie（`HttpOnly`、`Secure`、`SameSite=Lax`，有效期 12 小时，签名绑定路由、凭据摘要和过期时间，签名密钥为进程内随机值）。只有同时带有效 Cookie 且 `Authorization` 与 Cookie 绑定的凭据一致的请求，才跳过失败限流。该 Cookie 不得转发给后端。不保存 Cookie 的客户端在受攻击期间仍会被限流。
+- 手动路由和监听设置的修改在进程内立即生效，不经过 Plan 预览，但写审计。原因是 ingress 与 ohmynet 同进程，修改不触及任何外部系统。Exposure 拥有的路由只能经 Exposure 的 Plan 修改。
 - `lan_only` 与 `/sub` 使用同一套局域网对端判定（见 §7），包括虚拟网卡前缀、容器上联口的默认网关、本机地址、拓扑不可读时整体拒绝；frp 监听上的请求一律不算局域网。ohmynet 运行在容器或 LXC 自己的网络命名空间里时（即出口选择走了上联口回退），ingress 状态接口和界面要给出告警：同一桥接网络中的其他容器会被当作局域网对端。
 
 ### 5.6 exposure（核心）
@@ -264,6 +266,12 @@ access: public              # public | basic_auth | lan_only
 - frp 引擎先在 ohmynet 内实现：把 podux 的 frpc 引擎移植到 `internal/tunnel/frpengine`（同一作者，Apache-2.0），去掉对 PocketBase 的依赖，以接口对外。接口稳定后再抽成 podux 与 ohmynet 共用的公开包；在此之前两边各自维护，podux 的修复需要手动同步。
 - podux 继续作为「只管 frp」的轻量版独立发布；ohmynet 提供从 podux 导入配置的功能。
 - frpc 到 frps 的连接由 ohmynet 用绑定物理网卡的解析器解析成 IP，并设置 `connectServerLocalIP` 绑定源地址；不支持 `proxyURL`。
+- 手动维护的 frp 配置走 Reconciler，范围包括服务器、代理、访问者的增删改与启停，以及批量启停和从 podux 导入。frpc 虽与 ohmynet 同进程，修改会在远端 frps 上注册代理、开放端口，属于外部系统。
+  - 修改先写入期望状态，成为「待发布变更」，正在运行的 frpc 不受影响，frpc 只按已发布状态运行。
+  - 用户在 frp 页面一次「预览并应用」：tunnel 按服务器逐项比较期望状态与已发布状态，生成 Plan；确认后经 Executor 执行，写入已发布状态、热加载 frpc、生成快照并写审计，失败时按逆序恢复。
+  - 待发布变更可以整体放弃，即期望状态恢复为已发布状态。
+  - 回滚：把某个快照载入期望状态，再走同样的预览与应用。
+  - Exposure 和 agent 经各自 Plan 修改 frp 对象时，在执行步骤中同时写入期望状态与已发布状态，不得顺带发布无关的待发布变更。
 - **ohmynet-agent**（VPS 端）：单二进制，内嵌 frps，提供：frps 的配置与重启、frps 的统计数据、入站可达性探测。ohmynet 通过 HTTPS 主动连接 agent：agent 使用自签证书，ohmynet 固定其公钥（SPKI SHA-256）；首次配对用 agent 打印的一次性配对码换取长期 token，token 存入密钥库。配对码为 160 位随机数，15 分钟内有效，成功一次即作废；错误尝试按来源地址限流，限流检查先于配对码校验，配对码不因错误次数而作废（否则任何人都能打断配对）。修改 frps 配置走 Reconciler。系统在回滚 frps 配置时自动生成的 frp 密钥带有所有者标记（指向对应的 agent）；删除 agent 时，清理该 agent 名下、且没有其他引用的系统生成密钥。用户自建的 frp 密钥永不自动删除。
 
 ### 5.8 mihomo：配置托管
@@ -288,6 +296,11 @@ access: public              # public | basic_auth | lan_only
 - 首次启用时**导入现有 `config.yaml` 和节点文件作为基线**，让迁移无感。
 - 实时控制台（切换节点、测速、刷新 provider、查看和关闭连接、日志）由 ohmynet 后端调用 controller API，浏览器不直接访问 mihomo。这些属于「运行时操作」：不改写配置文件，不经过 Plan 预览，但只允许白名单中的接口，只对管理员开放，写操作记入审计并限速。按设备订阅只下发客户端侧的模板、编译出的代理配置和自有服务直连规则，不下发 NAS 本机的设置；ohmynet 持有的节点内联下发，上游订阅链接默认不离开 ohmynet。
 - 首版只支持 mihomo；保留编译中间表示，便于以后支持 sing-box。
+- 实例级的代理设置和已部署状态存放在 proxy 自有的 `proxy_instance_settings` 中，与 mihomo 实例一对一。
+  - 代理设置包括：接管模式、订阅自动应用、测速地址、导入布局。
+  - 已部署状态包括：最近一次写入的配置哈希、托管文件清单。
+  - mihomo 模块不读写这些字段。托管写入流水线需要接管模式或已部署状态时，经 proxy 实现的接口读取和推进。
+  - 关闭 `manage_config` 时，接管模式和订阅自动应用复位为关闭；修改 `config_path` 或 `reload_path` 时，还要清空已部署状态、导入布局，并使导入记录失效。这些复位与实例更新在同一个数据库事务中完成，任一步失败，整个更新失败。
 
 **M4a 的边界**：proxy 模块接管 `proxies`、`proxy-providers`、`proxy-groups`、`rules`、`rule-providers` 五个顶层键，其余顶层键的字节原样保留，由用户维护；托管块中的 `rule_direct` 作为编译输入排在规则最前。节点来源分两类：ohmynet 抓取的订阅（绑定物理网卡抓取，编译为 `ohmynet-providers/` 下的 `file` provider），以及由 mihomo 自己抓取的透传 `http` provider（导入现有配置时默认如此，保证迁移前后行为不变）。导入现有配置后必须通过往返等价比较，才能开启接管。写入仍然只经由 mihomo_config 模块：先写 provider 文件，再写 config.yaml，重载后校验节点数和规则数，失败时只恢复本次写过的文件。
 
@@ -406,7 +419,7 @@ type Adapter interface {
 - 主密钥：`OHMYNET_MASTER_KEY` 环境变量或 0600 权限的文件；丢失则无法解密密钥库（文档中明确说明）。
 - 管理界面默认只监听局域网；ingress 使用独立端口；管理界面不在可暴露的服务列表中。
 - 外部系统（mihomo、DNS 服务商、agent、在线 GeoIP）的凭据只在后端使用，不下发给浏览器。
-- 所有写操作需要预览确认，并写入审计日志。例外是按实例显式开启的两类自动应用：托管块的所有者变更（`auto_apply_owned`），以及订阅节点更新（`auto_apply_subscriptions`，只在变更仅涉及订阅 provider 文件、配置文件未被外部修改、节点数变化在限度内时生效）。自动应用同样写审计和快照。
+- 所有写操作需要预览确认，并写入审计日志。例外是按实例显式开启的两类自动应用：托管块的所有者变更（`auto_apply_owned`），以及订阅节点更新（`auto_apply_subscriptions`，只在变更仅涉及订阅 provider 文件、配置文件未被外部修改、节点数变化在限度内时生效）。自动应用同样写审计和快照。以下两类修改也不经过预览，但同样写审计：ingress 的手动路由与监听设置（见 §5.5）；更新被引用密钥的值，即凭据轮换，对引用方立即生效。
 - mihomo 控制台的运行时操作（切换节点、测速、刷新 provider、关闭连接）不改写配置，不经过预览，但同样只走白名单接口并写入审计。
 - 设备订阅 token 只保存哈希，明文只在创建或轮换时显示一次；可轮换，停用后立即失效；token 不进入任何日志。订阅接口只在管理监听上提供，且只接受局域网设备直连：对端地址是本机地址（回环地址或本机任一网卡地址）的请求，视为经本机转发进入（ingress、内嵌 frpc、本机反代等），一律拒绝，不解析 token、不计入失败限速，并记录去重告警。此外，对端必须是局域网地址，否则同样拒绝，判定分两步：
   1. 对端落在任何虚拟网卡的在链前缀内时拒绝。这类对端是本机上的容器、隧道或代理，从它们进入的请求视同经本机转发。虚拟网卡包括：TUN/TAP、WireGuard 等隧道网卡，veth，以及没有挂接物理网卡的网桥（如 docker0、`br-*`、`cni*`、`podman*`、`virbr*`）。挂接了物理网卡的网桥（例如 NAS 常用的 `br0` 内含 `eth0`）视为物理网卡。ohmynet 运行在容器或 LXC 自己的网络命名空间里时，命名空间内没有任何非虚拟网卡；只有在这种情况下（判定不看网卡是否 UP），netx 的物理出口选择才回退到持有默认路由的 veth、macvlan 或 ipvlan 上联网卡（docker0、`br-*` 等网桥名称除外，TUN、WireGuard 等隧道网卡在任何情况下都不选）。命名空间内只要存在非虚拟网卡（例如宿主机物理网卡断线），就不回退，按「没有物理出口」处理。经回退选出的上联网卡在本判定中视为物理网卡，但它的默认网关地址（IPv4 与 IPv6 网关）一律拒绝：在 Docker 桥接网络里，网关就是宿主机，经宿主机转发进入的请求（docker-proxy、hairpin、宿主机上的反向代理）都以网关地址出现；在 LXC 或 macvlan 里，网关是家用路由器，本来就不会拉取订阅。
@@ -530,7 +543,7 @@ ohmynet/
 │   ├── ohmynet/            # 控制面主程序入口（serve / traffic / mcp / update / superuser）
 │   └── ohmynet-agent/      # VPS agent 独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/               # audit, auth, datalock（数据目录独占锁）, notify, planstore, reconcile, redact, schedule,
+│   ├── core/               # audit, auth, collections（集合名常量，无依赖）, datalock（数据目录独占锁）, notify, planstore, reconcile, redact, schedule,
 │   │                       # secret, server (server/wiring/hooks/routes/lifecycle),
 │   │                       # settings, snapshot (线性空间 Myers diff), streamguard（实时流票据/同源/吊销/连接槽/保活）,
 │   │                       # tlsutil, update, version
@@ -569,6 +582,12 @@ ohmynet/
 ├── NOTICE                  # 第三方署名（neko-master、neko-cube、world-atlas、go-sdk 等）
 └── LICENSE                 # MIT
 ```
+
+模块边界：
+
+- 每个 PocketBase 集合只属于一个模块，只有该模块能读写它。其他模块经属主模块提供的接口访问；组合根（`core/server`）也一样，只做装配，不查询业务集合。
+- 集合名常量放在无依赖的 `internal/core/collections` 中。业务包不导入 `migrations`；迁移只由主程序和测试引导执行。
+- 集合与属主模块的对应关系，以及上述规则，由 AST 守卫测试强制执行。
 
 ## 10. 路线图
 

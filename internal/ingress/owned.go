@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -326,7 +326,7 @@ func (s *Service) UpsertOwnedRoute(ctx context.Context, owner string, spec Owned
 
 	rec := existing
 	if rec == nil {
-		col, cErr := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+		col, cErr := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 		if cErr != nil {
 			return nil, cErr
 		}
@@ -405,7 +405,7 @@ func (s *Service) DeleteOwnedRoute(ctx context.Context, owner, hostname string) 
 		return nil
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return err
 	}
@@ -430,7 +430,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]RouteDTO, error)
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +450,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]RouteDTO, error)
 
 // ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的入口路由，供孤儿扫描使用（M3d §3）。
 func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]RouteDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +566,7 @@ func directBindHostAcceptsLANIPv4(host string, wantLocalIPv4 netip.Addr) bool {
 }
 
 func (s *Service) findRouteByHostname(normHost string) (*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,8 @@ package proxy_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,10 +13,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -50,7 +52,7 @@ func newConsoleServiceWithUserLookup(t *testing.T) (core.App, *proxy.Service, *s
 	if err != nil {
 		t.Fatalf("new secret service: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -58,24 +60,30 @@ func newConsoleServiceWithUserLookup(t *testing.T) (core.App, *proxy.Service, *s
 	inst.Set("name", "console-stream-inst")
 	inst.Set("controller_url", "http://127.0.0.1:9090")
 	inst.Set("enabled", true)
-	inst.Set("proxy_mode", proxy.ProxyModeOff)
 	if err := app.Save(inst); err != nil {
 		t.Fatalf("save instance: %v", err)
 	}
 
 	stub := &stubRuntimeConsole{}
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:            app,
-		MasterKey:      mk,
-		Secrets:        secretSvc,
-		Audit:          auditSvc,
-		RuntimeConsole: stub,
-		UserLookup: func(userID string) (string, bool) {
-			rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
-			if err != nil || rec == nil {
-				return "", false
+		App:             app,
+		MasterKey:       mk,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		RuntimeConsole:  stub,
+		UserLookup: func(userID string) (string, bool, error) {
+			rec, err := app.FindRecordById(collections.CollectionUsers, userID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return "", false, nil
+				}
+				return "", false, err
 			}
-			return rec.TokenKey(), true
+			if rec == nil {
+				return "", false, nil
+			}
+			return rec.TokenKey(), true, nil
 		},
 	})
 	if err != nil {
@@ -94,7 +102,7 @@ func TestConsoleLogsWSRevalidatesDeletedUserAfterAccept(t *testing.T) {
 		return []proxy.ConsoleLogEntry{{Seq: 1, Payload: "must-not-deliver"}}, &noopConsoleLogSub{ch: make(chan proxy.ConsoleLogEntry)}, nil
 	}
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users collection: %v", err)
 	}
@@ -231,5 +239,110 @@ func TestConsoleLogsWSKeepaliveClosesSilentPeerAndUnsubscribesUpstream(t *testin
 	case <-unsubCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream log subscription was NOT unsubscribed after WS keepalive timeout on silent peer")
+	}
+}
+
+// TestConsoleLogsWSUserLookupErrorDoesNotReportRevoked 验证 UserLookup 返回数据库故障时：
+// 1. 升级前返回 HTTP 500（非 401 session revoked）；
+// 2. 升级后激活阶段失败以 1011 InternalError 关闭（非 4003 Session revoked）。
+func TestConsoleLogsWSUserLookupErrorDoesNotReportRevoked(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	secretSvc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := core.NewRecord(instCol)
+	inst.Set("name", "ws-dberr-inst")
+	inst.Set("controller_url", "http://127.0.0.1:9090")
+	inst.Set("enabled", true)
+	if err := app.Save(inst); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var lookupErr error
+	svc, err := proxy.NewService(proxy.ServiceConfig{
+		App:             app,
+		MasterKey:       mk,
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		RuntimeConsole:  &stubRuntimeConsole{},
+		UserLookup: func(string) (string, bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if lookupErr != nil {
+				return "", false, lookupErr
+			}
+			return "tk-ok", true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.NewService: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		svc.ServeConsoleLogsWS(w, r, inst.Id)
+	}))
+	defer srv.Close()
+
+	// 1. 升级前 UserLookup 返回 DB 错误 -> HTTP 500
+	tk1, err := svc.IssueConsoleLogTicket("u-err", "tk-ok", inst.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	lookupErr = errors.New("simulated users db read timeout")
+	mu.Unlock()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/proxy/instances/" + inst.Id + "/console/logs/ws"
+	conn1, resp1, dialErr1 := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPClient:   srv.Client(),
+		HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
+		Subprotocols: []string{"ohmynet-ticket." + tk1.Ticket},
+	})
+	if conn1 != nil {
+		_ = conn1.CloseNow()
+	}
+	if dialErr1 == nil || resp1 == nil || resp1.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on pre-upgrade DB lookup error, got resp=%v err=%v", resp1, dialErr1)
+	}
+
+	// 2. Accept 后、Activate 前注入 DB 错误 -> 关闭码 1011 InternalError（而非 4003 Session revoked）
+	mu.Lock()
+	lookupErr = nil
+	mu.Unlock()
+	svc.SetConsoleWSAfterAcceptHook(func(string) {
+		mu.Lock()
+		lookupErr = errors.New("simulated users db read timeout after accept")
+		mu.Unlock()
+	})
+	tk2, err := svc.IssueConsoleLogTicket("u-err", "tk-ok", inst.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn2, _, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPClient:   srv.Client(),
+		HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
+		Subprotocols: []string{"ohmynet-ticket." + tk2.Ticket},
+	})
+	if err != nil {
+		t.Fatalf("dial ws for post-accept error test: %v", err)
+	}
+	defer conn2.CloseNow()
+	_, _, readErr := conn2.Read(context.Background())
+	if code := websocket.CloseStatus(readErr); code != websocket.StatusInternalError {
+		t.Fatalf("expected close code %d (StatusInternalError) on post-accept DB lookup error, got %d (err=%v)", websocket.StatusInternalError, code, readErr)
 	}
 }

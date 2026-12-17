@@ -13,12 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -179,9 +179,9 @@ func (s *Service) UnmatchedTrafficIPs() []string {
 
 // List 按名称升序返回全部设备记录（并附带当前手动 IP 冲突提示）。
 func (s *Service) List(_ context.Context) ([]DeviceDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDevices, err)
 	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).OrderBy("name ASC", "id ASC").All(&recs); err != nil {
@@ -201,7 +201,7 @@ func (s *Service) Get(_ context.Context, id string) (*DeviceDTO, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -220,6 +220,25 @@ func (s *Service) Get(_ context.Context, id string) (*DeviceDTO, error) {
 		}
 	}
 	return &items[0], nil
+}
+
+// LookupName 按设备 ID 查询设备名称，供跨模块轻量只读关联使用（不存在时返回 "", false, nil）。
+func (s *Service) LookupName(_ context.Context, id string) (string, bool, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return "", false, nil
+	}
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, cleanID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if rec == nil {
+		return "", false, nil
+	}
+	return rec.GetString("name"), true, nil
 }
 
 // Create 新建手动设备记录，执行类型/MAC/IP 规范化、跨设备 MAC/IP 冲突校验并写入审计日志。
@@ -263,9 +282,9 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDevices, err)
 	}
 	if err := s.checkUniquenessLocked(col, "", mac, nil, ips); err != nil {
 		return nil, err
@@ -343,9 +362,9 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", migrations.CollectionDevices, err)
+		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionDevices, err)
 	}
 	rec, err := s.app.FindRecordById(col, id)
 	if err != nil {
@@ -535,7 +554,7 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	defer s.ontConfigMu.Unlock()
 
 	s.writeMu.Lock()
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, id)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, id)
 	if err != nil {
 		s.writeMu.Unlock()
 		return ErrNotFound

@@ -6,10 +6,10 @@ import (
 	"testing"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 type errPendingSecretStore struct {
@@ -46,11 +46,11 @@ func (s *errPendingSecretStore) Resolve(_ context.Context, id string) (string, e
 
 func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 	app := pbtest.NewApp(t)
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secCol, err := app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	secCol, err := app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 		if !errors.Is(rErr, secret.ErrDecryptFailed) {
 			t.Fatalf("expected ErrDecryptFailed, got %v", rErr)
 		}
-		fresh, err := app.FindRecordById(migrations.CollectionAgents, rec.Id)
+		fresh, err := app.FindRecordById(collections.CollectionAgents, rec.Id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -126,7 +126,7 @@ func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 		if rErr != nil || got != "active-plain" {
 			t.Fatalf("expected fallback to active-plain, got %q err=%v", got, rErr)
 		}
-		fresh, err := app.FindRecordById(migrations.CollectionAgents, rec.Id)
+		fresh, err := app.FindRecordById(collections.CollectionAgents, rec.Id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,8 +140,8 @@ func TestResolveActiveTokenPendingErrorHandling(t *testing.T) {
 			name      string
 			dropTable string
 		}{
-			{name: "agents_query_error", dropTable: migrations.CollectionAgents},
-			{name: "agent_frps_configs_query_error", dropTable: migrations.CollectionAgentFRPSConfigs},
+			{name: "agents_query_error", dropTable: collections.CollectionAgents},
+			{name: "agent_frps_configs_query_error", dropTable: collections.CollectionAgentFRPSConfigs},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				errApp := pbtest.NewApp(t)

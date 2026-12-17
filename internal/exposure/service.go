@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
@@ -23,7 +24,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -441,7 +441,7 @@ func (s *Service) Stop() {
 // EnabledHostnames 实现 traffic.OwnDomainSource：仅返回已生效（最近一次成功 Apply 写入）的小写域名集合（M3d §3 / M5）。
 // 未 Apply 的草稿或已修改但尚未重新 Apply 的期望域名不会提前混入集合，确保自有服务标注与真实运行路径一致。
 func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +473,7 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	if s.mihomoManaged == nil || !dto.ManageConfig {
 		return
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return
 	}
@@ -513,7 +513,7 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 
 // CheckDNSProviderReferences 返回引用指定 dns_provider 的 Exposure 列表（供 ddns.DeleteProvider 拦截）。
 func (s *Service) CheckDNSProviderReferences(_ context.Context, providerID string) ([]ddns.RefRecord, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, nil
 	}
@@ -535,7 +535,7 @@ func (s *Service) CheckDNSProviderReferences(_ context.Context, providerID strin
 
 // CheckIPSourceReferences 返回通过 ipv6_ip_source 引用指定 ip_source 的 Exposure 列表（M3d A2）。
 func (s *Service) CheckIPSourceReferences(_ context.Context, sourceID string) ([]ddns.RefRecord, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, nil
 	}
@@ -557,7 +557,7 @@ func (s *Service) CheckIPSourceReferences(_ context.Context, sourceID string) ([
 
 // CheckACMEAccountReferences 返回引用指定 acme_account 的 Exposure 摘要（供 acme.DeleteAccount 拦截）。
 func (s *Service) CheckACMEAccountReferences(_ context.Context, accountID string) ([]string, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, nil
 	}
@@ -574,7 +574,7 @@ func (s *Service) CheckACMEAccountReferences(_ context.Context, accountID string
 
 // CheckFRPServerReferences 返回引用指定 frp_server 的 Exposure 摘要（供 tunnel.DeleteServer 拦截）。
 func (s *Service) CheckFRPServerReferences(_ context.Context, serverID string) ([]string, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, nil
 	}
@@ -591,7 +591,7 @@ func (s *Service) CheckFRPServerReferences(_ context.Context, serverID string) (
 
 // FindSecretReferences 返回通过 basic_auth 引用指定密钥 ID 的 Exposure 列表（供 secret.Delete 拦截）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionExposures)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
 		return nil, nil
 	}

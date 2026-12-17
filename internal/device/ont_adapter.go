@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -171,7 +171,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	defer s.ontConfigMu.Unlock()
 
 	s.writeMu.Lock()
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	if err != nil {
 		s.writeMu.Unlock()
 		return nil, ErrNotFound
@@ -258,7 +258,7 @@ func (s *Service) ConfigureONTAdapter(ctx context.Context, actor, ip, deviceID s
 	}
 
 	s.writeMu.Lock()
-	rec, err = s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	rec, err = s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	if err != nil {
 		s.writeMu.Unlock()
 		compensateCreatedSecret()
@@ -386,7 +386,7 @@ func (s *Service) DetachONTAdapter(ctx context.Context, actor, ip, deviceID stri
 	defer s.ontConfigMu.Unlock()
 
 	s.writeMu.Lock()
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	if err != nil {
 		s.writeMu.Unlock()
 		return nil, ErrNotFound
@@ -432,7 +432,7 @@ func (s *Service) CheckSecretReferences(_ context.Context, secretID string) ([]s
 	if secretID == "" {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		return nil, nil
 	}
@@ -466,13 +466,13 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	s.writeMu.Lock()
 	if !manual && s.ontConfiguring[deviceID] > 0 {
 		var curSt *AdapterStatus
-		if curRec, cErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID); cErr == nil {
+		if curRec, cErr := s.app.FindRecordById(collections.CollectionDevices, deviceID); cErr == nil {
 			curSt = decodeAdapterStatus(curRec)
 		}
 		s.writeMu.Unlock()
 		return curSt, true, nil
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	rec, err := s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	if err != nil {
 		s.writeMu.Unlock()
 		return nil, false, ErrNotFound
@@ -554,7 +554,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	s.writeMu.Lock()
 	if s.ontConfigGen[deviceID] != startGen {
 		var curSt *AdapterStatus
-		if curRec, cErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID); cErr == nil {
+		if curRec, cErr := s.app.FindRecordById(collections.CollectionDevices, deviceID); cErr == nil {
 			curSt = decodeAdapterStatus(curRec)
 		}
 		s.writeMu.Unlock()
@@ -693,7 +693,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 	allowPersistDetected := readErr == nil || adapter.ErrorCategory(readErr) != adapter.ErrCategoryUnsupportedFirmware
 
 	s.writeMu.Lock()
-	freshRec, fErr := s.app.FindRecordById(migrations.CollectionDevices, deviceID)
+	freshRec, fErr := s.app.FindRecordById(collections.CollectionDevices, deviceID)
 	freshCfg := (*storedAdapterConfig)(nil)
 	if fErr == nil {
 		freshCfg = decodeStoredAdapterConfig(freshRec)
@@ -792,7 +792,7 @@ func (s *Service) RefreshONTAdapter(ctx context.Context, actor, ip, deviceID str
 
 // PollONTAdaptersOnce 遍历所有启用了光猫适配器的设备，按最小间隔与暂停状态执行一次只读轮询。
 func (s *Service) PollONTAdaptersOnce(ctx context.Context) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		return
 	}
@@ -908,7 +908,7 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	}
 
 	s.writeMu.Lock()
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		s.writeMu.Unlock()
 		return

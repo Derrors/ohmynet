@@ -172,12 +172,18 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		Mihomo:        mihomoSvc,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		UserLookup:    func(string) (string, bool, error) { return "", true, nil },
 		FlushInterval: 100 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("traffic svc: %v", err)
 	}
-	trafficSvc.Start(context.Background())
+	trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return nil, nil
+	})
+	if err := trafficSvc.Start(context.Background()); err != nil {
+		t.Fatalf("traffic start: %v", err)
+	}
 	stopped := false
 	t.Cleanup(func() {
 		if !stopped {
@@ -244,6 +250,7 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		Mihomo:      mihomoSvc,
 		NetMgr:      netMgr,
 		Secrets:     secSvc,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 	})
 	if err != nil {
 		t.Fatalf("reopen traffic svc: %v", err)

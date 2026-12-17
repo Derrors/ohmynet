@@ -11,16 +11,19 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/tlsutil"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 )
 
-// Start 启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环（§5.3）。
-func (s *Service) Start(ctx context.Context) {
+// Start 校验必需依赖后启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环（§5.3）。
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 
 	s.schedRunner.Start(ctx, "agent.polling", s.logger, func(runCtx context.Context) {
@@ -44,6 +47,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		}
 	})
+	return nil
 }
 
 // Stop 优雅停止后台巡检循环。
@@ -54,7 +58,7 @@ func (s *Service) Stop() {
 // OnMihomoInstanceChanged 在 mihomo 实例新建或 manage_config 变更时补齐/清理 agent:<id> TUN 排除条目（D7）。
 func (s *Service) OnMihomoInstanceChanged(ctx context.Context) {
 	s.reconcileOrphanTUNExcludeOwners(ctx)
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents)
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
 		return
 	}
@@ -72,7 +76,7 @@ func (s *Service) OnMihomoInstanceChanged(ctx context.Context) {
 }
 
 func (s *Service) PollAllAgents(ctx context.Context) {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents)
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
 		return
 	}
@@ -173,7 +177,7 @@ func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, err
 
 // RefreshAllAgentDNS 每 10 分钟重新解析所有启用 agent 的地址并更新 TUN 排除（§5.3、D7）。
 func (s *Service) RefreshAllAgentDNS(ctx context.Context) {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents)
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
 		return
 	}
@@ -249,7 +253,7 @@ func (s *Service) RefreshAgentDNS(ctx context.Context, agentID string) error {
 
 // ListProbeAgents 返回可用于 netdiag 入站探测的已启用 agent 摘要列表。
 func (s *Service) ListProbeAgents(_ context.Context) ([]ProbeAgentSummary, error) {
-	recs, err := s.app.FindAllRecords(migrations.CollectionAgents)
+	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +351,7 @@ func (s *Service) reconcileOrphanTUNExcludeOwners(ctx context.Context) {
 			continue
 		}
 		unlock := s.lockAgent(agentID)
-		rec, rErr := s.app.FindRecordById(migrations.CollectionAgents, agentID)
+		rec, rErr := s.app.FindRecordById(collections.CollectionAgents, agentID)
 		alive := rErr == nil && rec != nil && rec.GetBool("enabled")
 		if !alive {
 			_, _ = s.mihomoManaged.OwnerSync(ctx, SystemActorAgent, owner, nil)
@@ -370,7 +374,7 @@ func (s *Service) updateAgentRuntimeCols(agentID string, cols map[string]any) er
 		params[k] = v
 	}
 	sets = append(sets, "[[updated]] = {:upd}")
-	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", migrations.CollectionAgents, strings.Join(sets, ", "))
+	q := fmt.Sprintf("UPDATE {{%s}} SET %s WHERE [[id]] = {:id}", collections.CollectionAgents, strings.Join(sets, ", "))
 	_, err := s.app.DB().NewQuery(q).Bind(params).Execute()
 	return err
 }

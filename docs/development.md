@@ -110,7 +110,7 @@ ohmynet/
 │   ├── ohmynet/           # 控制面入口（serve / traffic / mcp / update / superuser）
 │   └── ohmynet-agent/     # VPS 端独立守护进程（内嵌 frps，无 PocketBase 依赖）
 ├── internal/
-│   ├── core/              # 核心地基：audit, auth, datalock（数据目录独占锁）, notify, planstore, reconcile, redact,
+│   ├── core/              # 核心地基：audit, auth, collections（零依赖集合名常量与边界守卫）, datalock（数据目录独占锁）, notify, planstore, reconcile, redact,
 │   │                      # schedule, secret, server (server/wiring/hooks/routes/lifecycle),
 │   │                      # settings, snapshot (Myers diff), streamguard（实时流鉴权/同源/吊销/保活）, tlsutil, update, version
 │   ├── netx/              # 物理出口绑定、池化 Transport、并行 DNS 解析、追踪、出网 AST 守卫与 ipclass/ 公网地址分类
@@ -144,8 +144,17 @@ ohmynet/
 ├── deploy/                # docker-compose.yml、systemd 单元模板与 arm64 隔离测试脚本
 ├── Dockerfile             # 控制面容器镜像
 ├── Dockerfile.agent       # VPS Agent 加固镜像（alpine:3.24 + setcap + 零 setuid/setgid）
-└── docs/                  # 设计、部署、开发、暴露、Agent、流量 API、MCP 与评估文档
+└── docs/                  # 设计、部署、开发、暴露、frp 穿透、Agent、流量 API、MCP 与评估文档
 ```
+
+### 数据库迁移命名约定
+
+`migrations/` 目录是 PocketBase 集合结构的唯一来源。新增迁移文件统一采用如下命名规范：
+
+- 文件名格式：`<序号>_<英文功能描述>.go`（例如 `1700000020_proxy_instance_settings.go`、`1700000021_frp_pending_changes.go`），**不得在文件名中包含内部阶段编号或评审编号**。
+- 历史迁移文件保持原文件名不变，避免影响已部署实例的迁移记录匹配。
+- 新增迁移必须同时实现可逆的 `up` 与 `down` 函数，并在 `migrations/migrations_test.go` 中覆盖存量数据迁移与回退测试；同时同步更新 `internal/core/update/manifest.go` 中的 `CurrentPBMigration`。
+- 业务模块引用集合名称统一导入零依赖包 `internal/core/collections`，禁止在非测试业务代码中直接导入 `migrations`（由 `internal/core/collections/migrations_guard_test.go` 与 `boundary_guard_test.go` 静态守卫强约束）。
 
 ### 运行时数据目录布局
 

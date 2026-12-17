@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"slices"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -13,8 +14,8 @@ func init() {
 }
 
 func upDeviceModelAndPTR(app core.App) error {
-	if col, err := app.FindCollectionByNameOrId(CollectionDevices); err != nil {
-		return fmt.Errorf("find %s: %w", CollectionDevices, err)
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err != nil {
+		return fmt.Errorf("find %s: %w", collections.CollectionDevices, err)
 	} else {
 		changed := false
 		if col.Fields.GetByName("model") == nil {
@@ -33,18 +34,18 @@ func upDeviceModelAndPTR(app core.App) error {
 		}
 		if changed {
 			if err := app.Save(col); err != nil {
-				return fmt.Errorf("add model fields to %s: %w", CollectionDevices, err)
+				return fmt.Errorf("add model fields to %s: %w", collections.CollectionDevices, err)
 			}
 		}
 	}
 
-	if obsCol, err := app.FindCollectionByNameOrId(CollectionDeviceObservations); err != nil {
-		return fmt.Errorf("find %s: %w", CollectionDeviceObservations, err)
+	if obsCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations); err != nil {
+		return fmt.Errorf("find %s: %w", collections.CollectionDeviceObservations, err)
 	} else if sf, ok := obsCol.Fields.GetByName("source").(*core.SelectField); ok && sf != nil {
 		if !slices.Contains(sf.Values, "ptr") {
 			sf.Values = append(sf.Values, "ptr")
 			if err := app.Save(obsCol); err != nil {
-				return fmt.Errorf("add ptr source to %s: %w", CollectionDeviceObservations, err)
+				return fmt.Errorf("add ptr source to %s: %w", collections.CollectionDeviceObservations, err)
 			}
 		}
 	}
@@ -53,7 +54,7 @@ func upDeviceModelAndPTR(app core.App) error {
 }
 
 func downDeviceModelAndPTR(app core.App) error {
-	if col, err := app.FindCollectionByNameOrId(CollectionDevices); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err == nil {
 		changed := false
 		for _, fieldName := range []string{"model", "model_source"} {
 			if col.Fields.GetByName(fieldName) != nil {
@@ -63,12 +64,12 @@ func downDeviceModelAndPTR(app core.App) error {
 		}
 		if changed {
 			if err := app.Save(col); err != nil {
-				return fmt.Errorf("remove model fields from %s: %w", CollectionDevices, err)
+				return fmt.Errorf("remove model fields from %s: %w", collections.CollectionDevices, err)
 			}
 		}
 	}
 
-	if obsCol, err := app.FindCollectionByNameOrId(CollectionDeviceObservations); err == nil {
+	if obsCol, err := app.FindCollectionByNameOrId(collections.CollectionDeviceObservations); err == nil {
 		if sf, ok := obsCol.Fields.GetByName("source").(*core.SelectField); ok && sf != nil {
 			kept := make([]string, 0, len(sf.Values))
 			changed := false
@@ -82,7 +83,7 @@ func downDeviceModelAndPTR(app core.App) error {
 			if changed {
 				sf.Values = kept
 				if err := app.Save(obsCol); err != nil {
-					return fmt.Errorf("remove ptr source from %s: %w", CollectionDeviceObservations, err)
+					return fmt.Errorf("remove ptr source from %s: %w", collections.CollectionDeviceObservations, err)
 				}
 			}
 		}

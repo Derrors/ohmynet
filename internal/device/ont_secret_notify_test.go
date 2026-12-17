@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 // TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval 验证 Wave 2 新增的 NotifySecretChanged 钩子：
@@ -99,7 +99,7 @@ func TestNotifySecretChangedUnpausesAffectedONTAndPreservesMinInterval(t *testin
 	}
 
 	// 读取持久化后的 password_secret_id
-	rec, err := app.FindRecordById(migrations.CollectionDevices, dev.ID)
+	rec, err := app.FindRecordById(collections.CollectionDevices, dev.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

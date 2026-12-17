@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -90,6 +91,8 @@ var (
 	ErrImmutableSecret = errors.New("system-managed secret kind and value cannot be modified")
 	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除（M3a S13）。
 	ErrInUse = errors.New("secret is still referenced by active resources")
+	// ErrDependencyMissing 表示必需的跨模块引用检查器尚未注册。
+	ErrDependencyMissing = errors.New("secret required dependency not configured")
 )
 
 // InUseError 携带阻止删除密钥的引用对象列表。
@@ -289,8 +292,10 @@ type Service struct {
 	logger      *slog.Logger
 	keyMismatch bool
 
-	refCheckersMu sync.RWMutex
-	refCheckers   []RefChecker
+	refCheckersMu      sync.RWMutex
+	refCheckers        []RefChecker
+	unnamedRefCheckers int
+	refCheckerCounts   map[string]int
 }
 
 // SetLogger 注入日志记录器（供审计写入失败等路径记录脱敏告警）。
@@ -300,14 +305,133 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// RegisterRefChecker 注册删除密钥前的跨模块引用检查回调（M3a S13）。
+// RegisterRefChecker 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
 func (s *Service) RegisterRefChecker(fn RefChecker) {
 	if fn == nil {
 		return
 	}
 	s.refCheckersMu.Lock()
 	s.refCheckers = append(s.refCheckers, fn)
+	s.unnamedRefCheckers++
 	s.refCheckersMu.Unlock()
+}
+
+// RegisterNamedRefChecker 按模块名注册删除密钥前的跨模块引用检查回调，
+// 拒绝空模块名或空回调，供组合根核对全部必需模块均已具名注册且无遗漏、多余或重复。
+func (s *Service) RegisterNamedRefChecker(module string, fn RefChecker) error {
+	mod := strings.TrimSpace(module)
+	if mod == "" {
+		return fmt.Errorf("%w: RefChecker module name must not be empty", ErrInvalidInput)
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: nil RefChecker for module %q", ErrDependencyMissing, mod)
+	}
+	s.refCheckersMu.Lock()
+	s.refCheckers = append(s.refCheckers, fn)
+	if s.refCheckerCounts == nil {
+		s.refCheckerCounts = make(map[string]int)
+	}
+	s.refCheckerCounts[mod]++
+	s.refCheckersMu.Unlock()
+	return nil
+}
+
+// ValidateRequiredDeps 校验删除密钥前所需的跨模块引用检查器已注册且不存在同名重复注册。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	count := len(s.refCheckers)
+	var dupes []string
+	for mod, n := range s.refCheckerCounts {
+		if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	s.refCheckersMu.RUnlock()
+
+	var errs []error
+	if count == 0 {
+		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
+	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
+	}
+	return errors.Join(errs...)
+}
+
+// ValidateNamedRefCheckers 校验给定非空必需模块全集与已注册模块集合严格双向相等、无未命名注册项且无同名重复。
+func (s *Service) ValidateNamedRefCheckers(requiredModules ...string) error {
+	if s == nil {
+		return nil
+	}
+	s.refCheckersMu.RLock()
+	total := len(s.refCheckers)
+	unnamed := s.unnamedRefCheckers
+	counts := make(map[string]int, len(s.refCheckerCounts))
+	for mod, n := range s.refCheckerCounts {
+		counts[mod] = n
+	}
+	s.refCheckersMu.RUnlock()
+
+	var errs []error
+	reqSet := make(map[string]bool, len(requiredModules))
+	for _, raw := range requiredModules {
+		mod := strings.TrimSpace(raw)
+		if mod == "" {
+			errs = append(errs, fmt.Errorf("%w: empty required RefChecker module name", ErrDependencyMissing))
+			continue
+		}
+		if reqSet[mod] {
+			errs = append(errs, fmt.Errorf("%w: duplicate required RefChecker module %q", ErrDependencyMissing, mod))
+			continue
+		}
+		reqSet[mod] = true
+	}
+	if len(reqSet) == 0 {
+		errs = append(errs, fmt.Errorf("%w: required RefChecker modules must not be empty", ErrDependencyMissing))
+	}
+	if total == 0 {
+		errs = append(errs, fmt.Errorf("%w: RefChecker", ErrDependencyMissing))
+	}
+	if unnamed > 0 {
+		errs = append(errs, fmt.Errorf("%w: unnamed RefChecker registration(s) (%d) not allowed", ErrDependencyMissing, unnamed))
+	}
+
+	var missing []string
+	var unexpected []string
+	var dupes []string
+	for mod := range reqSet {
+		n := counts[mod]
+		if n == 0 {
+			missing = append(missing, mod)
+		} else if n > 1 {
+			dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+		}
+	}
+	for mod, n := range counts {
+		if !reqSet[mod] {
+			unexpected = append(unexpected, mod)
+			if n > 1 {
+				dupes = append(dupes, fmt.Sprintf("%s(%d)", mod, n))
+			}
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		errs = append(errs, fmt.Errorf("%w: missing RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(missing, ", ")))
+	}
+	if len(unexpected) > 0 {
+		sort.Strings(unexpected)
+		errs = append(errs, fmt.Errorf("%w: unexpected RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(unexpected, ", ")))
+	}
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		errs = append(errs, fmt.Errorf("%w: duplicate RefChecker for module(s): %s", ErrDependencyMissing, strings.Join(dupes, ", ")))
+	}
+	return errors.Join(errs...)
 }
 
 // NewService 创建密钥库服务实例，并校验或初始化主密钥指纹。
@@ -363,7 +487,7 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 
 	// 尚未持久化指纹：若已有存量密钥，先尝试解密一条验证主密钥一致性，
 	// 防止用错误主密钥覆盖写入指纹；若为空库则直接首次写入指纹。
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return false, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -390,7 +514,7 @@ func (s *Service) verifyOrInitFingerprint() (bool, error) {
 
 // List 返回所有密钥的元数据列表（按创建时间倒序），永不含明文或密文。
 func (s *Service) List(_ context.Context) ([]Metadata, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return nil, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -442,7 +566,7 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 		valueToStore = prepared
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionSecrets)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionSecrets)
 	if err != nil {
 		return nil, fmt.Errorf("find secrets collection: %w", err)
 	}
@@ -710,7 +834,7 @@ func (s *Service) findByID(id string) (*core.Record, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionSecrets, id)
+	rec, err := s.app.FindRecordById(collections.CollectionSecrets, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound

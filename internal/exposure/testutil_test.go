@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,8 +24,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
@@ -36,7 +39,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -552,14 +554,16 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	env.ingressSvc = ingressSvc
 
 	acmeSvc, err := acme.NewService(acme.ServiceConfig{
-		App:        app,
-		NetMgr:     netMgr,
-		Secrets:    secSvc,
-		Audit:      auditSvc,
-		Reconciler: reconcile.NewExecutor(auditSvc),
-		Registry:   reg,
-		Logger:     logger,
-		Now:        env.nowFn,
+		App:              app,
+		NetMgr:           netMgr,
+		Secrets:          secSvc,
+		Audit:            auditSvc,
+		Reconciler:       reconcile.NewExecutor(auditSvc),
+		Registry:         reg,
+		DNSProviders:     testACMEDNSProviderAdapter{svc: ddnsSvc},
+		IngressHostnames: testACMEIngressHostnameAdapter{svc: ingressSvc},
+		Logger:           logger,
+		Now:              env.nowFn,
 		OnCertUpdated: func(ctx context.Context) error {
 			return ingressSvc.ReloadCertificates(ctx)
 		},
@@ -584,6 +588,7 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 	if err != nil {
 		t.Fatalf("acme service: %v", err)
 	}
+	ingressSvc.SetCertificateProvider(testIngressCertProviderAdapter{svc: acmeSvc})
 	env.acmeSvc = acmeSvc
 
 	tunnelSvc, err := tunnel.NewService(tunnel.ServiceConfig{
@@ -591,7 +596,10 @@ func newExposureTestEnv(t *testing.T) *exposureTestEnv {
 		DataRootDir: dir,
 		NetMgr:      netMgr,
 		Secrets:     secSvc,
+		Snapshots:   snapshot.NewService(app),
+		Reconciler:  reconcile.NewExecutor(auditSvc),
 		Audit:       auditSvc,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 		Logger:      logger,
 	})
 	if err != nil {
@@ -681,6 +689,85 @@ func (e *exposureTestEnv) getTrace() []string {
 	return append([]string(nil), e.trace...)
 }
 
+type testACMEDNSProviderAdapter struct {
+	svc *ddns.Service
+}
+
+func (a testACMEDNSProviderAdapter) GetDNSProviderInfo(ctx context.Context, id string) (*acme.DNSProviderInfo, error) {
+	dto, err := a.svc.GetProvider(ctx, id)
+	if err != nil {
+		if errors.Is(err, ddns.ErrNotFound) {
+			return nil, acme.ErrNotFound
+		}
+		return nil, err
+	}
+	if dto == nil {
+		return nil, acme.ErrNotFound
+	}
+	return &acme.DNSProviderInfo{
+		ID:           dto.ID,
+		Name:         dto.Name,
+		Type:         dto.Type,
+		CredentialID: dto.Credential,
+	}, nil
+}
+
+func (a testACMEDNSProviderAdapter) ListDNSProviderInfos(ctx context.Context) ([]acme.DNSProviderInfo, error) {
+	list, err := a.svc.ListProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]acme.DNSProviderInfo, 0, len(list))
+	for _, p := range list {
+		out = append(out, acme.DNSProviderInfo{
+			ID:           p.ID,
+			Name:         p.Name,
+			Type:         p.Type,
+			CredentialID: p.Credential,
+		})
+	}
+	return out, nil
+}
+
+type testACMEIngressHostnameAdapter struct {
+	svc *ingress.Service
+}
+
+func (a testACMEIngressHostnameAdapter) ListIngressHostnames(ctx context.Context) ([]string, error) {
+	routes, err := a.svc.ListRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(routes))
+	for _, r := range routes {
+		if h := strings.TrimSpace(r.Hostname); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+type testIngressCertProviderAdapter struct {
+	svc *acme.Service
+}
+
+func (a testIngressCertProviderAdapter) ListIngressCertificates(ctx context.Context) ([]ingress.CertificateMaterial, error) {
+	certs, err := a.svc.ListDeployableCertificates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ingress.CertificateMaterial, 0, len(certs))
+	for _, c := range certs {
+		out = append(out, ingress.CertificateMaterial{
+			ID:          c.ID,
+			CertPEM:     c.CertPEM,
+			KeySecretID: c.KeySecretID,
+			KeyPEM:      c.KeyPEM,
+		})
+	}
+	return out, nil
+}
+
 func (e *exposureTestEnv) seedFakeDNSProvider(t *testing.T, name string, zones []string) string {
 	t.Helper()
 	p, err := e.ddnsSvc.CreateProvider(context.Background(), "admin", "127.0.0.1", ddns.ProviderInput{
@@ -731,6 +818,13 @@ func (e *exposureTestEnv) seedFRPServer(t *testing.T, name, tokenVal string, run
 	if err != nil {
 		t.Fatalf("seed frp server: %v", err)
 	}
+	plan, err := e.tunnelSvc.PreviewPendingChanges(context.Background(), "admin", srv.ID)
+	if err != nil {
+		t.Fatalf("preview seed frp server: %v", err)
+	}
+	if _, err := e.tunnelSvc.ApplyPendingPlan(context.Background(), "admin", "127.0.0.1", plan.PlanID); err != nil {
+		t.Fatalf("apply seed frp server: %v", err)
+	}
 	e.tunnelWrap.setRunning(srv.ID, running)
 	return srv.ID, sec.ID
 }
@@ -773,7 +867,7 @@ func (e *exposureTestEnv) seedValidCert(t *testing.T, accountID, providerID stri
 	if err != nil {
 		t.Fatalf("create cert key secret: %v", err)
 	}
-	col, err := e.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := e.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}

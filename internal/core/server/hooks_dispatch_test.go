@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 type spyMihomoTarget struct {
@@ -309,7 +309,7 @@ func TestSecretHookDispatchMatrixByKind(t *testing.T) {
 			}
 			spies.reset()
 			if secret.IsSystemManagedKind(tc.toKind) {
-				rec, fErr := app.FindRecordById(migrations.CollectionSecrets, meta.ID)
+				rec, fErr := app.FindRecordById(collections.CollectionSecrets, meta.ID)
 				if fErr != nil {
 					t.Fatalf("find secret %s: %v", meta.ID, fErr)
 				}

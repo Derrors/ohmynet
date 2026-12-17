@@ -2,6 +2,7 @@ package mihomo
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,10 +11,10 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -27,10 +28,15 @@ type SecretStore interface {
 
 // InstanceHooks 允许下游模块（如 traffic、managed、proxy）监听 mihomo 实例的增删改生命周期事件。
 type InstanceHooks struct {
-	// OnInstanceChanged 在实例创建或更新后调用。
+	// OnInstanceChanged 在实例创建或更新提交之后调用（仅执行内存缓存失效或异步通知）。
 	OnInstanceChanged func(dto InstanceDTO)
-	// OnConfigPathChanged 在实例 config_path 或 reload_path 发生变化时调用（清除先前导入记录有效性）。
-	OnConfigPathChanged func(instanceID string)
+	// OnInstanceUpdated 在 UpdateInstance 事务成功提交之后调用，携带已提交前后的实例快照，
+	// 供下游模块在严守事务边界（不在未提交事务内修改内存）的前提下执行精准提交后清理。
+	OnInstanceUpdated func(before, after InstanceDTO)
+	// OnInstanceUpdatedInTx 在 UpdateInstance 的同一数据库事务内、保存实例记录之后调用。
+	// 钩子必须使用传入的 txApp 执行同事务写操作，且严禁修改进程内状态或获取任何模块的进程内锁（避免事务回滚残留与死锁）。
+	// 任一钩子返回错误时，整个实例更新事务回滚。
+	OnInstanceUpdatedInTx func(ctx context.Context, txApp core.App, before, after InstanceDTO) error
 	// OnBeforeDelete 在删除实例记录前调用：仅执行可逆准备（如停止采集并等待最后一次刷盘完成），
 	// 不得在此阶段删除流量历史或其他不可逆状态；若后续删除失败，将调用 OnDeleteAborted 恢复。
 	OnBeforeDelete func(ctx context.Context, instanceID string, deleteTraffic bool) error
@@ -201,7 +207,7 @@ func (s *Service) InstanceIDsBySecret(secretID string) []string {
 	if secretID == "" || s.app == nil {
 		return nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil
 	}
@@ -216,27 +222,13 @@ func (s *Service) InstanceIDsBySecret(secretID string) []string {
 	return ids
 }
 
-// ClearImportLayout 清空指定 mihomo 实例的 proxy_import_layout 字段（供 proxy 模块经由组合根回调调用，遵循表归属边界）。
-func (s *Service) ClearImportLayout(instanceID string) error {
-	id := strings.TrimSpace(instanceID)
-	if id == "" || s.app == nil {
-		return nil
-	}
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
-	if err != nil || rec == nil {
-		return nil
-	}
-	rec.Set("proxy_import_layout", "")
-	return s.app.Save(rec)
-}
-
 // FindSecretReferences 返回所有引用了指定密钥 ID 的 mihomo 实例名称（供 secret.Service 删除前检查，S13）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	secretID = strings.TrimSpace(secretID)
 	if secretID == "" || s.app == nil {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, nil
 	}
@@ -253,7 +245,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 
 // ResolveConnectionConfig 实现 ConfigResolver：按需从 PocketBase 读取配置并从密钥库解析 secret。
 func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string) (*ConnectionConfig, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, instanceID)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, instanceID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -281,7 +273,7 @@ func (s *Service) ResolveConnectionConfig(ctx context.Context, instanceID string
 
 // ListInstances 按 created ASC, id ASC 的确定顺序返回全部 mihomo 实例。
 func (s *Service) ListInstances(ctx context.Context) ([]InstanceDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
@@ -298,11 +290,31 @@ func (s *Service) ListInstances(ctx context.Context) ([]InstanceDTO, error) {
 
 // GetInstance 按 ID 获取单个 mihomo 实例元数据。
 func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
-		return nil, ErrNotFound
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
 	}
 	dto := s.recordToDTO(ctx, rec)
+	return &dto, nil
+}
+
+// GetInstanceInTx 在调用方持有的数据库事务内按 ID 读取单个 mihomo 实例元数据，
+// 供其他模块在同事务内一致性地检查实例状态而不直接查询 mihomo_instances 表。
+func (s *Service) GetInstanceInTx(_ context.Context, txApp core.App, id string) (*InstanceDTO, error) {
+	if txApp == nil {
+		return nil, fmt.Errorf("%w: txApp is required", ErrInvalidInput)
+	}
+	rec, err := txApp.FindRecordById(collections.CollectionMihomoInstances, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	dto := s.recordToDTOSimple(rec)
 	return &dto, nil
 }
 
@@ -313,11 +325,11 @@ func (s *Service) GetInstance(ctx context.Context, id string) (*InstanceDTO, err
 func (s *Service) ResolveInstance(ctx context.Context, idOrName string) (*InstanceDTO, error) {
 	key := strings.TrimSpace(idOrName)
 	if key != "" {
-		if rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, key); err == nil {
+		if rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, key); err == nil {
 			dto := s.recordToDTO(ctx, rec)
 			return &dto, nil
 		}
-		col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+		col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 		if err != nil {
 			return nil, err
 		}
@@ -364,11 +376,11 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		return nil, err
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		return nil, err
 	}
-	if exists, err := s.nameExists(col, name, ""); err != nil {
+	if exists, err := s.nameExists(s.app, col, name, ""); err != nil {
 		return nil, err
 	} else if exists {
 		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
@@ -391,13 +403,6 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 		autoApplyOwned = *in.AutoApplyOwned
 	}
 
-	if in.AutoApplySubscriptions != nil && *in.AutoApplySubscriptions {
-		return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
-	}
-	speedtestURL, err := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
-	if err != nil {
-		return nil, err
-	}
 	sampleIntervalMS := DefaultSampleIntervalMS
 	if in.SampleIntervalMS != nil {
 		sampleIntervalMS, err = ValidateSampleIntervalMS(*in.SampleIntervalMS)
@@ -414,9 +419,6 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	rec.Set("reload_path", strings.TrimSpace(in.ReloadPath.Value))
 	rec.Set("manage_config", manageConfig)
 	rec.Set("auto_apply_owned", autoApplyOwned)
-	rec.Set("proxy_mode", "off")
-	rec.Set("auto_apply_subscriptions", false)
-	rec.Set("speedtest_url", speedtestURL)
 	rec.Set("enabled", enabled)
 	rec.Set("collect_traffic", collectTraffic)
 	rec.Set("sample_interval_ms", sampleIntervalMS)
@@ -447,141 +449,140 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	return &dto, nil
 }
 
-// UpdateInstance 更新 mihomo 实例配置，并触发 Hub 自动重连及下游钩子同步。
+// UpdateInstance 在单个数据库事务中更新 mihomo 实例配置并调用事务内钩子（任一钩子失败则整体回滚）；
+// 提交后再通知 Hub 重连及下游钩子执行内存缓存失效。
 func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in InstanceInput) (*InstanceDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
-	if err != nil {
-		return nil, ErrNotFound
-	}
-
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		name = rec.GetString("name")
-	}
-	ctrlURL := rec.GetString("controller_url")
+	var (
+		validatedCtrlURL     string
+		hasNewCtrlURL        bool
+		validatedSecretID    string
+		validatedSampleMS    int
+		hasNewSampleInterval bool
+	)
 	if strings.TrimSpace(in.ControllerURL) != "" {
-		ctrlURL, err = ValidateControllerURL(in.ControllerURL)
+		u, err := ValidateControllerURL(in.ControllerURL)
 		if err != nil {
 			return nil, err
 		}
+		validatedCtrlURL = u
+		hasNewCtrlURL = true
 	}
-	// M6：未传 secret 字段时保留原值；显式传 "" 或 null 时清空，传非空 ID 时校验并更新。
-	secretID := rec.GetString("secret")
 	if in.Secret.Set {
-		secretID = strings.TrimSpace(in.Secret.Value)
-		if err := s.validateSecretRef(ctx, secretID); err != nil {
+		validatedSecretID = strings.TrimSpace(in.Secret.Value)
+		if err := s.validateSecretRef(ctx, validatedSecretID); err != nil {
 			return nil, err
 		}
 	}
-	configPath := rec.GetString("config_path")
-	if in.ConfigPath.Set {
-		configPath = strings.TrimSpace(in.ConfigPath.Value)
-	}
-	reloadPath := rec.GetString("reload_path")
-	if in.ReloadPath.Set {
-		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
-	}
-	speedtestURL := rec.GetString("speedtest_url")
-	if in.SpeedtestURL.Set {
-		validated, vErr := ValidateSpeedtestURL(in.SpeedtestURL.Value, true)
-		if vErr != nil {
-			return nil, vErr
-		}
-		speedtestURL = validated
-	}
-
-	col := rec.Collection()
-	if exists, err := s.nameExists(col, name, rec.Id); err != nil {
-		return nil, err
-	} else if exists {
-		return nil, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
-	}
-
-	prevManageConfig := rec.GetBool("manage_config")
-	prevAutoApplyOwned := rec.GetBool("auto_apply_owned")
-	prevSampleIntervalMS := NormalizeSampleIntervalMS(rec.GetInt("sample_interval_ms"))
-	prevConfigPath := strings.TrimSpace(rec.GetString("config_path"))
-	prevReloadPath := strings.TrimSpace(rec.GetString("reload_path"))
-	configPathChanged := configPath != prevConfigPath || reloadPath != prevReloadPath
-
-	finalSampleIntervalMS := prevSampleIntervalMS
 	if in.SampleIntervalMS != nil {
-		validatedInterval, iErr := ValidateSampleIntervalMS(*in.SampleIntervalMS)
-		if iErr != nil {
-			return nil, iErr
+		ms, err := ValidateSampleIntervalMS(*in.SampleIntervalMS)
+		if err != nil {
+			return nil, err
 		}
-		finalSampleIntervalMS = validatedInterval
+		validatedSampleMS = ms
+		hasNewSampleInterval = true
 	}
 
-	finalManageConfig := prevManageConfig
-	if in.ManageConfig != nil {
-		finalManageConfig = *in.ManageConfig
-	}
-	finalProxyMode := strings.ToLower(strings.TrimSpace(rec.GetString("proxy_mode")))
-	if finalProxyMode != "full" {
-		finalProxyMode = "off"
-	}
+	// 进入数据库事务前复制钩子快照，避免在事务内获取进程内锁。
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
 
-	// M4 #1 & #2：先执行复位（关闭 manage_config 或修改 config_path/reload_path 时强制退回 off 并清空基线），
-	// 再校验 auto_apply_subscriptions 必须要求最终 proxy_mode == full，防止同请求绕过不变量。
-	if !finalManageConfig || configPathChanged {
-		finalProxyMode = "off"
-		rec.Set("proxy_mode", "off")
-		rec.Set("auto_apply_subscriptions", false)
-		if configPathChanged {
-			rec.Set("last_proxy_apply_sha256", "")
-			rec.Set("last_proxy_apply_state", nil)
+	var (
+		beforeDTO InstanceDTO
+		afterDTO  InstanceDTO
+	)
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		rec, err := txApp.FindRecordById(collections.CollectionMihomoInstances, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
 		}
-	}
-	if in.AutoApplySubscriptions != nil {
-		if *in.AutoApplySubscriptions && finalProxyMode != "full" {
-			return nil, fmt.Errorf("%w: auto_apply_subscriptions requires proxy_mode=full", ErrInvalidInput)
+		beforeDTO = s.recordToDTOSimple(rec)
+
+		name := strings.TrimSpace(in.Name)
+		if name == "" {
+			name = rec.GetString("name")
 		}
-		rec.Set("auto_apply_subscriptions", *in.AutoApplySubscriptions)
-	}
+		ctrlURL := rec.GetString("controller_url")
+		if hasNewCtrlURL {
+			ctrlURL = validatedCtrlURL
+		}
+		secretID := rec.GetString("secret")
+		if in.Secret.Set {
+			secretID = validatedSecretID
+		}
+		configPath := rec.GetString("config_path")
+		if in.ConfigPath.Set {
+			configPath = strings.TrimSpace(in.ConfigPath.Value)
+		}
+		reloadPath := rec.GetString("reload_path")
+		if in.ReloadPath.Set {
+			reloadPath = strings.TrimSpace(in.ReloadPath.Value)
+		}
 
-	rec.Set("name", name)
-	rec.Set("controller_url", ctrlURL)
-	rec.Set("secret", secretID)
-	rec.Set("config_path", configPath)
-	rec.Set("reload_path", reloadPath)
-	rec.Set("speedtest_url", speedtestURL)
-	rec.Set("manage_config", finalManageConfig)
-	if in.AutoApplyOwned != nil {
-		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
-	}
-	if in.Enabled != nil {
-		rec.Set("enabled", *in.Enabled)
-	}
-	if in.CollectTraffic != nil {
-		rec.Set("collect_traffic", *in.CollectTraffic)
-	}
-	rec.Set("sample_interval_ms", finalSampleIntervalMS)
+		if exists, err := s.nameExists(txApp, rec.Collection(), name, rec.Id); err != nil {
+			return err
+		} else if exists {
+			return fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
+		}
 
-	if err := s.app.Save(rec); err != nil {
-		return nil, fmt.Errorf("update mihomo instance: %w", err)
-	}
+		finalSampleIntervalMS := beforeDTO.SampleIntervalMS
+		if hasNewSampleInterval {
+			finalSampleIntervalMS = validatedSampleMS
+		}
+		finalManageConfig := beforeDTO.ManageConfig
+		if in.ManageConfig != nil {
+			finalManageConfig = *in.ManageConfig
+		}
 
-	if configPathChanged {
-		s.hooksMu.RLock()
-		hooks := append([]InstanceHooks(nil), s.hooks...)
-		s.hooksMu.RUnlock()
+		rec.Set("name", name)
+		rec.Set("controller_url", ctrlURL)
+		rec.Set("secret", secretID)
+		rec.Set("config_path", configPath)
+		rec.Set("reload_path", reloadPath)
+		rec.Set("manage_config", finalManageConfig)
+		if in.AutoApplyOwned != nil {
+			rec.Set("auto_apply_owned", *in.AutoApplyOwned)
+		}
+		if in.Enabled != nil {
+			rec.Set("enabled", *in.Enabled)
+		}
+		if in.CollectTraffic != nil {
+			rec.Set("collect_traffic", *in.CollectTraffic)
+		}
+		rec.Set("sample_interval_ms", finalSampleIntervalMS)
+
+		if err := txApp.Save(rec); err != nil {
+			return fmt.Errorf("update mihomo instance: %w", err)
+		}
+		afterDTO = s.recordToDTOSimple(rec)
+
 		for _, h := range hooks {
-			if h.OnConfigPathChanged != nil {
-				h.OnConfigPathChanged(rec.Id)
+			if h.OnInstanceUpdatedInTx != nil {
+				if err := h.OnInstanceUpdatedInTx(ctx, txApp, beforeDTO, afterDTO); err != nil {
+					return err
+				}
 			}
 		}
+		// 在 SQLite 写事务提交点采样单调序号（不修改任何进程内映射；若事务回滚则不会派发后置通知）。
+		afterDTO.MutationSeq = NextInstanceMutationSeq()
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	dto := s.recordToDTO(ctx, rec)
-	unlockNotify := s.lockInstanceNotify(rec.Id)
-	if freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, rec.Id); findErr == nil {
+	dto := afterDTO
+	unlockNotify := s.lockInstanceNotify(afterDTO.ID)
+	if freshRec, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, afterDTO.ID); findErr == nil {
 		dto = s.recordToDTO(ctx, freshRec)
 		if s.gwCache != nil {
-			s.gwCache.invalidateInstance(rec.Id)
+			s.gwCache.invalidateInstance(afterDTO.ID)
 		}
-		s.hub.NotifyInstanceChanged(rec.Id)
+		s.hub.NotifyInstanceChanged(afterDTO.ID)
 		s.notifyChanged(dto)
+		s.notifyUpdated(beforeDTO, afterDTO)
 	}
 	unlockNotify()
 	auditDetail := map[string]any{
@@ -590,15 +591,15 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		"enabled":         dto.Enabled,
 		"collect_traffic": dto.CollectTraffic,
 		"sample_interval_ms": map[string]any{
-			"from": prevSampleIntervalMS,
+			"from": beforeDTO.SampleIntervalMS,
 			"to":   dto.SampleIntervalMS,
 		},
 		"manage_config": map[string]any{
-			"from": prevManageConfig,
+			"from": beforeDTO.ManageConfig,
 			"to":   dto.ManageConfig,
 		},
 		"auto_apply_owned": map[string]any{
-			"from": prevAutoApplyOwned,
+			"from": beforeDTO.AutoApplyOwned,
 			"to":   dto.AutoApplyOwned,
 		},
 		"has_secret": dto.Secret != "",
@@ -606,7 +607,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.update",
-		Target: rec.Id,
+		Target: afterDTO.ID,
 		Result: audit.ResultOK,
 		Detail: auditDetail,
 		IP:     ip,
@@ -618,7 +619,7 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 // 若删库失败则按逆序恢复（重新读取最新实例记录），仅在删除成功后才使用脱离请求取消的独立超时上下文
 // 执行不可逆清理（流量历史、commitStates、托管条目与快照），清理失败会在返回值与审计日志中体现。
 func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, deleteTraffic bool) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return ErrNotFound
 	}
@@ -633,7 +634,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 		if upTo < 0 {
 			return
 		}
-		freshRec, findErr := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+		freshRec, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 		if findErr != nil {
 			return
 		}
@@ -708,7 +709,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor, ip, id string, dele
 
 // TestInstance 只读调用 GET /version 校验实例地址和 secret 是否可用。
 func (s *Service) TestInstance(ctx context.Context, actor, ip, id string) (*TestResult, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionMihomoInstances, id)
+	rec, err := s.app.FindRecordById(collections.CollectionMihomoInstances, id)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -779,9 +780,9 @@ func (s *Service) validateSecretRef(ctx context.Context, secretID string) error 
 	return nil
 }
 
-func (s *Service) nameExists(col *core.Collection, name, excludeID string) (bool, error) {
+func (s *Service) nameExists(qApp core.App, col *core.Collection, name, excludeID string) (bool, error) {
 	var existing []*core.Record
-	q := s.app.RecordQuery(col).Where(dbx.HashExp{"name": name})
+	q := qApp.RecordQuery(col).Where(dbx.HashExp{"name": name})
 	if excludeID != "" {
 		q = q.AndWhere(dbx.Not(dbx.HashExp{"id": excludeID}))
 	}
@@ -791,18 +792,7 @@ func (s *Service) nameExists(col *core.Collection, name, excludeID string) (bool
 	return len(existing) > 0, nil
 }
 
-func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
-	secID := r.GetString("secret")
-	secName := ""
-	if secID != "" && s.secrets != nil {
-		if meta, err := s.secrets.Get(ctx, secID); err == nil && meta != nil {
-			secName = meta.Name
-		}
-	}
-	proxyMode := strings.TrimSpace(r.GetString("proxy_mode"))
-	if proxyMode == "" {
-		proxyMode = "off"
-	}
+func (s *Service) recordToDTOSimple(r *core.Record) InstanceDTO {
 	rawCtrlURL := r.GetString("controller_url")
 	_, ctrlURLErr := ValidateControllerURL(rawCtrlURL)
 	return InstanceDTO{
@@ -810,22 +800,27 @@ func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
 		Name:                     r.GetString("name"),
 		ControllerURL:            rawCtrlURL,
 		ControllerURLNeedsResave: ctrlURLErr != nil,
-		Secret:                   secID,
-		SecretName:               secName,
+		Secret:                   r.GetString("secret"),
 		ConfigPath:               r.GetString("config_path"),
 		ReloadPath:               r.GetString("reload_path"),
 		ManageConfig:             r.GetBool("manage_config"),
 		AutoApplyOwned:           r.GetBool("auto_apply_owned"),
-		ProxyMode:                proxyMode,
-		AutoApplySubscriptions:   r.GetBool("auto_apply_subscriptions"),
-		LastProxyApplySHA256:     r.GetString("last_proxy_apply_sha256"),
-		SpeedtestURL:             r.GetString("speedtest_url"),
 		Enabled:                  r.GetBool("enabled"),
 		CollectTraffic:           r.GetBool("collect_traffic"),
 		SampleIntervalMS:         NormalizeSampleIntervalMS(r.GetInt("sample_interval_ms")),
 		Created:                  r.GetString("created"),
 		Updated:                  r.GetString("updated"),
 	}
+}
+
+func (s *Service) recordToDTO(ctx context.Context, r *core.Record) InstanceDTO {
+	dto := s.recordToDTOSimple(r)
+	if dto.Secret != "" && s.secrets != nil {
+		if meta, err := s.secrets.Get(ctx, dto.Secret); err == nil && meta != nil {
+			dto.SecretName = meta.Name
+		}
+	}
+	return dto
 }
 
 func (s *Service) notifyChanged(dto InstanceDTO) {
@@ -835,6 +830,17 @@ func (s *Service) notifyChanged(dto InstanceDTO) {
 	for _, h := range hooks {
 		if h.OnInstanceChanged != nil {
 			h.OnInstanceChanged(dto)
+		}
+	}
+}
+
+func (s *Service) notifyUpdated(before, after InstanceDTO) {
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
+	for _, h := range hooks {
+		if h.OnInstanceUpdated != nil {
+			h.OnInstanceUpdated(before, after)
 		}
 	}
 }

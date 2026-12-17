@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -315,7 +315,7 @@ func savePendingTXT(app core.App, providerID, zone, fqdn, value, certID string) 
 	if app == nil {
 		return nil
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		return err
 	}
@@ -344,7 +344,7 @@ func deletePendingTXT(app core.App, providerID, fqdn, value string) error {
 	if app == nil {
 		return nil
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		return err
 	}
@@ -368,7 +368,7 @@ func lookupPendingTXTZone(app core.App, providerID, fqdn, value string) (string,
 	if app == nil {
 		return "", false
 	}
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionACMEPendingTXT)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionACMEPendingTXT)
 	if err != nil {
 		return "", false
 	}

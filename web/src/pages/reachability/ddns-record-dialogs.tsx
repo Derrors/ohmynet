@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
+import { ReconcilePlanPreviewDialog } from "@/components/reachability/plan-preview-dialog";
+import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
 import type {
   DNSProviderDTO,
   DNSRecordDTO,
@@ -22,7 +24,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { opBadgeClass } from "./ddns-helpers";
 
 export interface DDNSRecordFormDialogProps {
   open: boolean;
@@ -341,14 +342,12 @@ export function DDNSPlanPreviewDialog({
   const { t } = useTranslation();
 
   return (
-    <Dialog open={preview !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t("ddns.plan.title")}</DialogTitle>
-          <DialogDescription>{t("ddns.plan.description")}</DialogDescription>
-        </DialogHeader>
-
-        {preview && (
+    <ReconcilePlanPreviewDialog
+      open={preview !== null}
+      title={t("ddns.plan.title")}
+      description={t("ddns.plan.description")}
+      preamble={
+        preview && (preview.desired_ip || (preview.overwrite_existing && preview.existing_remote)) ? (
           <div className="space-y-4">
             {preview.desired_ip && (
               <div className="flex items-center justify-between text-xs rounded-lg border border-border/70 bg-secondary/20 px-3 py-2">
@@ -380,118 +379,68 @@ export function DDNSPlanPreviewDialog({
                 </div>
               </div>
             )}
-
-            {(preview.plan.warns ?? []).length > 0 && (
-              <div className="space-y-1.5">
-                {(preview.plan.warns ?? []).map((w, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
-                  >
-                    {w}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {planDrifted && (
-              <div
-                role="alert"
-                className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-rose-600 dark:text-rose-400 space-y-2"
-              >
-                <div className="font-semibold">
-                  {t("ddns.plan.driftedTitle")}
-                </div>
-                <p>{t("ddns.plan.driftedBody")}</p>
-              </div>
-            )}
-
-            {manualActions.length > 0 && (
-              <div
-                role="alert"
-                className="rounded-xl border border-rose-500/50 bg-rose-500/10 p-3.5 text-xs text-rose-600 dark:text-rose-400 space-y-1.5"
-              >
-                <div className="font-semibold">
-                  {t("ddns.plan.manualActionTitle")}
-                </div>
-                {manualActions.map((m, i) => (
-                  <div key={i}>{m.reason}</div>
-                ))}
-              </div>
-            )}
-
-            {/* Change steps */}
-            <div className="space-y-2">
-              {preview.plan.changes.map((ch, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-xl border border-border/70 p-3 space-y-1.5 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold break-all">
-                      {ch.target}
-                    </span>
-                    <Badge variant="outline" className={opBadgeClass(ch.op)}>
-                      {t(`ddns.plan.ops.${ch.op}`, { defaultValue: ch.op })}
-                    </Badge>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
-                    <div className="rounded bg-secondary/40 px-2 py-1">
-                      <span className="text-muted-foreground mr-1">
-                        {t("ddns.plan.before")}:
-                      </span>
-                      {ch.before && typeof ch.before.value === "string"
-                        ? ch.before.value
-                        : "-"}
-                    </div>
-                    <div className="rounded bg-secondary/40 px-2 py-1">
-                      <span className="text-muted-foreground mr-1">
-                        {t("ddns.plan.after")}:
-                      </span>
-                      {ch.after && typeof ch.after.value === "string"
-                        ? ch.after.value
-                        : "-"}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="text-[11px] text-muted-foreground font-mono">
-              {t("ddns.plan.expiresAt")}:{" "}
-              {formatTimestamp(preview.expires_at, locale)}
-            </div>
           </div>
-        )}
-
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {t("ddns.plan.cancel")}
-          </Button>
-          {planDrifted && canRepreview ? (
-            <Button onClick={onRepreview} disabled={previewPending}>
-              {previewPending && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{t("ddns.plan.repreview")}</span>
-            </Button>
-          ) : (
-            <Button
-              onClick={() => preview && onApply(preview.plan_id)}
-              disabled={applyPending || !preview}
+        ) : undefined
+      }
+      warnings={preview?.plan.warns ?? []}
+      planDrifted={planDrifted}
+      driftedTitle={t("ddns.plan.driftedTitle")}
+      driftedBody={t("ddns.plan.driftedBody")}
+      manualActions={manualActions}
+      manualActionTitle={t("ddns.plan.manualActionTitle")}
+      expiresAtLabel={t("ddns.plan.expiresAt")}
+      expiresAtFormatted={
+        preview ? formatTimestamp(preview.expires_at, locale) : undefined
+      }
+      canRepreview={canRepreview}
+      canApply={Boolean(preview)}
+      previewPending={previewPending}
+      applyPending={applyPending}
+      cancelLabel={t("ddns.plan.cancel")}
+      repreviewLabel={t("ddns.plan.repreview")}
+      confirmApplyLabel={t("ddns.plan.confirmApply")}
+      applyingLabel={t("ddns.plan.applying")}
+      onClose={onClose}
+      onRepreview={onRepreview}
+      onApply={() => preview && onApply(preview.plan_id)}
+    >
+      {preview && (
+        <div className="space-y-2">
+          {preview.plan.changes.map((ch, idx) => (
+            <div
+              key={idx}
+              className="rounded-xl border border-border/70 p-3 space-y-1.5 text-xs"
             >
-              {applyPending ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <CheckCircle2 className="w-4 h-4" />
-              )}
-              <span>
-                {applyPending
-                  ? t("ddns.plan.applying")
-                  : t("ddns.plan.confirmApply")}
-              </span>
-            </Button>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono font-semibold break-all">
+                  {ch.target}
+                </span>
+                <Badge variant="outline" className={planOpBadgeClass(ch.op)}>
+                  {t(`ddns.plan.ops.${ch.op}`, { defaultValue: ch.op })}
+                </Badge>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
+                <div className="rounded bg-secondary/40 px-2 py-1">
+                  <span className="text-muted-foreground mr-1">
+                    {t("ddns.plan.before")}:
+                  </span>
+                  {ch.before && typeof ch.before.value === "string"
+                    ? ch.before.value
+                    : "-"}
+                </div>
+                <div className="rounded bg-secondary/40 px-2 py-1">
+                  <span className="text-muted-foreground mr-1">
+                    {t("ddns.plan.after")}:
+                  </span>
+                  {ch.after && typeof ch.after.value === "string"
+                    ? ch.after.value
+                    : "-"}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </ReconcilePlanPreviewDialog>
   );
 }

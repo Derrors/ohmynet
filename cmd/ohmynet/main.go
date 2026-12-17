@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 
+	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/webui"
+	_ "github.com/Derrors/ohmynet/migrations"
 )
 
 func main() {

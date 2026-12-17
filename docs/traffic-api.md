@@ -81,6 +81,16 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 ```
 
 > **采样间隔说明（`sample_interval_ms`）**：仅接受 `1000`（默认，与 `neko-master` 一致）与 `500`（高频采样，可提升短连接捕获率）两档，传入其他值返回 `400 Bad Request`；存量空值或 `0` 读出时自动归一化为 `1000`。评估依据见 [docs/evaluations/m6d-traffic-collection.md](evaluations/m6d-traffic-collection.md)。
+>
+> **代理接管设置分离说明**：`GET/POST/PUT /api/mihomo/instances` 仅管理 mihomo 实例本身的连接、路径、采集与托管开关，不再返回或接受代理配置接管相关字段（`proxy_mode`、`auto_apply_subscriptions`、`speedtest_url`、`last_proxy_apply_sha256`、`last_proxy_apply_state`、`proxy_import_layout`）。请求体若包含上述任意字段（不区分大小写）将返回 `400 Bad Request`，请改用 `GET /api/proxy/instances/{id}/status`、`PUT /api/proxy/instances/{id}/mode` 与 `PUT /api/proxy/instances/{id}/settings`。此外，通过 `PUT /api/mihomo/instances/{id}` 关闭 `manage_config` 或修改 `config_path`/`reload_path` 时，系统会在同一数据库事务内原子复位该实例的代理接管状态：关闭 `manage_config` 时复位 `proxy_mode` 与 `auto_apply_subscriptions` 并清除持久化应用告警；修改 `config_path` 或 `reload_path` 时同时复位 `proxy_mode` 与 `auto_apply_subscriptions`、清空已部署状态（`last_apply_sha256` 与 `last_apply_state` 并清理关联的已部署加密记录与历史应用告警）、清空导入布局（`import_layout`），并使既有导入记录失效（`round_trip_ok=false`）。
+
+### 3.1 代理接管状态与持久化告警字段（`GET /api/proxy/instances/{id}/status`）
+
+`GET /api/proxy/instances/{id}/status` 返回指定 mihomo 实例的代理接管模式、导入校验状态、统计计数以及最近一次应用产生的结构化告警（来自后台自动应用或手动应用）：
+
+- `last_apply_warnings`（`[]StepWarning`，无告警时省略）：结构化步骤告警数组，每项包含 `code`（如 `mihomo.proxy_apply_state_save_failed`、`mihomo.proxy_apply_state_read_failed`、`mihomo.selector_restore_failed`、`proxy.deployed_artifact_save_failed`）与 `params`（脱敏后的上下文参数映射）。
+- `last_apply_warnings_at`（RFC3339 时间戳字符串，无告警时省略）：最近一次记录上述告警的 UTC 时间。
+- **生命周期**：当该实例完成一次无告警的手动或自动应用（含 `proxy_mode=full` 代理应用及 `proxy_mode=off` 托管块应用）、切换至 `proxy_mode=off`、关闭 `manage_config`、修改 `config_path`/`reload_path` 或删除实例时，`last_apply_warnings` 与 `last_apply_warnings_at` 均同步清除。
 
 ---
 

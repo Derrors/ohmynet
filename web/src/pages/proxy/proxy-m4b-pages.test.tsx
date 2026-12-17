@@ -49,8 +49,6 @@ const SAMPLE_INSTANCES: MihomoInstanceDTO[] = [
     reload_path: "/root/.config/mihomo/config.yaml",
     manage_config: true,
     auto_apply_owned: true,
-    proxy_mode: "full",
-    auto_apply_subscriptions: false,
     collect_traffic: true,
     enabled: true,
     created: "2026-12-11T08:00:00Z",
@@ -672,6 +670,59 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     await screen.findByText("本次 Apply 附带告警");
     expect(
       screen.getByText(/已部署记录保存失败（旧引用已清空/),
+    ).toBeInTheDocument();
+  });
+
+  it("TakeoverPage translates structured warning_codes when deployed state persistence fails", async () => {
+    vi.spyOn(proxyApi, "previewProxyApply").mockResolvedValue({
+      plan_id: "prx_warn_state_1",
+      instance_id: "inst-1",
+      instance_name: "nas-mihomo",
+      mode: "apply",
+      scope: "proxy_keys",
+      noop: false,
+      before_config_sha256: "aaa",
+      after_config_sha256: "bbb",
+      externally_modified: false,
+      summary: {
+        sources: [],
+        rule_count_from: 2,
+        rule_count_to: 3,
+      },
+      redacted_config_diff: "+  - DOMAIN-SUFFIX,example.com,DIRECT",
+      expires_at: "2026-12-11T10:30:00Z",
+    });
+
+    vi.spyOn(proxyApi, "applyProxyPlan").mockResolvedValue({
+      plan_id: "prx_warn_state_1",
+      instance_id: "inst-1",
+      mode: "proxy_full",
+      success: true,
+      after_config_sha256: "bbb",
+      warning_codes: [
+        {
+          code: "mihomo.proxy_apply_state_save_failed",
+          params: { error: "database is locked" },
+        },
+      ],
+    });
+
+    renderM4bProxyRoute("/proxy/takeover");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "生成预览" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "确认应用" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "确认应用" }));
+
+    await screen.findByText("本次 Apply 附带告警");
+    expect(
+      screen.getByText(/保存代理已部署状态失败（database is locked）/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/重新生成预览并执行一次应用以刷新基线/),
     ).toBeInTheDocument();
   });
 

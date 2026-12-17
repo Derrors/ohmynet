@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns/provider"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -51,7 +51,7 @@ func TestFindCoveringCertificateAndOwnedLifecycleRollback(t *testing.T) {
 	ctx := context.Background()
 	env := newACMETestEnv(t, nil)
 
-	provCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	provRec := core.NewRecord(provCol)
 	provRec.Set("name", "fake-acme")
 	provRec.Set("type", provider.TypeFake)
@@ -62,13 +62,15 @@ func TestFindCoveringCertificateAndOwnedLifecycleRollback(t *testing.T) {
 
 	reloadCount := 0
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		Now:        func() time.Time { return env.now },
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		Now:              func() time.Time { return env.now },
 		OnCertUpdated: func(context.Context) error {
 			reloadCount++
 			return nil

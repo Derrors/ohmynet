@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/acme"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -33,14 +33,16 @@ func seedACMEExportTestDeps(t *testing.T, env *acmeTestEnv) (*acme.Service, stri
 	exportRoot := t.TempDir()
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/export-test", nil
 		},
@@ -57,7 +59,7 @@ func seedACMEExportTestDeps(t *testing.T, env *acmeTestEnv) (*acme.Service, stri
 		t.Fatalf("create account: %v", err)
 	}
 
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +193,7 @@ func TestStartupRecoverExportsCleansLeftoversAndReexportsValidCert(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cValid.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cValid.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,15 +292,17 @@ func TestCertificateExportDirSymlinkAliasRejectedOnCreateUpdateExportAndStartup(
 
 	certBNew, keyBNew := makeSelfSignedPEM(t, "post-b.example.com", env.now.Add(-time.Hour), env.now.Add(60*24*time.Hour))
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Logger:     logger,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Logger:           logger,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/symlink-test", nil
 		},
@@ -320,7 +324,7 @@ func TestCertificateExportDirSymlinkAliasRejectedOnCreateUpdateExportAndStartup(
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +521,7 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,8 +550,13 @@ func TestServiceStartTriggersStartupExportRecovery(t *testing.T) {
 		}
 	}
 
+	svc.SetOnCertUpdated(func(context.Context) error { return nil })
+	svc.RegisterAccountRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+
 	runCtx, cancel := context.WithCancel(ctx)
-	svc.Start(runCtx)
+	if err := svc.Start(runCtx); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 	defer func() {
 		cancel()
 		svc.Stop()
@@ -587,15 +596,17 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Logger:     logger,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Logger:           logger,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/trylock-test", nil
 		},
@@ -619,7 +630,7 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +663,7 @@ func TestRecoverStartupExportsTryLockSkipsActiveIssuanceWithoutBlockingOrOverwri
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,14 +783,16 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseIssue) }) }
 
 	svc, err := acme.NewService(acme.ServiceConfig{
-		App:        env.app,
-		NetMgr:     env.netMgr,
-		Secrets:    env.secrets,
-		Audit:      env.auditSvc,
-		Reconciler: env.reconciler,
-		Registry:   env.registry,
-		ExportRoot: exportRoot,
-		Now:        env.nowFn,
+		App:              env.app,
+		NetMgr:           env.netMgr,
+		Secrets:          env.secrets,
+		Audit:            env.auditSvc,
+		Reconciler:       env.reconciler,
+		Registry:         env.registry,
+		DNSProviders:     dbTestDNSProviderReader{app: env.app},
+		IngressHostnames: dbTestIngressHostnameReader{app: env.app},
+		ExportRoot:       exportRoot,
+		Now:              env.nowFn,
 		RegisterAccountFunc: func(_ context.Context, _, _, _ string, _ crypto.PrivateKey) (string, error) {
 			return "https://acme.example.com/acct/fail-recover", nil
 		},
@@ -800,7 +813,7 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDNSProviders)
+	provCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -831,7 +844,7 @@ func TestFailedIssuanceRecoversSkippedStartupExportLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := env.app.FindRecordById(migrations.CollectionCertificates, cert.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionCertificates, cert.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

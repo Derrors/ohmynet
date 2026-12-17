@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -47,7 +47,7 @@ func TestApplyObservationsMidRoundFailureRollsBackEntireRound(t *testing.T) {
 			t.Fatalf("seed discovered IP: %v", err)
 		}
 
-		obsCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+		obsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 		if err != nil {
 			t.Fatalf("find observations collection: %v", err)
 		}
@@ -58,7 +58,7 @@ func TestApplyObservationsMidRoundFailureRollsBackEntireRound(t *testing.T) {
 
 		// 注入中途故障：本轮内第 2 次创建新设备时返回错误。
 		var createCalls atomic.Int32
-		env.app.OnRecordCreate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+		env.app.OnRecordCreate(collections.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
 			if createCalls.Add(1) == 2 {
 				return errors.New("simulated mid-round device save failure")
 			}
@@ -128,7 +128,7 @@ func TestApplyObservationsMidRoundFailureRollsBackEntireRound(t *testing.T) {
 			t.Fatalf("seed discovered IP: %v", err)
 		}
 
-		obsCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionDeviceObservations)
+		obsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 		if err != nil {
 			t.Fatalf("find observations collection: %v", err)
 		}
@@ -138,7 +138,7 @@ func TestApplyObservationsMidRoundFailureRollsBackEntireRound(t *testing.T) {
 		}
 
 		// 在脏设备写回阶段注入失败（新设备与新观测已写入事务，但尚未提交）。
-		env.app.OnRecordUpdate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+		env.app.OnRecordUpdate(collections.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
 			if e.Record.Id == existing.ID {
 				return errors.New("simulated dirty device update failure")
 			}
@@ -198,7 +198,7 @@ func TestApplyObservationsCountsAndLogsUpsertErrorsAndDeduplicatesWithinRound(t 
 	}
 
 	var obsCreates atomic.Int32
-	app.OnRecordCreate(migrations.CollectionDeviceObservations).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordCreate(collections.CollectionDeviceObservations).BindFunc(func(e *core.RecordEvent) error {
 		n := obsCreates.Add(1)
 		if e.Record.GetString("mac") == "02:00:00:00:44:22" {
 			return errors.New("simulated observation upsert failure")

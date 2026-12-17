@@ -11,6 +11,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/acme"
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/ddns"
 	"github.com/Derrors/ohmynet/internal/ddns/ipsource"
@@ -19,7 +20,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/tunnel"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -1126,7 +1126,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	}
 
 	// 6. 进程重启恢复（D7 / §9 #9）：遗留的 running job 标为 failed，applying exposure 标为 error
-	jobCol, _ := env.app.FindCollectionByNameOrId(migrations.CollectionExposureJobs)
+	jobCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	staleJob := core.NewRecord(jobCol)
 	staleJob.Set("exposure", exp.ID)
 	staleJob.Set("plan_id", "expp_stale")
@@ -1136,7 +1136,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	if err := env.app.Save(staleJob); err != nil {
 		t.Fatal(err)
 	}
-	expRec, _ := env.app.FindRecordById(migrations.CollectionExposures, exp.ID)
+	expRec, _ := env.app.FindRecordById(collections.CollectionExposures, exp.ID)
 	expRec.Set("status", exposure.StatusApplying)
 	if err := env.app.Save(expRec); err != nil {
 		t.Fatal(err)

@@ -17,9 +17,9 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -212,7 +212,7 @@ func setupSecretTestEnv(t *testing.T) (core.App, *audit.Service, *secret.Service
 	}
 
 	// 创建一个普通用户用于测试鉴权与 API。
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestSecretCRUDAPIAndNoPlaintextOrCiphertextLeak(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("unmarshal created: %v", err)
 	}
-	rawDBRec, err := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	rawDBRec, err := app.FindRecordById(collections.CollectionSecrets, created.ID)
 	if err != nil {
 		t.Fatalf("find raw secret record: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestSecretCRUDAPIAndNoPlaintextOrCiphertextLeak(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch failed (%d): %s", rec.Code, rec.Body.String())
 	}
-	afterPatch, _ := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	afterPatch, _ := app.FindRecordById(collections.CollectionSecrets, created.ID)
 	if afterPatch.GetString("ciphertext") != storedCipher || afterPatch.GetString("nonce") != storedNonce {
 		t.Fatalf("empty value update must preserve existing ciphertext and nonce")
 	}
@@ -377,8 +377,8 @@ func TestSecretAADBindingPreventsCiphertextSwap(t *testing.T) {
 	}
 
 	// 模拟攻击者把 sec-one 的 ciphertext 与 nonce 复制到 sec-two 记录上。
-	rec1, _ := app.FindRecordById(migrations.CollectionSecrets, s1.ID)
-	rec2, _ := app.FindRecordById(migrations.CollectionSecrets, s2.ID)
+	rec1, _ := app.FindRecordById(collections.CollectionSecrets, s1.ID)
+	rec2, _ := app.FindRecordById(collections.CollectionSecrets, s2.ID)
 	rec2.Set("ciphertext", rec1.GetString("ciphertext"))
 	rec2.Set("nonce", rec1.GetString("nonce"))
 	if err := app.Save(rec2); err != nil {
@@ -404,7 +404,7 @@ func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before, _ := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	before, _ := app.FindRecordById(collections.CollectionSecrets, created.ID)
 	origCipher := before.GetString("ciphertext")
 	origNonce := before.GetString("nonce")
 
@@ -451,7 +451,7 @@ func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
 		t.Fatalf("expected ErrDecryptFailed, got: %v", err)
 	}
 
-	after, err := app.FindRecordById(migrations.CollectionSecrets, created.ID)
+	after, err := app.FindRecordById(collections.CollectionSecrets, created.ID)
 	if err != nil {
 		t.Fatalf("secret record should still exist: %v", err)
 	}
@@ -555,7 +555,7 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 		t.Fatalf("expected 409 Conflict on duplicate name, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	before, _ := app.FindRecordById(migrations.CollectionSecrets, s.ID)
+	before, _ := app.FindRecordById(collections.CollectionSecrets, s.ID)
 	oldCipher := before.GetString("ciphertext")
 	oldNonce := before.GetString("nonce")
 
@@ -569,7 +569,7 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 		t.Fatalf("expected 200 OK on value update, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	after, _ := app.FindRecordById(migrations.CollectionSecrets, s.ID)
+	after, _ := app.FindRecordById(collections.CollectionSecrets, s.ID)
 	if after.GetString("ciphertext") == oldCipher || after.GetString("nonce") == oldNonce {
 		t.Fatalf("expected new ciphertext and nonce after value update")
 	}
@@ -608,7 +608,7 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
 	app, _, _, mux, _ := setupSecretTestEnv(t)
 
-	usersCol, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -993,4 +993,93 @@ func TestM3aSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 	if err := secSvc.Delete(ctx, "admin1", "192.0.2.1", created.ID); !errors.Is(err, secret.ErrInUse) {
 		t.Fatalf("expected ErrInUse deleting referenced secret, got %v", err)
 	}
+}
+
+func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing.T) {
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("load master key: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	noop := func(context.Context, string) ([]string, error) { return nil, nil }
+
+	t.Run("empty_module_name_and_nil_checker_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("", noop); !errors.Is(err, secret.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for empty module name, got %v", err)
+		}
+		if err := svc.RegisterNamedRefChecker("   ", noop); !errors.Is(err, secret.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for whitespace module name, got %v", err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", nil); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for nil callback, got %v", err)
+		}
+		if err := svc.ValidateRequiredDeps(); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected rejected registrations not to satisfy ValidateRequiredDeps, got %v", err)
+		}
+	})
+
+	t.Run("empty_required_modules_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedRefCheckers(); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing for empty requiredModules, got %v", err)
+		}
+	})
+
+	t.Run("unnamed_checker_mixed_with_named_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		svc.RegisterRefChecker(noop)
+		if err := svc.ValidateNamedRefCheckers("mihomo"); !errors.Is(err, secret.ErrDependencyMissing) {
+			t.Fatalf("expected ErrDependencyMissing when unnamed checker is present, got %v", err)
+		}
+	})
+
+	t.Run("unexpected_extra_module_rejected", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("undeclared_extra", noop); err != nil {
+			t.Fatal(err)
+		}
+		err = svc.ValidateNamedRefCheckers("mihomo")
+		if !errors.Is(err, secret.ErrDependencyMissing) || !strings.Contains(err.Error(), "undeclared_extra") {
+			t.Fatalf("expected ErrDependencyMissing mentioning undeclared_extra, got %v", err)
+		}
+	})
+
+	t.Run("exact_named_set_succeeds", func(t *testing.T) {
+		svc, err := secret.NewService(app, mk, auditSvc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("mihomo", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RegisterNamedRefChecker("ddns", noop); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ValidateNamedRefCheckers("mihomo", "ddns"); err != nil {
+			t.Fatalf("expected exact named set to succeed, got %v", err)
+		}
+	})
 }

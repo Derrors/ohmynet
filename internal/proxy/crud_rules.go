@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -59,8 +59,8 @@ type RuleInput struct {
 // Rule Providers & Rules CRUD
 // -----------------------------------------------------------------------------
 
-func (s *Service) ListRuleProviders(_ context.Context, instanceID string) ([]RuleProviderDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListRuleProviders(ctx context.Context, instanceID string) ([]RuleProviderDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	recs, err := s.listRuleProviderRecords(instanceID)
@@ -75,7 +75,7 @@ func (s *Service) ListRuleProviders(_ context.Context, instanceID string) ([]Rul
 }
 
 func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID string, in RuleProviderInput) (*RuleProviderDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -108,17 +108,17 @@ func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID 
 		}
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders)
 	if err != nil {
 		return nil, err
 	}
-	existing, _ := s.listRuleProviderRecords(inst.Id)
+	existing, _ := s.listRuleProviderRecords(inst.ID)
 	order := len(existing) + 1
 	if in.Order != nil && *in.Order > 0 {
 		order = *in.Order
 	}
 	rec := core.NewRecord(col)
-	rec.Set("instance", inst.Id)
+	rec.Set("instance", inst.ID)
 	rec.Set("name", name)
 	rec.Set("url_secret", urlSecID)
 	rec.Set("headers_secret", hdrSecID)
@@ -128,25 +128,25 @@ func (s *Service) CreateRuleProvider(ctx context.Context, actor, ip, instanceID 
 		return nil, fmt.Errorf("%w: save rule provider: %v", ErrConflict, err)
 	}
 	dto := recordToRuleProviderDTO(rec)
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule_provider.create",
 		Target: rec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": inst.Id, "name": dto.Name},
+		Detail: map[string]any{"instance_id": inst.ID, "name": dto.Name},
 		IP:     ip,
 	})
 	return &dto, nil
 }
 
 func (s *Service) UpdateRuleProvider(ctx context.Context, actor, ip, id string, in RuleProviderInput) (*RuleProviderDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRuleProviders, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRuleProviders, strings.TrimSpace(id))
 	if err != nil {
 		return nil, ErrNotFound
 	}
 	instID := rec.GetString("instance")
-	if _, err := s.findInstance(instID); err != nil {
+	if _, err := s.getInstance(ctx, instID); err != nil {
 		return nil, err
 	}
 	name := strings.TrimSpace(in.Name)
@@ -217,7 +217,7 @@ func (s *Service) UpdateRuleProvider(ctx context.Context, actor, ip, id string, 
 }
 
 func (s *Service) DeleteRuleProvider(ctx context.Context, actor, ip, id string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRuleProviders, strings.TrimSpace(id))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRuleProviders, strings.TrimSpace(id))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -240,7 +240,7 @@ func (s *Service) DeleteRuleProvider(ctx context.Context, actor, ip, id string) 
 
 // ListManagedDirectRules 经由 MihomoConfigBridge 只读返回该实例的托管 rule_direct 列表（供规则页展示“由 X 管理”，不直接查询 mihomo_managed_entries，A4 #3 / §8）。
 func (s *Service) ListManagedDirectRules(ctx context.Context, instanceID string) ([]ManagedDirectRule, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	if s.mihomoConfig == nil {
@@ -256,8 +256,8 @@ func (s *Service) ListManagedDirectRules(ctx context.Context, instanceID string)
 	return items, nil
 }
 
-func (s *Service) ListRules(_ context.Context, instanceID string) ([]RuleDTO, error) {
-	if _, err := s.findInstance(instanceID); err != nil {
+func (s *Service) ListRules(ctx context.Context, instanceID string) ([]RuleDTO, error) {
+	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err
 	}
 	recs, err := s.listRuleRecords(instanceID)
@@ -280,7 +280,7 @@ func isMatchRuleRaw(raw string) bool {
 }
 
 func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, in RuleInput) (*RuleDTO, error) {
-	inst, err := s.findInstance(instanceID)
+	inst, err := s.getInstance(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -295,18 +295,17 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 
 	var createdRec *core.Record
 	err = s.app.RunInTransaction(func(txApp core.App) error {
-		col, cErr := txApp.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+		col, cErr := txApp.FindCollectionByNameOrId(collections.CollectionProxyRules)
 		if cErr != nil {
 			return cErr
 		}
 		var order int
 		if in.Order != nil && *in.Order > 0 {
-			// M4c R4：用户显式指定 order 时按原值保存，不调整其他规则顺序。
 			order = *in.Order
 		} else {
 			var existing []*core.Record
 			if qErr := txApp.RecordQuery(col).
-				Where(dbx.HashExp{"instance": inst.Id}).
+				Where(dbx.HashExp{"instance": inst.ID}).
 				OrderBy("order ASC", "id ASC").
 				All(&existing); qErr != nil {
 				return qErr
@@ -354,7 +353,7 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 		}
 
 		rec := core.NewRecord(col)
-		rec.Set("instance", inst.Id)
+		rec.Set("instance", inst.ID)
 		rec.Set("order", order)
 		rec.Set("raw", parsed.Raw)
 		rec.Set("enabled", enabled)
@@ -369,20 +368,20 @@ func (s *Service) CreateRule(ctx context.Context, actor, ip, instanceID string, 
 		return nil, err
 	}
 	dto := recordToRuleDTO(createdRec)
-	s.markInstanceModelChanged(inst.Id)
+	s.markInstanceModelChanged(inst.ID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.rule.create",
 		Target: createdRec.Id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{"instance_id": inst.Id, "order": dto.Order, "type": parsed.Type},
+		Detail: map[string]any{"instance_id": inst.ID, "order": dto.Order, "type": parsed.Type},
 		IP:     ip,
 	})
 	return &dto, nil
 }
 
 func (s *Service) UpdateRule(ctx context.Context, actor, ip, ruleID string, in RuleInput) (*RuleDTO, error) {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRules, strings.TrimSpace(ruleID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRules, strings.TrimSpace(ruleID))
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -417,7 +416,7 @@ func (s *Service) UpdateRule(ctx context.Context, actor, ip, ruleID string, in R
 }
 
 func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) error {
-	rec, err := s.app.FindRecordById(migrations.CollectionProxyRules, strings.TrimSpace(ruleID))
+	rec, err := s.app.FindRecordById(collections.CollectionProxyRules, strings.TrimSpace(ruleID))
 	if err != nil {
 		return ErrNotFound
 	}
@@ -438,11 +437,15 @@ func (s *Service) DeleteRule(ctx context.Context, actor, ip, ruleID string) erro
 }
 
 func (s *Service) ReorderRules(ctx context.Context, actor, ip, instanceID string, orderedIDs []string) error {
-	return s.reorderRecords(ctx, actor, ip, instanceID, migrations.CollectionProxyRules, "proxy.rule.reorder", orderedIDs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRules)
+	if err != nil {
+		return err
+	}
+	return s.reorderRecords(ctx, actor, ip, instanceID, col, "proxy.rule.reorder", orderedIDs)
 }
 
 func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRuleProviders)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRuleProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +458,7 @@ func (s *Service) listRuleProviderRecords(instanceID string) ([]*core.Record, er
 }
 
 func (s *Service) listRuleRecords(instanceID string) ([]*core.Record, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionProxyRules)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxyRules)
 	if err != nil {
 		return nil, err
 	}

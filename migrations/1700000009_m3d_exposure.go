@@ -2,19 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionServices 存储内网服务清单（M3d §2.1）。
-	CollectionServices = "services"
-	// CollectionExposures 存储服务暴露编排配置与运行时状态（M3d §2.2）。
-	CollectionExposures = "exposures"
-	// CollectionExposureJobs 存储 Exposure 异步 Apply 任务记录（M3d D7）。
-	CollectionExposureJobs = "exposure_jobs"
 )
 
 func init() {
@@ -23,28 +15,28 @@ func init() {
 
 func upM3dExposureCollections(app core.App) error {
 	if err := upgradeDNSProvidersForZones(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionDNSProviders, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionDNSProviders, err)
 	}
 	if err := upgradeIPSourcesForOwnedBy(app); err != nil {
-		return fmt.Errorf("upgrade %s collection: %w", CollectionIPSources, err)
+		return fmt.Errorf("upgrade %s collection: %w", collections.CollectionIPSources, err)
 	}
 	if err := createServicesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionServices, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionServices, err)
 	}
 	if err := createExposuresCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionExposures, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionExposures, err)
 	}
 	if err := createExposureJobsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionExposureJobs, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionExposureJobs, err)
 	}
 	return nil
 }
 
 func downM3dExposureCollections(app core.App) error {
 	for _, name := range []string{
-		CollectionExposureJobs,
-		CollectionExposures,
-		CollectionServices,
+		collections.CollectionExposureJobs,
+		collections.CollectionExposures,
+		collections.CollectionServices,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -55,28 +47,32 @@ func downM3dExposureCollections(app core.App) error {
 		}
 	}
 
-	if col, err := app.FindCollectionByNameOrId(CollectionIPSources); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionIPSources); err == nil {
 		// S3：回退删除 owned_by 字段前，先清理未被引用的受管 ip_sources 行，避免降级后残留可手动修改的孤立行。
 		_, _ = app.DB().NewQuery(
-			"DELETE FROM ip_sources WHERE owned_by != '' AND id NOT IN (SELECT source FROM dns_records WHERE source != '')",
+			fmt.Sprintf(
+				"DELETE FROM %s WHERE owned_by != '' AND id NOT IN (SELECT source FROM %s WHERE source != '')",
+				collections.CollectionIPSources,
+				collections.CollectionDNSRecords,
+			),
 		).Execute()
 		col.Fields.RemoveByName("owned_by")
 		col.RemoveIndex("idx_ip_sources_owned_by")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionIPSources, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionIPSources, err)
 		}
 	}
-	if col, err := app.FindCollectionByNameOrId(CollectionDNSProviders); err == nil {
+	if col, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders); err == nil {
 		col.Fields.RemoveByName("zones")
 		if err := app.Save(col); err != nil {
-			return fmt.Errorf("downgrade %s: %w", CollectionDNSProviders, err)
+			return fmt.Errorf("downgrade %s: %w", collections.CollectionDNSProviders, err)
 		}
 	}
 	return nil
 }
 
 func upgradeDNSProvidersForZones(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionDNSProviders)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		return err
 	}
@@ -91,7 +87,7 @@ func upgradeDNSProvidersForZones(app core.App) error {
 }
 
 func upgradeIPSourcesForOwnedBy(app core.App) error {
-	col, err := app.FindCollectionByNameOrId(CollectionIPSources)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		return err
 	}
@@ -115,11 +111,11 @@ func upgradeIPSourcesForOwnedBy(app core.App) error {
 }
 
 func createServicesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionServices); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionServices); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionServices)
+	col := core.NewBaseCollection(collections.CollectionServices)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -180,11 +176,11 @@ func createServicesCollection(app core.App) error {
 }
 
 func createExposuresCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionExposures); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposures); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionExposures)
+	col := core.NewBaseCollection(collections.CollectionExposures)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -344,11 +340,11 @@ func createExposuresCollection(app core.App) error {
 }
 
 func createExposureJobsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionExposureJobs); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionExposureJobs); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionExposureJobs)
+	col := core.NewBaseCollection(collections.CollectionExposureJobs)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

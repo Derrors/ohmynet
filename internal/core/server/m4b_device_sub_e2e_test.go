@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -200,7 +200,7 @@ rules:
 	}
 	// 用与生产 OnServe 相同的 WrapSubHTTPHandler 包装 Server.Handler（A4）。
 	// httptest.NewServer 经本机回环建连，而 /sub 仅接受局域网设备直连；本端到端测试模拟一台局域网手机（192.168.1.77）直连访问。
-	wrappedHandler := server.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
+	wrappedHandler := proxy.WrapSubHTTPHandler(mux, svcs.Proxy, logger)
 	lanSimulatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r2 := r.Clone(r.Context())
 		r2.RemoteAddr = "192.168.1.77:54321"
@@ -221,7 +221,7 @@ rules:
 	if err != nil {
 		t.Fatalf("create controller secret: %v", err)
 	}
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -238,7 +238,7 @@ rules:
 	}
 
 	// 创建一个 devices 记录，验证关联及删除设备后订阅保留（§3.5）
-	devCol, err := app.FindCollectionByNameOrId(migrations.CollectionDevices)
+	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("find devices: %v", err)
 	}
@@ -273,19 +273,19 @@ rules:
 		t.Fatalf("noop ApplyPlan failed: %v", err)
 	}
 
-	// A3 明文哨兵：mihomo_instances.last_proxy_apply_state 只含 deployed_ref，不含节点密码/上游 URL/配置明文
-	freshInst, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	// 明文哨兵：proxy_instance_settings.last_apply_state 只含 deployed_ref，不含节点密码/上游 URL/配置明文
+	settingsRec, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", inst.Id)
 	if err != nil {
-		t.Fatalf("reload instance: %v", err)
+		t.Fatalf("load proxy_instance_settings: %v", err)
 	}
-	stateRawBytes, _ := json.Marshal(freshInst.GetRaw("last_proxy_apply_state"))
+	stateRawBytes, _ := json.Marshal(settingsRec.GetRaw("last_apply_state"))
 	stateStr := string(stateRawBytes)
 	if !strings.Contains(stateStr, "deployed_ref") {
-		t.Fatalf("expected deployed_ref in last_proxy_apply_state after noop Apply, got %s", stateStr)
+		t.Fatalf("expected deployed_ref in last_apply_state after noop Apply, got %s", stateStr)
 	}
 	for _, s := range []string{sentinelNodePass, sentinelUpSubTok, sentinelCtrlSecret, "Node-Base"} {
 		if strings.Contains(stateStr, s) {
-			t.Fatalf("LEAK: deployed artifact plaintext %q appeared in mihomo_instances.last_proxy_apply_state: %s", s, stateStr)
+			t.Fatalf("LEAK: deployed artifact plaintext %q appeared in proxy_instance_settings.last_apply_state: %s", s, stateStr)
 		}
 	}
 
@@ -460,34 +460,34 @@ rules:
 		t.Fatalf("A3: expected /sub/ to revert after rollback:\n%s", string(bodyAfterRollback))
 	}
 
-	// 6. A3：模拟 M4a 遗留实例（清空 deployed_ref，保留匹配的 last_proxy_apply_sha256）-> 首次拉取触发自动补建并写审计！
-	instForBackfill, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	// 6. 模拟遗留实例（清空 deployed_ref，保留匹配的 last_apply_sha256）-> 首次拉取触发自动补建并写审计！
+	settingsForBackfill, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", inst.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	instForBackfill.Set("last_proxy_apply_state", map[string]any{})
-	if err := app.Save(instForBackfill); err != nil {
+	settingsForBackfill.Set("last_apply_state", map[string]any{})
+	if err := app.Save(settingsForBackfill); err != nil {
 		t.Fatal(err)
 	}
 	rBF, bodyBF := fetchSub(origToken, "Clash", nil)
 	if rBF.StatusCode != http.StatusOK || !strings.Contains(string(bodyBF), "Node-Base") {
-		t.Fatalf("A3 backfill failed: status=%d body=%s", rBF.StatusCode, string(bodyBF))
+		t.Fatalf("backfill failed: status=%d body=%s", rBF.StatusCode, string(bodyBF))
 	}
 	bfAudits, err := svcs.Audit.Query(ctx, audit.QueryFilter{Action: "proxy.deployed_artifact.backfill", PerPage: 10})
 	if err != nil || len(bfAudits.Items) != 1 {
 		t.Fatalf("expected 1 proxy.deployed_artifact.backfill audit, got err=%v len=%d", err, len(bfAudits.Items))
 	}
 
-	// 6b. A3：清空 deployed_ref 且使 last_proxy_apply_sha256 与磁盘不一致 -> /sub/ 返回 404，Preview 返回 409 并提示「需要先 Apply 一次」
-	instNoArt, err := app.FindRecordById(migrations.CollectionMihomoInstances, inst.Id)
+	// 6b. 清空 deployed_ref 且使 last_apply_sha256 与磁盘不一致 -> /sub/ 返回 404，Preview 返回 409 并提示「需要先 Apply 一次」
+	settingsNoArt, err := app.FindFirstRecordByData(collections.CollectionProxyInstanceSettings, "instance", inst.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	savedApplySHA := instNoArt.GetString("last_proxy_apply_sha256")
-	savedApplyState := instNoArt.GetRaw("last_proxy_apply_state")
-	instNoArt.Set("last_proxy_apply_state", map[string]any{})
-	instNoArt.Set("last_proxy_apply_sha256", "0000000000000000000000000000000000000000000000000000000000000000")
-	if err := app.Save(instNoArt); err != nil {
+	savedApplySHA := settingsNoArt.GetString("last_apply_sha256")
+	savedApplyState := settingsNoArt.GetRaw("last_apply_state")
+	settingsNoArt.Set("last_apply_state", map[string]any{})
+	settingsNoArt.Set("last_apply_sha256", "0000000000000000000000000000000000000000000000000000000000000000")
+	if err := app.Save(settingsNoArt); err != nil {
 		t.Fatal(err)
 	}
 	rNoArt, bodyNoArt := fetchSub(origToken, "Clash", nil)
@@ -499,9 +499,9 @@ rules:
 		t.Fatalf("expected 409 telling UI '需要先 Apply 一次', got %d %s", pNoArtResp.StatusCode, string(pNoArtRaw))
 	}
 	// 恢复已部署记录引用与哈希
-	instNoArt.Set("last_proxy_apply_sha256", savedApplySHA)
-	instNoArt.Set("last_proxy_apply_state", savedApplyState)
-	if err := app.Save(instNoArt); err != nil {
+	settingsNoArt.Set("last_apply_sha256", savedApplySHA)
+	settingsNoArt.Set("last_apply_state", savedApplyState)
+	if err := app.Save(settingsNoArt); err != nil {
 		t.Fatal(err)
 	}
 
@@ -530,7 +530,7 @@ rules:
 	if err := app.Delete(devRec); err != nil {
 		t.Fatalf("delete device: %v", err)
 	}
-	subAfterDevDel, err := app.FindRecordById(migrations.CollectionProxyDeviceSubscriptions, created.ID)
+	subAfterDevDel, err := app.FindRecordById(collections.CollectionProxyDeviceSubscriptions, created.ID)
 	if err != nil {
 		t.Fatalf("subscription should survive device deletion: %v", err)
 	}
@@ -762,7 +762,7 @@ rules:
 	}
 	t.Cleanup(svcs.Stop)
 
-	instCol, _ := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	inst := core.NewRecord(instCol)
 	inst.Set("name", "ui-lab")
 	inst.Set("controller_url", fakeCtrl.URL)

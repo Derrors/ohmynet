@@ -67,6 +67,8 @@ var (
 	ErrResponseTooLarge = errors.New("subscription content exceeds 10 MiB limit")
 	// ErrUnsupportedFormat 表示订阅内容无法识别为 Clash YAML、Base64 URI 或明文 URI。
 	ErrUnsupportedFormat = errors.New("unsupported subscription format")
+	// ErrDependencyMissing 表示必需的跨模块依赖尚未注入。
+	ErrDependencyMissing = errors.New("proxy required dependency not configured")
 	// ErrCompileFailed 表示代理配置编译校验失败（§4.2）。
 	ErrCompileFailed = errors.New("proxy compile failed")
 	// ErrReadOnlyMode 表示实例处于 proxy_mode=off，禁止写入配置。

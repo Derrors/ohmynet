@@ -22,14 +22,13 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/mcp/stdio"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
-	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	pbcmd "ganigeorgiev.com/pocketbase/pocketbase/cmd"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
-	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/list"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/routine"
 	"github.com/spf13/cobra"
@@ -308,7 +307,9 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
 					AllowedOrigins: allowedOrigins,
 				})
-				svcs.Start(schedCtx)
+				if err := svcs.Start(schedCtx); err != nil {
+					return fmt.Errorf("start services: %w", err)
+				}
 				rt.Logger.Info("ohmynet server listening",
 					"http", httpAddr,
 					"data_dir", rt.DataRootDir,
@@ -329,7 +330,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 				// M4b §3.4 / A4：在 PocketBase Server.Handler 外层拦截 /sub/*，
 				// 使订阅 token 绝不进入 PocketBase 路由、_logs 表或默认 panic 日志。
 				if se.Server != nil && se.Server.Handler != nil && svcs.Proxy != nil {
-					se.Server.Handler = WrapSubHTTPHandler(se.Server.Handler, svcs.Proxy, rt.Logger)
+					se.Server.Handler = proxy.WrapSubHTTPHandler(se.Server.Handler, svcs.Proxy, rt.Logger)
 				}
 				return nil
 			})

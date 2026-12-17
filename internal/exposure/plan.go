@@ -197,18 +197,32 @@ func (s *Service) checkAllManualConflicts(
 	}
 
 	if desiredProxy != nil && s.tunnel != nil {
-		for _, domain := range desiredProxy.CustomDomains {
-			ce, err := s.tunnel.CheckManualProxyConflict(desiredProxy.ServerID, domain, owner)
+		seenProxyConflict := make(map[string]bool)
+		checkProxy := func(domain string) error {
+			ce, err := s.tunnel.CheckManualProxyConflict(desiredProxy.ServerID, desiredProxy.Name, domain, owner)
 			if err != nil {
 				return err
 			}
-			if ce != nil {
+			if ce != nil && !seenProxyConflict[ce.ConflictID] {
+				seenProxyConflict[ce.ConflictID] = true
 				conflicts = append(conflicts, ConflictItem{
 					Resource:      ce.Resource,
 					ConflictID:    ce.ConflictID,
 					ConflictOwner: ce.ConflictOwner,
 					Detail:        ce.Detail,
 				})
+			}
+			return nil
+		}
+		if len(desiredProxy.CustomDomains) == 0 {
+			if err := checkProxy(""); err != nil {
+				return err
+			}
+		} else {
+			for _, domain := range desiredProxy.CustomDomains {
+				if err := checkProxy(domain); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -100,9 +100,14 @@ var allowedKindSet = map[string]bool{
 	KindClient: true,
 }
 
+type deviceNotFoundError string
+
+func (e deviceNotFoundError) Error() string  { return string(e) }
+func (deviceNotFoundError) IsNotFound() bool { return true }
+
 var (
 	// ErrNotFound 表示目标设备或记录不存在。
-	ErrNotFound = errors.New("device not found")
+	ErrNotFound error = deviceNotFoundError("device not found")
 	// ErrInvalidInput 表示请求参数不合法（如缺少名称、非法 MAC/IP 或设备类型）。
 	ErrInvalidInput = errors.New("invalid device input")
 	// ErrConflict 表示 MAC 或 IP 已被其他设备占用，或状态不允许该操作。

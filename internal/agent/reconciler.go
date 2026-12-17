@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/agentproto"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 type cachedFRPSPlan struct {
@@ -775,4 +775,4 @@ func frpsSnapshotTarget(agentID string) string {
 }
 
 // ensureCollectionConstUsed 防止未使用 migrations 导入误报（服务文件也依赖它）。
-var _ = migrations.CollectionAgents
+var _ = collections.CollectionAgents

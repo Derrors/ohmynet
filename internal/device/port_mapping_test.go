@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/device"
@@ -22,7 +23,6 @@ import (
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -398,7 +398,7 @@ func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				resetHealthy(env)
 				// 恢复记录为 active 以确认每次续租失败都会将其标为 degraded
-				col, _ := env.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+				col, _ := env.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 				var recs []*core.Record
 				_ = env.app.RecordQuery(col).All(&recs)
 				for _, r := range recs {
@@ -441,7 +441,7 @@ func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
 				// 推进时钟越过 D13 5 分钟健康观察冷却
 				env.Advance(6 * time.Minute)
 				resetHealthy(env)
-				col, _ := env.app.FindCollectionByNameOrId(migrations.CollectionPortMappings)
+				col, _ := env.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 				var recs []*core.Record
 				_ = env.app.RecordQuery(col).All(&recs)
 				for _, r := range recs {
@@ -597,7 +597,7 @@ func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t 
 	}
 
 	// 2. 越过半租期（再推进 200s -> 1900s >= 1800s）触发续租，且常规续租成功不写审计（§3 #4）
-	auditBefore, err := env.app.CountRecords(migrations.CollectionAuditLogs)
+	auditBefore, err := env.app.CountRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatalf("count audit before renewal: %v", err)
 	}
@@ -607,7 +607,7 @@ func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t 
 	if n := env.svc.RunPortMappingRenewalTick(context.Background()); n != 1 || env.mock.WriteRequestCount() != 1 {
 		t.Fatalf("expected 1 renewal write at half-lease, processed=%d writes=%d", n, env.mock.WriteRequestCount())
 	}
-	auditAfter, err := env.app.CountRecords(migrations.CollectionAuditLogs)
+	auditAfter, err := env.app.CountRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatalf("count audit after renewal: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability(t *testing.T) {
 	t.Parallel()
 	env := setupPortMappingEnv(t, false) // 初始开关关闭（D6 默认）
 
-	usersCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatalf("find users: %v", err)
 	}

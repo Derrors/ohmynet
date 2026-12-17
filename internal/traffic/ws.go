@@ -166,15 +166,8 @@ type WSServer struct {
 func newWSServer(svc *Service) *WSServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	var userLookup streamguard.UserLookupFunc
-	if svc != nil && svc.app != nil {
-		app := svc.app
-		userLookup = func(userID string) (string, bool) {
-			rec, err := app.FindRecordById("users", userID)
-			if err != nil || rec == nil {
-				return "", false
-			}
-			return rec.TokenKey(), true
-		}
+	if svc != nil {
+		userLookup = svc.userLookup
 	}
 	var clock func() time.Time
 	if svc != nil {
@@ -254,6 +247,11 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "too many concurrent WebSocket connections for user", http.StatusTooManyRequests)
 		case errors.Is(err, streamguard.ErrClosed):
 			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			if s.svc != nil && s.svc.logger != nil {
+				s.svc.logger.Warn("traffic websocket user verification failed", "error", err)
+			}
+			http.Error(w, "session verification unavailable", http.StatusInternalServerError)
 		default:
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 		}
@@ -299,6 +297,11 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, streamguard.ErrSessionRevoked):
 			streamguard.CloseWSBounded(conn, rawConn, streamguard.CloseCodeSessionRevoked, "Session revoked", streamguard.DefaultWSCloseTimeout)
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			if s.svc != nil && s.svc.logger != nil {
+				s.svc.logger.Warn("traffic websocket user verification failed during activation", "error", err)
+			}
+			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusInternalError, "session verification unavailable", streamguard.DefaultWSCloseTimeout)
 		case errors.Is(err, streamguard.ErrTooManyConns):
 			streamguard.CloseWSBounded(conn, rawConn, websocket.StatusPolicyViolation, "too many concurrent connections", streamguard.DefaultWSCloseTimeout)
 		default:

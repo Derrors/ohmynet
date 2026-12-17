@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,10 +14,10 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
 	"github.com/Derrors/ohmynet/internal/core/httperr"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -66,10 +67,17 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.DELETE("/api/tunnel/visitors/{id}", s.handleDeleteVisitor).Bind(adminOnly)
 	se.Router.POST("/api/tunnel/visitors/batch", s.handleBatchVisitors).Bind(adminOnly)
 
-	// podux 导入（.toml 或 .zip，<= 1 MiB；M3：在读取请求体前即生效 BodyLimit）
+	// podux 导入（.toml 或 .zip，<= 1 MiB；在读取请求体前即生效 BodyLimit）
 	importBodyLimit := apis.BodyLimit(MaxImportUploadBytes + (64 << 10))
 	se.Router.POST("/api/tunnel/import/preview", s.handleImportPreview).Bind(adminOnly, importBodyLimit)
 	se.Router.POST("/api/tunnel/import/confirm", s.handleImportConfirm).Bind(adminOnly, importBodyLimit)
+
+	// Reconciler 预览、应用、放弃待发布变更与服务器快照回滚
+	se.Router.POST("/api/tunnel/plans/preview", s.handlePreviewPlan).Bind(adminOnly)
+	se.Router.POST("/api/tunnel/plans/{id}/apply", s.handleApplyPlan).Bind(adminOnly)
+	se.Router.POST("/api/tunnel/pending/discard", s.handleDiscardPending).Bind(adminOnly)
+	se.Router.GET("/api/tunnel/servers/{id}/snapshots", s.handleListServerSnapshots).Bind(userAuth)
+	se.Router.POST("/api/tunnel/servers/{id}/snapshots/{snapId}/rollback", s.handleRollbackServerSnapshot).Bind(adminOnly)
 }
 
 func (s *Service) handleCapabilities(e *core.RequestEvent) error {
@@ -81,7 +89,14 @@ func (s *Service) handleListServers(e *core.RequestEvent) error {
 	if err != nil {
 		return s.writeTunnelError(e, err)
 	}
-	return e.JSON(http.StatusOK, map[string]any{"items": items})
+	totalPending := 0
+	for _, it := range items {
+		totalPending += it.PendingChangesCount
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"items":                 items,
+		"pending_changes_count": totalPending,
+	})
 }
 
 func (s *Service) handleGetServer(e *core.RequestEvent) error {
@@ -197,7 +212,7 @@ func (s *Service) handleTailLogs(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleIssueLogTicket(e *core.RequestEvent) error {
-	if e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != migrations.CollectionUsers {
+	if !auth.IsAuthenticatedUser(e) {
 		return e.UnauthorizedError("authentication required", nil)
 	}
 	resp, err := s.IssueLogTicket(e.Auth.Id, e.Auth.TokenKey())
@@ -244,7 +259,7 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 		resv *streamguard.Reservation
 		err  error
 	)
-	if e.Auth != nil && e.Auth.Collection() != nil && e.Auth.Collection().Name == migrations.CollectionUsers {
+	if auth.IsAuthenticatedUser(e) {
 		resv, err = s.streamGuard.AcquireSession(e.Auth.Id, e.Auth.TokenKey())
 	} else {
 		resv, err = s.streamGuard.AcquireTicket(ticket, "")
@@ -261,6 +276,8 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 				"code":    http.StatusServiceUnavailable,
 				"message": "server shutting down",
 			})
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "session verification unavailable", err, nil)
 		default:
 			return e.UnauthorizedError("valid log stream ticket or authentication required", nil)
 		}
@@ -298,6 +315,8 @@ func (s *Service) handleStreamLogs(e *core.RequestEvent) error {
 				"code":    http.StatusServiceUnavailable,
 				"message": "server shutting down",
 			})
+		case errors.Is(err, streamguard.ErrUserLookupFailed):
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, httperr.CodeInternalError, "session verification unavailable", err, nil)
 		default:
 			return e.UnauthorizedError("stream session revoked", nil)
 		}
@@ -463,6 +482,145 @@ func (s *Service) handleImportConfirm(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, res)
 }
 
+// parseTunnelScopeRequest 严格解析 preview/discard 请求的 server_id 范围：
+// 仅空请求体或 `{}` 表示全局作用域；禁止未知 query 参数、重复或显式空串 `?server_id=`、
+// `{"server_id": null}`、`{"server_id": ""}`、非对象 JSON、未知字段与尾随数据，
+// 且若 query 与 body 同时指定 server_id 但不一致则返回 400。
+func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
+	query := e.Request.URL.Query()
+	for k := range query {
+		if k != "server_id" {
+			return "", fmt.Errorf("%w: unknown query parameter %q", ErrInvalidInput, k)
+		}
+	}
+	queryID := ""
+	if qVals, present := query["server_id"]; present {
+		if len(qVals) > 1 {
+			return "", fmt.Errorf("%w: duplicate server_id query parameter", ErrInvalidInput)
+		}
+		queryID = strings.TrimSpace(qVals[0])
+		if queryID == "" {
+			return "", fmt.Errorf("%w: server_id query parameter must not be empty", ErrInvalidInput)
+		}
+	}
+	var bodyID string
+	if e.Request.Body != nil {
+		const maxScopeBodyBytes = 64 * 1024
+		raw, err := io.ReadAll(io.LimitReader(e.Request.Body, maxScopeBodyBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("%w: failed to read request body", ErrInvalidInput)
+		}
+		if len(raw) > maxScopeBodyBytes {
+			return "", fmt.Errorf("%w: request body too large", ErrInvalidInput)
+		}
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				return "", fmt.Errorf("%w: JSON request body must be an object", ErrInvalidInput)
+			}
+			var obj map[string]json.RawMessage
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			if err := dec.Decode(&obj); err != nil || obj == nil {
+				return "", fmt.Errorf("%w: invalid JSON request body", ErrInvalidInput)
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return "", fmt.Errorf("%w: invalid trailing data in request body", ErrInvalidInput)
+			}
+			for k := range obj {
+				if k != "server_id" {
+					return "", fmt.Errorf("%w: unknown field %q in request body", ErrInvalidInput, k)
+				}
+			}
+			if rawServerID, present := obj["server_id"]; present {
+				rawVal := bytes.TrimSpace(rawServerID)
+				if len(rawVal) == 0 || bytes.Equal(rawVal, []byte("null")) {
+					return "", fmt.Errorf("%w: server_id must be a non-empty string", ErrInvalidInput)
+				}
+				var parsed string
+				if err := json.Unmarshal(rawVal, &parsed); err != nil {
+					return "", fmt.Errorf("%w: server_id must be a string", ErrInvalidInput)
+				}
+				bodyID = strings.TrimSpace(parsed)
+				if bodyID == "" {
+					return "", fmt.Errorf("%w: server_id must not be empty", ErrInvalidInput)
+				}
+			}
+		}
+	}
+	if queryID != "" && bodyID != "" && queryID != bodyID {
+		return "", fmt.Errorf("%w: conflicting server_id between query parameter and request body", ErrInvalidInput)
+	}
+	if bodyID != "" {
+		return bodyID, nil
+	}
+	return queryID, nil
+}
+
+func (s *Service) handlePreviewPlan(e *core.RequestEvent) error {
+	serverID, err := parseTunnelScopeRequest(e)
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	preview, err := s.PreviewPendingChanges(e.Request.Context(), auth.ActorFromEvent(e), serverID)
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	return e.JSON(http.StatusOK, preview)
+}
+
+func (s *Service) handleApplyPlan(e *core.RequestEvent) error {
+	planID := strings.TrimSpace(e.Request.PathValue("id"))
+	resp, err := s.ApplyPendingPlan(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), planID)
+	if err != nil {
+		if resp != nil && resp.Result != nil {
+			// Plan 执行阶段失败（含部分回滚与人工介入项）：按统一契约返回脱敏后的结构化执行结果，避免丢弃 rollback_error 与 manual_actions。
+			return httperr.Write5xx(e, s.logger, http.StatusInternalServerError, "tunnel_apply_failed", "apply frp configuration changes failed", err, map[string]any{
+				"plan_id":         resp.PlanID,
+				"success":         false,
+				"servers_applied": resp.ServersApplied,
+				"snapshot_ids":    resp.SnapshotIDs,
+				"result":          resp.Result,
+				"manual_actions":  resp.Result.ManualActions,
+			})
+		}
+		return s.writeTunnelError(e, err)
+	}
+	return e.JSON(http.StatusOK, resp)
+}
+
+func (s *Service) handleDiscardPending(e *core.RequestEvent) error {
+	serverID, err := parseTunnelScopeRequest(e)
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	res, err := s.DiscardPendingChanges(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), serverID)
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	return e.JSON(http.StatusOK, res)
+}
+
+func (s *Service) handleListServerSnapshots(e *core.RequestEvent) error {
+	items, err := s.ListServerSnapshots(e.Request.Context(), e.Request.PathValue("id"))
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	return e.JSON(http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Service) handleRollbackServerSnapshot(e *core.RequestEvent) error {
+	res, err := s.RollbackServerFromSnapshot(
+		e.Request.Context(),
+		auth.ActorFromEvent(e),
+		e.RealIP(),
+		e.Request.PathValue("id"),
+		e.Request.PathValue("snapId"),
+	)
+	if err != nil {
+		return s.writeTunnelError(e, err)
+	}
+	return e.JSON(http.StatusOK, res)
+}
+
 type jsonImportPayload struct {
 	TomlContent        string             `json:"toml_content"`
 	Filename           string             `json:"filename"`
@@ -554,9 +712,42 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 		})
 	}
 
+	var ownerConflict *OwnerConflictError
+	if errors.As(err, &ownerConflict) {
+		payload := map[string]any{
+			"code":           http.StatusConflict,
+			"reason":         "owner_conflict",
+			"message":        ownerConflict.Detail,
+			"conflict_id":    ownerConflict.ConflictID,
+			"conflict_owner": ownerConflict.ConflictOwner,
+			"resource":       ownerConflict.Resource,
+		}
+		if ownerConflict.ConflictName != "" {
+			payload["conflict_name"] = ownerConflict.ConflictName
+		}
+		if ownerConflict.ConflictField != "" {
+			payload["conflict_field"] = ownerConflict.ConflictField
+		}
+		return e.JSON(http.StatusConflict, payload)
+	}
+
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return e.NotFoundError(err.Error(), nil)
+	case errors.Is(err, planstore.ErrActorMismatch):
+		return e.ForbiddenError(err.Error(), nil)
+	case errors.Is(err, ErrPlanDrifted):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"reason":  CodePlanDrifted,
+			"message": err.Error(),
+		})
+	case errors.Is(err, ErrPlanExpired):
+		return e.JSON(http.StatusConflict, map[string]any{
+			"code":    http.StatusConflict,
+			"reason":  CodePlanExpired,
+			"message": err.Error(),
+		})
 	case errors.Is(err, ErrPayloadTooLarge):
 		return e.JSON(http.StatusRequestEntityTooLarge, map[string]any{
 			"code":    http.StatusRequestEntityTooLarge,
@@ -567,7 +758,8 @@ func (s *Service) writeTunnelError(e *core.RequestEvent, err error) error {
 			"code":    http.StatusConflict,
 			"message": err.Error(),
 		})
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict),
+		errors.Is(err, ErrServerUnavailable):
 		return e.JSON(http.StatusConflict, map[string]any{
 			"code":    http.StatusConflict,
 			"message": err.Error(),

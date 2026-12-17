@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,17 +16,18 @@ import (
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/planstore"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/schedule"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/mihomo/managedspec"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
-	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -56,16 +58,22 @@ type AgentProvider interface {
 	LockAgentLink(agentID string) func()
 }
 
+// ActorDisplayFunc 按快照或审计中的用户记录 ID 查询可读展示名与角色（由组合根从 core/auth 注入，不直接访问 users 表）。
+type ActorDisplayFunc func(userID string) (label string, role string, found bool, err error)
+
 // ServiceConfig 配置 tunnel 业务服务。
 type ServiceConfig struct {
 	App                         core.App
 	DataRootDir                 string
 	NetMgr                      *netx.Manager
 	Secrets                     SecretStore
+	Snapshots                   snapshot.Store
 	MihomoManaged               ManagedSyncer
 	AgentProvider               AgentProvider
-	Reconciler                  *reconcile.Executor // 可选：提供时将 tunnel 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	Reconciler                  *reconcile.Executor
 	Audit                       audit.Recorder
+	UserLookup                  streamguard.UserLookupFunc
+	ActorDisplayLookup          ActorDisplayFunc
 	Logger                      *slog.Logger
 	ResolveTimeout              time.Duration
 	ResolveInterval             time.Duration
@@ -88,25 +96,46 @@ type ServiceConfig struct {
 // Service 管理 frp_servers / frp_proxies / frp_visitors CRUD、netx 出站绑定与解析、
 // frpengine 运行期调度、TUN 排除自动同步、podux 导入导出与日志 SSE 流。
 type Service struct {
-	app             core.App
-	dataDir         string
-	netMgr          *netx.Manager
-	secrets         SecretStore
-	mihomoManaged   ManagedSyncer
-	agentProviderMu sync.RWMutex
-	agentProvider   AgentProvider
-	audit           audit.Recorder
-	logger          *slog.Logger
-	engine          *frpengine.Engine
-	resolveTimeout  time.Duration
-	resolveInterval time.Duration
-	resolveHostFn   func(ctx context.Context, host string) ([]netip.Addr, error)
-	selectLocalIPFn func(target netip.Addr) (netip.Addr, error)
+	app                core.App
+	dataDir            string
+	netMgr             *netx.Manager
+	secrets            SecretStore
+	snapshots          snapshot.Store
+	reconciler         *reconcile.Executor
+	mihomoManaged      ManagedSyncer
+	agentProviderMu    sync.RWMutex
+	agentProvider      AgentProvider
+	audit              audit.Recorder
+	logger             *slog.Logger
+	actorDisplayLookup ActorDisplayFunc
+	engine             *frpengine.Engine
+	plans              *planstore.Store[*pendingTunnelPlan]
+	resolveTimeout     time.Duration
+	resolveInterval    time.Duration
+	resolveHostFn      func(ctx context.Context, host string) ([]netip.Addr, error)
+	selectLocalIPFn    func(target netip.Addr) (netip.Addr, error)
+
+	// agentSyncLocks 按 agentID 串行化 OnAgentFRPSConfigApplied（含 ResolveLinkedServerConfig 与写库），
+	// 严格位于 serverLocks 之外（锁序：agentSyncLock < serverLock < publishMu），消除延后重放与实时热同步并发造成的 ABA 旧配置覆盖。
+	agentSyncLocksMu sync.Mutex
+	agentSyncLocks   map[string]*refMutex
 
 	// serverLocks 按 server ID 串行化 UpdateServer、DeleteServer 与解析结果写回/TUN 同步（review-1 B2/B3）。
 	// 网络 DNS 解析始终在锁外执行，避免慢解析阻塞其他操作；采用引用计数在无人持有/等待时自动释放（M3b review-2 §2 #2）。
 	serverLocksMu sync.Mutex
 	serverLocks   map[string]*refMutex
+
+	// publishMu 保护正在执行 Reconciler 手动发布的全局互斥与保留资源集合（叶子锁，仅保护内存映射，绝不持锁等待其他锁或 I/O）。
+	// 同一时刻仅允许一个手动 Plan 处于在途发布与潜在回滚窗口，阻止跨服务器并发发布+回滚竞态，
+	// 保护涉及服务器的 Before/After 名称、关联 Agent 与引用密钥免被抢占或提前删除，并隔离同服务器系统写路径与延迟的 Agent 同步。
+	publishMu             sync.Mutex
+	publishGen            uint64
+	activeManualPlanID    string
+	publishingServers     map[string]string
+	publishingServerNames map[string]string
+	publishingAgentIDs    map[string]string
+	publishingSecretIDs   map[string]string
+	pendingAgentSync      map[string]struct{}
 
 	schedRunner schedule.Runner
 
@@ -124,6 +153,15 @@ type Service struct {
 	// lastTargetIP 记录每个服务器最近一次选定的目标 IP，在多 A/AAAA 顺序轮转时保持目标稳定，避免无谓重启。
 	targetIPMu   sync.RWMutex
 	lastTargetIP map[string]netip.Addr
+
+	testHooksMu                  sync.RWMutex
+	beforeManualApplyLockHook    func(serverID string)
+	afterManualApplyDBHook       func(serverID string)
+	beforeManualApplyReloadHook  func(serverID string) error
+	beforeManualRevertHook       func(serverID string) error
+	beforeOwnedUpsertLockHook    func(serverID string)
+	beforeAgentSyncScanHook      func(agentID string)
+	onAgentSyncLockContendedHook func(agentID string)
 }
 
 // ServerStatusSummary 描述单个 FrpServer 的只读运行状态摘要（供 netdiag M6a D10/§6 读取，绝不触发新连接）。
@@ -175,6 +213,244 @@ func (s *Service) serverLockCount() int {
 	return len(s.serverLocks)
 }
 
+type manualPublishReservations struct {
+	ServerIDs []string
+	Names     []string
+	AgentIDs  []string
+	SecretIDs []string
+}
+
+func (s *Service) acquireManualPublish(planID string, res manualPublishReservations) error {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	if s.activeManualPlanID != "" && s.activeManualPlanID != planID {
+		return fmt.Errorf("%w: another frp publish plan is currently in progress", ErrConflict)
+	}
+	if s.publishingServers == nil {
+		s.publishingServers = make(map[string]string)
+	}
+	if s.publishingServerNames == nil {
+		s.publishingServerNames = make(map[string]string)
+	}
+	if s.publishingAgentIDs == nil {
+		s.publishingAgentIDs = make(map[string]string)
+	}
+	if s.publishingSecretIDs == nil {
+		s.publishingSecretIDs = make(map[string]string)
+	}
+	for _, sid := range res.ServerIDs {
+		clean := strings.TrimSpace(sid)
+		if clean == "" {
+			continue
+		}
+		if activePlan, busy := s.publishingServers[clean]; busy && activePlan != "" && activePlan != planID {
+			return fmt.Errorf("%w: frp server %s has an active publish in progress", ErrConflict, clean)
+		}
+	}
+	s.publishGen++
+	s.activeManualPlanID = planID
+	for _, sid := range res.ServerIDs {
+		if clean := strings.TrimSpace(sid); clean != "" {
+			s.publishingServers[clean] = planID
+		}
+	}
+	for _, name := range res.Names {
+		if clean := strings.TrimSpace(name); clean != "" {
+			s.publishingServerNames[clean] = planID
+		}
+	}
+	for _, aid := range res.AgentIDs {
+		if clean := strings.TrimSpace(aid); clean != "" {
+			s.publishingAgentIDs[clean] = planID
+		}
+	}
+	for _, secID := range res.SecretIDs {
+		if clean := strings.TrimSpace(secID); clean != "" {
+			s.publishingSecretIDs[clean] = planID
+		}
+	}
+	return nil
+}
+
+func (s *Service) releaseManualPublish(planID string) []string {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	s.publishGen++
+	if s.activeManualPlanID == planID {
+		s.activeManualPlanID = ""
+	}
+	for sid, owner := range s.publishingServers {
+		if owner == planID {
+			delete(s.publishingServers, sid)
+		}
+	}
+	for name, owner := range s.publishingServerNames {
+		if owner == planID {
+			delete(s.publishingServerNames, name)
+		}
+	}
+	for aid, owner := range s.publishingAgentIDs {
+		if owner == planID {
+			delete(s.publishingAgentIDs, aid)
+		}
+	}
+	for secID, owner := range s.publishingSecretIDs {
+		if owner == planID {
+			delete(s.publishingSecretIDs, secID)
+		}
+	}
+	if s.activeManualPlanID != "" || len(s.pendingAgentSync) == 0 {
+		return nil
+	}
+	agentIDs := make([]string, 0, len(s.pendingAgentSync))
+	for aid := range s.pendingAgentSync {
+		agentIDs = append(agentIDs, aid)
+	}
+	s.pendingAgentSync = nil
+	sort.Strings(agentIDs)
+	return agentIDs
+}
+
+func (s *Service) agentPublishingState(agentID string) (uint64, string) {
+	clean := strings.TrimSpace(agentID)
+	s.publishMu.Lock()
+	gen := s.publishGen
+	activePlan := s.publishingAgentIDs[clean]
+	s.publishMu.Unlock()
+	return gen, activePlan
+}
+
+func (s *Service) secretPublishingState(secretID string) (uint64, string) {
+	clean := strings.TrimSpace(secretID)
+	s.publishMu.Lock()
+	gen := s.publishGen
+	activePlan := s.publishingSecretIDs[clean]
+	s.publishMu.Unlock()
+	return gen, activePlan
+}
+
+func (s *Service) ensureNoManualPublishActive() error {
+	s.publishMu.Lock()
+	activePlan := s.activeManualPlanID
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: another frp publish plan is currently in progress", ErrConflict)
+	}
+	return nil
+}
+
+func (s *Service) ensureServerNotPublishing(serverID string) error {
+	clean := strings.TrimSpace(serverID)
+	s.publishMu.Lock()
+	activePlan := s.publishingServers[clean]
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: frp server %s is currently publishing changes", ErrConflict, clean)
+	}
+	return nil
+}
+
+func (s *Service) ensureServerNameNotPublishing(name string) error {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return nil
+	}
+	s.publishMu.Lock()
+	activePlan := s.publishingServerNames[clean]
+	s.publishMu.Unlock()
+	if activePlan != "" {
+		return fmt.Errorf("%w: frp server name %q is reserved by an active publish", ErrConflict, clean)
+	}
+	return nil
+}
+
+func (s *Service) isServerNamePublishing(name string) bool {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return false
+	}
+	s.publishMu.Lock()
+	activePlan := s.publishingServerNames[clean]
+	s.publishMu.Unlock()
+	return activePlan != ""
+}
+
+func (s *Service) snapshotPublishingServerNames() []string {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	if len(s.publishingServerNames) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.publishingServerNames))
+	for name := range s.publishingServerNames {
+		out = append(out, name)
+	}
+	return out
+}
+
+func (s *Service) lockAgentSync(agentID string) func() {
+	s.agentSyncLocksMu.Lock()
+	if s.agentSyncLocks == nil {
+		s.agentSyncLocks = make(map[string]*refMutex)
+	}
+	rm, ok := s.agentSyncLocks[agentID]
+	if !ok {
+		rm = &refMutex{}
+		s.agentSyncLocks[agentID] = rm
+	}
+	rm.refs++
+	s.agentSyncLocksMu.Unlock()
+
+	if !rm.mu.TryLock() {
+		if hook := s.getOnAgentSyncLockContendedHook(); hook != nil {
+			hook(agentID)
+		}
+		rm.mu.Lock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rm.mu.Unlock()
+			s.agentSyncLocksMu.Lock()
+			rm.refs--
+			if rm.refs <= 0 && s.agentSyncLocks[agentID] == rm {
+				delete(s.agentSyncLocks, agentID)
+			}
+			s.agentSyncLocksMu.Unlock()
+		})
+	}
+}
+
+func (s *Service) recordDeferredAgentSyncAndCheckGen(agentID string) (uint64, bool) {
+	clean := strings.TrimSpace(agentID)
+	s.publishMu.Lock()
+	gen := s.publishGen
+	active := s.activeManualPlanID != ""
+	if active && clean != "" {
+		if s.pendingAgentSync == nil {
+			s.pendingAgentSync = make(map[string]struct{})
+		}
+		s.pendingAgentSync[clean] = struct{}{}
+	}
+	s.publishMu.Unlock()
+	return gen, active
+}
+
+func (s *Service) deferAgentSyncIfServerPublishing(serverID, agentID string) bool {
+	cleanSrv := strings.TrimSpace(serverID)
+	cleanAgent := strings.TrimSpace(agentID)
+	s.publishMu.Lock()
+	busy := s.publishingServers[cleanSrv] != ""
+	if busy && cleanAgent != "" {
+		if s.pendingAgentSync == nil {
+			s.pendingAgentSync = make(map[string]struct{})
+		}
+		s.pendingAgentSync[cleanAgent] = struct{}{}
+	}
+	s.publishMu.Unlock()
+	return busy
+}
+
 // NewService 初始化 tunnel 服务与底层 PocketBase 无关的 frpengine.Engine。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.App == nil {
@@ -185,6 +461,15 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	if cfg.NetMgr == nil {
 		return nil, errors.New("tunnel service requires netx manager")
+	}
+	if cfg.Reconciler == nil {
+		return nil, errors.New("tunnel service requires reconciler")
+	}
+	if cfg.Snapshots == nil {
+		return nil, errors.New("tunnel service requires snapshot store")
+	}
+	if cfg.UserLookup == nil {
+		return nil, errors.New("tunnel service requires UserLookup")
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -206,31 +491,39 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	app := cfg.App
+	userLookup := cfg.UserLookup
 	svc := &Service{
-		app:             app,
-		dataDir:         tunnelDataDir,
-		netMgr:          cfg.NetMgr,
-		secrets:         cfg.Secrets,
-		mihomoManaged:   cfg.MihomoManaged,
-		agentProvider:   cfg.AgentProvider,
-		audit:           cfg.Audit,
-		logger:          logger,
+		app:                app,
+		dataDir:            tunnelDataDir,
+		netMgr:             cfg.NetMgr,
+		secrets:            cfg.Secrets,
+		snapshots:          cfg.Snapshots,
+		reconciler:         cfg.Reconciler,
+		mihomoManaged:      cfg.MihomoManaged,
+		agentProvider:      cfg.AgentProvider,
+		audit:              cfg.Audit,
+		logger:             logger,
+		actorDisplayLookup: cfg.ActorDisplayLookup,
+		plans: planstore.New[*pendingTunnelPlan](planstore.Config[*pendingTunnelPlan]{
+			TTL:           tunnelPlanTTL,
+			MaxEntries:    tunnelPlanMaxEntries,
+			MaxPerScope:   tunnelPlanMaxPerScope,
+			MaxTotalBytes: tunnelPlanMaxTotalBytes,
+		}),
 		resolveTimeout:  resolveTimeout,
 		resolveInterval: resolveInterval,
 		resolveHostFn:   cfg.ResolveHostFunc,
 		selectLocalIPFn: cfg.SelectLocalIPFunc,
 		streamGuard: streamguard.New(streamguard.Config{
-			UserLookup: func(userID string) (string, bool) {
-				rec, err := app.FindRecordById(migrations.CollectionUsers, userID)
-				if err != nil || rec == nil {
-					return "", false
-				}
-				return rec.TokenKey(), true
-			},
+			UserLookup: userLookup,
 		}),
-		serverLastState:      make(map[string]frpengine.ServerState),
-		serverStateChangedAt: make(map[string]time.Time),
-		lastTargetIP:         make(map[string]netip.Addr),
+		serverLastState:       make(map[string]frpengine.ServerState),
+		serverStateChangedAt:  make(map[string]time.Time),
+		lastTargetIP:          make(map[string]netip.Addr),
+		publishingServers:     make(map[string]string),
+		publishingServerNames: make(map[string]string),
+		publishingAgentIDs:    make(map[string]string),
+		publishingSecretIDs:   make(map[string]string),
 	}
 
 	eng, err := frpengine.New(frpengine.Options{
@@ -257,10 +550,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("init frp engine: %w", err)
 	}
 	svc.engine = eng
-	if cfg.Reconciler != nil {
-		if err := cfg.Reconciler.Register(svc); err != nil {
-			return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
-		}
+	if err := cfg.Reconciler.Register(svc); err != nil {
+		return nil, fmt.Errorf("register %s module in reconciler: %w", ModuleName, err)
 	}
 	return svc, nil
 }
@@ -285,7 +576,8 @@ func (s *Service) Engine() *frpengine.Engine {
 // 密钥引用检查（M3a S13 / M3b §2 & Q3 #3）与密文更新通知
 // -----------------------------------------------------------------------------
 
-// FindSecretReferences 检查指定密钥 ID 是否正被任何 frp_servers、frp_proxies 或 frp_visitors 引用。
+// FindSecretReferences 检查指定密钥 ID 是否正被任何 frp_servers、frp_proxies 或 frp_visitors
+// 的期望配置或已发布（applied）配置引用，确保仍被运行中配置依赖的密钥不可删除。
 // 覆盖全部 7 个凭据引用字段：
 //   - frp_servers: auth_secret, tls_client_key
 //   - frp_proxies: secret_key, http_password, plugin_password, plugin_tls_key
@@ -295,65 +587,113 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if cleanID == "" {
 		return nil, nil
 	}
-	var refs []string
-
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
-		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"auth_secret": cleanID},
-				dbx.HashExp{"tls_client_key": cleanID},
-			)).
-			All(&recs); err != nil {
+	for {
+		genBefore, activePlan := s.secretPublishingState(cleanID)
+		if activePlan != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.secret(%s)", activePlan, cleanID)}, nil
+		}
+		refs, err := s.findSecretDBReferences(cleanID)
+		if err != nil {
 			return nil, err
 		}
-		for _, r := range recs {
-			if r.GetString("auth_secret") == cleanID {
-				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).auth_secret", r.Id, r.GetString("name")))
-			}
-			if r.GetString("tls_client_key") == cleanID {
-				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).tls_client_key", r.Id, r.GetString("name")))
-			}
+		if len(refs) > 0 {
+			return refs, nil
+		}
+		genAfter, activePlanAfter := s.secretPublishingState(cleanID)
+		if activePlanAfter != "" {
+			return []string{fmt.Sprintf("frp_publish_plan:%s.secret(%s)", activePlanAfter, cleanID)}, nil
+		}
+		if genAfter == genBefore {
+			return refs, nil
 		}
 	}
+}
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+func (s *Service) findSecretDBReferences(cleanID string) ([]string, error) {
+	var refs []string
+
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"secret_key": cleanID},
-				dbx.HashExp{"http_password": cleanID},
-				dbx.HashExp{"plugin_password": cleanID},
-				dbx.HashExp{"plugin_tls_key": cleanID},
-			)).
-			All(&recs); err != nil {
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
 			return nil, err
 		}
 		for _, r := range recs {
-			for _, field := range []string{"secret_key", "http_password", "plugin_password", "plugin_tls_key"} {
-				if r.GetString(field) == cleanID {
-					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).%s", r.Id, r.GetString("name"), field))
+			if strings.TrimSpace(r.GetString("auth_secret")) == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).auth_secret", r.Id, r.GetString("name")))
+			}
+			if strings.TrimSpace(r.GetString("tls_client_key")) == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_server:%s(%s).tls_client_key", r.Id, r.GetString("name")))
+			}
+			ap, decErr := decodeAppliedServer(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil {
+				if ap.AuthSecret == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_server:%s(%s).applied.auth_secret", r.Id, ap.Name))
+				}
+				if ap.TLSClientKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_server:%s(%s).applied.tls_client_key", r.Id, ap.Name))
 				}
 			}
 		}
 	}
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.HashExp{"secret_key": cleanID}).
-			All(&recs); err != nil {
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
 			return nil, err
 		}
 		for _, r := range recs {
-			refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).secret_key", r.Id, r.GetString("name")))
+			for _, field := range []string{"secret_key", "http_password", "plugin_password", "plugin_tls_key"} {
+				if strings.TrimSpace(r.GetString(field)) == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).%s", r.Id, r.GetString("name"), field))
+				}
+			}
+			ap, decErr := decodeAppliedProxy(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil {
+				if ap.SecretKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.secret_key", r.Id, ap.Name))
+				}
+				if ap.HTTPPassword == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.http_password", r.Id, ap.Name))
+				}
+				if ap.PluginPassword == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.plugin_password", r.Id, ap.Name))
+				}
+				if ap.PluginTLSKey == cleanID {
+					refs = append(refs, fmt.Sprintf("frp_proxy:%s(%s).applied.plugin_tls_key", r.Id, ap.Name))
+				}
+			}
+		}
+	}
+
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
+		var recs []*core.Record
+		if err := s.app.RecordQuery(col).All(&recs); err != nil {
+			return nil, err
+		}
+		for _, r := range recs {
+			if strings.TrimSpace(r.GetString("secret_key")) == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).secret_key", r.Id, r.GetString("name")))
+			}
+			ap, decErr := decodeAppliedVisitor(r)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if ap != nil && ap.SecretKey == cleanID {
+				refs = append(refs, fmt.Sprintf("frp_visitor:%s(%s).applied.secret_key", r.Id, ap.Name))
+			}
 		}
 	}
 
 	return refs, nil
 }
 
-// NotifySecretChanged 在密钥库轮换某条 frp 密钥后，通知引用它的运行中 frpc 重新加载或重启。
+// NotifySecretChanged 在密钥库轮换某条 frp 密钥后，通知已发布配置（applied）中引用该密钥的运行中 frpc 重新加载或重启。
 func (s *Service) NotifySecretChanged(secretID string) {
 	cleanID := strings.TrimSpace(secretID)
 	if cleanID == "" {
@@ -362,38 +702,49 @@ func (s *Service) NotifySecretChanged(secretID string) {
 	restartServers := make(map[string]struct{})
 	reloadServers := make(map[string]struct{})
 
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPServers); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(dbx.HashExp{"auth_secret": cleanID}, dbx.HashExp{"tls_client_key": cleanID})).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				restartServers[r.Id] = struct{}{}
+				ap, decErr := decodeAppliedServer(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for server with corrupt applied JSON", "server_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil && (ap.AuthSecret == cleanID || ap.TLSClientKey == cleanID) {
+					restartServers[r.Id] = struct{}{}
+				}
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPProxies); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.Or(
-				dbx.HashExp{"secret_key": cleanID},
-				dbx.HashExp{"http_password": cleanID},
-				dbx.HashExp{"plugin_password": cleanID},
-				dbx.HashExp{"plugin_tls_key": cleanID},
-			)).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				reloadServers[r.GetString("server")] = struct{}{}
+				ap, decErr := decodeAppliedProxy(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for proxy with corrupt applied JSON", "proxy_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil &&
+					(ap.SecretKey == cleanID || ap.HTTPPassword == cleanID || ap.PluginPassword == cleanID || ap.PluginTLSKey == cleanID) {
+					reloadServers[r.GetString("server")] = struct{}{}
+				}
 			}
 		}
 	}
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionFRPVisitors); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors); err == nil {
 		var recs []*core.Record
-		if err := s.app.RecordQuery(col).
-			Where(dbx.HashExp{"secret_key": cleanID}).
-			All(&recs); err == nil {
+		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
-				reloadServers[r.GetString("server")] = struct{}{}
+				ap, decErr := decodeAppliedVisitor(r)
+				if decErr != nil {
+					s.logger.Error("skip secret-change notify for visitor with corrupt applied JSON", "visitor_id", r.Id, "error", decErr)
+					continue
+				}
+				if ap != nil && ap.SecretKey == cleanID {
+					reloadServers[r.GetString("server")] = struct{}{}
+				}
 			}
 		}
 	}
@@ -554,18 +905,39 @@ func proxySecretIDs(p *core.Record) []string {
 	})
 }
 
-func collectServerSecretIDs(srv *core.Record, proxies, visitors []*core.Record) []string {
+func collectServerSecretIDs(srv *core.Record, proxies, visitors []*core.Record) ([]string, error) {
 	ids := []string{
 		srv.GetString("auth_secret"),
 		srv.GetString("tls_client_key"),
 	}
+	apSrv, err := decodeAppliedServer(srv)
+	if err != nil {
+		return nil, err
+	}
+	if apSrv != nil {
+		ids = append(ids, apSrv.AuthSecret, apSrv.TLSClientKey)
+	}
 	for _, p := range proxies {
 		ids = append(ids, proxySecretIDs(p)...)
+		ap, err := decodeAppliedProxy(p)
+		if err != nil {
+			return nil, err
+		}
+		if ap != nil {
+			ids = append(ids, ap.SecretKey, ap.HTTPPassword, ap.PluginPassword, ap.PluginTLSKey)
+		}
 	}
 	for _, v := range visitors {
 		ids = append(ids, v.GetString("secret_key"))
+		av, err := decodeAppliedVisitor(v)
+		if err != nil {
+			return nil, err
+		}
+		if av != nil {
+			ids = append(ids, av.SecretKey)
+		}
 	}
-	return dedupeNonEmpty(ids)
+	return dedupeNonEmpty(ids), nil
 }
 
 func dedupeNonEmpty(in []string) []string {
@@ -691,6 +1063,10 @@ func mapSaveError(err error, uniqueMsg string) error {
 	}
 	var ve *ValidationError
 	if errors.As(err, &ve) {
+		return err
+	}
+	var oce *OwnerConflictError
+	if errors.As(err, &oce) {
 		return err
 	}
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrUnsupportedAtRuntime) {

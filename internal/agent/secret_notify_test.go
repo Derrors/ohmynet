@@ -7,11 +7,11 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -56,7 +56,7 @@ func TestNotifySecretChangedInvalidatesAffectedAgentPlansOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agentsCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgents)
+	agentsCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestNotifySecretChangedInvalidatesAffectedAgentPlansOnly(t *testing.T) {
 	agentA := makeAgent("vps-a")
 	agentB := makeAgent("vps-b")
 
-	cfgCol, err := app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	cfgCol, err := app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 	if err != nil {
 		t.Fatal(err)
 	}

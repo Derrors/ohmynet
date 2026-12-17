@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
-	"github.com/Derrors/ohmynet/migrations"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -20,7 +20,7 @@ import (
 
 // ListCertificates 列出所有证书及其关联的账户、DNS 服务商和匹配中的 ingress 路由名称。
 func (s *Service) ListCertificates(ctx context.Context) ([]CertificateDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -30,8 +30,14 @@ func (s *Service) ListCertificates(ctx context.Context) ([]CertificateDTO, error
 	}
 
 	accountCAs := s.loadAccountCAMap()
-	provInfo := s.loadDNSProviderInfoMap(ctx)
-	ingressHostnames := s.loadIngressHostnames(ctx)
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
@@ -47,7 +53,15 @@ func (s *Service) GetCertificate(ctx context.Context, id string) (*CertificateDT
 	if err != nil {
 		return nil, err
 	}
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	return &dto, nil
 }
 
@@ -64,7 +78,12 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 	if _, err := s.findAccountRecord(in.AccountID); err != nil {
 		return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
 	}
-	if _, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); err != nil {
+	dnsProv, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
 		return nil, err
 	}
 	rawExportDir := ""
@@ -81,7 +100,7 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 		deployIngress = *in.DeployIngress
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +136,10 @@ func (s *Service) CreateCertificate(ctx context.Context, actor, ip string, in Ce
 		return nil, fmt.Errorf("create certificate: %w", err)
 	}
 
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	provInfo := map[string]dnsProvBrief{
+		dnsProv.ID: {name: dnsProv.Name, typ: dnsProv.Type},
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.create",
@@ -229,6 +251,17 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		rec.Set("next_attempt_at", "")
 	}
 
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+
 	if exportDirChanged && newExportDir != "" {
 		s.exportDirConfigMu.Lock()
 		if dupErr := s.checkExportDirUniqueLocked(newExportDir, rec.Id); dupErr != nil {
@@ -246,37 +279,54 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		return nil, fmt.Errorf("update certificate: %w", err)
 	}
 	newDeploy := rec.GetBool("deploy_ingress")
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
 	if domainsChanged || reissueConfigChanged {
 		dto.EffectiveOnNextIssue = true
 	}
 	recMu.Unlock()
 
+	var reloadErr error
 	if prevDeploy != newDeploy {
-		_ = s.notifyCertUpdated(ctx)
+		if err := s.notifyCertUpdated(ctx); err != nil {
+			reloadErr = err
+			s.logger.Warn("reload ingress certificates after certificate update failed",
+				"cert_id", dto.ID,
+				"deploy_ingress", newDeploy,
+				"error", err,
+			)
+			dto.Warnings = append(dto.Warnings, WarningItem{
+				Code:   WarnIngressReloadFailed,
+				Params: map[string]any{"error": err.Error()},
+			})
+		}
 	}
 
+	detail := map[string]any{
+		"domains":                 dto.Domains,
+		"deploy_ingress":          dto.DeployIngress,
+		"export_dir":              dto.ExportDir,
+		"domains_changed":         domainsChanged,
+		"reissue_config_changed":  reissueConfigChanged,
+		"effective_on_next_issue": dto.EffectiveOnNextIssue,
+		"status":                  dto.Status,
+	}
+	if reloadErr != nil {
+		detail["reload_error"] = reloadErr.Error()
+		detail["warnings"] = dto.Warnings
+	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.update",
 		Target: dto.ID,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"domains":                 dto.Domains,
-			"deploy_ingress":          dto.DeployIngress,
-			"export_dir":              dto.ExportDir,
-			"domains_changed":         domainsChanged,
-			"reissue_config_changed":  reissueConfigChanged,
-			"effective_on_next_issue": dto.EffectiveOnNextIssue,
-			"status":                  dto.Status,
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
 	return &dto, nil
 }
 
-// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表供提示（M9：持记录锁）。
-func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) ([]string, error) {
+// DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表与附加告警（持记录锁）。
+func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (*DeleteCertificateResult, error) {
 	cleanID := strings.TrimSpace(id)
 	recMu := s.recordLockForCert(cleanID)
 	recMu.Lock()
@@ -292,7 +342,12 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (
 	}
 
 	domains := decodeDomains(rec.GetString("domains"))
-	usedBy := matchIngressHostnames(domains, s.loadIngressHostnames(ctx))
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	usedBy := matchIngressHostnames(domains, ingressHostnames)
 	keyID := rec.GetString("key")
 
 	if err := s.app.Delete(rec); err != nil {
@@ -302,22 +357,45 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor, ip, id string) (
 	recMu.Unlock()
 
 	if keyID != "" {
-		_ = s.secrets.Delete(ctx, actor, ip, keyID)
+		if delKeyErr := s.secrets.Delete(ctx, actor, ip, keyID); delKeyErr != nil {
+			s.logger.Warn("delete certificate private key secret failed", "cert_id", id, "secret_id", keyID, "error", delKeyErr)
+		}
 	}
-	_ = s.notifyCertUpdated(ctx)
 
+	res := &DeleteCertificateResult{
+		UsedByIngressRoutes: usedBy,
+	}
+	var reloadErr error
+	if err := s.notifyCertUpdated(ctx); err != nil {
+		reloadErr = err
+		s.logger.Warn("reload ingress certificates after certificate delete failed",
+			"cert_id", id,
+			"domains", domains,
+			"error", err,
+		)
+		res.Warnings = append(res.Warnings, WarningItem{
+			Code:   WarnIngressReloadFailed,
+			Params: map[string]any{"error": err.Error()},
+		})
+	}
+
+	detail := map[string]any{
+		"domains":        domains,
+		"ingress_routes": usedBy,
+	}
+	if reloadErr != nil {
+		detail["reload_error"] = reloadErr.Error()
+		detail["warnings"] = res.Warnings
+	}
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "acme.cert.delete",
 		Target: id,
 		Result: audit.ResultOK,
-		Detail: map[string]any{
-			"domains":        domains,
-			"ingress_routes": usedBy,
-		},
-		IP: ip,
+		Detail: detail,
+		IP:     ip,
 	})
-	return usedBy, nil
+	return res, nil
 }
 
 func hasCurrentlyValidCert(rec *core.Record, now time.Time) bool {
@@ -363,7 +441,7 @@ func (s *Service) checkExportDirUniqueLocked(exportDir, excludeCertID string) er
 	if exportDir == "" {
 		return nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return err
 	}
@@ -401,7 +479,7 @@ func (s *Service) findConflictingExportCert(excludeCertID, canonicalTarget strin
 	if canonicalTarget == "" || s.exportRoot == "" {
 		return "", nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return "", err
 	}
@@ -450,7 +528,7 @@ func (s *Service) findCertRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionCertificates, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionCertificates, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}

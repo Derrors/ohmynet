@@ -270,6 +270,7 @@ export interface CertificateDTO {
   owned_by?: string;
   ingress_routes?: string[];
   effective_on_next_issue?: boolean;
+  warnings?: WarningItem[];
   created: string;
   updated: string;
 }
@@ -302,6 +303,7 @@ export interface CertificateIssuePreview {
 export interface CertificateDeleteResponse {
   deleted: boolean;
   used_by_ingress_routes?: string[];
+  warnings?: WarningItem[];
 }
 
 // ---------- Ingress Types (M3a §4) ----------
@@ -333,6 +335,7 @@ export interface IngressStatusResponse {
   settings: IngressSettings;
   listeners: IngressListenerStatus[];
   loaded_certs: number;
+  cert_load_error?: string;
   route_count: number;
   fallback_uplink_warning?: IngressFallbackUplinkWarning;
 }

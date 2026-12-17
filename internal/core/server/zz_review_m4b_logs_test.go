@@ -31,7 +31,7 @@ func TestZZReviewM4bLogsPathVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(server.WrapSubHTTPHandler(mux, e.svcs.Proxy, nil))
+	srv := httptest.NewServer(proxy.WrapSubHTTPHandler(mux, e.svcs.Proxy, nil))
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")
 
@@ -69,7 +69,7 @@ func TestZZReviewM4bContentDispositionFilenameStar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := server.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
+	h := proxy.WrapSubHTTPHandler(nil, e.svcs.Proxy, nil)
 	req := httptest.NewRequest(http.MethodGet, "/sub/"+sub.Token, nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -20,7 +20,7 @@ import (
 
 func createTunnelTestUser(t *testing.T, app core.App) (userID, tokenKey string) {
 	t.Helper()
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/tunnel"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
 )
 
 func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *testing.T) {
@@ -46,9 +47,12 @@ func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *t
 		DataRootDir:         env.dataRoot,
 		NetMgr:              env.netMgr,
 		Secrets:             env.secretSvc,
+		Snapshots:           env.snapshotSvc,
 		MihomoManaged:       env.managedSvc,
 		AgentProvider:       prov,
+		Reconciler:          reconcile.NewExecutor(env.auditSvc),
 		Audit:               env.auditSvc,
+		UserLookup:          func(string) (string, bool, error) { return "", true, nil },
 		EngineClock:         clk,
 		ResolveTimeout:      time.Second,
 		ResolveInterval:     time.Hour,
@@ -77,9 +81,10 @@ func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *t
 	if err != nil {
 		t.Fatalf("CreateServer failed: %v", err)
 	}
+	publishTunnelChanges(t, tunSvc, srv.ID)
 
 	// 将服务器置为 status=error 且不处于运行/监管中，模拟历史失败后等待 agent 同步经 StartSupervised 拉起。
-	rec, err := env.app.FindRecordById(migrations.CollectionFRPServers, srv.ID)
+	rec, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

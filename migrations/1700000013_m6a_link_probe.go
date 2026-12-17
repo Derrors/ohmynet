@@ -2,19 +2,11 @@ package migrations
 
 import (
 	"fmt"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	m "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
-)
-
-const (
-	// CollectionLinkProbeTargets 存储链路诊断探测目标（M6a §2）。
-	CollectionLinkProbeTargets = "link_probe_targets"
-	// CollectionLinkProbeSamples 存储链路诊断原始探测样本（M6a §2 / D9，保留 7 天）。
-	CollectionLinkProbeSamples = "link_probe_samples"
-	// CollectionLinkProbeHourly 存储链路诊断小时级聚合指标（M6a §2 / D9，保留 90 天）。
-	CollectionLinkProbeHourly = "link_probe_hourly"
 )
 
 func init() {
@@ -23,22 +15,22 @@ func init() {
 
 func upM6aLinkProbe(app core.App) error {
 	if err := createLinkProbeTargetsCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionLinkProbeTargets, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionLinkProbeTargets, err)
 	}
 	if err := createLinkProbeSamplesCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionLinkProbeSamples, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionLinkProbeSamples, err)
 	}
 	if err := createLinkProbeHourlyCollection(app); err != nil {
-		return fmt.Errorf("create %s collection: %w", CollectionLinkProbeHourly, err)
+		return fmt.Errorf("create %s collection: %w", collections.CollectionLinkProbeHourly, err)
 	}
 	return nil
 }
 
 func downM6aLinkProbe(app core.App) error {
 	for _, name := range []string{
-		CollectionLinkProbeHourly,
-		CollectionLinkProbeSamples,
-		CollectionLinkProbeTargets,
+		collections.CollectionLinkProbeHourly,
+		collections.CollectionLinkProbeSamples,
+		collections.CollectionLinkProbeTargets,
 	} {
 		col, err := app.FindCollectionByNameOrId(name)
 		if err != nil {
@@ -52,11 +44,11 @@ func downM6aLinkProbe(app core.App) error {
 }
 
 func createLinkProbeTargetsCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionLinkProbeTargets); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionLinkProbeTargets); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionLinkProbeTargets)
+	col := core.NewBaseCollection(collections.CollectionLinkProbeTargets)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -136,11 +128,11 @@ func createLinkProbeTargetsCollection(app core.App) error {
 }
 
 func createLinkProbeSamplesCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionLinkProbeSamples); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionLinkProbeSamples); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionLinkProbeSamples)
+	col := core.NewBaseCollection(collections.CollectionLinkProbeSamples)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil
@@ -220,11 +212,11 @@ func createLinkProbeSamplesCollection(app core.App) error {
 }
 
 func createLinkProbeHourlyCollection(app core.App) error {
-	if _, err := app.FindCollectionByNameOrId(CollectionLinkProbeHourly); err == nil {
+	if _, err := app.FindCollectionByNameOrId(collections.CollectionLinkProbeHourly); err == nil {
 		return nil
 	}
 
-	col := core.NewBaseCollection(CollectionLinkProbeHourly)
+	col := core.NewBaseCollection(collections.CollectionLinkProbeHourly)
 	col.ListRule = nil
 	col.ViewRule = nil
 	col.CreateRule = nil

@@ -18,11 +18,11 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/auth"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 	"github.com/miekg/dns"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -831,7 +831,7 @@ func TestSettingsValidationAndHTTPRBAC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	viewer := core.NewRecord(usersCol)
 	viewer.SetEmail("viewer@example.com")
 	viewer.SetPassword("StrongPassword123!")
@@ -1194,5 +1194,73 @@ func TestValidateAndNormalizeSettingsRedactsDNSUpstreamURLs(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), proxyPass) || strings.Contains(err.Error(), proxyKey) {
 		t.Fatalf("ValidateAndNormalizeLinkSettings leaked proxy URL credentials/query: %s", err.Error())
+	}
+}
+
+// TestStoredReportSummaryAlwaysSerializesEmptyArrays 验证 StoredReportSummary 在空暴露路径、空建议
+// 以及 report_json 为空（r.Profile == nil 的失败报告）时始终序列化出非 null 空数组字段
+// "exposure_paths":[] 与 "recommendations":[]，避免 omitempty 省略键。
+func TestStoredReportSummaryAlwaysSerializesEmptyArrays(t *testing.T) {
+	app := pbtest.NewApp(t)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionNetdiagReports)
+	if err != nil {
+		t.Fatalf("find netdiag_reports: %v", err)
+	}
+	recEmptyArrays := core.NewRecord(col)
+	recEmptyArrays.Set("trigger", "manual")
+	recEmptyArrays.Set("duration_ms", 12)
+	recEmptyArrays.Set("nat_type", "unknown")
+	recEmptyArrays.Set("report_json", `{"generated_at":"2026-12-16T00:00:00Z"}`)
+	if err := app.Save(recEmptyArrays); err != nil {
+		t.Fatalf("save report with empty profile arrays: %v", err)
+	}
+
+	recFailed := core.NewRecord(col)
+	recFailed.Set("trigger", "scheduled")
+	recFailed.Set("duration_ms", 5)
+	recFailed.Set("nat_type", "unknown")
+	recFailed.Set("error", "probe timeout")
+	recFailed.Set("report_json", "")
+	if err := app.SaveNoValidate(recFailed); err != nil {
+		t.Fatalf("save failed report with empty report_json: %v", err)
+	}
+
+	svc := netdiag.NewService(netdiag.ServiceConfig{App: app})
+	summaries, total, err := svc.ListReportSummariesStored(10)
+	if err != nil {
+		t.Fatalf("ListReportSummariesStored: %v", err)
+	}
+	if total != 2 || len(summaries) != 2 {
+		t.Fatalf("expected 2 summaries, got total=%d len=%d", total, len(summaries))
+	}
+	sawNilProfile := false
+	for _, summary := range summaries {
+		if summary.ID == recFailed.Id {
+			if summary.GeneratedAt != nil {
+				t.Fatalf("expected failed report %s with empty report_json to have nil GeneratedAt, got %v", summary.ID, summary.GeneratedAt)
+			}
+			sawNilProfile = true
+		}
+		raw, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatalf("marshal summary %s: %v", summary.ID, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal summary %s: %v", summary.ID, err)
+		}
+		for _, key := range []string{"exposure_paths", "recommendations"} {
+			val, exists := decoded[key]
+			if !exists {
+				t.Fatalf("summary %s: expected JSON key %q to always be serialized as [], got %s", summary.ID, key, string(raw))
+			}
+			arr, ok := val.([]any)
+			if !ok || len(arr) != 0 {
+				t.Fatalf("summary %s: expected JSON key %q to be empty array [], got %#v (raw=%s)", summary.ID, key, val, string(raw))
+			}
+		}
+	}
+	if !sawNilProfile {
+		t.Fatalf("expected failed report %s in summaries", recFailed.Id)
 	}
 }

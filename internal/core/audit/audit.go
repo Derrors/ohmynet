@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -171,10 +171,10 @@ func (s *Service) SetRedactKey(key []byte) {
 
 // RegisterHooks 注册集合请求钩子，禁止通过 API 修改或删除审计日志（包括 superuser）。
 func (s *Service) RegisterHooks() {
-	s.app.OnRecordUpdateRequest(migrations.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
+	s.app.OnRecordUpdateRequest(collections.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
 		return e.ForbiddenError("Audit logs are immutable and cannot be modified.", nil)
 	})
-	s.app.OnRecordDeleteRequest(migrations.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
+	s.app.OnRecordDeleteRequest(collections.CollectionAuditLogs).BindFunc(func(e *core.RecordRequestEvent) error {
 		return e.ForbiddenError("Audit logs are immutable and cannot be deleted.", nil)
 	})
 }
@@ -186,7 +186,7 @@ func (s *Service) Record(_ context.Context, ev Event) error {
 		actor = SystemActor("unknown")
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		return fmt.Errorf("find audit_logs collection (action=%s, actor=%s): %w", ev.Action, actor, err)
 	}
@@ -225,7 +225,7 @@ func (s *Service) Record(_ context.Context, ev Event) error {
 
 // Query 按过滤条件分页查询审计日志（按时间倒序）。
 func (s *Service) Query(_ context.Context, filter QueryFilter) (*PageResult, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		return nil, fmt.Errorf("find audit_logs collection: %w", err)
 	}
@@ -310,7 +310,7 @@ func (s *Service) Query(_ context.Context, filter QueryFilter) (*PageResult, err
 
 // QueryStored 供 M6c MCP 只读工具查询已存储审计日志（D4：支持 module、action 前缀、时间范围、limit 1..500）。
 func (s *Service) QueryStored(_ context.Context, filter StoredQueryFilter) ([]Entry, int, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {
 		return nil, 0, fmt.Errorf("find audit_logs collection: %w", err)
 	}

@@ -90,18 +90,23 @@ const (
 	DefaultStartupRecoveryTimeout = 30 * time.Second // 启动恢复阶段单个 Exposure 的独立拆除限时
 )
 
+type exposureNotFoundError string
+
+func (e exposureNotFoundError) Error() string  { return string(e) }
+func (exposureNotFoundError) IsNotFound() bool { return true }
+
 var (
-	ErrNotFound                 = errors.New("exposure resource not found")
-	ErrInvalidInput             = errors.New("invalid exposure input")
-	ErrConflict                 = errors.New("exposure resource conflict")
-	ErrAdminUIProtected         = errors.New("service points to ohmynet admin UI; set allow_admin_ui=true explicitly to allow")
-	ErrPrecheckFailed           = errors.New("exposure precheck failed")
-	ErrPlanNotFound             = errors.New("exposure plan not found")
-	ErrPlanExpired              = errors.New("exposure plan has expired, please preview again")
-	ErrPlanAlreadyUsed          = errors.New("exposure plan has already been applied")
-	ErrPlanFingerprintMismatch  = errors.New("exposure state changed since preview, please preview again")
-	ErrConfirmOverwriteRequired = errors.New("remote DNS record exists outside ohmynet management; explicit confirm_overwrite=true is required")
-	ErrApplyInProgress          = errors.New("another apply job is already running for this exposure")
+	ErrNotFound                 error = exposureNotFoundError("exposure resource not found")
+	ErrInvalidInput                   = errors.New("invalid exposure input")
+	ErrConflict                       = errors.New("exposure resource conflict")
+	ErrAdminUIProtected               = errors.New("service points to ohmynet admin UI; set allow_admin_ui=true explicitly to allow")
+	ErrPrecheckFailed                 = errors.New("exposure precheck failed")
+	ErrPlanNotFound                   = errors.New("exposure plan not found")
+	ErrPlanExpired                    = errors.New("exposure plan has expired, please preview again")
+	ErrPlanAlreadyUsed                = errors.New("exposure plan has already been applied")
+	ErrPlanFingerprintMismatch        = errors.New("exposure state changed since preview, please preview again")
+	ErrConfirmOverwriteRequired       = errors.New("remote DNS record exists outside ohmynet management; explicit confirm_overwrite=true is required")
+	ErrApplyInProgress                = errors.New("another apply job is already running for this exposure")
 )
 
 // OwnerKey 返回指定 Exposure ID 的标准所有者标识（exposure:<id>）。
@@ -232,11 +237,11 @@ type PortMappingManager interface {
 	ListOrphanPortMappings(ctx context.Context, existingExposureIDs map[string]bool) ([]device.PortMappingOrphanEntry, error)
 }
 
-// TunnelManager 定义 exposure 依赖的 tunnel 模块所有者接口与服务器只读查询（§3）。
+// TunnelManager 定义 exposure 依赖的 tunnel 模块所有者接口与已发布服务器只读查询。
 type TunnelManager interface {
-	GetServer(ctx context.Context, id string) (*tunnel.ServerDTO, error)
+	GetPublishedServer(ctx context.Context, id string) (*tunnel.PublishedServerView, error)
 	IsServerRunning(serverID string) bool
-	CheckManualProxyConflict(serverID, hostname, owner string) (*tunnel.OwnerConflictError, error)
+	CheckManualProxyConflict(serverID, proxyName, hostname, owner string) (*tunnel.OwnerConflictError, error)
 	ListOwned(ctx context.Context, owner string) ([]tunnel.ProxyDTO, error)
 	ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]tunnel.ProxyDTO, error)
 }

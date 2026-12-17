@@ -19,12 +19,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
@@ -61,6 +61,7 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		Logger:        errLogger,
@@ -165,7 +166,7 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 	}
 
 	// 直接插入指向管理端口的路由记录并重载，以触发拨号期 ErrAdminUIProtected ErrorHandler 分支。
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +328,7 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 
 	_, pool := env.insertValidCert(t, []string{"admin-real.example.com", "admin-misconf.example.com"}, 9102, true)
 
-	col, err := env.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := env.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,6 +488,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		LocalAllIPs: func() ([]netip.Addr, error) {
@@ -582,7 +584,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 	}
 
 	// 4. 包含非本机外部地址的混合解析主机名（rebind）不得注入管理令牌。
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,6 +700,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 		App:           app,
 		NetMgr:        netMgr,
 		Secrets:       secSvc,
+		CertProvider:  dbTestCertProvider{app: app},
 		Audit:         auditSvc,
 		AdminHTTPAddr: adminAddr,
 		Now:           nowFn,
@@ -739,7 +742,7 @@ func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
 	}
 	_, pool := env.insertValidCert(t, []string{"dyn-ui.example.com", "pos-ui.example.com"}, 9110, true)
 
-	col, err := app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,13 +15,13 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/notify"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/zteont"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -163,7 +163,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	svc.RegisterRoutes(&core.ServeEvent{App: app, Router: router})
 	mux, _ := router.BuildMux()
 
-	usersCol, _ := app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, _ := app.FindCollectionByNameOrId(collections.CollectionUsers)
 	adminRec := core.NewRecord(usersCol)
 	adminRec.SetEmail("admin@example.com")
 	adminRec.SetPassword("StrongPass123!")
@@ -333,7 +333,7 @@ func TestONTAdapterAuthFailPauseMinIntervalNotificationsAndZeroLeakSentinel(t *t
 	if strings.Contains(logBuf.String(), sentinelPass) {
 		t.Fatalf("C4 violation: sentinel password leaked in slog output")
 	}
-	auditCol, _ := app.FindCollectionByNameOrId(migrations.CollectionAuditLogs)
+	auditCol, _ := app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	var auditRecs []*core.Record
 	_ = app.RecordQuery(auditCol).All(&auditRecs)
 	for _, ar := range auditRecs {
@@ -556,7 +556,7 @@ func TestRefreshONTAdapterRateLimitEnforcedWhenSaveFails(t *testing.T) {
 	}
 
 	var failSave atomic.Bool
-	app.OnRecordUpdate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordUpdate(collections.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
 		if failSave.Load() {
 			return errors.New("simulated transient database save error")
 		}
@@ -737,7 +737,7 @@ func TestConfigureONTAdapterCompensationOnDeviceSaveFailure(t *testing.T) {
 	}
 
 	var failSave atomic.Bool
-	app.OnRecordUpdate(migrations.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
+	app.OnRecordUpdate(collections.CollectionDevices).BindFunc(func(e *core.RecordEvent) error {
 		if failSave.Load() {
 			return errors.New("simulated device save failure")
 		}
@@ -1214,7 +1214,7 @@ func TestConfigureONTAdapterInProgressSkipsPrematureSchedulerPoll(t *testing.T) 
 	}
 
 	// 人为置为 auth_failed + 暂停态
-	rec, err := app.FindRecordById(migrations.CollectionDevices, ont.ID)
+	rec, err := app.FindRecordById(collections.CollectionDevices, ont.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

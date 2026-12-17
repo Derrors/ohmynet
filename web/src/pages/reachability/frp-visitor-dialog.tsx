@@ -5,7 +5,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError, type SecretMetadata } from "@/lib/api";
+import type { SecretMetadata } from "@/lib/api";
 import {
   tunnelApi,
   type FRPVisitorDTO,
@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  formatTunnelAPIError,
   SECRET_NONE,
   VISITOR_TYPES,
 } from "./frp-dialog-shared";
@@ -105,7 +106,7 @@ export function VisitorFormDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatTunnelAPIError(err, t));
     },
   });
 

@@ -207,15 +207,16 @@ type Engine struct {
 	failoverInFlight map[string]bool
 	failoverStates   map[string]*failoverBackoffState
 
-	instances     map[string]*instance
-	reloadTimers  map[string]*time.Timer
-	supervisors   map[string]*supervisorEntry
-	lastRestartAt map[string]time.Time
-	superWG       sync.WaitGroup
-	restartWG     sync.WaitGroup
-	ctx           context.Context
-	cancel        context.CancelFunc
-	closing       bool
+	instances       map[string]*instance
+	reloadTimers    map[string]*time.Timer
+	supervisors     map[string]*supervisorEntry
+	lastRestartAt   map[string]time.Time
+	reconcileCounts map[string]int64
+	superWG         sync.WaitGroup
+	restartWG       sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+	closing         bool
 
 	sinkMu  sync.Mutex
 	logSink *engineLogSink
@@ -1190,10 +1191,21 @@ func (e *Engine) Reconcile(serverID string) error {
 
 	e.mu.Lock()
 	inst.monitored = append([]ProxyIdentity(nil), bundle.MonitoredProxy...)
+	if e.reconcileCounts == nil {
+		e.reconcileCounts = make(map[string]int64)
+	}
+	e.reconcileCounts[serverID]++
 	e.mu.Unlock()
 
 	e.logConfigSummary(serverID, "FRP configuration applied", len(proxyCfgs), len(bundle.Visitors))
 	return nil
+}
+
+// ReconcileCount 返回指定服务器累计完成热加载（UpdateConfigSource）的次数。
+func (e *Engine) ReconcileCount(serverID string) int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.reconcileCounts[serverID]
 }
 
 // RequestRestart 主动请求正在运行的某路 frpc 重启（例如 10 分钟定时重解析发现 IP 变化时触发）。

@@ -38,6 +38,7 @@ var (
 	ErrVersionConflict     = errors.New("agent frps config version mismatch")
 	ErrUnreachable         = errors.New("agent is unreachable")
 	ErrPendingTokenInvalid = errors.New("agent rejected pending token")
+	ErrDependencyMissing   = errors.New("agent required dependency not configured")
 )
 
 // InUseError 携带阻止删除 agent 的关联 frp_servers 列表（Q4 #1：返回 409 Conflict）。

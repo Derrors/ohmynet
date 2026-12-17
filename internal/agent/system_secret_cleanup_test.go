@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/Derrors/ohmynet/internal/agent"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -54,7 +54,7 @@ func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T
 		if err != nil {
 			t.Fatalf("create agent tok: %v", err)
 		}
-		col, err := env.app.FindCollectionByNameOrId(migrations.CollectionAgents)
+		col, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T
 		t.Fatalf("create sysEarlierSec: %v", err)
 	}
 
-	cfgCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionAgentFRPSConfigs)
+	cfgCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestSecretAPICannotSetOrModifySystemOwner(t *testing.T) {
 	env := setupAgentTestEnv(t, nil, nil)
 
 	// 构建带 admin token 的密钥 HTTP 路由
-	usersCol, err := env.app.FindCollectionByNameOrId(migrations.CollectionUsers)
+	usersCol, err := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,12 +16,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
@@ -234,7 +234,7 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 		t.Fatalf("new secret service: %v", err)
 	}
 
-	instCol, err := app.FindCollectionByNameOrId(migrations.CollectionMihomoInstances)
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
 		t.Fatalf("find mihomo_instances: %v", err)
 	}
@@ -242,7 +242,6 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	inst.Set("name", "console-test-inst")
 	inst.Set("controller_url", "http://127.0.0.1:9090")
 	inst.Set("enabled", true)
-	inst.Set("proxy_mode", proxy.ProxyModeOff)
 	if err := app.Save(inst); err != nil {
 		t.Fatalf("save instance: %v", err)
 	}
@@ -327,13 +326,17 @@ func newConsoleTestHarness(t *testing.T) *consoleTestHarness {
 	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	svc, err := proxy.NewService(proxy.ServiceConfig{
-		App:            app,
-		MasterKey:      mk,
-		NetMgr:         newFakeProxyTestNetMgr(),
-		Secrets:        secretSvc,
-		Audit:          auditSvc,
-		RuntimeConsole: stub,
-		Logger:         logger,
+		App:             app,
+		MasterKey:       mk,
+		NetMgr:          newFakeProxyTestNetMgr(),
+		Secrets:         secretSvc,
+		Audit:           auditSvc,
+		MihomoInstances: newTestMihomoService(t, app),
+		RuntimeConsole:  stub,
+		UserLookup: func(userID string) (string, bool, error) {
+			return "tok" + strings.TrimPrefix(userID, "u"), true, nil
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("new proxy service: %v", err)

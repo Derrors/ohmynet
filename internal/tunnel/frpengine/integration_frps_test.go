@@ -28,11 +28,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netx"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
-	"github.com/Derrors/ohmynet/migrations"
+	_ "github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
@@ -914,17 +915,6 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	}
 	netMgr := netx.NewManager(netx.Config{Sys: staticFRPEngineTestSysNet{}})
 
-	ingSvc, err := ingress.NewService(ingress.ServiceConfig{
-		App:     app,
-		NetMgr:  netMgr,
-		Secrets: secSvc,
-		Audit:   auditSvc,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(ingSvc.Stop)
-
 	ctx := context.Background()
 	caPEM, certPEM, keyPEM := generateTestCAAndLeaf(t, []string{"app.example.test"}, nil)
 	keySec, err := secSvc.Create(ctx, "system:test", "127.0.0.1", secret.CreateInput{
@@ -935,7 +925,7 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certCol, err := app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	certCol, err := app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -953,6 +943,24 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	if err := app.Save(certRec); err != nil {
 		t.Fatal(err)
 	}
+
+	ingSvc, err := ingress.NewService(ingress.ServiceConfig{
+		App:     app,
+		NetMgr:  netMgr,
+		Secrets: secSvc,
+		CertProvider: staticIngressCertProvider{
+			items: []ingress.CertificateMaterial{{
+				ID:          certRec.Id,
+				CertPEM:     certPEM,
+				KeySecretID: keySec.ID,
+			}},
+		},
+		Audit: auditSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ingSvc.Stop)
 
 	if _, err := ingSvc.CreateRoute(ctx, "admin", "127.0.0.1", ingress.RouteInput{
 		Hostname: "app.example.test",
@@ -1063,6 +1071,14 @@ func TestFRPSHTTPSProxyWithIngressPROXYProtocolV2XFF(t *testing.T) {
 	if got["xff"] != "127.0.0.3" {
 		t.Fatalf("expected upstream X-Forwarded-For restored via PROXY protocol v2 to be 127.0.0.3, got %+v", got)
 	}
+}
+
+type staticIngressCertProvider struct {
+	items []ingress.CertificateMaterial
+}
+
+func (p staticIngressCertProvider) ListIngressCertificates(_ context.Context) ([]ingress.CertificateMaterial, error) {
+	return append([]ingress.CertificateMaterial(nil), p.items...), nil
 }
 
 // TestQ5TLSCAAndInsecureSkipVerifyAgainstInProcessFRPS 验证 Q5 #6（review-1 B1）：

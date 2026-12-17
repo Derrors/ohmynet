@@ -22,12 +22,12 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/settings"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/netx"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -38,22 +38,28 @@ const (
 	basicAuthVerifiedCacheTTL = 5 * time.Minute
 	// basicAuthVerifiedCacheMax 限制内存缓存条目上限，避免异常流量耗尽内存。
 	basicAuthVerifiedCacheMax = 1024
+	// defaultCertRetryBaseDelay 为启动时首次加载证书失败后的初始退避间隔。
+	defaultCertRetryBaseDelay = 2 * time.Second
+	// defaultCertRetryMaxDelay 为启动证书加载重试的最大退避上限。
+	defaultCertRetryMaxDelay = 60 * time.Second
 )
 
 // ServiceConfig 配置统一入口服务。
 type ServiceConfig struct {
-	App             core.App
-	NetMgr          *netx.Manager
-	Secrets         SecretStore
-	CertProvider    CertificateProvider // 可选：提供时替代直接查询 certificates 表加载可部署证书
-	Audit           audit.Recorder
-	Reconciler      *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
-	AdminHTTPAddr   string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
-	Logger          *slog.Logger
-	AccessLogger    *slog.Logger
-	LocalAllIPs     func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
-	VerifyBasicAuth func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
-	Now             func() time.Time
+	App                core.App
+	NetMgr             *netx.Manager
+	Secrets            SecretStore
+	CertProvider       CertificateProvider // 必需依赖（亦可启动前经 SetCertificateProvider 注入）
+	Audit              audit.Recorder
+	Reconciler         *reconcile.Executor // 可选：提供时将 ingress 注册为 reconcile.StepApplier（M3d D2，仅处理 owned 对象）
+	AdminHTTPAddr      string              // ohmynet 管理界面实际监听地址，用于端口冲突校验与管理界面反代保护
+	Logger             *slog.Logger
+	AccessLogger       *slog.Logger
+	LocalAllIPs        func() ([]netip.Addr, error)         // 仅测试覆盖使用，默认 netMgr.LocalAllIPs
+	VerifyBasicAuth    func(stored, user, pass string) bool // 仅测试覆盖使用，默认 secret.VerifyBasicAuth
+	Now                func() time.Time
+	CertRetryBaseDelay time.Duration // 可选：启动证书加载失败重试初始退避，默认 2s
+	CertRetryMaxDelay  time.Duration // 可选：启动证书加载失败重试最大退避，默认 60s
 }
 
 type secretAuthEpoch struct {
@@ -87,6 +93,20 @@ type Service struct {
 
 	certProviderMu sync.RWMutex
 	certProvider   CertificateProvider
+
+	certReloadMu             sync.Mutex
+	certLoadErrMu            sync.RWMutex
+	certLoadErr              string
+	certRetryBaseDelay       time.Duration
+	certRetryMaxDelay        time.Duration
+	certRetryWaitFn          func(ctx context.Context, delay time.Duration) error
+	beforeStartCertRetryHook func() // 仅包内测试用于卡住 Start 与 startCertRetry 之间的窗口
+	onRetryBeforeReloadHook  func() // 仅包内测试用于确定性观测重试协程已离开 waitCertRetry
+	onCertReloadContended    func() // 仅包内测试用于确定性观测并发 ReloadCertificates 锁竞争
+	certRetryMu              sync.Mutex
+	stopped                  bool
+	certRetryCancel          context.CancelFunc
+	certRetryWG              sync.WaitGroup
 
 	certStore                  *CertStore
 	rateLimiter                *BasicAuthRateLimiter
@@ -159,11 +179,25 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("generate ingress basic_auth cookie signing key: %w", err)
 	}
 
+	certRetryBase := cfg.CertRetryBaseDelay
+	if certRetryBase <= 0 {
+		certRetryBase = defaultCertRetryBaseDelay
+	}
+	certRetryMax := cfg.CertRetryMaxDelay
+	if certRetryMax <= 0 {
+		certRetryMax = defaultCertRetryMaxDelay
+	}
+	if certRetryMax < certRetryBase {
+		certRetryMax = certRetryBase
+	}
+
 	svc := &Service{
 		app:                cfg.App,
 		netMgr:             netMgr,
 		secrets:            cfg.Secrets,
 		certProvider:       cfg.CertProvider,
+		certRetryBaseDelay: certRetryBase,
+		certRetryMaxDelay:  certRetryMax,
 		audit:              cfg.Audit,
 		adminHTTPAddr:      strings.TrimSpace(cfg.AdminHTTPAddr),
 		logger:             logger,
@@ -208,10 +242,26 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// Start 加载已持久化的监听设置、证书与路由，并启动已配置的 direct / frp 监听器。
+// Start 校验必需依赖、加载已持久化的监听设置、证书与路由，并启动已配置的 direct / frp 监听器。
 func (s *Service) Start(ctx context.Context) error {
+	if err := s.ValidateRequiredDeps(); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.isStopped() {
+		return nil
+	}
 	if err := s.ReloadCertificates(ctx); err != nil {
-		s.logger.Warn("initial ingress certificate load failed", "error", err)
+		s.logger.Warn("initial ingress certificate load failed; scheduling retry with exponential backoff", "error", err)
+		if s.beforeStartCertRetryHook != nil {
+			s.beforeStartCertRetryHook()
+		}
+		s.startCertRetry(ctx)
+	}
+	if s.isStopped() {
+		return nil
 	}
 	if err := s.ReloadRoutes(ctx); err != nil {
 		s.logger.Warn("initial ingress route load failed", "error", err)
@@ -219,6 +269,9 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
+	if s.isStopped() {
+		return nil
+	}
 
 	st, err := s.GetSettings(ctx)
 	if err != nil {
@@ -277,8 +330,18 @@ func (s *Service) ingressProtoTokenValue() string {
 	return v
 }
 
-// Stop 优雅关闭所有运行中的 ingress 监听器并释放连接池。
+// Stop 优雅关闭所有运行中的 ingress 监听器、停止启动期证书重试协程并释放连接池。
 func (s *Service) Stop() {
+	s.certRetryMu.Lock()
+	s.stopped = true
+	cancel := s.certRetryCancel
+	s.certRetryCancel = nil
+	s.certRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.certRetryWG.Wait()
+
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
@@ -299,22 +362,188 @@ func (s *Service) Stop() {
 	s.transportSkipVerifyNoAdmin.CloseIdleConnections()
 }
 
-// SetCertificateProvider 运行时注入可选的证书提供者（通常在 acme 初始化后由 server 装配调用）。
+// SetCertificateProvider 运行时注入必需的证书提供者（通常在 acme 初始化后由组合根装配调用）。
 func (s *Service) SetCertificateProvider(p CertificateProvider) {
 	s.certProviderMu.Lock()
 	s.certProvider = p
 	s.certProviderMu.Unlock()
 }
 
-// ReloadCertificates 从证书提供者（若已注入）或数据库热重载所有可部署证书（不重启监听器）。
-func (s *Service) ReloadCertificates(ctx context.Context) error {
+// ValidateRequiredDeps 校验所有可延迟注入的必需跨模块依赖是否均已就绪。
+func (s *Service) ValidateRequiredDeps() error {
+	if s == nil {
+		return nil
+	}
 	s.certProviderMu.RLock()
 	provider := s.certProvider
 	s.certProviderMu.RUnlock()
-	if provider != nil {
-		return s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
+	if provider == nil {
+		return fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
 	}
-	return s.certStore.Reload(ctx, s.app, s.secrets, s.logger)
+	return nil
+}
+
+// ReloadCertificates 从已注入的证书提供者串行热重载所有可部署证书（不重启监听器）。
+func (s *Service) ReloadCertificates(ctx context.Context) error {
+	return s.reloadCertificates(ctx, false)
+}
+
+func (s *Service) lockCertReload() {
+	if s.certReloadMu.TryLock() {
+		return
+	}
+	if s.onCertReloadContended != nil {
+		s.onCertReloadContended()
+	}
+	s.certReloadMu.Lock()
+}
+
+func (s *Service) isStopped() bool {
+	s.certRetryMu.Lock()
+	stopped := s.stopped
+	s.certRetryMu.Unlock()
+	return stopped
+}
+
+func (s *Service) reloadCertificates(ctx context.Context, fromRetry bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.lockCertReload()
+	defer s.certReloadMu.Unlock()
+
+	// 服务已停机时无论重试还是外部调用均直接短路退出，绝不覆写既有快照或 certLoadErr。
+	if s.isStopped() {
+		return context.Canceled
+	}
+	// 调用方或后台重试上下文在拿锁前已取消/超时时直接退出，不得污染或覆写既有 certLoadErr。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.certProviderMu.RLock()
+	provider := s.certProvider
+	s.certProviderMu.RUnlock()
+	if provider == nil {
+		err := fmt.Errorf("%w: CertificateProvider", ErrDependencyMissing)
+		if !fromRetry {
+			s.setCertLoadError(err)
+		}
+		return err
+	}
+
+	err := s.certStore.ReloadFromProvider(ctx, provider, s.secrets, s.logger)
+	if err != nil {
+		if s.isStopped() {
+			return err
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		s.setCertLoadError(err)
+		return err
+	}
+
+	s.setCertLoadError(nil)
+	s.cancelCertRetry()
+	return nil
+}
+
+func (s *Service) setCertLoadError(err error) {
+	s.certLoadErrMu.Lock()
+	if err != nil {
+		s.certLoadErr = err.Error()
+	} else {
+		s.certLoadErr = ""
+	}
+	s.certLoadErrMu.Unlock()
+}
+
+func (s *Service) getCertLoadError() string {
+	s.certLoadErrMu.RLock()
+	msg := s.certLoadErr
+	s.certLoadErrMu.RUnlock()
+	return msg
+}
+
+func (s *Service) cancelCertRetry() {
+	s.certRetryMu.Lock()
+	cancel := s.certRetryCancel
+	s.certRetryCancel = nil
+	s.certRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) waitCertRetry(ctx context.Context, delay time.Duration) error {
+	if s.certRetryWaitFn != nil {
+		return s.certRetryWaitFn(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Service) startCertRetry(parentCtx context.Context) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	s.certRetryMu.Lock()
+	if s.stopped {
+		s.certRetryMu.Unlock()
+		return
+	}
+	if s.certRetryCancel != nil {
+		s.certRetryCancel()
+	}
+	retryCtx, cancel := context.WithCancel(parentCtx)
+	s.certRetryCancel = cancel
+	s.certRetryWG.Add(1)
+	s.certRetryMu.Unlock()
+
+	go func() {
+		defer s.certRetryWG.Done()
+		defer cancel()
+
+		delay := s.certRetryBaseDelay
+		if delay <= 0 {
+			delay = defaultCertRetryBaseDelay
+		}
+		maxDelay := s.certRetryMaxDelay
+		if maxDelay < delay {
+			maxDelay = delay
+		}
+
+		for {
+			if err := s.waitCertRetry(retryCtx, delay); err != nil {
+				return
+			}
+			if s.onRetryBeforeReloadHook != nil {
+				s.onRetryBeforeReloadHook()
+			}
+			if err := s.reloadCertificates(retryCtx, true); err == nil {
+				s.logger.Info("ingress startup certificate retry succeeded", "loaded_certs", s.certStore.LoadedCount())
+				return
+			} else if retryCtx.Err() != nil || s.isStopped() {
+				return
+			} else {
+				s.logger.Warn("ingress startup certificate retry failed; backing off",
+					"next_delay", delay.String(),
+					"error", err,
+				)
+			}
+			delay *= 2
+			if delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}()
 }
 
 // InvalidateSecret 针对指定 secretID 精准清理其 basic_auth 哈希缓存及已验证凭据缓存，
@@ -370,7 +599,7 @@ func (s *Service) DrainInboundStats() []InboundRouteDelta {
 
 // ReloadRoutes 从数据库热重载全部已启用的入口路由表（不重启监听器，立即生效）。
 func (s *Service) ReloadRoutes(_ context.Context) error {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return err
 	}
@@ -512,7 +741,7 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 	s.listenerMu.Unlock()
 
 	routeCount := 0
-	if col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes); err == nil {
+	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes); err == nil {
 		var recs []*core.Record
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			routeCount = len(recs)
@@ -523,6 +752,7 @@ func (s *Service) Status(ctx context.Context) (*StatusResponse, error) {
 		Settings:              st,
 		Listeners:             statuses,
 		LoadedCerts:           s.certStore.LoadedCount(),
+		CertLoadError:         s.getCertLoadError(),
 		RouteCount:            routeCount,
 		FallbackUplinkWarning: s.detectFallbackUplinkWarning(),
 	}, nil
@@ -677,7 +907,7 @@ func lowPortBindHint(addr string, err error) string {
 
 // ListRoutes 列出所有入口路由并附带每条路由当前匹配的证书状态。
 func (s *Service) ListRoutes(_ context.Context) ([]RouteDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +974,7 @@ func (s *Service) CreateRoute(ctx context.Context, actor, ip string, in RouteInp
 		enabled = *in.Enabled
 	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -1379,7 +1609,7 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	if cleanID == "" || s.app == nil {
 		return nil, nil
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionIngressRoutes)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -1520,7 +1750,7 @@ func (s *Service) findRouteRecord(id string) (*core.Record, error) {
 	if cleanID == "" {
 		return nil, ErrNotFound
 	}
-	rec, err := s.app.FindRecordById(migrations.CollectionIngressRoutes, cleanID)
+	rec, err := s.app.FindRecordById(collections.CollectionIngressRoutes, cleanID)
 	if err != nil {
 		return nil, ErrNotFound
 	}

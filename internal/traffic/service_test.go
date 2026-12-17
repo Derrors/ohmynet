@@ -167,6 +167,7 @@ func newTrafficTestEnv(t *testing.T, initialNow time.Time) *trafficTestEnv {
 		NetMgr:      netMgr,
 		Secrets:     secretSvc,
 		Audit:       auditSvc,
+		UserLookup:  authSvc.LookupUserTokenKey,
 		Logger:      quietLogger(),
 		Clock:       env.getNow,
 	})
@@ -900,6 +901,7 @@ func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
 		App:         env.app,
 		DataRootDir: t.TempDir(),
 		DBPath:      ":memory:",
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
 		Logger:      warnLogger,
 		Clock:       func() time.Time { return now },
 	})
@@ -1228,4 +1230,76 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 		t.Fatalf("expected replacement WS conn after releasing slot, got err=%v", err)
 	}
 	conns = append(conns, cReplacement)
+}
+
+func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	// 1. DeviceIPIndexReader 未配置时，Start 与 GetTopStored(dimension="device") 均必须返回 ErrDependencyMissing。
+	env.trafficSvc.SetDeviceIPIndexReader(nil)
+	if err := env.trafficSvc.Start(ctx); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected Start without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+	if _, err := env.trafficSvc.GetTopStored(ctx, env.instID, "device", nil, nil, 10); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected GetTopStored(device) without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+
+	// 2. 注入最小设备 IP 索引桩后，Start 与 GetTopStored(dimension="device") 均正常返回 nil 错误。
+	env.trafficSvc.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return map[string]traffic.DeviceIPSummary{}, nil
+	})
+	if err := env.trafficSvc.Start(ctx); err != nil {
+		t.Fatalf("expected Start with DeviceIPIndexReader to succeed, got %v", err)
+	}
+	if _, err := env.trafficSvc.GetTopStored(ctx, env.instID, "device", nil, nil, 10); err != nil {
+		t.Fatalf("expected GetTopStored(device) with DeviceIPIndexReader to succeed, got %v", err)
+	}
+
+	// 3. 空库（零 mihomo 实例，instanceRef="" 早退路径）也必须在 ResolveInstance 前先校验维度合法性与 DeviceIPIndexReader 必需依赖。
+	emptyRoot := t.TempDir()
+	emptyApp := pbtest.NewAppAt(t, filepath.Join(emptyRoot, "pb_data"))
+	emptyNetMgr := netx.NewManager(netx.Config{
+		OverrideSourceV4: netip.MustParseAddr("192.168.1.10"),
+	})
+	emptyAudit := audit.NewService(emptyApp, nil)
+	emptyMihomo, err := mihomo.NewService(mihomo.ServiceConfig{
+		App:    emptyApp,
+		NetMgr: emptyNetMgr,
+		Audit:  emptyAudit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(emptyMihomo.Stop)
+	emptyTraffic, err := traffic.NewService(traffic.ServiceConfig{
+		App:         emptyApp,
+		DataRootDir: emptyRoot,
+		Mihomo:      emptyMihomo,
+		NetMgr:      emptyNetMgr,
+		Audit:       emptyAudit,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(emptyTraffic.Stop)
+
+	if _, err := emptyTraffic.GetTopStored(ctx, "", "invalid_dim", nil, nil, 10); err == nil || !strings.Contains(err.Error(), "unsupported traffic top dimension") {
+		t.Errorf("expected GetTopStored on empty store with invalid dimension to return error, got %v", err)
+	}
+	if _, err := emptyTraffic.GetTopStored(ctx, "", "device", nil, nil, 10); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected GetTopStored(device) on empty store without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+	emptyTraffic.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return map[string]traffic.DeviceIPSummary{}, nil
+	})
+	emptyRes, err := emptyTraffic.GetTopStored(ctx, "", "device", nil, nil, 10)
+	if err != nil {
+		t.Fatalf("expected GetTopStored(device) on empty store with DeviceIPIndexReader to return empty result, got err=%v", err)
+	}
+	if emptyRes == nil || emptyRes.Dimension != "device" || len(emptyRes.Items) != 0 {
+		t.Fatalf("unexpected empty store result: %+v", emptyRes)
+	}
 }

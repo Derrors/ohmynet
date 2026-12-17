@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
+	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
-	"github.com/Derrors/ohmynet/migrations"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -43,12 +43,12 @@ func (s *Service) RegisterAccountRefChecker(fn func(ctx context.Context, account
 // FindCoveringCertificate 查找已存在的有效证书（status=valid、deploy_ingress=true、未过期），
 // 其叶子证书实际 SAN（DNSNames）覆盖目标 hostname（支持精确匹配和单层通配符，任何所有者均算，M3d D6 / §3）。
 // 精确匹配优先于单层通配符，同级别优先有效期最晚者。
-func (s *Service) FindCoveringCertificate(_ context.Context, hostname string) (*CertificateDTO, error) {
+func (s *Service) FindCoveringCertificate(ctx context.Context, hostname string) (*CertificateDTO, error) {
 	target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 	if target == "" {
 		return nil, fmt.Errorf("%w: hostname is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +105,15 @@ func (s *Service) FindCoveringCertificate(_ context.Context, hostname string) (*
 	if chosen == nil {
 		return nil, nil
 	}
-	dto := s.recordToCertificateDTO(chosen, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(context.Background()), s.loadIngressHostnames(context.Background()))
+	provMap, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingHosts, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dto := s.recordToCertificateDTO(chosen, s.loadAccountCAMap(), provMap, ingHosts)
 	return &dto, nil
 }
 
@@ -163,11 +171,19 @@ func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, doma
 		return nil, false, fmt.Errorf("%w: invalid acme account: %v", ErrInvalidInput, err)
 	}
 	provID := strings.TrimSpace(dnsProviderID)
-	if _, err := s.findAndCheckDNSProvider(ctx, provID); err != nil {
+	dnsProv, err := s.findAndCheckDNSProvider(ctx, provID)
+	if err != nil {
 		return nil, false, err
 	}
+	ingHosts, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	provMap := map[string]dnsProvBrief{
+		dnsProv.ID: {name: dnsProv.Name, typ: dnsProv.Type},
+	}
 
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, false, err
 	}
@@ -206,7 +222,7 @@ func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, doma
 					return nil, false, fmt.Errorf("update owned certificate: %w", saveErr)
 				}
 			}
-			dto := s.recordToCertificateDTO(fresh, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+			dto := s.recordToCertificateDTO(fresh, s.loadAccountCAMap(), provMap, ingHosts)
 			recMu.Unlock()
 			return &dto, false, nil
 		}
@@ -225,7 +241,7 @@ func (s *Service) ensureOwnedCertificate(ctx context.Context, owner string, doma
 	if err := s.app.Save(rec); err != nil {
 		return nil, false, fmt.Errorf("create owned certificate: %w", err)
 	}
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), s.loadDNSProviderInfoMap(ctx), s.loadIngressHostnames(ctx))
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provMap, ingHosts)
 	return &dto, true, nil
 }
 
@@ -263,38 +279,70 @@ func (s *Service) ReleaseOwnedCertificate(ctx context.Context, owner string, cer
 		recMu.Unlock()
 
 		if keyID != "" {
-			_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", keyID)
+			if delKeyErr := s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", keyID); delKeyErr != nil {
+				s.logger.Warn("delete owned certificate private key secret failed", "cert_id", cleanID, "secret_id", keyID, "error", delKeyErr)
+			}
 		}
-		_ = s.notifyCertUpdated(ctx)
+		detail := map[string]any{"owner": cleanOwner, "domains": domains}
+		if reloadErr := s.notifyCertUpdated(ctx); reloadErr != nil {
+			s.logger.Warn("reload ingress certificates after releasing owned certificate failed",
+				"cert_id", cleanID,
+				"owner", cleanOwner,
+				"error", reloadErr,
+			)
+			reconcile.AddStepWarningCode(ctx, WarnIngressReloadFailed, map[string]any{
+				"error": reloadErr.Error(),
+			})
+			detail["reload_error"] = reloadErr.Error()
+		}
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "acme.cert.release_owned",
 			Target: cleanID,
 			Result: audit.ResultOK,
-			Detail: map[string]any{"owner": cleanOwner, "domains": domains},
+			Detail: detail,
 		})
 		return nil
 	}
 
-	owned, err := s.ListOwned(ctx, cleanOwner)
+	ownedIDs, err := s.listOwnedCertIDs(cleanOwner)
 	if err != nil {
 		return err
 	}
-	for _, c := range owned {
-		if err := s.ReleaseOwnedCertificate(ctx, cleanOwner, c.ID); err != nil {
+	for _, cid := range ownedIDs {
+		if err := s.ReleaseOwnedCertificate(ctx, cleanOwner, cid); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ListOwned 列出指定所有者的全部证书元数据（不含私钥，M3d §3）。
+func (s *Service) listOwnedCertIDs(owner string) ([]string, error) {
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).
+		Where(dbx.HashExp{"owned_by": owner}).
+		OrderBy("created ASC", "id ASC").
+		All(&recs); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(recs))
+	for _, r := range recs {
+		ids = append(ids, r.Id)
+	}
+	return ids, nil
+}
+
+// ListOwned 列出指定所有者的全部证书元数据（不含私钥）。
 func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
 		return nil, fmt.Errorf("%w: owner is required", ErrInvalidInput)
 	}
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -306,8 +354,14 @@ func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO
 		return nil, err
 	}
 	accMap := s.loadAccountCAMap()
-	provMap := s.loadDNSProviderInfoMap(ctx)
-	ingHosts := s.loadIngressHostnames(ctx)
+	provMap, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingHosts, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, s.recordToCertificateDTO(r, accMap, provMap, ingHosts))
@@ -315,9 +369,9 @@ func (s *Service) ListOwned(ctx context.Context, owner string) ([]CertificateDTO
 	return out, nil
 }
 
-// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的证书，供孤儿扫描使用（M3d §3）。
+// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的证书，供孤儿扫描使用。
 func (s *Service) ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]CertificateDTO, error) {
-	col, err := s.app.FindCollectionByNameOrId(migrations.CollectionCertificates)
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +383,14 @@ func (s *Service) ListAllOwnedByPrefix(ctx context.Context, prefix string) ([]Ce
 		return nil, err
 	}
 	accMap := s.loadAccountCAMap()
-	provMap := s.loadDNSProviderInfoMap(ctx)
-	ingHosts := s.loadIngressHostnames(ctx)
+	provMap, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingHosts, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]CertificateDTO, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, s.recordToCertificateDTO(r, accMap, provMap, ingHosts))
