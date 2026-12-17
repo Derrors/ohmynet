@@ -302,6 +302,12 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		return nil, err
 	}
 
+	// 快照恢复关联 Agent 时按全局 6 层偏序在 lockServer 之前获取 lockAgentSync，持有至写事务结束。
+	agentID := strings.TrimSpace(targetSrv.Agent)
+	unlockAgentSync := func() {}
+	if agentID != "" {
+		unlockAgentSync = s.lockAgentSync(agentID)
+	}
 	unlock := s.lockServer(cleanSrvID)
 	unlockLink := func() {}
 	released := false
@@ -312,6 +318,7 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		released = true
 		unlockLink()
 		unlock()
+		unlockAgentSync()
 	}
 	defer releaseLocks()
 
@@ -332,8 +339,8 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 		return nil, err
 	}
 
-	// 2. 持有 serverLock 后按相同锁序获取 agent linkLock，校验关联 Agent 仍存在并按当前 Agent 重新派生只读连接字段。
-	if agentID := strings.TrimSpace(targetSrv.Agent); agentID != "" {
+	// 2. 持有 agentSyncLock -> serverLock 后按相同锁序获取 agent linkLock，校验关联 Agent 仍存在并按当前 Agent 重新派生只读连接字段。
+	if agentID != "" {
 		if prov := s.getAgentProvider(); prov != nil {
 			unlockLink = prov.LockAgentLink(agentID)
 		}

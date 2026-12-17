@@ -61,10 +61,24 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		autoStart = *in.AutoStart
 	}
 
-	// 关联 agent 时持有 linkLock（锁序：agentLock -> serverLock -> linkLock），
-	// 与 agent.DeleteAgent 的引用检查和删除串行化，防止并发绕过 409 保护。
+	// 关联 agent 时按全局 6 层偏序先取 agentSyncLock，再取 linkLock
+	//（agent.lockAgent < tunnel.lockAgentSync < tunnel.lockServer < agent.LockAgentLink < SQLite TX < 叶锁），
+	// 与 OnAgentFRPSConfigApplied 热同步及 agent.DeleteAgent 引用检查严格串行化。
+	agentID := strings.TrimSpace(in.AgentID)
+	unlockAgentSync := func() {}
 	unlockLink := func() {}
-	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
+	locksReleased := false
+	releaseLocks := func() {
+		if locksReleased {
+			return
+		}
+		locksReleased = true
+		unlockLink()
+		unlockAgentSync()
+	}
+	defer releaseLocks()
+	if agentID != "" {
+		unlockAgentSync = s.lockAgentSync(agentID)
 		if prov := s.getAgentProvider(); prov != nil {
 			unlockLink = prov.LockAgentLink(agentID)
 		}
@@ -72,28 +86,23 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 
 	in, err := s.applyAgentDerivedInput(ctx, in)
 	if err != nil {
-		unlockLink()
 		return nil, err
 	}
 
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
-		unlockLink()
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
 
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
-		unlockLink()
 		return nil, err
 	}
 	if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
-		unlockLink()
 		return nil, err
 	}
 	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, "", nil); err != nil {
-		unlockLink()
 		return nil, err
 	}
 
@@ -119,10 +128,9 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 		}
 		return nil
 	}); err != nil {
-		unlockLink()
 		return nil, err
 	}
-	unlockLink()
+	releaseLocks()
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
@@ -167,18 +175,34 @@ func (s *Service) CreateServer(ctx context.Context, actor, ip string, in ServerI
 
 // UpdateServer 更新 frp 服务器期望配置（不立即触发 DNS 解析、TUN 排除或 frpc 重载，需经预览与应用发布）。
 func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in ServerInput) (*ServerDTO, error) {
+	// 关联 agent 时按全局 6 层偏序在 lockServer 之前获取 lockAgentSync，持有至写事务结束。
+	agentID := strings.TrimSpace(in.AgentID)
+	unlockAgentSync := func() {}
+	if agentID != "" {
+		unlockAgentSync = s.lockAgentSync(agentID)
+	}
 	unlock := s.lockServer(id)
-	if err := s.ensureServerNotPublishing(id); err != nil {
+	unlockLink := func() {}
+	locksReleased := false
+	releaseLocks := func() {
+		if locksReleased {
+			return
+		}
+		locksReleased = true
+		unlockLink()
 		unlock()
+		unlockAgentSync()
+	}
+	defer releaseLocks()
+
+	if err := s.ensureServerNotPublishing(id); err != nil {
 		return nil, err
 	}
 	rec, err := s.findServerRecord(id)
 	if err != nil {
-		unlock()
 		return nil, err
 	}
 	if rec.GetBool("pending_delete") {
-		unlock()
 		return nil, fmt.Errorf("%w: server %q is pending deletion", ErrConflict, rec.GetString("name"))
 	}
 
@@ -196,9 +220,8 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		autoStart = *in.AutoStart
 	}
 
-	// 持有 serverLock 后再取 linkLock（严格满足锁序 agentLock -> serverLock -> linkLock）。
-	unlockLink := func() {}
-	if agentID := strings.TrimSpace(in.AgentID); agentID != "" {
+	// 持有 agentSyncLock -> serverLock 后再取 linkLock（严格满足 6 层全局偏序）。
+	if agentID != "" {
 		if prov := s.getAgentProvider(); prov != nil {
 			unlockLink = prov.LockAgentLink(agentID)
 		}
@@ -206,26 +229,18 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 
 	in, err = s.applyAgentDerivedInput(ctx, in)
 	if err != nil {
-		unlockLink()
-		unlock()
 		return nil, err
 	}
 
 	norm, err := s.validateServerInput(ctx, in, enabled)
 	if err != nil {
-		unlockLink()
-		unlock()
 		return nil, err
 	}
 	norm.AgentID = in.AgentID
 	if err := s.ensureServerNameNotPublishing(norm.Name); err != nil {
-		unlockLink()
-		unlock()
 		return nil, err
 	}
 	if err := s.ensureUniqueServerNameForPlan(s.app, norm.Name, rec.Id, nil); err != nil {
-		unlockLink()
-		unlock()
 		return nil, err
 	}
 
@@ -245,16 +260,13 @@ func (s *Service) UpdateServer(ctx context.Context, actor, ip, id string, in Ser
 		}
 		return nil
 	}); err != nil {
-		unlockLink()
-		unlock()
 		return nil, err
 	}
-	unlockLink()
 
 	if reloaded, rerr := s.findServerRecord(rec.Id); rerr == nil {
 		rec = reloaded
 	}
-	unlock()
+	releaseLocks()
 
 	// 清理已不再被期望或 applied 引用的旧密钥（被 applied 引用的密钥会被 FindSecretReferences 保护）。
 	newSecretSet := toStringSet([]string{rec.GetString("auth_secret"), rec.GetString("tls_client_key")})

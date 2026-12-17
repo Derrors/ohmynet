@@ -1564,3 +1564,219 @@ func TestAgentFRPSHotSyncSerializesConcurrentABAAndOpDeleteTOCTOU(t *testing.T) 
 		}
 	})
 }
+
+func TestServerAgentLinkMutationsSerializeWithAgentFRPSHotSync(t *testing.T) {
+	ctx := context.Background()
+
+	setupAgentEnv := func(t *testing.T, nameSuffix string) (*tunnelTestEnv, *tunnel.Service, *hookedAgentProvider, string, string, string) {
+		t.Helper()
+		env := setupTunnelTestEnv(t)
+		tok7000 := env.createFRPSecret(t, "agent-link-tok-7000-"+nameSuffix, "tok-7000")
+		tok8443 := env.createFRPSecret(t, "agent-link-tok-8443-"+nameSuffix, "tok-8443")
+		caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+		agentsCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentRec := core.NewRecord(agentsCol)
+		agentRec.Set("name", "VPS-Link-"+nameSuffix)
+		agentRec.Set("url", "https://127.0.0.1:9443")
+		agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		agentRec.Set("enabled", true)
+		agentRec.Set("status", "online")
+		if err := env.app.Save(agentRec); err != nil {
+			t.Fatal(err)
+		}
+		agentID := agentRec.Id
+
+		prov := &hookedAgentProvider{
+			spec: &tunnel.AgentLinkedServerSpec{
+				AgentID:        agentID,
+				AgentName:      "VPS-Link-" + nameSuffix,
+				ServerAddr:     "127.0.0.1",
+				ServerPort:     7000,
+				AuthSecretID:   tok7000,
+				FRPSCACertPEM:  caPEM,
+				FRPSServerName: "frps.example.com",
+			},
+		}
+		svc := setupLoopbackTunnelService(t, env, prov)
+		return env, svc, prov, agentID, tok7000, tok8443
+	}
+
+	runConcurrentHotSync := func(
+		t *testing.T,
+		env *tunnelTestEnv,
+		svc *tunnel.Service,
+		prov *hookedAgentProvider,
+		agentID, tok8443 string,
+		mutate func() (string, error),
+	) {
+		t.Helper()
+		resolveEntered := make(chan struct{})
+		releaseResolve := make(chan struct{})
+		contendedCh := make(chan struct{})
+		var resolveFired, contendedOnce atomic.Bool
+
+		prov.mu.Lock()
+		prov.onResolve = func(_ *tunnel.AgentLinkedServerSpec) {
+			if resolveFired.CompareAndSwap(false, true) {
+				close(resolveEntered)
+				<-releaseResolve
+			}
+		}
+		prov.mu.Unlock()
+
+		svc.SetOnAgentSyncLockContendedHookForTest(func(aid string) {
+			if aid == agentID && contendedOnce.CompareAndSwap(false, true) {
+				close(contendedCh)
+			}
+		})
+		defer svc.SetOnAgentSyncLockContendedHookForTest(nil)
+
+		var mutatedSrvID string
+		var mutateErr error
+		mutateDone := make(chan struct{})
+		go func() {
+			mutatedSrvID, mutateErr = mutate()
+			close(mutateDone)
+		}()
+
+		select {
+		case <-resolveEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for mutation to resolve old agent spec")
+		}
+
+		// 在变更持有旧 Agent 派生值但尚未写库提交时，Agent 切到 8443 + tok8443 并触发热同步。
+		prov.mu.Lock()
+		prov.spec.ServerPort = 8443
+		prov.spec.AuthSecretID = tok8443
+		prov.mu.Unlock()
+
+		syncDone := make(chan struct{})
+		go func() {
+			svc.OnAgentFRPSConfigApplied(ctx, agentID)
+			close(syncDone)
+		}()
+
+		var sawContention bool
+		select {
+		case <-contendedCh:
+			sawContention = true
+			close(releaseResolve)
+		case <-syncDone:
+			close(releaseResolve)
+		case <-time.After(3 * time.Second):
+			close(releaseResolve)
+			t.Fatal("timed out waiting for OnAgentFRPSConfigApplied to contend or finish")
+		}
+
+		<-mutateDone
+		<-syncDone
+		if mutateErr != nil {
+			t.Fatalf("server mutation failed: %v", mutateErr)
+		}
+
+		rec, err := env.app.FindRecordById(collections.CollectionFRPServers, mutatedSrvID)
+		if err != nil {
+			t.Fatalf("reload server %s: %v", mutatedSrvID, err)
+		}
+		if rec.GetInt("server_port") != 8443 || rec.GetString("auth_secret") != tok8443 {
+			t.Fatalf("concurrent OnAgentFRPSConfigApplied skipped unlinked mutation and left stale agent config: port=%d secret=%s, want 8443/%s",
+				rec.GetInt("server_port"), rec.GetString("auth_secret"), tok8443)
+		}
+		if !sawContention {
+			t.Fatal("expected mutation and OnAgentFRPSConfigApplied to serialize on per-agent sync lock")
+		}
+	}
+
+	t.Run("create_server_serialized_with_hot_sync", func(t *testing.T) {
+		env, svc, prov, agentID, _, tok8443 := setupAgentEnv(t, "create")
+		dis := false
+		runConcurrentHotSync(t, env, svc, prov, agentID, tok8443, func() (string, error) {
+			srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+				Name:    "create-linked-srv",
+				AgentID: agentID,
+				Enabled: &dis,
+			})
+			if err != nil {
+				return "", err
+			}
+			return srv.ID, nil
+		})
+	})
+
+	t.Run("update_server_first_link_serialized_with_hot_sync", func(t *testing.T) {
+		env, svc, prov, agentID, _, tok8443 := setupAgentEnv(t, "update")
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:       "update-first-link-srv",
+			ServerAddr: "127.0.0.1",
+			ServerPort: 6000,
+			AuthMethod: "none",
+			Enabled:    &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runConcurrentHotSync(t, env, svc, prov, agentID, tok8443, func() (string, error) {
+			updated, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+				Name:    "update-first-link-srv",
+				AgentID: agentID,
+				Enabled: &dis,
+			})
+			if err != nil {
+				return "", err
+			}
+			return updated.ID, nil
+		})
+	})
+
+	t.Run("rollback_server_from_snapshot_restoring_agent_serialized_with_hot_sync", func(t *testing.T) {
+		env, svc, prov, agentID, tok7000, tok8443 := setupAgentEnv(t, "rollback")
+		// 模拟生产环境中 agent.CheckSecretReferences 对 frps token 密钥的保护，避免解绑发布时被孤儿清理误删。
+		env.secretSvc.RegisterRefChecker(func(_ context.Context, secretID string) ([]string, error) {
+			if secretID == tok7000 || secretID == tok8443 {
+				return []string{"agent_frps_config:" + agentID}, nil
+			}
+			return nil, nil
+		})
+		dis := false
+		srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+			Name:    "rollback-agent-srv",
+			AgentID: agentID,
+			Enabled: &dis,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		snaps, err := svc.ListServerSnapshots(ctx, srv.ID)
+		if err != nil || len(snaps) == 0 {
+			t.Fatalf("list snapshots: len=%d err=%v", len(snaps), err)
+		}
+		linkedSnapID := snaps[0].ID
+
+		// 解绑 Agent 并发布，使期望列与 applied 均不再关联该 Agent。
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+			Name:       "rollback-agent-srv",
+			ServerAddr: "127.0.0.1",
+			ServerPort: 6000,
+			AuthMethod: "none",
+			Enabled:    &dis,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		runConcurrentHotSync(t, env, svc, prov, agentID, tok8443, func() (string, error) {
+			if _, err := svc.RollbackServerFromSnapshot(ctx, "admin", "127.0.0.1", srv.ID, linkedSnapID); err != nil {
+				return "", err
+			}
+			return srv.ID, nil
+		})
+	})
+}
