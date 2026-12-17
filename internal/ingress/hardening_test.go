@@ -783,8 +783,10 @@ func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
 		if err := doH1Req(c1, br1); err != nil {
 			t.Fatalf("c1 first req: %v", err)
 		}
-		// 确保 c1 先于 c2 进入 StateIdle
-		time.Sleep(30 * time.Millisecond)
+		// 确定性等待 c1 已登记进入 StateIdle，确保其位于 idleList 队头（严格早于 c2）
+		waitForListenerState(t, svc, "c1 idle (active=1, idle=1)", func(lim *connLimiter) bool {
+			return lim.activeTotal == 1 && lim.idleList.Len() == 1
+		})
 
 		c2, err := tls.Dial("tcp", addr, tlsCfg)
 		if err != nil {
@@ -795,7 +797,9 @@ func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
 		if err := doH1Req(c2, br2); err != nil {
 			t.Fatalf("c2 first req: %v", err)
 		}
-		time.Sleep(30 * time.Millisecond)
+		waitForListenerState(t, svc, "c1+c2 idle (active=2, idle=2)", func(lim *connLimiter) bool {
+			return lim.activeTotal == 2 && lim.idleList.Len() == 2
+		})
 
 		// 全局名额已满（2/2）且 c1/c2 均为空闲保持连接：c3 必须在 2 秒期限内淘汰最早进入空闲的 c1 并成功获得 200，
 		// 同时 c2 保持存活；若去掉 ConnState 驱逐，c3 会卡在 2 秒超时失败而非苦等 120 秒 IdleTimeout。
@@ -1247,4 +1251,45 @@ func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
 			t.Fatalf("client read timed out before server closed slow-header connection: %v", readErr)
 		}
 	})
+}
+
+func waitForConnLimiterState(t *testing.T, lim *connLimiter, desc string, pred func(*connLimiter) bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		lim.mu.Lock()
+		ok := pred(lim)
+		lim.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	lim.mu.Lock()
+	active, idle := lim.activeTotal, lim.idleList.Len()
+	lim.mu.Unlock()
+	t.Fatalf("timed out waiting for connLimiter state %q (active=%d idle=%d)", desc, active, idle)
+}
+
+func waitForListenerState(t *testing.T, svc *Service, desc string, pred func(*connLimiter) bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.listenerMu.Lock()
+		var lim *connLimiter
+		if len(svc.listeners) > 0 && svc.listeners[0] != nil {
+			lim = svc.listeners[0].limiter
+		}
+		svc.listenerMu.Unlock()
+		if lim != nil {
+			lim.mu.Lock()
+			ok := pred(lim)
+			lim.mu.Unlock()
+			if ok {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for listener state %q", desc)
 }

@@ -48,8 +48,10 @@ func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	freshStart := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339Nano)
 
 	type phaseSpec struct {
-		wantURI string
-		frames  []mihomo.ConnectionsData
+		wantURI  string
+		wantUp   int64
+		wantDown int64
+		frames   []mihomo.ConnectionsData
 	}
 	mkConn := func(id, start string, up, down int64) mihomo.Connection {
 		return mihomo.Connection{
@@ -74,7 +76,9 @@ func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	// 合计精确应落库：upload = 300 + 700 = 1000, download = 900 + 2300 = 3200
 	phases := []phaseSpec{
 		{
-			wantURI: "/connections",
+			wantURI:  "/connections",
+			wantUp:   450,
+			wantDown: 1500,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1000, 5000),
@@ -87,7 +91,9 @@ func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 			},
 		},
 		{
-			wantURI: "/connections?interval=500",
+			wantURI:  "/connections?interval=500",
+			wantUp:   700,
+			wantDown: 2300,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1200, 5600),
@@ -96,7 +102,9 @@ func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 			},
 		},
 		{
-			wantURI: "/connections",
+			wantURI:  "/connections",
+			wantUp:   1000,
+			wantDown: 3200,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1300, 5900),
@@ -207,8 +215,18 @@ func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timeout waiting for phase %d", i)
 		}
-		// 留出时间让 collector 消费该段最后一帧再触发切换
-		time.Sleep(150 * time.Millisecond)
+		// 确定性轮询等待 collector 消费完该段最后一帧并刷盘，再触发下一次切换
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			sum, err := trafficSvc.GetSummary(ctx, inst, query.TimeRange{})
+			if err == nil && sum.TotalUpload >= phases[i].wantUp && sum.TotalDownload >= phases[i].wantDown {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		sum, _ := trafficSvc.GetSummary(ctx, inst, query.TimeRange{})
+		t.Fatalf("timeout waiting for collector to consume phase %d totals (want up>=%d down>=%d, got %+v)",
+			i, phases[i].wantUp, phases[i].wantDown, sum)
 	}
 
 	// Phase 0: 1000ms

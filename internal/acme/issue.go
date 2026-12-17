@@ -55,7 +55,15 @@ type IssueRequest struct {
 
 func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr error) {
 	issueMu := s.issueLockForCert(certID)
-	issueMu.Lock()
+	if !issueMu.TryLock() {
+		s.hookMu.RLock()
+		contendedFn := s.onIssueLockContendedHook
+		s.hookMu.RUnlock()
+		if contendedFn != nil {
+			contendedFn(certID)
+		}
+		issueMu.Lock()
+	}
 	defer issueMu.Unlock()
 	defer func() {
 		// 若签发失败（非跳过），在仍持有签发锁时执行一次受管导出残留恢复：

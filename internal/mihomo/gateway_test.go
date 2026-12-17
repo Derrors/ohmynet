@@ -354,8 +354,15 @@ func TestGatewaySingleflightInvalidationRaceAndFixed502Message(t *testing.T) {
 		}()
 	}
 	<-entered
-	// 给其余协程进入 singleflight 等待的机会
-	time.Sleep(30 * time.Millisecond)
+	// 确定性等待其余 4 个并发协程全部加入 singleflight 等待
+	sfDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sfDeadline) && svc.GatewayInflightWaiters(inst.ID, "proxies") < 4 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := svc.GatewayInflightWaiters(inst.ID, "proxies"); got != 4 {
+		close(gate)
+		t.Fatalf("expected 4 singleflight waiters, got %d", got)
+	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected concurrent misses coalesced to 1 upstream call, got %d", hits.Load())
 	}

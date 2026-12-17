@@ -96,11 +96,20 @@ func TestMockMihomoExactByteReconciliationWithCollector(t *testing.T) {
 		t.Fatalf("expected >= 8 ticks emitted, got %d", frozenStats.TicksEmitted)
 	}
 
-	// Give collector brief time to drain the final WS frame, then Stop -> final flush
-	time.Sleep(150 * time.Millisecond)
+	// 确定性轮询等待 collector 消费完冻结前最后一帧并刷盘，再调用 Stop 验证最终刷盘无重复无丢失
+	var dbUp, dbDown, dbConns int64
+	drainDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		if err := db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_stats WHERE instance_id='inst-mock'`).Scan(&dbUp, &dbDown, &dbConns); err != nil {
+			t.Fatal(err)
+		}
+		if dbUp == frozenStats.ObservableUploadEmitted && dbDown == frozenStats.ObservableDownloadEmitted && dbConns == frozenStats.ObservableConnections {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	col.Stop(ctx)
 
-	var dbUp, dbDown, dbConns int64
 	if err := db.ReadDB().QueryRow(`SELECT COALESCE(SUM(upload),0), COALESCE(SUM(download),0), COALESCE(SUM(connections),0) FROM minute_stats WHERE instance_id='inst-mock'`).Scan(&dbUp, &dbDown, &dbConns); err != nil {
 		t.Fatal(err)
 	}

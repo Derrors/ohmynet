@@ -111,10 +111,11 @@ type Service struct {
 	issueFunc                IssueFunc
 	registerAccountFunc      RegisterAccountFunc
 
-	hookMu                sync.RWMutex
-	onCertUpdated         func(ctx context.Context) error
-	dnsProviderReader     DNSProviderInfoReader
-	ingressHostnameReader IngressHostnameReader
+	hookMu                   sync.RWMutex
+	onCertUpdated            func(ctx context.Context) error
+	onIssueLockContendedHook func(certID string)
+	dnsProviderReader        DNSProviderInfoReader
+	ingressHostnameReader    IngressHostnameReader
 
 	certLocksMu       sync.Mutex
 	certIssueLocks    map[string]*sync.Mutex // 串行化单张证书的签发/续签（跨网络 I/O）

@@ -14,3 +14,17 @@ func (s *Service) SetCheckTargetIPForTest(fn func(netip.Addr) error) {
 func (s *Service) SetRootCAsForTest(pool *x509.CertPool) {
 	s.testRootCAs = pool
 }
+
+// SetOnOnlineJoinForTest 仅在单元测试编译期暴露，用于确定性观测单飞合并等待者加入时机。
+func (s *Service) SetOnOnlineJoinForTest(fn func()) {
+	s.inflightMu.Lock()
+	s.testOnOnlineJoin = fn
+	s.inflightMu.Unlock()
+}
+
+// OnlineQueueLenForTest 仅在单元测试编译期暴露，返回当前在线查询等待队列长度。
+func (s *Service) OnlineQueueLenForTest() int {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return len(s.queue)
+}

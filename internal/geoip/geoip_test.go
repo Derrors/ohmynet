@@ -319,6 +319,15 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 	blockGate = gate
 	blockGateMu.Unlock()
 
+	var joinedCount atomic.Int32
+	allJoined := make(chan struct{})
+	svc.SetOnOnlineJoinForTest(func() {
+		if joinedCount.Add(1) == 7 {
+			close(allJoined)
+		}
+	})
+	defer svc.SetOnOnlineJoinForTest(nil)
+
 	var wg sync.WaitGroup
 	results := make([]*geoip.Location, 8)
 	for i := 0; i < 8; i++ {
@@ -328,7 +337,12 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 			results[idx] = svc.Lookup(context.Background(), "1.1.1.1")
 		}(i)
 	}
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-allJoined:
+	case <-time.After(3 * time.Second):
+		close(gate)
+		t.Fatalf("timed out waiting for 7 singleflight joiners, got %d", joinedCount.Load())
+	}
 	close(gate)
 	blockGateMu.Lock()
 	blockGate = nil
@@ -556,8 +570,15 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 			results[idx] = svc.Lookup(context.Background(), target)
 		}(i, ip)
 	}
-	// 等排队 goroutine 全部入队后再切到 local 模式。
-	time.Sleep(50 * time.Millisecond)
+	// 确定性等待排队 goroutine 全部入队后再切到 local 模式。
+	qDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(qDeadline) && svc.OnlineQueueLenForTest() < len(queuedIPs) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := svc.OnlineQueueLenForTest(); got != len(queuedIPs) {
+		close(releaseGate)
+		t.Fatalf("expected %d queued lookups before mode switch, got %d", len(queuedIPs), got)
+	}
 
 	svc.UpdateConfig(geoip.Config{
 		Mode:         geoip.ModeLocal,

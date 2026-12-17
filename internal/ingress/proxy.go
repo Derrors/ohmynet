@@ -667,6 +667,7 @@ type activeListener struct {
 	boundAddr    string
 	server       *http.Server
 	rawListener  net.Listener
+	limiter      *connLimiter
 	frpLimiter   *frpLimitListener
 	done         chan struct{}
 	errMsg       string
@@ -1174,6 +1175,7 @@ func (s *Service) startListener(listenerType, addr string) (*activeListener, err
 		boundAddr:    tcpLn.Addr().String(),
 		server:       srv,
 		rawListener:  tlsLn,
+		limiter:      limiter,
 		frpLimiter:   frpLimiter,
 		done:         make(chan struct{}),
 	}

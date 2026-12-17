@@ -318,24 +318,55 @@ func TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		sendShortTCP(t, remotePortB, 1024, 3072)
 	}
-	time.Sleep(100 * time.Millisecond)
+
+	keyA := TunnelCounterKey{ServerID: "srvalpha0000001", ProxyName: "shared-web", ProxyType: "tcp"}
+	keyB := TunnelCounterKey{ServerID: "srvbeta00000002", ProxyName: "shared-web", ProxyType: "tcp"}
+	drainUntil := func(target map[TunnelCounterKey]InboundTunnelDelta) map[TunnelCounterKey]InboundTunnelDelta {
+		t.Helper()
+		acc := make(map[TunnelCounterKey]InboundTunnelDelta)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			for _, d := range eng.DrainInboundStats() {
+				k := TunnelCounterKey{ServerID: d.ServerID, ProxyName: d.ProxyName, ProxyType: d.ProxyType}
+				cur := acc[k]
+				cur.ServerID = d.ServerID
+				cur.ProxyName = d.ProxyName
+				cur.ProxyType = d.ProxyType
+				cur.Conns += d.Conns
+				cur.BytesIn += d.BytesIn
+				cur.BytesOut += d.BytesOut
+				acc[k] = cur
+			}
+			ready := true
+			for k, want := range target {
+				got := acc[k]
+				if got.Conns < want.Conns || got.BytesIn < want.BytesIn || got.BytesOut < want.BytesOut {
+					ready = false
+					break
+				}
+			}
+			if ready || !time.Now().Before(deadline) {
+				return acc
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	byKey := drainUntil(map[TunnelCounterKey]InboundTunnelDelta{
+		keyA: {Conns: 3, BytesIn: 3 * 4096, BytesOut: 3 * 8192},
+		keyB: {Conns: 2, BytesIn: 2 * 1024, BytesOut: 2 * 3072},
+	})
 
 	// 验证另一隔离 Engine2 没有任何串扰数据
 	if got := eng2.DrainInboundStats(); len(got) != 0 {
 		t.Fatalf("isolated engine2 leaked stats: %+v", got)
 	}
 
-	deltas := eng.DrainInboundStats()
-	byKey := make(map[TunnelCounterKey]InboundTunnelDelta, len(deltas))
-	for _, d := range deltas {
-		byKey[TunnelCounterKey{ServerID: d.ServerID, ProxyName: d.ProxyName, ProxyType: d.ProxyType}] = d
-	}
-
-	dA := byKey[TunnelCounterKey{ServerID: "srvalpha0000001", ProxyName: "shared-web", ProxyType: "tcp"}]
+	dA := byKey[keyA]
 	if dA.Conns != 3 || dA.BytesIn != 3*4096 || dA.BytesOut != 3*8192 {
 		t.Fatalf("alpha delta = %+v, want conns=3 in=%d out=%d", dA, 3*4096, 3*8192)
 	}
-	dB := byKey[TunnelCounterKey{ServerID: "srvbeta00000002", ProxyName: "shared-web", ProxyType: "tcp"}]
+	dB := byKey[keyB]
 	if dB.Conns != 2 || dB.BytesIn != 2*1024 || dB.BytesOut != 2*3072 {
 		t.Fatalf("beta delta = %+v, want conns=2 in=%d out=%d", dB, 2*1024, 2*3072)
 	}
@@ -355,16 +386,31 @@ func TestFRPCInboundAccountingMultiServerSameProxyNameAndRestart(t *testing.T) {
 	waitUntilProxyOnline(t, &obsMu, onlineMap, "srvalpha0000001/shared-web")
 
 	sendShortTCP(t, remotePortA, 4096, 8192)
-	time.Sleep(100 * time.Millisecond)
-
-	deltas2 := eng.DrainInboundStats()
-	if len(deltas2) != 1 || deltas2[0].ServerID != "srvalpha0000001" || deltas2[0].Conns != 1 || deltas2[0].BytesIn != 4096 || deltas2[0].BytesOut != 8192 {
-		t.Fatalf("post-restart delta = %+v, want 1 conn 4096/8192", deltas2)
+	byKey2 := drainUntil(map[TunnelCounterKey]InboundTunnelDelta{
+		keyA: {Conns: 1, BytesIn: 4096, BytesOut: 8192},
+	})
+	dA2 := byKey2[keyA]
+	if len(byKey2) != 1 || dA2.Conns != 1 || dA2.BytesIn != 4096 || dA2.BytesOut != 8192 {
+		t.Fatalf("post-restart delta = %+v, want 1 conn 4096/8192", byKey2)
 	}
 
 	// 验证删除服务器后：最后一次残留增量正常取出，随后桶被清理
 	sendShortTCP(t, remotePortB, 1024, 3072)
-	time.Sleep(100 * time.Millisecond)
+	// 等待计数落桶后再停机与标记删除，确保本次连接字节已全部计入注册表后再验收删除清理逻辑。
+	deadlineB := time.Now().Add(5 * time.Second)
+	for {
+		eng.InboundRegistry().mu.Lock()
+		ctrB := eng.InboundRegistry().counters[keyB]
+		readyB := ctrB != nil && ctrB.conns.Load() >= 1 && ctrB.bytesIn.Load() >= 1024 && ctrB.bytesOut.Load() >= 3072 && ctrB.activeConns.Load() == 0
+		eng.InboundRegistry().mu.Unlock()
+		if readyB {
+			break
+		}
+		if !time.Now().Before(deadlineB) {
+			t.Fatalf("timed out waiting for beta counter before delete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := eng.Stop("srvbeta00000002"); err != nil {
 		t.Fatalf("stop beta: %v", err)
 	}

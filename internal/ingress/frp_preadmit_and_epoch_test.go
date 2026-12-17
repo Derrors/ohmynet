@@ -198,8 +198,11 @@ func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 给服务端短暂调度窗口处理 Accept，再关闭全部客户端连接模拟对端断开。
-	time.Sleep(50 * time.Millisecond)
+	// 确定性等待至少 1 条突发连接进入 connLimiter 等待队列，再关闭全部客户端连接模拟对端断开。
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) && frpLn.limiter.waitersPeak.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(stopSampling)
 	<-sampleDone
 

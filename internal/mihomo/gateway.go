@@ -81,6 +81,7 @@ type gatewayCacheEntry struct {
 type gatewayInflight struct {
 	done    chan struct{}
 	gen     uint64
+	waiters int
 	payload []byte
 	err     error
 }
@@ -127,6 +128,7 @@ func (c *gatewayCache) getOrStart(instanceID, endpoint string) (cached []byte, h
 		delete(c.entries, k)
 	}
 	if existing, ok := c.inflight[k]; ok {
+		existing.waiters++
 		return nil, false, existing, nil, existing.gen
 	}
 	curGen := c.gen[instanceID]

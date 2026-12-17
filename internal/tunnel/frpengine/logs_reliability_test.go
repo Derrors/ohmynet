@@ -133,9 +133,18 @@ func TestEngineStopAllWaitsForInFlightReloadCallback(t *testing.T) {
 	eng.mu.Lock()
 	eng.instances["srvreload01"] = &instance{stopped: make(chan struct{})}
 	eng.mu.Unlock()
-	// 注入占位 svr 触发 Reconcile 进入 loader（此处直接验证 StopAll 与 reload timer 并发退出无竞争）。
+	// 注入占位实例触发 RequestReload，确定性等待防抖定时器触发完毕后再执行 StopAll 验证无竞争。
 	eng.RequestReload("srvreload01")
-	time.Sleep(30 * time.Millisecond)
+	reloadDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(reloadDeadline) {
+		eng.mu.Lock()
+		_, pending := eng.reloadTimers["srvreload01"]
+		eng.mu.Unlock()
+		if !pending {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	// 手动闭合 stopped 以便 StopAll 完成（因为本测试未启动真实 frpc）。
 	eng.mu.Lock()

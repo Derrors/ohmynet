@@ -50,9 +50,10 @@ type tunnelTestEnv struct {
 	tunnelSvc   *tunnel.Service
 	netMgr      *netx.Manager
 
-	dnsMu   sync.Mutex
-	dnsMap  map[string][]netip.Addr
-	dnsErrs map[string]error
+	dnsMu      sync.Mutex
+	dnsMap     map[string][]netip.Addr
+	dnsErrs    map[string]error
+	dnsEntered atomic.Pointer[chan struct{}]
 }
 
 type noopProxyStateBridge struct{}
@@ -155,6 +156,9 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		ResolveHostFunc: func(_ context.Context, host string) ([]netip.Addr, error) {
 			if ip, err := netip.ParseAddr(host); err == nil {
 				return []netip.Addr{ip.Unmap()}, nil
+			}
+			if chPtr := env.dnsEntered.Swap(nil); chPtr != nil {
+				close(*chPtr)
 			}
 			env.dnsMu.Lock()
 			defer env.dnsMu.Unlock()
@@ -842,12 +846,12 @@ func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
-	// 分配一个在 127.0.0.10 与 127.0.0.11 都空闲的端口
+	// 分配一个在 127.0.0.10 与 127.0.0.11 都空闲的端口（有限次重试，耗尽报错而非静默跳过）
 	var port int
-	for attempt := 0; attempt < 10; attempt++ {
+	for attempt := 0; attempt < 32; attempt++ {
 		ln, err := net.Listen("tcp", "127.0.0.10:0")
 		if err != nil {
-			t.Skipf("loopback alias 127.0.0.10 unavailable: %v", err)
+			t.Fatalf("loopback alias 127.0.0.10 unavailable: %v", err)
 		}
 		cand := ln.Addr().(*net.TCPAddr).Port
 		_ = ln.Close()
@@ -859,7 +863,7 @@ func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 		}
 	}
 	if port == 0 {
-		t.Skip("unable to allocate shared free port on 127.0.0.10 and 127.0.0.11")
+		t.Fatalf("unable to allocate shared free port on 127.0.0.10 and 127.0.0.11 after 32 attempts")
 	}
 
 	const tok = "dns-switch-tok"
@@ -1034,10 +1038,17 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
 			Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7443, AuthMethod: "none",
 		}); err != nil {
@@ -1062,11 +1073,18 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		in.Enabled = boolPtr(false)
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
 			env.dnsMu.Unlock()
@@ -1094,11 +1112,18 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		owner := "frp_server:" + srv.ID
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		if err := env.tunnelSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			env.dnsMu.Unlock()
 			t.Fatal(err)

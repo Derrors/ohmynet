@@ -87,7 +87,11 @@ func TestLogHubConcurrentSubUnsub(t *testing.T) {
 	}
 	hub.Close()
 	srv.CloseClientConnections()
-	time.Sleep(200 * time.Millisecond)
+	leakDeadline := time.Now().Add(3 * time.Second)
+	for goruntime.NumGoroutine() > before+3 && time.Now().Before(leakDeadline) {
+		goruntime.Gosched()
+		time.Sleep(10 * time.Millisecond)
+	}
 	if after := goruntime.NumGoroutine(); after > before+3 {
 		buf := make([]byte, 1<<16)
 		n := goruntime.Stack(buf, true)

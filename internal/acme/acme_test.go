@@ -1465,12 +1465,24 @@ func TestDeleteDuringIssueAndSchedulerSkipAlreadyRenewed(t *testing.T) {
 	<-inIssue
 
 	// 调度器启动巡检：在 Phase 0 读到 certRace 仍剩 5 天到期，于是进入 ApplyChange 等待签发锁
+	schedContended := make(chan struct{})
+	var contendedOnce sync.Once
+	svc.SetOnIssueLockContendedHook(func(cid string) {
+		if cid == certRace.ID {
+			contendedOnce.Do(func() { close(schedContended) })
+		}
+	})
+	defer svc.SetOnIssueLockContendedHook(nil)
+
 	schedDone := make(chan acme.RenewSummary, 1)
 	go func() {
 		schedDone <- svc.RenewDueCertificates(ctx)
 	}()
-	// 稍等让调度器进入 ApplyChange 的 issueLock 等待队列
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-schedContended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scheduler to contend on certificate issue lock")
+	}
 
 	// 放行手动续签完成（将 not_after 刷新为新的 +90 天），随后调度器拿到签发锁并重检
 	close(releaseIssue)
@@ -1554,7 +1566,7 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	addPending := func(certID, fqdn, val string) {
+	addPendingAt := func(certID, fqdn, val string, createdAt time.Time) {
 		t.Helper()
 		env.fakeStore.Seed(dnsProvID, provider.Record{
 			Zone:  "example.com",
@@ -1572,6 +1584,14 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		if err := env.app.Save(rec); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := env.app.DB().NewQuery(
+			`UPDATE acme_pending_txt SET created = {:ts} WHERE id = {:id}`,
+		).Bind(map[string]any{
+			"ts": createdAt.UTC().Format("2006-01-02 15:04:05.000Z"),
+			"id": rec.Id,
+		}).Execute(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	hasVal := func(fqdn, val string) bool {
@@ -1583,15 +1603,14 @@ func TestStartupCleanupSkipsConcurrentIssuanceAndPostStartTXT(t *testing.T) {
 		return false
 	}
 
-	// 1) 早于启动时刻的两条残留记录（certA 无锁，certB 即将进入签发持锁）
-	addPending(certA.ID, "_acme-challenge.stale.example.com", "val-before-start")
-	addPending(certB.ID, "_acme-challenge.active.example.com", "val-locked-cert")
-
-	// 2) 记录进程启动分界点，并在其后写入一条模拟启动后首次签发产生的记录
-	time.Sleep(20 * time.Millisecond)
 	startedAt := time.Now().UTC()
-	time.Sleep(20 * time.Millisecond)
-	addPending(certA.ID, "_acme-challenge.stale.example.com", "val-after-start")
+
+	// 1) 早于启动时刻的两条残留记录（certA 无锁，certB 即将进入签发持锁）
+	addPendingAt(certA.ID, "_acme-challenge.stale.example.com", "val-before-start", startedAt.Add(-10*time.Second))
+	addPendingAt(certB.ID, "_acme-challenge.active.example.com", "val-locked-cert", startedAt.Add(-5*time.Second))
+
+	// 2) 晚于进程启动分界点写入的记录（模拟启动后首次签发产生）
+	addPendingAt(certA.ID, "_acme-challenge.stale.example.com", "val-after-start", startedAt.Add(10*time.Second))
 
 	// 3) certB 持有签发锁，并发执行启动清理
 	issueDone := make(chan error, 1)
