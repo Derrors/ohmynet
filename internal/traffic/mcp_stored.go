@@ -131,6 +131,17 @@ func (s *Service) GetSummaryStored(ctx context.Context, instanceRef string, from
 // GetTopStored 供 M6c MCP 只读工具按维度查询 Top N 排行（D4：纯读 SQLite 与内存增量，零网络 I/O）。
 func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension string, from, to *time.Time, limit int) (*StoredTopResult, error) {
 	dim := strings.ToLower(strings.TrimSpace(dimension))
+	var deviceIdxFn DeviceIPIndexReader
+	switch dim {
+	case "domain", "ip", "proxy", "rule", "country":
+	case "device":
+		deviceIdxFn = s.getDeviceIPIndexReader()
+		if deviceIdxFn == nil {
+			return nil, fmt.Errorf("%w: DeviceIPIndexReader", ErrDependencyMissing)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported traffic top dimension %q", dimension)
+	}
 	if limit < 1 {
 		limit = 50
 	}
@@ -309,27 +320,21 @@ func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension strin
 		return nil, fmt.Errorf("unsupported traffic top dimension %q", dimension)
 	}
 
-	if dim == "device" {
-		idxFn := s.getDeviceIPIndexReader()
-		if idxFn == nil {
-			return nil, fmt.Errorf("%w: DeviceIPIndexReader", ErrDependencyMissing)
-		}
-		if len(res.Items) > 0 {
-			byIP, dErr := idxFn(ctx)
-			if dErr != nil {
-				s.logger.Warn("enrich top device traffic with stored device names failed", "error", dErr)
-			} else if len(byIP) > 0 {
-				for i := range res.Items {
-					normIP := canonicalTrafficIP(res.Items[i].Key)
-					if d, ok := byIP[normIP]; ok {
-						res.Items[i].Label = d.Name
-						if res.Items[i].Extra == nil {
-							res.Items[i].Extra = map[string]any{}
-						}
-						res.Items[i].Extra["device_id"] = d.ID
-						res.Items[i].Extra["device_name"] = d.Name
-						res.Items[i].Extra["device_kind"] = d.Kind
+	if dim == "device" && len(res.Items) > 0 {
+		byIP, dErr := deviceIdxFn(ctx)
+		if dErr != nil {
+			s.logger.Warn("enrich top device traffic with stored device names failed", "error", dErr)
+		} else if len(byIP) > 0 {
+			for i := range res.Items {
+				normIP := canonicalTrafficIP(res.Items[i].Key)
+				if d, ok := byIP[normIP]; ok {
+					res.Items[i].Label = d.Name
+					if res.Items[i].Extra == nil {
+						res.Items[i].Extra = map[string]any{}
 					}
+					res.Items[i].Extra["device_id"] = d.ID
+					res.Items[i].Extra["device_name"] = d.Name
+					res.Items[i].Extra["device_kind"] = d.Kind
 				}
 			}
 		}

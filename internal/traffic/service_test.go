@@ -1256,4 +1256,50 @@ func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
 	if _, err := env.trafficSvc.GetTopStored(ctx, env.instID, "device", nil, nil, 10); err != nil {
 		t.Fatalf("expected GetTopStored(device) with DeviceIPIndexReader to succeed, got %v", err)
 	}
+
+	// 3. 空库（零 mihomo 实例，instanceRef="" 早退路径）也必须在 ResolveInstance 前先校验维度合法性与 DeviceIPIndexReader 必需依赖。
+	emptyRoot := t.TempDir()
+	emptyApp := pbtest.NewAppAt(t, filepath.Join(emptyRoot, "pb_data"))
+	emptyNetMgr := netx.NewManager(netx.Config{
+		OverrideSourceV4: netip.MustParseAddr("192.168.1.10"),
+	})
+	emptyAudit := audit.NewService(emptyApp, nil)
+	emptyMihomo, err := mihomo.NewService(mihomo.ServiceConfig{
+		App:    emptyApp,
+		NetMgr: emptyNetMgr,
+		Audit:  emptyAudit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(emptyMihomo.Stop)
+	emptyTraffic, err := traffic.NewService(traffic.ServiceConfig{
+		App:         emptyApp,
+		DataRootDir: emptyRoot,
+		Mihomo:      emptyMihomo,
+		NetMgr:      emptyNetMgr,
+		Audit:       emptyAudit,
+		UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(emptyTraffic.Stop)
+
+	if _, err := emptyTraffic.GetTopStored(ctx, "", "invalid_dim", nil, nil, 10); err == nil || !strings.Contains(err.Error(), "unsupported traffic top dimension") {
+		t.Errorf("expected GetTopStored on empty store with invalid dimension to return error, got %v", err)
+	}
+	if _, err := emptyTraffic.GetTopStored(ctx, "", "device", nil, nil, 10); !errors.Is(err, traffic.ErrDependencyMissing) {
+		t.Fatalf("expected GetTopStored(device) on empty store without DeviceIPIndexReader to return ErrDependencyMissing, got %v", err)
+	}
+	emptyTraffic.SetDeviceIPIndexReader(func(context.Context) (map[string]traffic.DeviceIPSummary, error) {
+		return map[string]traffic.DeviceIPSummary{}, nil
+	})
+	emptyRes, err := emptyTraffic.GetTopStored(ctx, "", "device", nil, nil, 10)
+	if err != nil {
+		t.Fatalf("expected GetTopStored(device) on empty store with DeviceIPIndexReader to return empty result, got err=%v", err)
+	}
+	if emptyRes == nil || emptyRes.Dimension != "device" || len(emptyRes.Items) != 0 {
+		t.Fatalf("unexpected empty store result: %+v", emptyRes)
+	}
 }
