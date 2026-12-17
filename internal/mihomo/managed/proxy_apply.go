@@ -35,6 +35,15 @@ type ProxyInstanceState struct {
 	LastApplyState  ProxyApplyState
 }
 
+// ApplyWarningsBaseline 描述产生告警的该次托管/代理应用所基于的实例状态基线，
+// 供 proxy 模块在写入非空告警时在写事务内防并发复位覆盖。
+type ApplyWarningsBaseline struct {
+	CheckPaths      bool
+	ConfigPath      string
+	ReloadPath      string
+	RequireFullMode bool
+}
+
 // ProxyStateBridge 由组合根注入（由 proxy 模块实现），供 managed 模块读取接管模式与已部署状态，
 // 并在成功写入配置后推进已部署状态，确保 managed 不直接读写 proxy_instance_settings。
 // 该接口为 managed.Service 的必需依赖。
@@ -42,7 +51,7 @@ type ProxyStateBridge interface {
 	GetProxyState(ctx context.Context, instanceID string) (ProxyInstanceState, error)
 	AdvanceProxyApplySHA(ctx context.Context, instanceID, expectedBeforeSHA, afterSHA string) error
 	SaveProxyFullApplyState(ctx context.Context, instanceID, afterSHA string, nextState *ProxyApplyState) error
-	RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) error
+	RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning, baseline ApplyWarningsBaseline) error
 }
 
 func countYAMLProviderNodes(raw []byte) int {

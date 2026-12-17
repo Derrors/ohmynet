@@ -448,7 +448,12 @@ func (s *Service) evaluateAndMaybeAutoApplySubscriptionLocked(
 			})
 		}
 	}
-	s.recordApplyWarningsBestEffort(ctx, inst.ID, out.WarningCodes)
+	s.recordApplyWarningsBestEffort(ctx, inst.ID, out.WarningCodes, ApplyWarningsBaseline{
+		CheckPaths:      true,
+		ConfigPath:      inst.ConfigPath,
+		ReloadPath:      inst.ReloadPath,
+		RequireFullMode: true,
+	})
 	s.markInstanceApplied(inst.ID)
 	out.Applied = true
 	out.Reason = formatAutoApplySuccessReason(out.Warnings, out.WarningCodes)

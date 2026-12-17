@@ -325,4 +325,62 @@ func TestManagedApplyStateSaveFailureReturnsStructuredWarning(t *testing.T) {
 			t.Fatalf("expected clean auto-apply to clear persisted warnings, got %d remaining", remainingWarns)
 		}
 	})
+
+	t.Run("manual_apply_plan_records_and_clears_warnings_including_off_mode", func(t *testing.T) {
+		app, svc, _, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
+		baseYAML := "mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n"
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		_ = app
+
+		// 场景 1：proxy_mode=off 且存在历史告警时，手动执行一次无告警的托管块 ApplyPlan 必须清除旧告警。
+		proxyState.setState(instID, managed.ProxyInstanceState{ProxyMode: "off"})
+		if err := proxyState.RecordApplyWarnings(ctx, instID, []reconcile.StepWarning{
+			{Code: managed.WarnProxyApplyStateSaveFailed, Params: map[string]any{"error": "old warning"}},
+		}, managed.ApplyWarningsBaseline{}); err != nil {
+			t.Fatal(err)
+		}
+
+		prevOff, err := svc.PreviewApply(ctx, instID)
+		if err != nil {
+			t.Fatalf("PreviewApply (off mode): %v", err)
+		}
+		if _, err := svc.ApplyPlan(ctx, "admin1", "192.0.2.1", instID, prevOff.PlanID); err != nil {
+			t.Fatalf("ApplyPlan (off mode): %v", err)
+		}
+		proxyState.mu.Lock()
+		remainingAfterOffApply := append([]reconcile.StepWarning(nil), proxyState.lastWarns[instID]...)
+		proxyState.mu.Unlock()
+		if len(remainingAfterOffApply) != 0 {
+			t.Fatalf("expected clean manual ApplyPlan in proxy_mode=off to clear persisted warnings, got %+v", remainingAfterOffApply)
+		}
+
+		// 场景 2：手动 ApplyPlan 产生步骤告警时必须通过 RecordApplyWarnings 持久化。
+		if _, err := svc.CreateEntry(ctx, "admin1", "192.0.2.1", instID, managed.EntryInput{
+			Kind:  managed.KindFakeIPFilter,
+			Value: "manual.example.com",
+		}); err != nil {
+			t.Fatalf("CreateEntry: %v", err)
+		}
+		proxyState.setState(instID, managed.ProxyInstanceState{
+			ProxyMode:       "full",
+			LastApplySHA256: managed.SHA256Hex([]byte(baseYAML)),
+		})
+		proxyState.advErr = errors.New("simulated advance sha failure on manual apply")
+
+		prevWarn, err := svc.PreviewApply(ctx, instID)
+		if err != nil {
+			t.Fatalf("PreviewApply (warn): %v", err)
+		}
+		if _, err := svc.ApplyPlan(ctx, "admin1", "192.0.2.1", instID, prevWarn.PlanID); err != nil {
+			t.Fatalf("ApplyPlan (warn): %v", err)
+		}
+		proxyState.mu.Lock()
+		recordedWarns := append([]reconcile.StepWarning(nil), proxyState.lastWarns[instID]...)
+		proxyState.mu.Unlock()
+		if len(recordedWarns) != 1 || recordedWarns[0].Code != managed.WarnProxyApplyStateSaveFailed {
+			t.Fatalf("expected manual ApplyPlan to persist step warning %q, got %+v", managed.WarnProxyApplyStateSaveFailed, recordedWarns)
+		}
+	})
 }

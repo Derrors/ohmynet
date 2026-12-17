@@ -156,24 +156,26 @@ type Service struct {
 	planTTL             time.Duration
 	now                 func() time.Time
 
-	console                       *consoleState
-	subLimit                      *subFailRateLimiter
-	subLocalWarn                  *netx.PeerWarnDeduper
-	subCache                      *deviceSubCache
-	subPanic                      func()              // 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复
-	beforeSaveDeployedHook        func(instID string) // 仅供内部单测注入 Apply 与自动应用交错同步点
-	beforeSubFetchUpdate          func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
-	beforeApplySettingsTxHook     func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
-	beforeAdvanceApplySHAHook     func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
-	beforeSaveFullApplyStateHook  func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
-	beforeImportRoundTripSaveHook func(instID string) // 仅供并发测试在导入往返结果写回前注入同步点
-	onInstanceLockContendedHook   func(instID string) // 仅供并发测试观察第二个调用方在实例锁上进入等待
+	console                         *consoleState
+	subLimit                        *subFailRateLimiter
+	subLocalWarn                    *netx.PeerWarnDeduper
+	subCache                        *deviceSubCache
+	subPanic                        func()              // 仅供内部单测注入 /sub/ handler panic 验证脱敏恢复
+	beforeSaveDeployedHook          func(instID string) // 仅供内部单测注入 Apply 与自动应用交错同步点
+	beforeSubFetchUpdate            func(subID string)  // 仅供内部单测在拉取统计定向 UPDATE 前注入并发轮换/停用
+	beforeApplySettingsTxHook       func(instID string) // 仅供并发测试在 ApplyInstanceSettings 持锁后进入事务前注入同步点
+	beforeAdvanceApplySHAHook       func(instID string) // 仅供并发测试在 AdvanceProxyApplySHA 进入事务前注入同步点
+	beforeSaveFullApplyStateHook    func(instID string) // 仅供并发测试在 SaveProxyFullApplyState 进入事务前注入同步点
+	beforeImportRoundTripSaveHook   func(instID string) // 仅供并发测试在导入往返结果写回前注入同步点
+	beforeRecordApplyWarningsTxHook func(instID string) // 仅供并发测试在 RecordApplyWarnings 进入事务前注入同步点
+	onInstanceLockContendedHook     func(instID string) // 仅供并发测试观察第二个调用方在实例锁上进入等待
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
 
-	applyWarningsMu sync.RWMutex
-	applyWarnings   map[string]applyWarningsEntry
+	applyWarningsMu  sync.RWMutex
+	applyWarnings    map[string]applyWarningsEntry
+	applyWarningsGen map[string]uint64
 
 	pendingCleanupMu sync.Mutex
 
@@ -471,12 +473,15 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 				}
 			} else {
 				rec.Set("auto_apply_subscriptions", false)
-				// 切出 full 模式时清空 deployed_ref 并由事务后清理对应加密记录，避免后续重导再切回 full 下发旧记录。
+				// 切出 full 模式时清空 deployed_ref 与历史应用告警，避免后续重导再切回 full 下发旧记录或残留不可操作告警。
 				st := cur.LastApplyState
-				if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" {
+				if strings.TrimSpace(st.DeployedRef) != "" || st.DeployedAt != "" ||
+					len(st.LastApplyWarnings) > 0 || st.LastApplyWarningsAt != "" {
 					oldDeployedRef = strings.TrimSpace(st.DeployedRef)
 					st.DeployedRef = ""
 					st.DeployedAt = ""
+					st.LastApplyWarnings = nil
+					st.LastApplyWarningsAt = ""
 					rec.Set("last_apply_state", st)
 				}
 			}
@@ -489,6 +494,7 @@ func (s *Service) SwitchProxyMode(ctx context.Context, actor, ip, instanceID, ta
 	}
 
 	if mode == ProxyModeOff {
+		s.clearMemoryApplyWarnings(inst.ID)
 		if oldDeployedRef != "" && s.secrets != nil {
 			_ = s.secrets.Delete(ctx, actor, ip, oldDeployedRef)
 		}
@@ -768,6 +774,7 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 	}
 
 	s.plans.DeleteScope(id)
+	s.clearMemoryApplyWarnings(id)
 	s.invalidateDeviceSubCacheForInstance(id)
 	s.clearInstanceDirty(id)
 

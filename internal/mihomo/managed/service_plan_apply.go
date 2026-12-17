@@ -141,6 +141,8 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		instanceName:       inst.GetString("name"),
 		target:             target,
 		snapshotTarget:     snapTarget,
+		configPath:         configPath,
+		reloadPath:         strings.TrimSpace(inst.GetString("reload_path")),
 		mode:               "rollback",
 		rollbackSnapshotID: snap.ID,
 		beforeSHA256:       curInspected.SHA256,
@@ -245,6 +247,8 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		instanceName:       inst.GetString("name"),
 		target:             target,
 		snapshotTarget:     snapTarget,
+		configPath:         configPath,
+		reloadPath:         strings.TrimSpace(inst.GetString("reload_path")),
 		mode:               "apply",
 		beforeSHA256:       editRes.BeforeSHA256,
 		afterSHA256:        editRes.AfterSHA256,
@@ -311,6 +315,21 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 
 	res, execErr := s.reconciler.Execute(ctx, actor, &execPlan)
 
+	// 托管块手动或自动应用成功时，持实例锁同步记录/清除结构化告警（无告警时清除历史告警），
+	// 并携带本次应用的路径基线防止覆盖并发实例复位。
+	if execErr == nil {
+		if ps, psErr := s.requireProxyStateBridge(); psErr == nil {
+			stepWarns := collectReconcileStepWarnings(res)
+			if recErr := ps.RecordApplyWarnings(ctx, pending.instanceID, stepWarns, ApplyWarningsBaseline{
+				CheckPaths: true,
+				ConfigPath: pending.configPath,
+				ReloadPath: pending.reloadPath,
+			}); recErr != nil {
+				s.logger.Warn("failed to persist managed apply warnings to proxy instance settings", "instance_id", pending.instanceID, "error", recErr)
+			}
+		}
+	}
+
 	// 额外记录一条含操作者 IP 的摘要审计（绝不含正文）
 	auditResult := audit.ResultOK
 	if execErr != nil {
@@ -348,6 +367,8 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	if err != nil {
 		return err
 	}
+	pending.configPath = configPath
+	pending.reloadPath = strings.TrimSpace(inst.GetString("reload_path"))
 
 	// 第 1 步：前置哈希检查（同时读取权限与属主，拒绝符号链接 S11）
 	origBytes, origStat, err := readRegularConfigFile(configPath)

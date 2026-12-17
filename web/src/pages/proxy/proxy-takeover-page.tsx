@@ -265,9 +265,20 @@ export function ProxyTakeoverPage() {
                 <li key={`${w.code}-${idx}`}>{formatM3aWarning(t, w)}</li>
               ))}
             </ul>
-            <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
-              {t("proxy.takeover.persistedWarningsHint")}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
+                {!manageEnabled
+                  ? t("proxy.takeover.persistedWarningsHintUnmanaged")
+                  : isFullMode
+                    ? t("proxy.takeover.persistedWarningsHint")
+                    : t("proxy.takeover.persistedWarningsHintOffMode")}
+              </p>
+              {(!manageEnabled || !isFullMode) && (
+                <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                  <Link to="/settings/mihomo">{t("proxy.goMihomoSettings")}</Link>
+                </Button>
+              )}
+            </div>
           </CardContent>
         </Card>
       )}

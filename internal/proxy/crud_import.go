@@ -349,6 +349,19 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		return nil, fmt.Errorf("persist imported proxy baseline: %w", err)
 	}
 
+	// 第一事务已提交并删除旧来源/规则提供者记录：无论后续往返验证写回事务是否遇并发冲突，
+	// 均须立即尽力清理不再被引用的旧凭据密钥（secretSvc.Delete 内置引用检查保证安全），避免孤儿密钥泄漏。
+	if s.secrets != nil && len(supersededSecretIDs) > 0 {
+		seen := make(map[string]bool, len(supersededSecretIDs))
+		for _, sid := range supersededSecretIDs {
+			if seen[sid] {
+				continue
+			}
+			seen[sid] = true
+			_ = s.secrets.Delete(ctx, actor, ip, sid)
+		}
+	}
+
 	// 事务提交后，必须从数据库重新装配并编译（真实模拟 Apply 写出内容），再与原 config.yaml 做语义往返比较，
 	// 防止 JSON/加密落库过程造成类型或精度失真却误判 round_trip_ok=true。
 	origFileProviders := make(map[string][]byte)
@@ -434,18 +447,6 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 			return nil, saveErr
 		}
 		return nil, fmt.Errorf("update import round-trip result: %w", saveErr)
-	}
-
-	// S4：事务成功提交后，尽力清理不再被任何来源/规则提供者引用的旧孤儿密钥（secretSvc.Delete 内置引用检查保证安全）。
-	if s.secrets != nil && len(supersededSecretIDs) > 0 {
-		seen := make(map[string]bool, len(supersededSecretIDs))
-		for _, sid := range supersededSecretIDs {
-			if seen[sid] {
-				continue
-			}
-			seen[sid] = true
-			_ = s.secrets.Delete(ctx, actor, ip, sid)
-		}
 	}
 
 	// 重新导入成功后清空旧的已部署记录引用并删除对应密钥，避免切回 full 模式后下发导入前的旧记录。

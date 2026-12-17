@@ -266,11 +266,16 @@ func (a *managedProxyStateBridge) SaveProxyFullApplyState(ctx context.Context, i
 	return a.svc.SaveProxyFullApplyState(ctx, instanceID, afterSHA, converted)
 }
 
-func (a *managedProxyStateBridge) RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+func (a *managedProxyStateBridge) RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning, baseline managed.ApplyWarningsBaseline) error {
 	if a.svc == nil {
 		return fmt.Errorf("%w: proxy service is nil", managed.ErrDependencyMissing)
 	}
-	return a.svc.RecordApplyWarnings(ctx, instanceID, warnings)
+	return a.svc.RecordApplyWarnings(ctx, instanceID, warnings, proxy.ApplyWarningsBaseline{
+		CheckPaths:      baseline.CheckPaths,
+		ConfigPath:      baseline.ConfigPath,
+		ReloadPath:      baseline.ReloadPath,
+		RequireFullMode: baseline.RequireFullMode,
+	})
 }
 
 // NewRuntimeConsoleBridge 构造将 mihomo 运行时客户端、LogHub 与 Hub 适配为 proxy.RuntimeConsoleBridge 的桥接实例。

@@ -223,7 +223,12 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 			})
 		}
 	}
-	s.recordApplyWarningsBestEffort(ctx, inst.ID, warningCodes)
+	s.recordApplyWarningsBestEffort(ctx, inst.ID, warningCodes, ApplyWarningsBaseline{
+		CheckPaths:      true,
+		ConfigPath:      inst.ConfigPath,
+		ReloadPath:      inst.ReloadPath,
+		RequireFullMode: true,
+	})
 	s.markInstanceApplied(inst.ID)
 	return &ApplyResponse{
 		PlanID:            pending.id,
@@ -498,7 +503,12 @@ func (s *Service) OnManagedDirectRulesChanged(ctx context.Context, actor, instan
 			})
 		}
 	}
-	s.recordApplyWarningsBestEffort(ctx, inst.ID, stepWarns)
+	s.recordApplyWarningsBestEffort(ctx, inst.ID, stepWarns, ApplyWarningsBaseline{
+		CheckPaths:      true,
+		ConfigPath:      inst.ConfigPath,
+		ReloadPath:      inst.ReloadPath,
+		RequireFullMode: true,
+	})
 	s.markInstanceApplied(inst.ID)
 	return pending.id, false, true, false, "", "", "", stepWarns
 }

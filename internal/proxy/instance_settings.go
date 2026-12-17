@@ -89,6 +89,16 @@ func cloneStepWarnings(in []reconcile.StepWarning) []reconcile.StepWarning {
 	return out
 }
 
+// ApplyWarningsBaseline 描述产生告警的该次应用所基于的实例状态基线。
+// RecordApplyWarnings 在写入非空告警前会在同一写事务内重读实例与设置并核对基线，
+// 防止覆盖并发路径变更、关闭 manage_config 或退出接管模式触发的复位。
+type ApplyWarningsBaseline struct {
+	CheckPaths      bool
+	ConfigPath      string
+	ReloadPath      string
+	RequireFullMode bool
+}
+
 func (s *Service) getMemoryApplyWarnings(instanceID string) ([]reconcile.StepWarning, string) {
 	s.applyWarningsMu.RLock()
 	defer s.applyWarningsMu.RUnlock()
@@ -99,13 +109,49 @@ func (s *Service) getMemoryApplyWarnings(instanceID string) ([]reconcile.StepWar
 	return cloneStepWarnings(ent.warnings), ent.at
 }
 
-func (s *Service) setMemoryApplyWarnings(instanceID string, warnings []reconcile.StepWarning, at string) {
+func (s *Service) getMemoryApplyWarningsGen(instanceID string) uint64 {
+	s.applyWarningsMu.RLock()
+	defer s.applyWarningsMu.RUnlock()
+	return s.applyWarningsGen[strings.TrimSpace(instanceID)]
+}
+
+func (s *Service) clearMemoryApplyWarnings(instanceID string) {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
 		return
 	}
 	s.applyWarningsMu.Lock()
 	defer s.applyWarningsMu.Unlock()
+	if s.applyWarningsGen == nil {
+		s.applyWarningsGen = make(map[string]uint64)
+	}
+	s.applyWarningsGen[id]++
+	delete(s.applyWarnings, id)
+}
+
+func (s *Service) clearMemoryApplyWarningsIfGen(instanceID string, expectedGen uint64) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.applyWarningsMu.Lock()
+	defer s.applyWarningsMu.Unlock()
+	if s.applyWarningsGen[id] != expectedGen {
+		return
+	}
+	delete(s.applyWarnings, id)
+}
+
+func (s *Service) setMemoryApplyWarningsIfGen(instanceID string, expectedGen uint64, warnings []reconcile.StepWarning, at string) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return
+	}
+	s.applyWarningsMu.Lock()
+	defer s.applyWarningsMu.Unlock()
+	if s.applyWarningsGen[id] != expectedGen {
+		return
+	}
 	if s.applyWarnings == nil {
 		s.applyWarnings = make(map[string]applyWarningsEntry)
 	}
@@ -158,9 +204,9 @@ func (s *Service) getInstanceSettings(qApp core.App, instanceID string) (Instanc
 	return decodeInstanceSettingsRecord(rec), nil
 }
 
-// upsertInstanceSettingsInTx 在给定事务内读取或首次创建 proxy_instance_settings 并执行变更。
-// 所有创建该记录的写入路径均在 SQLite 单写事务内执行且受 proxy.instanceLock 串行化
-// （事务内复位钩子仅经由 updateInstanceSettingsIfExistsInTx 更新既有行），因此不会发生并发首次创建冲突。
+// upsertInstanceSettingsInTx 在给定数据库写事务内读取或首次创建 proxy_instance_settings 并执行变更。
+// 调用方不要求持有 proxy.instanceLock（例如托管块应用后的 RecordApplyWarnings 为避免锁序环不持该锁），
+// 并发首次创建由 SQLite 写事务串行化及 instance 唯一索引共同保证一致性。
 func (s *Service) upsertInstanceSettingsInTx(
 	txApp core.App,
 	instanceID string,
@@ -317,23 +363,24 @@ func (s *Service) SaveProxyFullApplyState(_ context.Context, instanceID, afterSH
 }
 
 // RecordApplyWarnings 持久化最近一次应用（含后台自动应用与手动应用）的结构化告警及时间：
-// 当 warnings 非空时写入 proxy_instance_settings.last_apply_state 并同步内存兜底镜像，保留至下一次无告警成功应用；
-// 当 warnings 为空时同时清空数据库与内存中的历史告警。不获取 proxy 实例锁，可在托管块或代理写入完成后安全调用。
-func (s *Service) RecordApplyWarnings(_ context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+//   - 当 warnings 非空时，在写事务内重读实例并校验 manage_config=true 及可选的状态基线（路径与接管模式），
+//     防止覆盖并发实例复位或删实例操作；落库成功则直接以数据库为准并清理内存兜底，仅当基线通过但落库瞬时失败时写入内存兜底镜像；
+//   - 当 warnings 为空时，同时清空数据库与内存中的历史告警。
+//
+// 不获取 proxy 实例锁，可在托管块或代理写入完成后安全调用。
+func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, warnings []reconcile.StepWarning, baseline ...ApplyWarningsBaseline) error {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {
 		return nil
 	}
-	nowStr := ""
-	cleaned := cloneStepWarnings(warnings)
-	if len(cleaned) > 0 {
-		nowStr = s.now().UTC().Format(time.RFC3339)
+	var base ApplyWarningsBaseline
+	if len(baseline) > 0 {
+		base = baseline[0]
 	}
-	s.setMemoryApplyWarnings(id, cleaned, nowStr)
-
-	return s.app.RunInTransaction(func(txApp core.App) error {
-		if len(cleaned) == 0 {
-			_, _, err := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+	cleaned := cloneStepWarnings(warnings)
+	if len(cleaned) == 0 {
+		err := s.app.RunInTransaction(func(txApp core.App) error {
+			_, _, uErr := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
 				if len(cur.LastApplyState.LastApplyWarnings) == 0 && cur.LastApplyState.LastApplyWarningsAt == "" {
 					return false, nil
 				}
@@ -343,9 +390,46 @@ func (s *Service) RecordApplyWarnings(_ context.Context, instanceID string, warn
 				rec.Set("last_apply_state", st)
 				return true, nil
 			})
-			return err
+			return uErr
+		})
+		s.clearMemoryApplyWarnings(id)
+		return err
+	}
+
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	startGen := s.getMemoryApplyWarningsGen(id)
+	if s.beforeRecordApplyWarningsTxHook != nil {
+		s.beforeRecordApplyWarningsTxHook(id)
+	}
+
+	baselineRejected := false
+	baselineVerified := false
+	txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		txInst, iErr := s.getInstanceInTx(ctx, txApp, id)
+		if iErr != nil {
+			if errors.Is(iErr, ErrNotFound) {
+				baselineRejected = true
+				return nil
+			}
+			return iErr
+		}
+		if !txInst.ManageConfig {
+			baselineRejected = true
+			return nil
+		}
+		if base.CheckPaths {
+			if strings.TrimSpace(txInst.ConfigPath) != strings.TrimSpace(base.ConfigPath) ||
+				strings.TrimSpace(txInst.ReloadPath) != strings.TrimSpace(base.ReloadPath) {
+				baselineRejected = true
+				return nil
+			}
 		}
 		_, err := s.upsertInstanceSettingsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			if base.RequireFullMode && cur.ProxyMode != ProxyModeFull {
+				baselineRejected = true
+				return false, nil
+			}
+			baselineVerified = true
 			st := cur.LastApplyState
 			st.LastApplyWarnings = cleaned
 			st.LastApplyWarningsAt = nowStr
@@ -354,10 +438,21 @@ func (s *Service) RecordApplyWarnings(_ context.Context, instanceID string, warn
 		})
 		return err
 	})
+	if baselineRejected {
+		return nil
+	}
+	if txErr != nil {
+		if baselineVerified {
+			s.setMemoryApplyWarningsIfGen(id, startGen, cleaned, nowStr)
+		}
+		return txErr
+	}
+	s.clearMemoryApplyWarningsIfGen(id, startGen)
+	return nil
 }
 
-func (s *Service) recordApplyWarningsBestEffort(ctx context.Context, instanceID string, warnings []reconcile.StepWarning) {
-	if err := s.RecordApplyWarnings(ctx, instanceID, warnings); err != nil && s.logger != nil {
+func (s *Service) recordApplyWarningsBestEffort(ctx context.Context, instanceID string, warnings []reconcile.StepWarning, baseline ...ApplyWarningsBaseline) {
+	if err := s.RecordApplyWarnings(ctx, instanceID, warnings, baseline...); err != nil && s.logger != nil {
 		s.logger.Warn("failed to persist proxy apply warnings", "instance_id", instanceID, "error", err)
 	}
 }
@@ -408,6 +503,12 @@ func (s *Service) OnMihomoInstanceUpdatedInTx(_ context.Context, txApp core.App,
 				rec.Set("import_layout", nil)
 				dirty = true
 			}
+		} else if manageDisabled && (len(cur.LastApplyState.LastApplyWarnings) > 0 || cur.LastApplyState.LastApplyWarningsAt != "") {
+			st := cur.LastApplyState
+			st.LastApplyWarnings = nil
+			st.LastApplyWarningsAt = ""
+			rec.Set("last_apply_state", st)
+			dirty = true
 		}
 		return dirty, nil
 	}); err != nil {
@@ -447,8 +548,11 @@ func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 }
 
 // OnMihomoInstanceUpdated 在 UpdateInstance 事务成功提交后执行：
-// 严格比较已提交的 before/after 实例状态，仅在 config_path 或 reload_path 实际变更提交后
-// 清理内存告警与已脱离数据库引用的孤儿 proxy-deployed-* 密钥（不获取 proxy 实例锁，无锁序环）。
+// 严格比较已提交的 before/after 实例状态：
+//   - 当 config_path/reload_path 实际变更或 manage_config 关闭时清理内存告警兜底；
+//   - 当 config_path 或 reload_path 实际变更时清理已脱离数据库引用的孤儿 proxy-deployed-* 密钥。
+//
+// 不获取 proxy 实例锁，无锁序环。
 func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	id := strings.TrimSpace(after.ID)
 	if id == "" {
@@ -456,10 +560,13 @@ func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	}
 	configPathChanged := strings.TrimSpace(before.ConfigPath) != strings.TrimSpace(after.ConfigPath) ||
 		strings.TrimSpace(before.ReloadPath) != strings.TrimSpace(after.ReloadPath)
+	manageDisabled := !after.ManageConfig
+	if configPathChanged || manageDisabled {
+		s.clearMemoryApplyWarnings(id)
+	}
 	if !configPathChanged {
 		return
 	}
-	s.setMemoryApplyWarnings(id, nil, "")
 	if s.secrets == nil {
 		return
 	}
@@ -471,6 +578,11 @@ func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	if cleanErr := s.cleanupDeployedArtifactSecrets(context.Background(), audit.SystemActor(ModuleName), "127.0.0.1", id, keepRef); cleanErr != nil && s.logger != nil {
 		s.logger.Warn("failed to delete orphaned proxy deployed artifact secrets after instance path change", "instance_id", id, "error", cleanErr)
 	}
+}
+
+// SetBeforeRecordApplyWarningsTxHookForTest 仅供并发测试在 RecordApplyWarnings 进入写事务前注入同步点。
+func (s *Service) SetBeforeRecordApplyWarningsTxHookForTest(fn func(instanceID string)) {
+	s.beforeRecordApplyWarningsTxHook = fn
 }
 
 // SetBeforeApplySettingsTxHookForTest 仅供并发测试在 ApplyInstanceSettings 持锁后、进入写事务前注入同步点。

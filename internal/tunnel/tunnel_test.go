@@ -66,7 +66,7 @@ func (noopProxyStateBridge) AdvanceProxyApplySHA(_ context.Context, _, _, _ stri
 func (noopProxyStateBridge) SaveProxyFullApplyState(_ context.Context, _, _ string, _ *managed.ProxyApplyState) error {
 	return nil
 }
-func (noopProxyStateBridge) RecordApplyWarnings(_ context.Context, _ string, _ []reconcile.StepWarning) error {
+func (noopProxyStateBridge) RecordApplyWarnings(_ context.Context, _ string, _ []reconcile.StepWarning, _ managed.ApplyWarningsBaseline) error {
 	return nil
 }
 

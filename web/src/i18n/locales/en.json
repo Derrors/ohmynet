@@ -2692,7 +2692,9 @@
       "applyWarningsTitle": "Apply Warnings",
       "persistedWarningsTitle": "Warnings from last background auto-apply",
       "persistedWarningsTime": "Recorded at {{time}}",
-      "persistedWarningsHint": "Inspect database or config file status as indicated above, then preview and run a manual apply on this page; a clean apply clears this notice automatically."
+      "persistedWarningsHint": "Inspect database or config file status as indicated above, then preview and run a manual apply on this page; a clean apply clears this notice automatically.",
+      "persistedWarningsHintOffMode": "Full proxy takeover is currently off (proxy_mode=off), so applying from this page is disabled; inspect the status above and run an apply from the mihomo managed config settings (or enable full takeover first). A clean apply clears this notice automatically.",
+      "persistedWarningsHintUnmanaged": "Managed config is currently disabled for this instance (manage_config=false); review the instance configuration in mihomo settings and re-enable managed config before applying."
     },
     "sources": {
       "title": "Subscription & Node Sources",

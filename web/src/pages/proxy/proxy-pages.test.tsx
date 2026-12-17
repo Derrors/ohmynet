@@ -622,6 +622,97 @@ describe("M4a Proxy Pages", () => {
     expect(alert).toHaveTextContent(/成功完成一次无告警应用后该提示将自动清除/);
   });
 
+  it("TakeoverPage shows mode-accurate warning hint in proxy_mode=off and clears banner after clean apply", async () => {
+    vi.spyOn(proxyApi, "getProxyInstanceStatus").mockResolvedValue({
+      ...BASE_STATUS,
+      manage_config: true,
+      proxy_mode: "off",
+      last_apply_warnings: [
+        {
+          code: "mihomo.selector_restore_failed",
+          params: { group: "PROXY", option: "Node-1", error: "timeout" },
+        },
+      ],
+      last_apply_warnings_at: "2026-12-16T08:30:00Z",
+    });
+    vi.spyOn(proxyApi, "listProxyImports").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "listProxyConfigSnapshots").mockResolvedValue([]);
+
+    const { unmount } = renderProxyRoute("/proxy/takeover?instance=inst-1");
+    const offAlert = await screen.findByTestId(
+      "proxy-persisted-apply-warnings",
+    );
+    expect(offAlert).toHaveTextContent(/mihomo 设置/);
+    expect(offAlert).not.toHaveTextContent(/在此页面重新生成预览并执行一次应用/);
+    const settingsLink = offAlert.querySelector('a[href="/settings/mihomo"]');
+    expect(settingsLink).not.toBeNull();
+    unmount();
+
+    // 完整接管模式下执行一次无告警手动应用后，状态刷新不再包含告警，提示横幅应动态消失。
+    const statusSpy = vi
+      .spyOn(proxyApi, "getProxyInstanceStatus")
+      .mockResolvedValueOnce({
+        ...BASE_STATUS,
+        manage_config: true,
+        proxy_mode: "full",
+        last_apply_warnings: [
+          {
+            code: "mihomo.proxy_apply_state_save_failed",
+            params: { error: "disk full" },
+          },
+        ],
+        last_apply_warnings_at: "2026-12-16T08:30:00Z",
+      })
+      .mockResolvedValue({
+        ...BASE_STATUS,
+        manage_config: true,
+        proxy_mode: "full",
+        last_apply_warnings: [],
+        last_apply_warnings_at: "",
+      });
+    vi.spyOn(proxyApi, "previewProxyApply").mockResolvedValue({
+      plan_id: "plan-clean-1",
+      instance_id: "inst-1",
+      instance_name: "home-mihomo",
+      mode: "apply",
+      scope: "proxy_keys",
+      noop: false,
+      before_config_sha256: "aaa",
+      after_config_sha256: "bbb",
+      externally_modified: false,
+      summary: {
+        sources: [],
+        rule_count_from: 1,
+        rule_count_to: 1,
+      },
+      redacted_config_diff: "",
+      warnings: [],
+      expires_at: "2026-12-16T08:40:00Z",
+    });
+    vi.spyOn(proxyApi, "applyProxyPlan").mockResolvedValue({
+      plan_id: "plan-clean-1",
+      instance_id: "inst-1",
+      mode: "apply",
+      success: true,
+      after_config_sha256: "bbb",
+      warnings: [],
+      warning_codes: [],
+    });
+
+    renderProxyRoute("/proxy/takeover?instance=inst-1");
+    await screen.findByTestId("proxy-persisted-apply-warnings");
+    fireEvent.click(screen.getByRole("button", { name: "生成预览" }));
+    const applyBtn = await screen.findByRole("button", { name: "确认应用" });
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      expect(statusSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(
+        screen.queryByTestId("proxy-persisted-apply-warnings"),
+      ).toBeNull();
+    });
+  });
+
   it("SourcesPage renders structured auto_apply.warning_codes with localized messages", async () => {
     vi.spyOn(proxyApi, "listProxySources").mockResolvedValue([
       {

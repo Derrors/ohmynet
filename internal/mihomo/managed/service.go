@@ -69,7 +69,9 @@ type pendingPlan struct {
 	instanceID         string
 	instanceName       string
 	target             string // Change.Target（mihomo:<name>:config，仅用于展示与审计）
-	snapshotTarget     string // 快照归属键（mihomo_config:<instance_id>，M3）
+	snapshotTarget     string // 快照归属键（mihomo_config:<instance_id>）
+	configPath         string // 生成或执行该计划时对应的实例 config_path 基线
+	reloadPath         string // 生成或执行该计划时对应的实例 reload_path 基线
 	mode               string // apply | rollback
 	rollbackSnapshotID string
 	beforeSHA256       string

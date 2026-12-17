@@ -15,6 +15,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
+	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/mihomo"
 	"github.com/Derrors/ohmynet/internal/proxy"
 
@@ -1048,5 +1049,289 @@ func TestSubscriptionAutoApplyWarningClassificationAndPersistence(t *testing.T) 
 	}
 	if len(stWarn.LastApplyWarnings) != 1 || stWarn.LastApplyWarnings[0].Code != "mihomo.selector_restore_failed" {
 		t.Fatalf("expected persisted selector warning on instance status, got %+v", stWarn.LastApplyWarnings)
+	}
+}
+
+// TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete 验证告警在全生命周期节点均能同步清除（含 DB 与内存镜像），
+// 且实例关闭 manage_config 后迟到的 RecordApplyWarnings 不得重新写回旧告警。
+func TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete(t *testing.T) {
+	sampleWarn := []reconcile.StepWarning{
+		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "transient"}},
+	}
+
+	t.Run("disable_manage_config_clears_db_and_memory_warnings", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn); err != nil {
+			t.Fatalf("RecordApplyWarnings: %v", err)
+		}
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manageOff := false
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:         instOrig.Name,
+			ManageConfig: &manageOff,
+		}); err != nil {
+			t.Fatalf("UpdateInstance(manage_config=false): %v", err)
+		}
+		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.LastApplyWarnings) != 0 || st.LastApplyWarningsAt != "" {
+			t.Fatalf("expected disabling manage_config to clear DB and memory warnings, got warnings=%+v at=%q", st.LastApplyWarnings, st.LastApplyWarningsAt)
+		}
+	})
+
+	t.Run("switch_mode_off_clears_db_and_memory_warnings", func(t *testing.T) {
+		ctx := context.Background()
+		h, _ := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn); err != nil {
+			t.Fatalf("RecordApplyWarnings: %v", err)
+		}
+		st, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeOff)
+		if err != nil {
+			t.Fatalf("SwitchProxyMode(off): %v", err)
+		}
+		if len(st.LastApplyWarnings) != 0 || st.LastApplyWarningsAt != "" {
+			t.Fatalf("expected SwitchProxyMode(off) to clear DB and memory warnings, got warnings=%+v at=%q", st.LastApplyWarnings, st.LastApplyWarningsAt)
+		}
+	})
+
+	t.Run("delete_instance_clears_memory_warnings", func(t *testing.T) {
+		ctx := context.Background()
+		h, _ := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		// 模拟写库失败使告警驻留在内存中，再触发实例级联清理，断言内存告警随之清除。
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated db write error")
+			}
+			return e.Next()
+		})
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn)
+		blockSave.Store(false)
+
+		if err := h.svc.OnAfterDeleteInstance(ctx, h.instanceID, false); err != nil {
+			t.Fatalf("OnAfterDeleteInstance: %v", err)
+		}
+		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.LastApplyWarnings) != 0 {
+			t.Fatalf("expected OnAfterDeleteInstance to clear in-memory apply warnings, got %+v", st.LastApplyWarnings)
+		}
+	})
+
+	t.Run("disabled_manage_config_rejects_stale_record_apply_warnings", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manageOff := false
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:         instOrig.Name,
+			ManageConfig: &manageOff,
+		}); err != nil {
+			t.Fatalf("UpdateInstance(manage_config=false): %v", err)
+		}
+		if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn); err != nil {
+			t.Fatalf("RecordApplyWarnings: %v", err)
+		}
+		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.LastApplyWarnings) != 0 {
+			t.Fatalf("stale RecordApplyWarnings must not persist warnings after manage_config disabled, got %+v", st.LastApplyWarnings)
+		}
+	})
+
+	t.Run("path_reset_without_deployed_ref_clears_memory_warning", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		importAndEnableFull(t, h)
+
+		// 未执行 Apply（DeployedRef 为空）且写库失败使告警仅驻留内存。
+		var blockSave atomic.Bool
+		blockSave.Store(true)
+		h.app.OnRecordUpdate(collections.CollectionProxyInstanceSettings).BindFunc(func(e *core.RecordEvent) error {
+			if blockSave.Load() {
+				return errors.New("simulated db write error")
+			}
+			return e.Next()
+		})
+		_ = h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn)
+		blockSave.Store(false)
+
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newPath := filepath.Join(filepath.Dir(h.configPath), "config-path-no-ref.yaml")
+		if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name,
+			ConfigPath: mihomo.StringOpt(newPath),
+		}); err != nil {
+			t.Fatalf("UpdateInstance(config_path): %v", err)
+		}
+		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.LastApplyWarnings) != 0 {
+			t.Fatalf("expected path change without DeployedRef to clear memory warning, got %+v", st.LastApplyWarnings)
+		}
+	})
+
+	t.Run("concurrent_path_reset_blocks_stale_record_apply_warnings", func(t *testing.T) {
+		ctx := context.Background()
+		h, mihomoSvc := setupInstanceSettingsTest(t)
+		instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var fired atomic.Bool
+		h.svc.SetBeforeRecordApplyWarningsTxHookForTest(func(instID string) {
+			if instID == h.instanceID && fired.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+		})
+		defer h.svc.SetBeforeRecordApplyWarningsTxHookForTest(nil)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn, proxy.ApplyWarningsBaseline{
+				CheckPaths: true,
+				ConfigPath: instOrig.ConfigPath,
+				ReloadPath: instOrig.ReloadPath,
+			})
+		}()
+
+		<-entered
+
+		newPath := filepath.Join(filepath.Dir(h.configPath), "config-warn-race.yaml")
+		if err := os.WriteFile(newPath, []byte(instanceSettingsTestBaseYAML), 0o640); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:       instOrig.Name,
+			ConfigPath: mihomo.StringOpt(newPath),
+		}); err != nil {
+			close(release)
+			t.Fatalf("concurrent UpdateInstance(config_path): %v", err)
+		}
+
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("RecordApplyWarnings: %v", err)
+		}
+		st, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.LastApplyWarnings) != 0 {
+			t.Fatalf("stale RecordApplyWarnings overwrote concurrent path reset, got %+v", st.LastApplyWarnings)
+		}
+	})
+}
+
+// TestReImportConflictInRoundTripTxStillCleansSupersededSecrets 验证重导入第一事务已提交删除旧来源、
+// 第二事务在写回往返结果前遭遇并发配置变更返回 ErrConflict 时，第一事务替换掉的旧凭据密钥仍会被清理而非永久泄漏。
+func TestReImportConflictInRoundTripTxStillCleansSupersededSecrets(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+
+	providerYAML := `mixed-port: 7890
+proxy-providers:
+  airport-a:
+    type: http
+    url: "https://sub.example.com/provider-a.yaml?token=secret-token-a"
+    path: ./proxy_providers/airport-a.yaml
+    interval: 3600
+proxy-groups:
+  - name: PROXY
+    type: select
+    use:
+      - airport-a
+rules:
+  - MATCH,PROXY
+`
+	if err := os.WriteFile(h.configPath, []byte(providerYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次导入创建带密文 URL 的 proxy_sources 记录。
+	if _, err := h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{}); err != nil {
+		t.Fatalf("first ImportInstanceConfig: %v", err)
+	}
+	srcCol, err := h.app.FindCollectionByNameOrId(collections.CollectionProxySources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srcs []*core.Record
+	if err := h.app.RecordQuery(srcCol).All(&srcs); err != nil {
+		t.Fatal(err)
+	}
+	if len(srcs) != 1 {
+		t.Fatalf("expected 1 imported proxy source, got %d", len(srcs))
+	}
+	oldSecretID := strings.TrimSpace(srcs[0].GetString("url_secret"))
+	if oldSecretID == "" {
+		t.Fatal("expected non-empty url_secret on imported http proxy-provider")
+	}
+	if _, err := h.secretSvc.Get(ctx, oldSecretID); err != nil {
+		t.Fatalf("expected old secret %s to exist before re-import: %v", oldSecretID, err)
+	}
+
+	// 第二次导入：在第一事务提交后、第二事务保存 round_trip_ok 前触发并发关闭 manage_config，使第二事务返回 ErrConflict。
+	instOrig, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hookFired atomic.Bool
+	h.svc.SetBeforeImportRoundTripSaveHookForTest(func(instID string) {
+		if instID != h.instanceID || !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		manageOff := false
+		_, _ = mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
+			Name:         instOrig.Name,
+			ManageConfig: &manageOff,
+		})
+	})
+	defer h.svc.SetBeforeImportRoundTripSaveHookForTest(nil)
+
+	_, err = h.svc.ImportInstanceConfig(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ImportOptions{})
+	if !errors.Is(err, proxy.ErrConflict) {
+		t.Fatalf("expected ErrConflict from concurrent manage_config disable during import verification, got: %v", err)
+	}
+	if !hookFired.Load() {
+		t.Fatal("expected beforeImportRoundTripSaveHook to fire")
+	}
+
+	// 旧来源已在第一事务中被删除，其对应的 supersededSecretID 必须被清理，不能成为孤儿密钥。
+	if _, err := h.secretSvc.Get(ctx, oldSecretID); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("superseded source secret %s leaked after second import tx conflict (Get err=%v)", oldSecretID, err)
 	}
 }

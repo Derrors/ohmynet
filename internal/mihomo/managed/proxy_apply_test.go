@@ -190,7 +190,7 @@ func (f *fakeProxyStateBridge) SaveProxyFullApplyState(_ context.Context, instan
 	return nil
 }
 
-func (f *fakeProxyStateBridge) RecordApplyWarnings(_ context.Context, instanceID string, warnings []reconcile.StepWarning) error {
+func (f *fakeProxyStateBridge) RecordApplyWarnings(_ context.Context, instanceID string, warnings []reconcile.StepWarning, _ managed.ApplyWarningsBaseline) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.recordWErr != nil {

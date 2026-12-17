@@ -382,10 +382,15 @@ func (s *Service) syncOwnerForInstance(
 			}
 		}
 	}
-	// 只要本次同步成功执行了至少一段自动应用，将汇总后的结构化告警持久化至实例状态（无告警时清除旧告警）。
-	if m3aAutoApplied || proxyAutoApplied {
-		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns); recErr != nil {
-			s.logger.Warn("failed to persist auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
+	// 当托管块与代理全量两段均执行了自动应用时，将合并后的结构化告警统一写入实例状态（单段自动应用已在各自持锁执行内记录/清除），
+	// 并附带路径基线防止覆盖并发实例复位。
+	if m3aAutoApplied && proxyAutoApplied {
+		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns, ApplyWarningsBaseline{
+			CheckPaths: true,
+			ConfigPath: strings.TrimSpace(inst.GetString("config_path")),
+			ReloadPath: strings.TrimSpace(inst.GetString("reload_path")),
+		}); recErr != nil {
+			s.logger.Warn("failed to persist merged auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
 		}
 	}
 	return out, nil

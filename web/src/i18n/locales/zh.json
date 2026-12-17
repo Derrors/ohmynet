@@ -2692,7 +2692,9 @@
       "applyWarningsTitle": "本次 Apply 附带告警",
       "persistedWarningsTitle": "最近一次后台自动应用产生告警",
       "persistedWarningsTime": "记录于 {{time}}",
-      "persistedWarningsHint": "请按上述提示核查数据库或配置文件状态，随后在此页面重新生成预览并执行一次应用；成功完成一次无告警应用后该提示将自动清除。"
+      "persistedWarningsHint": "请按上述提示核查数据库或配置文件状态，随后在此页面重新生成预览并执行一次应用；成功完成一次无告警应用后该提示将自动清除。",
+      "persistedWarningsHintOffMode": "当前未开启完整代理接管（proxy_mode=off），无法在此页面直接应用；请按上述提示核查状态后前往「mihomo 设置」托管配置页执行一次应用（或开启完整接管后再应用），成功完成一次无告警应用后该提示将自动清除。",
+      "persistedWarningsHintUnmanaged": "当前实例未开启托管配置（manage_config=false），请先前往「mihomo 设置」核查实例配置并重新启用托管后再执行应用。"
     },
     "sources": {
       "title": "订阅与节点来源",
