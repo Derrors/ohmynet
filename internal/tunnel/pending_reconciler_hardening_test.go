@@ -174,9 +174,15 @@ func TestCorruptAppliedJSONIsRejectedEverywhere(t *testing.T) {
 	if _, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID); err != nil {
 		t.Fatalf("corrupt applied server was physically deleted by discard: %v", err)
 	}
-	// 3. 已发布视图读取必须报错。
+	// 3. 已发布视图读取、状态列表与 MCP 只读状态均必须报错。
 	if _, err := svc.GetPublishedServer(ctx, srv.ID); err == nil {
 		t.Fatal("expected GetPublishedServer to return error on corrupt applied JSON, got nil")
+	}
+	if _, err := svc.ListServerStatuses(ctx); err == nil {
+		t.Fatal("expected ListServerStatuses to return error on corrupt applied JSON, got nil")
+	}
+	if _, err := svc.ListTunnelStatusStored(ctx); err == nil {
+		t.Fatal("expected ListTunnelStatusStored to return error on corrupt applied JSON, got nil")
 	}
 }
 
@@ -482,8 +488,14 @@ func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *test
 		}
 		return nil
 	})
-	if _, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prevDedup.PlanID); err == nil {
+	dedupResp, err := svc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prevDedup.PlanID)
+	if err == nil {
 		t.Fatal("expected multi-server apply to fail on srv2")
+	}
+	if dedupResp != nil {
+		if leftover, exists := dedupResp.SnapshotIDs[srv1.ID]; exists {
+			t.Fatalf("expected rolled-back server %s removed from failed apply SnapshotIDs even when snapshot was deduplicated, got %q", srv1.ID, leftover)
+		}
 	}
 	afterDedupSnaps, err := svc.ListServerSnapshots(ctx, srv1.ID)
 	if err != nil {
@@ -1858,5 +1870,207 @@ func TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason(t *testi
 	}
 	if pubReason, _ := body2["published_unsupported_reason"].(string); pubReason == "" {
 		t.Fatalf("expected non-empty published_unsupported_reason for published quic server, got %#v", body2["published_unsupported_reason"])
+	}
+}
+
+// TestDiscardPendingChangesCaseSensitiveServerNamesAndOwnedProxyConflict 验证：
+//  1. 区分大小写的不同服务器名（如 "Prod-VPS" 与 "prod-vps"）修改描述后放弃不得误报 409；
+//  2. 放弃操作恢复手动代理原名时若该名称已被同服务器 owned 代理占用，必须返回 OwnerConflictError（409）而非 500。
+func TestDiscardPendingChangesCaseSensitiveServerNamesAndOwnedProxyConflict(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("case_distinct_server_names_do_not_false_conflict", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+
+		srvUpper := newTestTunnelServer(t, svc, "Prod-VPS", false)
+		_ = newTestTunnelServer(t, svc, "prod-vps", false)
+		publishTunnelChanges(t, svc, "")
+
+		dis := false
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srvUpper.ID, tunnel.ServerInput{
+			Name:        "Prod-VPS",
+			ServerAddr:  "127.0.0.1",
+			ServerPort:  7000,
+			AuthMethod:  "none",
+			Description: "edited description only",
+			Enabled:     &dis,
+		}); err != nil {
+			t.Fatalf("UpdateServer(Prod-VPS): %v", err)
+		}
+
+		res, err := svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", srvUpper.ID)
+		if err != nil {
+			t.Fatalf("expected case-distinct single-server discard to succeed, got: %v", err)
+		}
+		if res.DiscardedServers != 1 {
+			t.Fatalf("expected 1 discarded server, got %+v", res)
+		}
+	})
+
+	t.Run("discard_restoring_manual_proxy_colliding_with_owned_proxy_returns_owner_conflict", func(t *testing.T) {
+		env := setupTunnelTestEnv(t)
+		svc := setupLoopbackTunnelService(t, env, nil)
+
+		srv := newTestTunnelServer(t, svc, "discard-owned-srv", false)
+		en := true
+		p, err := svc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+			Name:          "shared-name",
+			ProxyType:     "http",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     18080,
+			CustomDomains: []string{"manual.example.com"},
+			Enabled:       &en,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishTunnelChanges(t, svc, srv.ID)
+
+		// 草稿把手动代理改名为 manual-renamed，释放期望名 "shared-name"；随后写入一个同名的 owned 代理。
+		if _, err := svc.UpdateProxy(ctx, "admin", "127.0.0.1", p.ID, tunnel.ProxyInput{
+			Name:          "manual-renamed",
+			ProxyType:     "http",
+			LocalIP:       "127.0.0.1",
+			LocalPort:     18080,
+			CustomDomains: []string{"manual.example.com"},
+			Enabled:       &en,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// 模拟外部已创建同名 owned 代理（例如先删除手动代理名称并由 exposure 占用）。
+		pxyCol, err := env.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownedRec := core.NewRecord(pxyCol)
+		ownedRec.Set("server", srv.ID)
+		ownedRec.Set("name", "shared-name")
+		ownedRec.Set("proxy_type", "https")
+		ownedRec.Set("local_ip", "127.0.0.1")
+		ownedRec.Set("local_port", 18443)
+		ownedRec.Set("custom_domains", `["owned.example.com"]`)
+		ownedRec.Set("owned_by", "exposure:exp-9")
+		ownedRec.Set("enabled", true)
+		if err := env.app.Save(ownedRec); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", srv.ID)
+		var ocErr *tunnel.OwnerConflictError
+		if !errors.As(err, &ocErr) || ocErr.ConflictName != "shared-name" {
+			t.Fatalf("expected *OwnerConflictError(shared-name) when discard collides with owned proxy, got: %v", err)
+		}
+	})
+}
+
+// TestOnAgentFRPSConfigAppliedEnforcesTLSTrustedCAAndDraftLimits 验证 Agent 热同步对未发布草稿服务器
+// 同样执行 tls_trusted_ca 64 KiB 上限与期望配置 2 MiB applied JSON 上限校验，拒绝超限写入。
+func TestOnAgentFRPSConfigAppliedEnforcesTLSTrustedCAAndDraftLimits(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+
+	agentCol, err := env.app.FindCollectionByNameOrId(collections.CollectionAgents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRec := core.NewRecord(agentCol)
+	agentRec.Set("name", "draft-limit-agent")
+	agentRec.Set("url", "https://198.51.100.91:9443")
+	agentRec.Set("spki_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	agentRec.Set("enabled", true)
+	agentRec.Set("status", "online")
+	if err := env.app.Save(agentRec); err != nil {
+		t.Fatal(err)
+	}
+	agentID := agentRec.Id
+	secID := env.createFRPSecret(t, "draft-limit-sec", "tok-draft-limit")
+	caPEM, _ := generateTestSelfSignedCertAndKey(t)
+
+	spec := &tunnel.AgentLinkedServerSpec{
+		AgentID:        agentID,
+		AgentName:      "draft-limit-agent",
+		ServerAddr:     "198.51.100.91",
+		ServerPort:     7000,
+		AuthSecretID:   secID,
+		FRPSCACertPEM:  caPEM,
+		FRPSServerName: "frps.example.com",
+	}
+	prov := &stubAgentProvider{spec: spec}
+	svc := setupLoopbackTunnelService(t, env, prov)
+
+	// 创建未发布草稿服务器（applied == ""）。
+	dis := false
+	srv, err := svc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name: "draft-limit-srv", AgentID: agentID, Enabled: &dis,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recBefore, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caBefore := recBefore.GetString("tls_trusted_ca")
+
+	// 将 CA 载荷设为 70 KiB（超过 tls_trusted_ca 的 64 KiB 上限但小于 2 MiB），触发热同步必须拒绝写入。
+	spec.FRPSCACertPEM = strings.Repeat("B", 70*1024)
+	svc.OnAgentFRPSConfigApplied(ctx, agentID)
+
+	recAfter, err := env.app.FindRecordById(collections.CollectionFRPServers, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(recAfter.GetString("tls_trusted_ca")); got > 65536 {
+		t.Fatalf("OnAgentFRPSConfigApplied wrote oversized tls_trusted_ca (%d bytes > 65536) onto unpublished draft server", got)
+	}
+	if recAfter.GetString("tls_trusted_ca") != caBefore {
+		t.Fatalf("expected original tls_trusted_ca preserved when agent CA exceeds 64 KiB")
+	}
+}
+
+// TestImportDetectsPublishedAppliedServerNameConflictAndRenames 验证导入在冲突检测与自动改名时，
+// 同时纳入其他服务器已发布（applied）中的原名称，避免草稿改名后导入创建重名冲突服务器。
+func TestImportDetectsPublishedAppliedServerNameConflictAndRenames(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+	svc := setupLoopbackTunnelService(t, env, nil)
+
+	srv := newTestTunnelServer(t, svc, "edge-alpha", false)
+	publishTunnelChanges(t, svc, srv.ID)
+
+	// 将已发布服务器 edge-alpha 在草稿中改名为 edge-beta（此时 applied.Name 仍为 "edge-alpha"）。
+	dis := false
+	if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
+		Name:       "edge-beta",
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Enabled:    &dis,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlCfg := []byte("serverAddr = \"198.51.100.88\"\nserverPort = 7000\n")
+
+	// skip 模式：应因与已发布 applied.Name "edge-alpha" 冲突而返回 ErrConflict。
+	if _, err := svc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", tomlCfg, "edge-alpha.toml", tunnel.ImportConfirmOptions{
+		ConflictMode:       tunnel.ConflictSkip,
+		ServerNameOverride: "edge-alpha",
+	}); !errors.Is(err, tunnel.ErrConflict) {
+		t.Fatalf("expected ErrConflict importing server colliding with published applied.Name edge-alpha, got: %v", err)
+	}
+
+	// rename 模式：应自动避开已发布名 "edge-alpha"（如生成 "edge-alpha-2"）。
+	res, err := svc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", tomlCfg, "edge-alpha.toml", tunnel.ImportConfirmOptions{
+		ConflictMode:       tunnel.ConflictRename,
+		ServerNameOverride: "edge-alpha",
+	})
+	if err != nil {
+		t.Fatalf("ConfirmPoduxImport(rename): %v", err)
+	}
+	if res.ServerName == "edge-alpha" || res.ServerAction != "renamed" {
+		t.Fatalf("expected imported server renamed away from published applied.Name edge-alpha, got name=%q action=%q", res.ServerName, res.ServerAction)
 	}
 }

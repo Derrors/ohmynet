@@ -383,7 +383,7 @@ func (s *Service) RollbackServerFromSnapshot(ctx context.Context, actor, ip, ser
 	for _, sp := range normProxies {
 		for _, op := range ownedProxies {
 			owner := strings.TrimSpace(op.GetString("owned_by"))
-			if strings.EqualFold(strings.TrimSpace(op.GetString("name")), sp.Config.Name) {
+			if strings.TrimSpace(op.GetString("name")) == sp.Config.Name {
 				return nil, &OwnerConflictError{
 					ConflictID:    op.Id,
 					ConflictOwner: owner,

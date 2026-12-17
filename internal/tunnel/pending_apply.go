@@ -1107,13 +1107,12 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 		if delErr := s.snapshots.Delete(ctx, ModuleName, serverTarget(serverID), appliedSnapID); delErr != nil && s.logger != nil {
 			s.logger.Warn("failed to delete rolled-back frp applied snapshot", "server_id", serverID, "snapshot_id", appliedSnapID, "error", delErr)
 		}
-		if payload != nil && payload.SnapshotIDs != nil && payload.SnapshotMu != nil {
-			payload.SnapshotMu.Lock()
-			if payload.SnapshotIDs[serverID] == appliedSnapID {
-				delete(payload.SnapshotIDs, serverID)
-			}
-			payload.SnapshotMu.Unlock()
-		}
+	}
+	// 无论本步新建快照还是命中去重快照，步骤回滚后均应从本次失败响应的 SnapshotIDs 中移除该服务器条目。
+	if payload != nil && payload.SnapshotIDs != nil && payload.SnapshotMu != nil {
+		payload.SnapshotMu.Lock()
+		delete(payload.SnapshotIDs, serverID)
+		payload.SnapshotMu.Unlock()
 	}
 
 	// 锁外将 frpc 引擎恢复至 Before 状态。

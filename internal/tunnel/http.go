@@ -482,20 +482,26 @@ func (s *Service) handleImportConfirm(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, res)
 }
 
-type tunnelScopePayload struct {
-	ServerID string `json:"server_id"`
-}
-
 // parseTunnelScopeRequest 严格解析 preview/discard 请求的 server_id 范围：
-// 请求体非空时必须为合法 JSON（禁止类型错误、未知字段与尾随数据），且若 query 与 body 同时指定 server_id 但不一致则返回 400。
+// 仅空请求体或 `{}` 表示全局作用域；禁止未知 query 参数、重复或显式空串 `?server_id=`、
+// `{"server_id": null}`、`{"server_id": ""}`、非对象 JSON、未知字段与尾随数据，
+// 且若 query 与 body 同时指定 server_id 但不一致则返回 400。
 func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
-	qVals := e.Request.URL.Query()["server_id"]
-	if len(qVals) > 1 {
-		return "", fmt.Errorf("%w: duplicate server_id query parameter", ErrInvalidInput)
+	query := e.Request.URL.Query()
+	for k := range query {
+		if k != "server_id" {
+			return "", fmt.Errorf("%w: unknown query parameter %q", ErrInvalidInput, k)
+		}
 	}
 	queryID := ""
-	if len(qVals) == 1 {
+	if qVals, present := query["server_id"]; present {
+		if len(qVals) > 1 {
+			return "", fmt.Errorf("%w: duplicate server_id query parameter", ErrInvalidInput)
+		}
 		queryID = strings.TrimSpace(qVals[0])
+		if queryID == "" {
+			return "", fmt.Errorf("%w: server_id query parameter must not be empty", ErrInvalidInput)
+		}
 	}
 	var bodyID string
 	if e.Request.Body != nil {
@@ -511,16 +517,33 @@ func parseTunnelScopeRequest(e *core.RequestEvent) (string, error) {
 			if trimmed[0] != '{' {
 				return "", fmt.Errorf("%w: JSON request body must be an object", ErrInvalidInput)
 			}
-			var in tunnelScopePayload
+			var obj map[string]json.RawMessage
 			dec := json.NewDecoder(bytes.NewReader(trimmed))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&in); err != nil {
+			if err := dec.Decode(&obj); err != nil || obj == nil {
 				return "", fmt.Errorf("%w: invalid JSON request body", ErrInvalidInput)
 			}
 			if err := dec.Decode(&struct{}{}); err != io.EOF {
 				return "", fmt.Errorf("%w: invalid trailing data in request body", ErrInvalidInput)
 			}
-			bodyID = strings.TrimSpace(in.ServerID)
+			for k := range obj {
+				if k != "server_id" {
+					return "", fmt.Errorf("%w: unknown field %q in request body", ErrInvalidInput, k)
+				}
+			}
+			if rawServerID, present := obj["server_id"]; present {
+				rawVal := bytes.TrimSpace(rawServerID)
+				if len(rawVal) == 0 || bytes.Equal(rawVal, []byte("null")) {
+					return "", fmt.Errorf("%w: server_id must be a non-empty string", ErrInvalidInput)
+				}
+				var parsed string
+				if err := json.Unmarshal(rawVal, &parsed); err != nil {
+					return "", fmt.Errorf("%w: server_id must be a string", ErrInvalidInput)
+				}
+				bodyID = strings.TrimSpace(parsed)
+				if bodyID == "" {
+					return "", fmt.Errorf("%w: server_id must not be empty", ErrInvalidInput)
+				}
+			}
 		}
 	}
 	if queryID != "" && bodyID != "" && queryID != bodyID {

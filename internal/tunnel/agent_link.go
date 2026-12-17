@@ -273,12 +273,34 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 				continue
 			}
 
+			const maxServerTLSTrustedCABytes = 65536
+			if len(spec.FRPSCACertPEM) > maxServerTLSTrustedCABytes {
+				s.logger.Warn("agent frps CA cert exceeds frp_servers.tls_trusted_ca 64 KiB limit; skipping hot-sync",
+					"server_id", fresh.Id, "agent_id", cleanID, "bytes", len(spec.FRPSCACertPEM))
+				unlock()
+				continue
+			}
+
 			cols := make(map[string]any)
 			if desiredLinked {
 				tr := decodeTransportSpec(fresh)
 				tlsOn := true
 				tr.TLS.Enable = &tlsOn
 				tr.TLS.ServerName = spec.FRPSServerName
+				syncedDesired := desiredServerConfigFromRecord(fresh)
+				syncedDesired.ServerAddr = spec.ServerAddr
+				syncedDesired.ServerPort = spec.ServerPort
+				syncedDesired.AuthMethod = "token"
+				syncedDesired.AuthSecret = spec.AuthSecretID
+				syncedDesired.TLSTrustedCA = spec.FRPSCACertPEM
+				syncedDesired.TLSInsecureSkipVerify = false
+				syncedDesired.Transport = tr
+				if _, encErr := encodeAppliedJSON(normalizeAppliedServer(syncedDesired)); encErr != nil {
+					s.logger.Warn("synced desired frp_server config exceeds applied JSON limit; skipping hot-sync",
+						"server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
+					unlock()
+					continue
+				}
 				cols["server_addr"] = spec.ServerAddr
 				cols["server_port"] = spec.ServerPort
 				cols["auth_method"] = "token"

@@ -256,15 +256,14 @@ func (s *Service) CheckManualProxyConflict(serverID, proxyName, hostname, owner 
 		}
 		nameConflict := false
 		domainConflict := false
-		if !p.GetBool("pending_delete") {
-			if wantName != "" && strings.TrimSpace(p.GetString("name")) == wantName {
-				nameConflict = true
-			}
-			if wantDomain != "" {
-				domains := lowerNonEmpty(decodeStringSlice(p, "custom_domains"))
-				if slices.Contains(domains, wantDomain) {
-					domainConflict = true
-				}
+		// 即使手动代理已标记 pending_delete，在发布删除前其当前 name 列仍占用 (server, name) 唯一索引，必须纳入名称冲突检出。
+		if wantName != "" && strings.TrimSpace(p.GetString("name")) == wantName {
+			nameConflict = true
+		}
+		if !p.GetBool("pending_delete") && wantDomain != "" {
+			domains := lowerNonEmpty(decodeStringSlice(p, "custom_domains"))
+			if slices.Contains(domains, wantDomain) {
+				domainConflict = true
 			}
 		}
 		if !nameConflict && !domainConflict {
@@ -378,7 +377,7 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		return nil, fmt.Errorf("%w: server %s is not published or is pending deletion", ErrServerUnavailable, srv.Id)
 	}
 	for _, d := range spec.CustomDomains {
-		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, spec.Name, d, cleanOwner); cErr != nil {
+		if conflict, cErr := s.CheckManualProxyConflict(srv.Id, norm.Name, d, cleanOwner); cErr != nil {
 			unlock()
 			return nil, cErr
 		} else if conflict != nil {
@@ -610,6 +609,9 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 	if srvID != "" {
 		filter["server"] = srvID
 	}
+	if cleanName != "" {
+		filter["name"] = cleanName
+	}
 	var recs []*core.Record
 	if err := s.app.RecordQuery(col).Where(filter).All(&recs); err != nil {
 		return err
@@ -630,8 +632,12 @@ func (s *Service) DeleteOwnedProxy(ctx context.Context, owner, serverID, name st
 			unlock()
 			return err
 		}
+		srvFilter := dbx.HashExp{"owned_by": cleanOwner, "server": sid}
+		if cleanName != "" {
+			srvFilter["name"] = cleanName
+		}
 		var srvRecs []*core.Record
-		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"owned_by": cleanOwner, "server": sid}).All(&srvRecs); err != nil {
+		if err := s.app.RecordQuery(col).Where(srvFilter).All(&srvRecs); err != nil {
 			unlock()
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/audit"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -303,14 +304,15 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 				if deletedServerIDs[r.Id] || restoringServerIDs[r.Id] {
 					continue
 				}
-				occupiedByOutside[strings.ToLower(strings.TrimSpace(r.GetString("name")))] = r.GetString("name")
+				exactName := strings.TrimSpace(r.GetString("name"))
+				occupiedByOutside[exactName] = exactName
 			}
 			for _, sp := range plans {
 				if sp.deleteServer || !sp.srvChanged {
 					continue
 				}
-				targetLower := strings.ToLower(strings.TrimSpace(sp.appliedSrv.Name))
-				if conflictName, taken := occupiedByOutside[targetLower]; taken {
+				targetName := strings.TrimSpace(sp.appliedSrv.Name)
+				if conflictName, taken := occupiedByOutside[targetName]; taken {
 					return fmt.Errorf("%w: cannot restore frp server name %q because it is currently used by another server %q", ErrConflict, sp.appliedSrv.Name, conflictName)
 				}
 			}
@@ -318,7 +320,7 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 
 		// 阶段 3：两阶段重命名并恢复所有需还原的已发布服务器配置。
 		if err := twoPhaseRenameServersTx(txApp, serverPairs); err != nil {
-			return fmt.Errorf("two-phase rename servers: %w", err)
+			return mapSaveError(fmt.Errorf("two-phase rename servers: %w", err), "cannot restore frp server name due to conflict")
 		}
 		for _, sp := range plans {
 			if sp.deleteServer || !sp.srvChanged {
@@ -327,7 +329,7 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 			cols := serverConfigCols(appliedServerToInput(*sp.appliedSrv), sp.appliedSrv.Enabled, sp.appliedSrv.AutoStart, false)
 			cols["pending_delete"] = false
 			if err := updateServerColsTx(txApp, sp.srv.Id, cols); err != nil {
-				return fmt.Errorf("restore server %s: %w", sp.srv.Id, err)
+				return mapSaveError(fmt.Errorf("restore server %s: %w", sp.srv.Id, err), "cannot restore frp server due to name conflict")
 			}
 			out.RestoredItems++
 		}
@@ -336,6 +338,38 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 		for _, sp := range plans {
 			if sp.deleteServer {
 				continue
+			}
+
+			// 预检同服务器 owned 代理名称冲突，确保与受管代理重名时返回结构化 409 OwnerConflictError。
+			if len(sp.restoreProxies) > 0 {
+				pxyCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPProxies)
+				if err != nil {
+					return err
+				}
+				var srvProxies []*core.Record
+				if err := txApp.RecordQuery(pxyCol).Where(dbx.HashExp{"server": sp.srv.Id}).All(&srvProxies); err != nil {
+					return err
+				}
+				ownedByExactName := make(map[string]*core.Record)
+				for _, p := range srvProxies {
+					if strings.TrimSpace(p.GetString("owned_by")) != "" {
+						ownedByExactName[strings.TrimSpace(p.GetString("name"))] = p
+					}
+				}
+				for _, item := range sp.restoreProxies {
+					wantName := strings.TrimSpace(item.applied.Name)
+					if op, exists := ownedByExactName[wantName]; exists {
+						owner := strings.TrimSpace(op.GetString("owned_by"))
+						return &OwnerConflictError{
+							ConflictID:    op.Id,
+							ConflictOwner: owner,
+							Resource:      "frp_proxy",
+							ConflictName:  wantName,
+							ConflictField: "name",
+							Detail:        fmt.Sprintf("cannot restore manual frp proxy %q because name is occupied by owned proxy %q (owned by %s)", wantName, op.GetString("name"), owner),
+						}
+					}
+				}
 			}
 
 			for _, p := range sp.deleteProxies {
@@ -356,13 +390,13 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 				proxyPairs = append(proxyPairs, renamePair{record: item.rec, targetName: item.applied.Name})
 			}
 			if err := twoPhaseRenameProxiesTx(txApp, proxyPairs); err != nil {
-				return fmt.Errorf("two-phase rename proxies on server %s: %w", sp.srv.Id, err)
+				return mapSaveError(fmt.Errorf("two-phase rename proxies on server %s: %w", sp.srv.Id, err), "cannot restore frp proxy name due to conflict")
 			}
 			for _, item := range sp.restoreProxies {
 				cols := proxyConfigCols(appliedProxyToInput(item.applied), item.applied.Enabled)
 				cols["pending_delete"] = false
 				if err := updateProxyColsTx(txApp, item.rec.Id, cols); err != nil {
-					return fmt.Errorf("restore proxy %s: %w", item.rec.Id, err)
+					return mapSaveError(fmt.Errorf("restore proxy %s: %w", item.rec.Id, err), "cannot restore frp proxy due to name conflict")
 				}
 				out.RestoredItems++
 			}
@@ -372,13 +406,13 @@ func (s *Service) DiscardPendingChanges(ctx context.Context, actor, ip, serverID
 				visPairs = append(visPairs, renamePair{record: item.rec, targetName: item.applied.Name})
 			}
 			if err := twoPhaseRenameVisitorsTx(txApp, visPairs); err != nil {
-				return fmt.Errorf("two-phase rename visitors on server %s: %w", sp.srv.Id, err)
+				return mapSaveError(fmt.Errorf("two-phase rename visitors on server %s: %w", sp.srv.Id, err), "cannot restore frp visitor name due to conflict")
 			}
 			for _, item := range sp.restoreVisitors {
 				cols := visitorConfigCols(item.applied)
 				cols["pending_delete"] = false
 				if err := applyVisitorColsTx(txApp, item.rec.Id, cols); err != nil {
-					return fmt.Errorf("restore visitor %s: %w", item.rec.Id, err)
+					return mapSaveError(fmt.Errorf("restore visitor %s: %w", item.rec.Id, err), "cannot restore frp visitor due to name conflict")
 				}
 				out.RestoredItems++
 			}

@@ -149,3 +149,135 @@ func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
 		t.Fatalf("expected 0 owned proxies after revert, got %+v", after)
 	}
 }
+
+// TestCheckManualProxyConflictDetectsPendingDeleteCurrentNameAndDerivedUpsertName 验证：
+//  1. 已发布手动代理草稿改名后再标记 pending_delete 时，未发布前仍占用当前列名称唯一索引，CheckManualProxyConflict 必须检出冲突；
+//  2. UpsertOwnedProxy 传入空 spec.Name 时，必须使用推导后的 norm.Name 参与预检并返回 OwnerConflictError；
+//  3. DeleteOwnedProxy 在 serverID 为空但指定 proxyName 时，仅删除匹配名称的 owned 代理而不误删同 owner 的其他代理。
+func TestCheckManualProxyConflictDetectsPendingDeleteCurrentNameAndDerivedUpsertName(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+
+	en := false
+	srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name:       "owned-pending-del-srv",
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Enabled:    &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pEn := true
+	manualPxy, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
+		Name:          "manual-orig",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"old.example.com"},
+		Enabled:       &pEn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 草稿将手动代理改名为与 exposure:e2 默认推导名相同的 "exp-e2-https"，随后标记 pending_delete=true（未发布）。
+	if _, err := env.tunnelSvc.UpdateProxy(ctx, "admin", "127.0.0.1", manualPxy.ID, tunnel.ProxyInput{
+		Name:          "exp-e2-https",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"old.example.com"},
+		Enabled:       &pEn,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.tunnelSvc.DeleteProxy(ctx, "admin", "127.0.0.1", manualPxy.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CheckManualProxyConflict 必须检出 pending_delete 行的当前列名称冲突。
+	conflict, err := env.tunnelSvc.CheckManualProxyConflict(srv.ID, "exp-e2-https", "fresh.example.com", "exposure:e2")
+	if err != nil || conflict == nil || conflict.ConflictID != manualPxy.ID {
+		t.Fatalf("expected CheckManualProxyConflict to detect pending_delete row current name %q, got conflict=%+v err=%v", "exp-e2-https", conflict, err)
+	}
+
+	// 2. UpsertOwnedProxy 传入空 spec.Name（自动推导为 exp-e2-https）必须返回 *OwnerConflictError。
+	_, err = env.tunnelSvc.UpsertOwnedProxy(ctx, "exposure:e2", srv.ID, tunnel.OwnedProxySpec{
+		Name:          "",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"fresh.example.com"},
+		Enabled:       true,
+	})
+	var ocErr *tunnel.OwnerConflictError
+	if !errors.As(err, &ocErr) || ocErr.ConflictID != manualPxy.ID {
+		t.Fatalf("expected UpsertOwnedProxy with derived name to return *OwnerConflictError, got: %v", err)
+	}
+}
+
+// TestDeleteOwnedProxyByNameAcrossServersPreservesSiblings 验证 DeleteOwnedProxy 在 serverID 为空但指定 proxyName 时，
+// 仅删除匹配名称的 owned 代理，不得误删同 owner 的其他代理。
+func TestDeleteOwnedProxyByNameAcrossServersPreservesSiblings(t *testing.T) {
+	ctx := context.Background()
+	env := setupTunnelTestEnv(t)
+
+	en := false
+	srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
+		Name:       "owned-del-by-name-srv",
+		ServerAddr: "127.0.0.1",
+		ServerPort: 7000,
+		AuthMethod: "none",
+		Enabled:    &en,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := env.tunnelSvc.PreviewPendingChanges(ctx, "admin", srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.tunnelSvc.ApplyPendingPlan(ctx, "admin", "127.0.0.1", prev.PlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := env.tunnelSvc.UpsertOwnedProxy(ctx, "exposure:multi", srv.ID, tunnel.OwnedProxySpec{
+		Name:          "drop-a",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"a.example.com"},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.tunnelSvc.UpsertOwnedProxy(ctx, "exposure:multi", srv.ID, tunnel.OwnedProxySpec{
+		Name:          "keep-b",
+		ProxyType:     "https",
+		LocalIP:       "127.0.0.1",
+		LocalPort:     18443,
+		CustomDomains: []string{"b.example.com"},
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.tunnelSvc.DeleteOwnedProxy(ctx, "exposure:multi", "", "drop-a"); err != nil {
+		t.Fatalf("DeleteOwnedProxy by name across servers: %v", err)
+	}
+	remaining, err := env.tunnelSvc.ListOwned(ctx, "exposure:multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 || remaining[0].Name != "keep-b" {
+		t.Fatalf("expected DeleteOwnedProxy(owner, '', 'drop-a') to delete only drop-a and keep keep-b, got %+v", remaining)
+	}
+}

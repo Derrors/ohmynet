@@ -1065,6 +1065,10 @@ func mapSaveError(err error, uniqueMsg string) error {
 	if errors.As(err, &ve) {
 		return err
 	}
+	var oce *OwnerConflictError
+	if errors.As(err, &oce) {
+		return err
+	}
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrUnsupportedAtRuntime) {
 		return err
 	}

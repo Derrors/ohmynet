@@ -589,6 +589,9 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 			if err := s.ensureServerNameNotPublishing(targetServerName); err != nil {
 				return err
 			}
+			if err := s.ensureUniqueServerNameForPlan(txApp, targetServerName, "", map[string]bool{"__import__": true}); err != nil {
+				return err
+			}
 			srvCol, err := txApp.FindCollectionByNameOrId(collections.CollectionFRPServers)
 			if err != nil {
 				return err
@@ -733,7 +736,7 @@ func (s *Service) ConfirmPoduxImport(ctx context.Context, actor, ip string, raw 
 	}); err != nil {
 		unlockTarget()
 		rollbackSecrets()
-		return nil, err
+		return nil, mapSaveError(err, "imported frp resource conflicts with an existing record")
 	}
 	unlockTarget()
 
@@ -1502,7 +1505,7 @@ func (s *Service) buildImportPreview(bundle *parsedImportBundle) *ImportPreviewR
 	}
 }
 
-// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同）。
+// findExistingServerForImport 按 S7 区分精确匹配（名称且地址端口全相同）与仅名称冲突（名称相同但地址端口不同，含其他服务器已发布 applied.Name）。
 func (s *Service) findExistingServerForImport(name, addr string, port int) (exactMatch *core.Record, nameOnlyConflict *core.Record) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
 	if err != nil {
@@ -1522,6 +1525,16 @@ func (s *Service) findExistingServerForImport(name, addr string, port int) (exac
 		One(&byName); err == nil {
 		return nil, &byName
 	}
+	var all []*core.Record
+	if err := s.app.RecordQuery(col).All(&all); err == nil {
+		cleanName := strings.TrimSpace(name)
+		for _, r := range all {
+			ap, decErr := decodeAppliedServer(r)
+			if decErr == nil && ap != nil && strings.TrimSpace(ap.Name) == cleanName {
+				return nil, r
+			}
+		}
+	}
 	return nil, nil
 }
 
@@ -1532,6 +1545,9 @@ func (s *Service) allocateUniqueServerName(base string) string {
 		if err := s.app.RecordQuery(col).All(&recs); err == nil {
 			for _, r := range recs {
 				used[strings.ToLower(strings.TrimSpace(r.GetString("name")))] = true
+				if ap, decErr := decodeAppliedServer(r); decErr == nil && ap != nil && strings.TrimSpace(ap.Name) != "" {
+					used[strings.ToLower(strings.TrimSpace(ap.Name))] = true
+				}
 			}
 		}
 	}
