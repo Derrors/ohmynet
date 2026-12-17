@@ -2,6 +2,7 @@ package testutil_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +49,7 @@ func TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors(t *testi
 		}
 	}
 
-	runLintDeadcode := func(modDir string) (stdoutStr, stderrStr string, err error) {
+	runLintDeadcodeWithPath := func(modDir, prependPath string) (stdoutStr, stderrStr string, err error) {
 		cmd := exec.Command("make", "--no-print-directory",
 			"-f", makefilePath,
 			"LINT_MODFILE="+lintMod,
@@ -60,17 +61,26 @@ func TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors(t *testi
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
 		// 隔离测试内禁止任何网络下载，并保持 stdout / stderr 分离检查。
-		env := make([]string, 0, len(os.Environ())+2)
+		env := make([]string, 0, len(os.Environ())+3)
 		for _, kv := range os.Environ() {
 			if strings.HasPrefix(kv, "GOPROXY=") || strings.HasPrefix(kv, "CGO_ENABLED=") {
 				continue
 			}
+			if prependPath != "" && strings.HasPrefix(kv, "PATH=") {
+				continue
+			}
 			env = append(env, kv)
+		}
+		if prependPath != "" {
+			env = append(env, "PATH="+prependPath+string(os.PathListSeparator)+os.Getenv("PATH"))
 		}
 		env = append(env, "CGO_ENABLED=0", "GOPROXY=off")
 		cmd.Env = env
 		runErr := cmd.Run()
 		return outBuf.String(), errBuf.String(), runErr
+	}
+	runLintDeadcode := func(modDir string) (string, string, error) {
+		return runLintDeadcodeWithPath(modDir, "")
 	}
 
 	// 1. 孤立整包负例：internal/unused 的 Count 仅被自身测试调用，无任何产品入口引用。
@@ -106,6 +116,49 @@ func TestProductionDeadcodeGateCatchesOrphanedWholePackageAndToolErrors(t *testi
 		}
 		if strings.TrimSpace(stderr) == "" {
 			t.Fatalf("expected compiler/tool error on stderr, got empty stderr (stdout=%q)", stdout)
+		}
+	})
+
+	// 2b. 第二条生产 deadcode 命令独立失败负例：受控 go 替身令第一条 `deadcode -test ./...` 成功，
+	// 令第二条 `deadcode ./...` 以非 0 退出且 stdout 为空，验证真实 lint-deadcode 目标不会吞掉第二条命令失败。
+	t.Run("prod_deadcode_tool_failure_propagates_nonzero", func(t *testing.T) {
+		modDir := t.TempDir()
+		stubDir := t.TempDir()
+		callLog := filepath.Join(stubDir, "go-calls.log")
+		stubScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf 'CALL:%%s\n' "$*" >> %q
+if [[ "$*" == *"deadcode -test ./..."* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"deadcode ./..."* ]]; then
+  echo "simulated production deadcode failure" >&2
+  exit 2
+fi
+echo "unexpected go invocation in stub: $*" >&2
+exit 99
+`, callLog)
+		if err := os.WriteFile(filepath.Join(stubDir, "go"), []byte(stubScript), 0o755); err != nil {
+			t.Fatalf("write go stub: %v", err)
+		}
+
+		stdout, stderr, err := runLintDeadcodeWithPath(modDir, stubDir)
+		rawCalls, readErr := os.ReadFile(callLog)
+		if readErr != nil {
+			t.Fatalf("read go stub call log: %v", readErr)
+		}
+		callsText := string(rawCalls)
+		if !strings.Contains(callsText, "deadcode -test ./...") || !strings.Contains(callsText, "deadcode ./...") {
+			t.Fatalf("expected both deadcode -test ./... and production deadcode ./... invoked via real Make target, got:\n%s", callsText)
+		}
+		if err == nil {
+			t.Fatalf("expected lint-deadcode to fail when second production deadcode command exits non-zero (with empty stdout), got exit 0\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		if strings.TrimSpace(stdout) != "" {
+			t.Fatalf("expected empty stdout on simulated tool failure, got:\n%s", stdout)
+		}
+		if !strings.Contains(stderr, "simulated production deadcode failure") {
+			t.Fatalf("expected simulated failure on stderr, got:\n%s", stderr)
 		}
 	})
 
