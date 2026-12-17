@@ -114,11 +114,18 @@ func (f *recordingFS) AtomicWritePreserveMode(path string, data []byte, mode os.
 	return f.SyncDir(filepath.Dir(path))
 }
 
+type recordedWarnCall struct {
+	instanceID string
+	warnings   []reconcile.StepWarning
+	baseline   managed.ApplyWarningsBaseline
+}
+
 type fakeProxyStateBridge struct {
 	mu            sync.Mutex
 	states        map[string]managed.ProxyInstanceState
 	lastWarns     map[string][]reconcile.StepWarning
 	lastBaselines map[string]managed.ApplyWarningsBaseline
+	recordCalls   []recordedWarnCall
 	getErr        error
 	advErr        error
 	saveErr       error
@@ -204,6 +211,11 @@ func (f *fakeProxyStateBridge) RecordApplyWarnings(_ context.Context, instanceID
 		f.lastBaselines = make(map[string]managed.ApplyWarningsBaseline)
 	}
 	f.lastBaselines[instanceID] = baseline
+	f.recordCalls = append(f.recordCalls, recordedWarnCall{
+		instanceID: instanceID,
+		warnings:   append([]reconcile.StepWarning(nil), warnings...),
+		baseline:   baseline,
+	})
 	if len(warnings) == 0 {
 		delete(f.lastWarns, instanceID)
 	} else {

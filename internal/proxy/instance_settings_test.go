@@ -1801,3 +1801,62 @@ func TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated(t *testing.T) {
 		}
 	})
 }
+
+func TestRecordApplyWarningsEmptyClearsRespectBaseline(t *testing.T) {
+	ctx := context.Background()
+	h, mihomoSvc := setupInstanceSettingsTest(t)
+	importAndEnableFull(t, h)
+
+	// 切换为 off 模式后先写入一条 DB 告警，验证带 RequireFullMode 或错误路径基线的空清理调用不得抹掉它。
+	if _, err := h.svc.SwitchProxyMode(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.ProxyModeOff); err != nil {
+		t.Fatal(err)
+	}
+	sampleWarn := []reconcile.StepWarning{{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "off-mode-warning"}}}
+	if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, sampleWarn); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := mihomoSvc.GetInstance(ctx, h.instanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 路径基线不匹配：不得清空 DB 告警。
+	if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, nil, proxy.ApplyWarningsBaseline{
+		CheckPaths: true,
+		ConfigPath: filepath.Join(filepath.Dir(h.configPath), "stale-other.yaml"),
+		ReloadPath: inst.ReloadPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st1, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || len(st1.LastApplyWarnings) != 1 {
+		t.Fatalf("mismatched path baseline wrongly cleared DB warning: st=%+v err=%v", st1, err)
+	}
+
+	// 2. RequireFullMode=true 但当前为 off 模式：不得清空 DB 告警。
+	if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, nil, proxy.ApplyWarningsBaseline{
+		CheckPaths:      true,
+		ConfigPath:      inst.ConfigPath,
+		ReloadPath:      inst.ReloadPath,
+		RequireFullMode: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || len(st2.LastApplyWarnings) != 1 {
+		t.Fatalf("RequireFullMode baseline in off mode wrongly cleared DB warning: st=%+v err=%v", st2, err)
+	}
+
+	// 3. 路径匹配且不要求 full 模式：应正常清空。
+	if err := h.svc.RecordApplyWarnings(ctx, h.instanceID, nil, proxy.ApplyWarningsBaseline{
+		CheckPaths: true,
+		ConfigPath: inst.ConfigPath,
+		ReloadPath: inst.ReloadPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := h.svc.GetInstanceStatus(ctx, h.instanceID)
+	if err != nil || len(st3.LastApplyWarnings) != 0 {
+		t.Fatalf("matching baseline clear should remove DB warning: st=%+v err=%v", st3, err)
+	}
+}

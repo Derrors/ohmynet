@@ -427,6 +427,152 @@ func TestManagedApplyStateSaveFailureReturnsStructuredWarning(t *testing.T) {
 			t.Fatalf("expected merged OwnerSync RecordApplyWarnings baseline to enforce CheckPaths=true and RequireFullMode=true, got %+v", gotBaseline)
 		}
 	})
+
+	t.Run("noop_apply_rechecks_managed_instance_paths_and_disk_hash_and_rollback_noop_omits_reload_warn", func(t *testing.T) {
+		app, svc, snapSvc, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
+		baseYAML := "mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n"
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. PreviewRollback 在 noop 时不得附带 WarnReloadTunInterrupt。
+		proxyState.setState(instID, managed.ProxyInstanceState{ProxyMode: "off"})
+		snapRec, _, err := snapSvc.Save(ctx, snapshot.SaveInput{
+			Module:    managed.ModuleName,
+			Target:    "mihomo_config:" + instID,
+			Content:   baseYAML,
+			Encrypted: true,
+			CreatedBy: "admin1",
+			Note:      "identical snapshot",
+		})
+		if err != nil {
+			t.Fatalf("create identical snapshot: %v", err)
+		}
+		rbPrev, err := svc.PreviewRollback(ctx, instID, snapRec.ID)
+		if err != nil {
+			t.Fatalf("PreviewRollback(noop): %v", err)
+		}
+		if !rbPrev.Noop {
+			t.Fatalf("expected rollback preview to be noop")
+		}
+		for _, w := range rbPrev.Warnings {
+			if w.Code == managed.WarnReloadTunInterrupt {
+				t.Errorf("expected noop PreviewRollback to omit %s, got %+v", managed.WarnReloadTunInterrupt, rbPrev.Warnings)
+			}
+		}
+
+		seedWarn := []reconcile.StepWarning{{Code: managed.WarnProxyApplyStateSaveFailed, Params: map[string]any{"error": "fresh concurrent warning"}}}
+
+		// 2. 磁盘配置被外部篡改：提交过期 noop 计划必须返 409 ErrConfigModifiedExternally，且不得清空并发新告警。
+		prevDisk, err := svc.PreviewApply(ctx, instID)
+		if err != nil || !prevDisk.Noop {
+			t.Fatalf("PreviewApply(noop disk): prev=%+v err=%v", prevDisk, err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(baseYAML+"# externally modified\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		_ = proxyState.RecordApplyWarnings(ctx, instID, seedWarn, managed.ApplyWarningsBaseline{})
+		if _, err := svc.ApplyPlan(ctx, "admin1", "192.0.2.1", instID, prevDisk.PlanID); !errors.Is(err, managed.ErrConfigModifiedExternally) {
+			t.Fatalf("expected ErrConfigModifiedExternally for stale noop apply after disk edit, got %v", err)
+		}
+		proxyState.mu.Lock()
+		warnsAfterDisk := len(proxyState.lastWarns[instID])
+		proxyState.mu.Unlock()
+		if warnsAfterDisk != 1 {
+			t.Fatalf("stale noop apply after disk edit must not clear warnings, got %d", warnsAfterDisk)
+		}
+
+		// 3. 实例路径已变更：提交过期 noop 计划必须返 409 ErrConfigModifiedExternally，且不得清空告警。
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		prevPath, err := svc.PreviewApply(ctx, instID)
+		if err != nil || !prevPath.Noop {
+			t.Fatalf("PreviewApply(noop path): prev=%+v err=%v", prevPath, err)
+		}
+		altPath := filepath.Join(filepath.Dir(cfgPath), "config-alt.yaml")
+		if err := os.WriteFile(altPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		instRec, err := app.FindRecordById(collections.CollectionMihomoInstances, instID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRec.Set("config_path", altPath)
+		if err := app.Save(instRec); err != nil {
+			t.Fatal(err)
+		}
+		_ = proxyState.RecordApplyWarnings(ctx, instID, seedWarn, managed.ApplyWarningsBaseline{})
+		if _, err := svc.ApplyPlan(ctx, "admin1", "192.0.2.1", instID, prevPath.PlanID); !errors.Is(err, managed.ErrConfigModifiedExternally) {
+			t.Fatalf("expected ErrConfigModifiedExternally for stale noop apply after path change, got %v", err)
+		}
+		proxyState.mu.Lock()
+		warnsAfterPath := len(proxyState.lastWarns[instID])
+		proxyState.mu.Unlock()
+		if warnsAfterPath != 1 {
+			t.Fatalf("stale noop apply after path change must not clear warnings, got %d", warnsAfterPath)
+		}
+
+		// 4. 实例关闭 manage_config：提交过期 noop 计划必须返 ErrManageConfigDisabled，且不得清空告警。
+		prevOff, err := svc.PreviewApply(ctx, instID)
+		if err != nil || !prevOff.Noop {
+			t.Fatalf("PreviewApply(noop manage off): prev=%+v err=%v", prevOff, err)
+		}
+		instRec.Set("manage_config", false)
+		if err := app.Save(instRec); err != nil {
+			t.Fatal(err)
+		}
+		_ = proxyState.RecordApplyWarnings(ctx, instID, seedWarn, managed.ApplyWarningsBaseline{})
+		if _, err := svc.ApplyPlan(ctx, "admin1", "192.0.2.1", instID, prevOff.PlanID); !errors.Is(err, managed.ErrManageConfigDisabled) {
+			t.Fatalf("expected ErrManageConfigDisabled for noop apply after manage_config disabled, got %v", err)
+		}
+		proxyState.mu.Lock()
+		warnsAfterOff := len(proxyState.lastWarns[instID])
+		proxyState.mu.Unlock()
+		if warnsAfterOff != 1 {
+			t.Fatalf("noop apply after manage_config disabled must not clear warnings, got %d", warnsAfterOff)
+		}
+	})
+
+	t.Run("owner_sync_zero_warnings_skips_unlocked_merged_record_apply_warnings", func(t *testing.T) {
+		app, svc, _, proxyState, instID, cfgPath, _ := setupProxyManagedTestEnvWithState(t, handler)
+		baseYAML := "mixed-port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\nrules:\n  - MATCH,DIRECT\n"
+		if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		instRec, err := app.FindRecordById(collections.CollectionMihomoInstances, instID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRec.Set("auto_apply_owned", true)
+		if err := app.Save(instRec); err != nil {
+			t.Fatal(err)
+		}
+		proxyState.setState(instID, managed.ProxyInstanceState{
+			ProxyMode:       "full",
+			LastApplySHA256: managed.SHA256Hex([]byte(baseYAML)),
+		})
+		svc.SetFullModeProxyBridge(&stubFullModeProxyBridge{
+			res: &managed.FullModeOwnerSyncResult{
+				AutoApplied: true,
+			},
+		})
+
+		syncRes, err := svc.OwnerSync(ctx, "system:exposure", "exposure:dual-clean", []managed.OwnerEntrySpec{
+			{Kind: managed.KindFakeIPFilter, Value: "dual-clean.example.com", Note: "test"},
+		})
+		if err != nil || len(syncRes.Instances) != 1 || !syncRes.Instances[0].AutoApplied {
+			t.Fatalf("OwnerSync(clean dual): res=%+v err=%v", syncRes, err)
+		}
+		proxyState.mu.Lock()
+		calls := append([]recordedWarnCall(nil), proxyState.recordCalls...)
+		proxyState.mu.Unlock()
+		for _, c := range calls {
+			if c.baseline.RequireFullMode && len(c.warnings) == 0 {
+				t.Fatalf("OwnerSync with zero step warnings must not issue unlocked merged clear call, got call=%+v", c)
+			}
+		}
+	})
 }
 
 type stubFullModeProxyBridge struct {

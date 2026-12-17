@@ -382,9 +382,9 @@ func (s *Service) syncOwnerForInstance(
 			}
 		}
 	}
-	// 当托管块与代理全量两段均执行了自动应用时，将合并后的结构化告警统一写入实例状态（单段自动应用已在各自持锁执行内记录/清除），
-	// 并附带路径及 full 模式基线防止覆盖并发实例复位或模式切换。
-	if m3aAutoApplied && proxyAutoApplied {
+	// 当托管块与代理全量两段均执行了自动应用且存在步骤告警时，将合并后的结构化告警统一写入实例状态
+	//（0 告警时两段已在各自持锁执行内清过告警，不再在锁外做冗余清空），并附带路径及 full 模式基线防止覆盖并发复位或模式切换。
+	if m3aAutoApplied && proxyAutoApplied && len(applyStepWarns) > 0 {
 		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns, ApplyWarningsBaseline{
 			CheckPaths:      true,
 			ConfigPath:      strings.TrimSpace(inst.GetString("config_path")),

@@ -80,8 +80,10 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 
 	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
 	changes := diffManagedSnapshots(curInspected.ManagedItems, targetInspected.ManagedItems)
-	warnings := []WarningItem{
-		{Code: WarnReloadTunInterrupt},
+	noop := curInspected.SHA256 == targetInspected.SHA256
+	warnings := make([]WarningItem, 0, 4)
+	if !noop {
+		warnings = append(warnings, WarningItem{Code: WarnReloadTunInterrupt})
 	}
 	if !targetInspected.StoreSelected {
 		warnings = append(warnings, WarningItem{Code: WarnRollbackStoreSelectedOff})
@@ -102,7 +104,6 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		})
 	}
 
-	noop := curInspected.SHA256 == targetInspected.SHA256
 	if !noop {
 		warnings = append(warnings, WarningItem{Code: WarnRollbackDBOutOfSync})
 	}
@@ -228,6 +229,18 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 	addCount, removeCount := countChanges(editRes.Changes)
 	snapNote := fmt.Sprintf("backup before apply (+%d / -%d)", addCount, removeCount)
 
+	previewWarnings := editRes.Warnings
+	if noop {
+		filtered := make([]WarningItem, 0, len(editRes.Warnings))
+		for _, w := range editRes.Warnings {
+			if w.Code == WarnReloadTunInterrupt {
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		previewWarnings = filtered
+	}
+
 	preview := &PlanPreviewResponse{
 		PlanID:       planID,
 		InstanceID:   inst.Id,
@@ -238,7 +251,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		AfterSHA256:  editRes.AfterSHA256,
 		Noop:         noop,
 		Changes:      nonNilChanges(editRes.Changes),
-		Warnings:     editRes.Warnings,
+		Warnings:     previewWarnings,
 	}
 
 	pending := &pendingPlan{
@@ -281,7 +294,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 		ID:      planID,
 		Source:  fmt.Sprintf("mihomo_config:apply:%s", inst.Id),
 		Changes: []reconcile.Change{change},
-		Warns:   FormatPlanWarns(editRes.Warnings),
+		Warns:   FormatPlanWarns(previewWarnings),
 	}
 	return pending, nil
 }
@@ -300,6 +313,49 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 	lock := s.instanceLock(pending.instanceID)
 	lock.Lock()
 	defer lock.Unlock()
+
+	// 持实例锁后先复核实例托管状态、路径一致性以及 OpNoop 下的磁盘文件哈希，
+	// 防止 Executor 短路 OpNoop 导致过期/被篡改的计划返回 200 并误清并发新产生的告警。
+	var preErr error
+	inst, configPath, reqErr := s.requireManagedInstance(pending.instanceID)
+	if reqErr != nil {
+		preErr = reqErr
+	} else {
+		curReloadPath := strings.TrimSpace(inst.GetString("reload_path"))
+		if configPath != strings.TrimSpace(pending.configPath) || curReloadPath != strings.TrimSpace(pending.reloadPath) {
+			preErr = fmt.Errorf("%w: instance config path changed since preview, please re-preview plan", ErrConfigModifiedExternally)
+		} else if isPendingPlanNoop(pending) {
+			curHash, _, hErr := HashRegularConfigWithFS(s.getFS(), configPath)
+			if hErr != nil {
+				preErr = hErr
+			} else if curHash != pending.beforeSHA256 {
+				preErr = fmt.Errorf("%w: config file was modified externally, please re-preview plan", ErrConfigModifiedExternally)
+			}
+		}
+	}
+	if preErr != nil {
+		changesCount := 0
+		if pending.preview != nil {
+			changesCount = len(pending.preview.Changes)
+		}
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  actor,
+			Action: "mihomo.managed." + pending.mode,
+			Target: pending.target,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"plan_id":              pending.id,
+				"instance_id":          pending.instanceID,
+				"before_sha256":        pending.beforeSHA256,
+				"after_sha256":         pending.afterSHA256,
+				"changes_count":        changesCount,
+				"rollback_snapshot_id": pending.rollbackSnapshotID,
+				"error":                preErr.Error(),
+			},
+			IP: ip,
+		})
+		return nil, preErr
+	}
 
 	// 通过 reconcile.Change.Payload 显式传递运行时执行载荷与操作者，避免 context.WithValue 隐式旁路。
 	execPlan := *pending.plan
@@ -351,6 +407,24 @@ func (s *Service) ApplyPlan(ctx context.Context, actor, ip, instanceID, planID s
 		IP: ip,
 	})
 	return res, execErr
+}
+
+func isPendingPlanNoop(pending *pendingPlan) bool {
+	if pending == nil {
+		return false
+	}
+	if pending.preview != nil && pending.preview.Noop {
+		return true
+	}
+	if pending.plan == nil || len(pending.plan.Changes) == 0 {
+		return false
+	}
+	for _, ch := range pending.plan.Changes {
+		if ch.Op != reconcile.OpNoop {
+			return false
+		}
+	}
+	return true
 }
 
 // ApplyChange 实现 reconcile.Module：执行单步配置文件修改、加密快照、原子写回、重载、写后校验与策略组恢复。

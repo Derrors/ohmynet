@@ -379,8 +379,35 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 	}
 	cleaned := cloneStepWarnings(warnings)
 	if len(cleaned) == 0 {
+		startGen := s.getMemoryApplyWarningsGen(id)
+		baselineRejected := false
 		err := s.app.RunInTransaction(func(txApp core.App) error {
-			_, _, uErr := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+			if base.CheckPaths || base.RequireFullMode {
+				txInst, iErr := s.getInstanceInTx(ctx, txApp, id)
+				if iErr != nil {
+					if errors.Is(iErr, ErrNotFound) {
+						baselineRejected = true
+						return nil
+					}
+					return iErr
+				}
+				if !txInst.ManageConfig {
+					baselineRejected = true
+					return nil
+				}
+				if base.CheckPaths {
+					if strings.TrimSpace(txInst.ConfigPath) != strings.TrimSpace(base.ConfigPath) ||
+						strings.TrimSpace(txInst.ReloadPath) != strings.TrimSpace(base.ReloadPath) {
+						baselineRejected = true
+						return nil
+					}
+				}
+			}
+			_, found, uErr := s.updateInstanceSettingsIfExistsInTx(txApp, id, func(rec *core.Record, cur InstanceSettings) (bool, error) {
+				if base.RequireFullMode && cur.ProxyMode != ProxyModeFull {
+					baselineRejected = true
+					return false, nil
+				}
 				if len(cur.LastApplyState.LastApplyWarnings) == 0 && cur.LastApplyState.LastApplyWarningsAt == "" {
 					return false, nil
 				}
@@ -390,9 +417,17 @@ func (s *Service) RecordApplyWarnings(ctx context.Context, instanceID string, wa
 				rec.Set("last_apply_state", st)
 				return true, nil
 			})
+			if uErr == nil && !found && base.RequireFullMode {
+				baselineRejected = true
+			}
 			return uErr
 		})
-		s.clearMemoryApplyWarnings(id)
+		if baselineRejected {
+			return nil
+		}
+		if err == nil {
+			s.clearMemoryApplyWarningsIfGen(id, startGen)
+		}
 		return err
 	}
 
