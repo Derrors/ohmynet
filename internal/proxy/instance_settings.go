@@ -613,36 +613,6 @@ func (s *Service) OnMihomoInstanceUpdated(before, after mihomo.InstanceDTO) {
 	}
 }
 
-// SetBeforeRecordApplyWarningsTxHookForTest 仅供并发测试在 RecordApplyWarnings 进入写事务前注入同步点。
-func (s *Service) SetBeforeRecordApplyWarningsTxHookForTest(fn func(instanceID string)) {
-	s.beforeRecordApplyWarningsTxHook = fn
-}
-
-// SetBeforeApplySettingsTxHookForTest 仅供并发测试在 ApplyInstanceSettings 持锁后、进入写事务前注入同步点。
-func (s *Service) SetBeforeApplySettingsTxHookForTest(fn func(instanceID string)) {
-	s.beforeApplySettingsTxHook = fn
-}
-
-// SetOnInstanceLockContendedHookForTest 仅供并发测试观察第二个调用方在实例锁上进入阻塞等待。
-func (s *Service) SetOnInstanceLockContendedHookForTest(fn func(instanceID string)) {
-	s.onInstanceLockContendedHook = fn
-}
-
-// SetBeforeAdvanceApplySHAHookForTest 仅供并发测试在 AdvanceProxyApplySHA 进入写事务前注入同步点。
-func (s *Service) SetBeforeAdvanceApplySHAHookForTest(fn func(instanceID string)) {
-	s.beforeAdvanceApplySHAHook = fn
-}
-
-// SetBeforeSaveFullApplyStateHookForTest 仅供并发测试在 SaveProxyFullApplyState 进入写事务前注入同步点。
-func (s *Service) SetBeforeSaveFullApplyStateHookForTest(fn func(instanceID string)) {
-	s.beforeSaveFullApplyStateHook = fn
-}
-
-// SetBeforeImportRoundTripSaveHookForTest 仅供并发测试在导入往返结果写回前注入同步点。
-func (s *Service) SetBeforeImportRoundTripSaveHookForTest(fn func(instanceID string)) {
-	s.beforeImportRoundTripSaveHook = fn
-}
-
 func (s *Service) getInstance(ctx context.Context, instanceID string) (*mihomo.InstanceDTO, error) {
 	id := strings.TrimSpace(instanceID)
 	if id == "" {

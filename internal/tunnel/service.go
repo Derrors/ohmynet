@@ -159,7 +159,6 @@ type Service struct {
 	afterManualApplyDBHook       func(serverID string)
 	beforeManualApplyReloadHook  func(serverID string) error
 	beforeManualRevertHook       func(serverID string) error
-	beforeOwnedUpsertLockHook    func(serverID string)
 	beforeAgentSyncScanHook      func(agentID string)
 	onAgentSyncLockContendedHook func(agentID string)
 }
@@ -205,12 +204,6 @@ func (s *Service) lockServer(serverID string) func() {
 			s.serverLocksMu.Unlock()
 		})
 	}
-}
-
-func (s *Service) serverLockCount() int {
-	s.serverLocksMu.Lock()
-	defer s.serverLocksMu.Unlock()
-	return len(s.serverLocks)
 }
 
 type manualPublishReservations struct {

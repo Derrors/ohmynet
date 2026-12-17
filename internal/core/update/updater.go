@@ -616,7 +616,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态）。
-	snap, err := createSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
+	snap, err := CreateSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
 	if err != nil {
 		_ = restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)

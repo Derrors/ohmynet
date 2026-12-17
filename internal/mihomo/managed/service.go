@@ -194,11 +194,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// SetBeforeRevertHook 仅供测试在 RevertChange 读取文件前模拟外部篡改。
-func (s *Service) SetBeforeRevertHook(fn func(configPath string)) {
-	s.beforeRevertHook = fn
-}
-
 // Name 实现 reconcile.Module。
 func (s *Service) Name() string {
 	return ModuleName

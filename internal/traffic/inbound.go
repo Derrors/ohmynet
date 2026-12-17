@@ -589,13 +589,6 @@ func (s *Service) stopInboundFlusher() {
 	}
 }
 
-// SetInboundMaxPendingEntries 配置入站失败重试缓冲的最大条目上限（零值使用默认上限）。
-func (s *Service) SetInboundMaxPendingEntries(maxEntries int) {
-	if s.inboundPending != nil {
-		s.inboundPending.SetMaxEntries(maxEntries)
-	}
-}
-
 // InboundPendingDropped 返回入站待刷缓冲因超上限累计丢弃的条目数。
 func (s *Service) InboundPendingDropped() int64 {
 	if s.inboundPending == nil {

@@ -97,13 +97,6 @@ type TopologyDTO struct {
 	Summary     TopologySummary       `json:"summary"`
 }
 
-// SetNetdiagProvider 注入只读 netdiag 快照提供者（用于逻辑拓扑推理）。
-func (s *Service) SetNetdiagProvider(p NetdiagTopologyProvider) {
-	s.netdiagMu.Lock()
-	s.netdiag = p
-	s.netdiagMu.Unlock()
-}
-
 func (s *Service) getNetdiagProvider() NetdiagTopologyProvider {
 	s.netdiagMu.RLock()
 	defer s.netdiagMu.RUnlock()

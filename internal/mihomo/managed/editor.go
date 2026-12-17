@@ -102,16 +102,9 @@ func inspectConfigParsed(raw []byte, root *yaml.Node, lines []rawLine, idx *astL
 	}
 }
 
-// EditOptions 控制托管块编辑器的可选行为（M4a A5：proxy_mode=full 时跳过 rules，由 proxy 编译器负责）。
+// EditOptions 控制托管块编辑器的可选行为（proxy_mode=full 时跳过 rules，由 proxy 编译器负责）。
 type EditOptions struct {
 	SkipRules bool
-}
-
-// EditConfig 使用 yaml.v3 AST 定位目标列表并在原始字节行上精确增删带标记的托管行（M3a §2.2 / B1）。
-// 非托管行字节（含注释、缩进、引号、流式写法、锚点、CRLF 与 UTF-8 BOM）全部原样保留，
-// 写回前强制执行双重不变量校验（去掉托管行后字节完全一致 + 三大目标列表非托管项值与顺序完全一致）。
-func EditConfig(raw []byte, desiredEntries []Entry) (*EditResult, error) {
-	return EditConfigWithOptions(raw, desiredEntries, EditOptions{})
 }
 
 // EditConfigWithOptions 按可选配置执行托管块行级编辑。

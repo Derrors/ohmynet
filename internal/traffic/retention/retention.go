@@ -97,20 +97,6 @@ func New(db *storage.DB, cfg Config, logger *slog.Logger, nowFn func() time.Time
 	}
 }
 
-// SetBatchSize 设置单批删除行数（主要用于单元测试验证多批次分批删除）。
-func (s *Service) SetBatchSize(n int) {
-	if n > 0 {
-		s.batchSize = n
-	}
-}
-
-// SetCheckpointThreshold 设置触发 incremental_vacuum 与被动 checkpoint 的删除行数阈值（主要用于单元测试）。
-func (s *Service) SetCheckpointThreshold(n int64) {
-	if n >= 0 {
-		s.checkpointThreshold = n
-	}
-}
-
 func normalizeConfig(c Config) Config {
 	if c.MinuteDays <= 0 {
 		c.MinuteDays = DefaultMinuteRetentionDays

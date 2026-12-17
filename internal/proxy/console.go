@@ -1091,13 +1091,6 @@ func (s *Service) SetConsoleIngressToken(token string) {
 	}
 }
 
-// SetConsoleWSKeepalive 配置控制台日志 WebSocket 服务端 Ping 间隔与 Pong 超时时间。
-func (s *Service) SetConsoleWSKeepalive(pingInterval, pongTimeout time.Duration) {
-	if s.console != nil && s.console.logGuard != nil {
-		s.console.logGuard.SetWSKeepalive(pingInterval, pongTimeout)
-	}
-}
-
 // IssueConsoleLogTicket 为已登录用户签发 30 秒有效、绑定用户与实例的一次性实时日志 WS 票据。
 func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (ConsoleLogTicketResponse, error) {
 	userID = strings.TrimSpace(userID)
@@ -1144,14 +1137,6 @@ func (s *Service) closeConsoleLogsWS() {
 		return
 	}
 	s.console.logGuard.Close()
-}
-
-// SetConsoleWSAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记前注入确定性同步点。
-func (s *Service) SetConsoleWSAfterAcceptHook(fn func(userID string)) {
-	if s.console == nil || s.console.logGuard == nil {
-		return
-	}
-	s.console.logGuard.SetAfterAcceptHook(fn)
 }
 
 // ServeConsoleLogsWS 处理 GET /api/proxy/instances/{id}/console/logs/ws 实时日志 WebSocket 握手与推送。

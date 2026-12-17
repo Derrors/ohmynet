@@ -200,16 +200,6 @@ func (s *Service) LookupUserInfo(userID string) (UserInfo, bool, error) {
 	return recordToUserInfo(rec), true, nil
 }
 
-// SetSetupLimiter 允许替换初始化接口专用按 IP 限流器（供测试或自定义限流策略使用）。
-func (s *Service) SetSetupLimiter(limiter *LoginLimiter) {
-	if limiter == nil {
-		limiter = NewLoginLimiter(LimiterConfig{})
-	}
-	s.setupMu.Lock()
-	defer s.setupMu.Unlock()
-	s.setupLimiter = limiter
-}
-
 // EnsureSetupToken 在服务启动时检查初始化状态：
 //   - 若尚未初始化，则使用 crypto/rand 生成一次性 setup token，写入 <dataRootDir>/setup.token（0600），
 //     并在启动日志中仅输出令牌文件路径与读取提示（严禁输出令牌明文与带令牌的 URL，M8 D6）；

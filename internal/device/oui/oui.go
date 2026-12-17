@@ -81,8 +81,3 @@ func Lookup(rawMAC string) string {
 	}
 	return ""
 }
-
-// EntryCount 返回已加载的内嵌 OUI 条目数（供测试与报告核验）。
-func EntryCount() int {
-	return len(loadTable())
-}

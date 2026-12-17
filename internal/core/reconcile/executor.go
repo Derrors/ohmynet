@@ -41,15 +41,6 @@ type Executor struct {
 // Option 配置 Executor 可选参数。
 type Option func(*Executor)
 
-// WithRollbackTimeout 设置回滚阶段独立超时时间。
-func WithRollbackTimeout(d time.Duration) Option {
-	return func(e *Executor) {
-		if d > 0 {
-			e.rollbackTimeout = d
-		}
-	}
-}
-
 // WithLogger 注入日志记录器（供审计写入失败等路径记录告警）。
 func WithLogger(logger *slog.Logger) Option {
 	return func(e *Executor) {

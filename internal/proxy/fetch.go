@@ -75,11 +75,6 @@ func NewSubscriptionFetcher(netMgr *netx.Manager, resolver HostResolverFn) *Subs
 	}
 }
 
-// SetRootCAs 设置可选自定义信任根（用于本地 TLS 测试服务器或自签 CA）。
-func (f *SubscriptionFetcher) SetRootCAs(pool *x509.CertPool) {
-	f.rootCAs = pool
-}
-
 // Fetch 通过绑定物理网卡的 netx.HTTPClient 抓取订阅内容：
 //   - 校验 scheme（仅 http/https）；
 //   - 每次连接与重定向均通过 netx + CheckTargetIP 执行 SSRF 校验（防 DNS 重绑定与重定向绕过）；

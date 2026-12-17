@@ -281,16 +281,6 @@ func (s *Service) SetInboundDeps(prober InboundAgentProber, ing InboundIngressIn
 	s.inboundMu.Unlock()
 }
 
-// SetCandidateListenHooks 允许测试注入监听函数与超时（确保本机测试绝不绑定公网地址且不等待 30s，§8 #1、§7 #6）。
-func (s *Service) SetCandidateListenHooks(listenFn func(network, addr string) (net.Listener, error), timeout time.Duration) {
-	s.inboundMu.Lock()
-	s.listenTCPFn = listenFn
-	if timeout > 0 {
-		s.candidateTimeout = timeout
-	}
-	s.inboundMu.Unlock()
-}
-
 func (s *Service) getInboundDeps() (InboundAgentProber, InboundIngressInspector, InboundFRPSProxyInspector, func(string, string) (net.Listener, error), time.Duration) {
 	s.inboundMu.RLock()
 	defer s.inboundMu.RUnlock()

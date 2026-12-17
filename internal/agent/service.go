@@ -138,7 +138,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	client := NewClient(cfg.NetMgr)
 	if cfg.ResolveHostFunc != nil {
-		client.SetResolveHostFunc(cfg.ResolveHostFunc)
+		client.resolveHostFn = cfg.ResolveHostFunc
 	}
 	return &Service{
 		app:             cfg.App,

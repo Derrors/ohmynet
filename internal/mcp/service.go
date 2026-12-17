@@ -79,12 +79,3 @@ func (s *Service) shouldLogRejectAudit(reason, tokenID, sourceIP string) bool {
 	}
 	return s.rejectAuditDedupe.ShouldLog(reason+":"+tokenID+"|"+sourceIP, s.now())
 }
-
-// RegisteredTools 返回全量已注册的只读工具元数据副本（用于测试与自省）。
-func (s *Service) RegisteredTools() []ToolDescriptor {
-	out := make([]ToolDescriptor, 0, len(s.tools))
-	for _, t := range s.tools {
-		out = append(out, t.descriptor)
-	}
-	return out
-}

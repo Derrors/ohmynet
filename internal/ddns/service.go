@@ -150,33 +150,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// SetLocalPersistHook 仅供测试模拟本地落库异常。
-func (s *Service) SetLocalPersistHook(fn func(action string) error) {
-	s.localPersistHook = fn
-}
-
-// SetSyncLockHooks 仅供测试在同步加锁前/持稳正确锁后插入回调。
-func (s *Service) SetSyncLockHooks(beforeLock func(recordID, lockKey string), onLocked func(heldKey, recordName string)) {
-	s.beforeSyncLockHook = beforeLock
-	s.onSyncLockedHook = onLocked
-}
-
-// IsLockKeyHeldForTest 仅供测试非阻塞探测指定 (provider, zone, name, type) 的记录锁是否正被持有。
-func (s *Service) IsLockKeyHeldForTest(providerID, zone, name, recType string) bool {
-	key := recordLockKey(providerID, zone, name, recType)
-	s.locksMu.Lock()
-	m, ok := s.recordLocks[key]
-	s.locksMu.Unlock()
-	if !ok {
-		return false
-	}
-	if m.TryLock() {
-		m.Unlock()
-		return false
-	}
-	return true
-}
-
 // FakeProviderEnabled 返回当前环境是否启用了 dev/test 专用 fake 服务商。
 func (s *Service) FakeProviderEnabled() bool {
 	return s.registry.FakeEnabled()

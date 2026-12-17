@@ -1144,52 +1144,6 @@ func (s *Service) revertManualServerChange(ctx context.Context, c reconcile.Chan
 	return nil
 }
 
-// -----------------------------------------------------------------------------
-// 测试同步/故障注入钩子（用于确定性并发测试与失败回滚测试）
-// -----------------------------------------------------------------------------
-
-// SetBeforeManualApplyLockHookForTest 仅供并发测试在手动服务器 Apply 获取 serverLock 前注入同步点。
-func (s *Service) SetBeforeManualApplyLockHookForTest(fn func(serverID string)) {
-	s.testHooksMu.Lock()
-	s.beforeManualApplyLockHook = fn
-	s.testHooksMu.Unlock()
-}
-
-// SetAfterManualApplyDBHookForTest 仅供并发测试在手动服务器 Apply 提交数据库事务并释放锁后、热加载前注入同步点。
-func (s *Service) SetAfterManualApplyDBHookForTest(fn func(serverID string)) {
-	s.testHooksMu.Lock()
-	s.afterManualApplyDBHook = fn
-	s.testHooksMu.Unlock()
-}
-
-// SetBeforeManualApplyReloadHookForTest 仅供测试在手动服务器 Apply 提交数据库事务后、热加载前注入故障以验证逆序回滚。
-func (s *Service) SetBeforeManualApplyReloadHookForTest(fn func(serverID string) error) {
-	s.testHooksMu.Lock()
-	s.beforeManualApplyReloadHook = fn
-	s.testHooksMu.Unlock()
-}
-
-// SetBeforeOwnedUpsertLockHookForTest 仅供并发测试在 Exposure owned 代理写入获取 serverLock 前注入同步点。
-func (s *Service) SetBeforeOwnedUpsertLockHookForTest(fn func(serverID string)) {
-	s.testHooksMu.Lock()
-	s.beforeOwnedUpsertLockHook = fn
-	s.testHooksMu.Unlock()
-}
-
-// SetBeforeAgentSyncScanHookForTest 仅供并发测试在 OnAgentFRPSConfigApplied 查询 frp_servers 表前注入同步点。
-func (s *Service) SetBeforeAgentSyncScanHookForTest(fn func(agentID string)) {
-	s.testHooksMu.Lock()
-	s.beforeAgentSyncScanHook = fn
-	s.testHooksMu.Unlock()
-}
-
-// SetOnAgentSyncLockContendedHookForTest 仅供并发测试观察同 Agent 并发热同步进入按 agentID 串行锁等待。
-func (s *Service) SetOnAgentSyncLockContendedHookForTest(fn func(agentID string)) {
-	s.testHooksMu.Lock()
-	s.onAgentSyncLockContendedHook = fn
-	s.testHooksMu.Unlock()
-}
-
 func (s *Service) getBeforeAgentSyncScanHook() func(agentID string) {
 	s.testHooksMu.RLock()
 	defer s.testHooksMu.RUnlock()
@@ -1214,13 +1168,6 @@ func (s *Service) getAfterManualApplyDBHook() func(serverID string) {
 	return s.afterManualApplyDBHook
 }
 
-// SetBeforeManualRevertHookForTest 仅供测试在手动服务器 Revert 阶段注入故障以验证回滚失败处理与错误脱敏。
-func (s *Service) SetBeforeManualRevertHookForTest(fn func(serverID string) error) {
-	s.testHooksMu.Lock()
-	s.beforeManualRevertHook = fn
-	s.testHooksMu.Unlock()
-}
-
 func (s *Service) getBeforeManualRevertHook() func(serverID string) error {
 	s.testHooksMu.RLock()
 	fn := s.beforeManualRevertHook
@@ -1232,10 +1179,4 @@ func (s *Service) getBeforeManualApplyReloadHook() func(serverID string) error {
 	s.testHooksMu.RLock()
 	defer s.testHooksMu.RUnlock()
 	return s.beforeManualApplyReloadHook
-}
-
-func (s *Service) getBeforeOwnedUpsertLockHook() func(serverID string) {
-	s.testHooksMu.RLock()
-	defer s.testHooksMu.RUnlock()
-	return s.beforeOwnedUpsertLockHook
 }

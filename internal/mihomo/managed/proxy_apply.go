@@ -142,15 +142,6 @@ type proxyWrittenState struct {
 	beforeSelectors    map[string]string
 }
 
-// SetFileSystem 替换底层文件系统实现（供单元测试验证多文件写入与目录 fsync 顺序及注入写盘故障，§9 #8）。
-func (s *Service) SetFileSystem(fs FileSystem) {
-	if fs == nil {
-		s.fs = osFileSystem{}
-		return
-	}
-	s.fs = fs
-}
-
 // SetFullModeProxyBridge 注入 full 模式下的 proxy 协同桥接（由组合根装配）。
 func (s *Service) SetFullModeProxyBridge(bridge FullModeProxyBridge) {
 	s.bridgeMu.Lock()

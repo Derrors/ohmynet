@@ -18,8 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Derrors/ohmynet/internal/core/datalock"
-
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	_ "ganigeorgiev.com/pocketbase/pocketbase/migrations"
 	_ "modernc.org/sqlite"
@@ -275,19 +273,6 @@ func cleanupLeftoverRestoreStages(dataDir string) error {
 		}
 	}
 	return nil
-}
-
-// RecoverRestoreJournal 获取数据目录独占锁并恢复任何因崩溃残留的快照切换现场。
-func RecoverRestoreJournal(dataDir string, logger *slog.Logger) error {
-	if strings.TrimSpace(dataDir) == "" {
-		return nil
-	}
-	release, err := datalock.Acquire(dataDir)
-	if err != nil {
-		return err
-	}
-	defer release()
-	return RecoverRestoreJournalLocked(dataDir, logger)
 }
 
 // RecoverRestoreJournalLocked 在调用方已持有数据目录独占锁的前提下，检测并恢复残留的快照恢复意图日志：
@@ -625,22 +610,10 @@ func statfsAvailableBytes(dir string) (uint64, error) {
 	return st.Bavail * uint64(st.Bsize), nil
 }
 
-// CreateSnapshot 获取数据目录独占锁，并在服务已停止状态下对 traffic.db（先执行 WAL checkpoint）和 pb_data/ 创建数据快照，
+// CreateSnapshotLocked 在调用方已持有数据目录独占锁的前提下，对 traffic.db（先执行 WAL checkpoint）和 pb_data/ 创建数据快照，
 // 检查磁盘余量并自动清理超出 MaxRetainedSnapshots（2 份）的最旧快照。
 // protectedIDs 可传入额外需要免于清理的快照 ID（例如降级场景中用户指定的 --restore-snapshot）。
-func CreateSnapshot(ctx context.Context, dataDir, fromVersion string, now time.Time, freeSpaceFn func(string) (uint64, error), protectedIDs ...string) (*SnapshotMeta, error) {
-	if strings.TrimSpace(dataDir) == "" {
-		return nil, errors.New("data directory is empty")
-	}
-	release, err := datalock.Acquire(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return createSnapshotLocked(ctx, dataDir, fromVersion, now, freeSpaceFn, protectedIDs...)
-}
-
-func createSnapshotLocked(ctx context.Context, dataDir, fromVersion string, now time.Time, freeSpaceFn func(string) (uint64, error), protectedIDs ...string) (*SnapshotMeta, error) {
+func CreateSnapshotLocked(ctx context.Context, dataDir, fromVersion string, now time.Time, freeSpaceFn func(string) (uint64, error), protectedIDs ...string) (*SnapshotMeta, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("data directory is empty")
 	}
@@ -787,22 +760,6 @@ func ReadSnapshotMeta(dataDir, snapshotID string) (*SnapshotMeta, error) {
 		meta.ID = snapshotID
 	}
 	return &meta, nil
-}
-
-// RestoreSnapshot 获取数据目录独占锁，并以带意图日志与目录 fsync 的两阶段崩溃原子切换
-// 将指定快照中的 traffic.db 与 pb_data/ 完整恢复到数据目录，
-// 绝不修改 master.key、setup.token、update-status.json 或 snapshots/。
-func RestoreSnapshot(dataDir, snapshotID string) error {
-	if strings.TrimSpace(dataDir) == "" {
-		return errors.New("data directory is empty")
-	}
-	release, err := datalock.Acquire(dataDir)
-	if err != nil {
-		return err
-	}
-	defer release()
-	_, err = restoreSnapshotLocked(dataDir, snapshotID)
-	return err
 }
 
 func restoreSnapshotLocked(dataDir, snapshotID string) (RestoreOutcome, error) {

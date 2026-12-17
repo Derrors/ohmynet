@@ -769,9 +769,3 @@ func (l *slidingWindowLimiter) RefundLast(key string) {
 	}
 	l.events[key] = ts[:len(ts)-1]
 }
-
-func (l *slidingWindowLimiter) Len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.events)
-}

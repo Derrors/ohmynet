@@ -23,17 +23,10 @@ const (
 	minLinkWakeDelay = 50 * time.Millisecond
 )
 
-// SetFrpStatusReader 注入只读的 tunnel FrpServer 状态读取器（server 装配期调用，M6a §6）。
+// SetFrpStatusReader 注入只读的 tunnel FrpServer 状态读取器（server 装配期调用）。
 func (s *Service) SetFrpStatusReader(r FrpStatusReader) {
 	s.linkDepsMu.Lock()
 	s.frpStatusReader = r
-	s.linkDepsMu.Unlock()
-}
-
-// SetNotifier 注入统一的 core/notify 通知下发器（M6a D11 / §6）。
-func (s *Service) SetNotifier(n notify.Notifier) {
-	s.linkDepsMu.Lock()
-	s.notifier = n
 	s.linkDepsMu.Unlock()
 }
 

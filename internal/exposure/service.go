@@ -302,23 +302,6 @@ func (s *Service) currentLifecycleCtx() context.Context {
 	return ctx
 }
 
-// SetStartupRecoveryTimeout 设置启动恢复阶段单个 Exposure 的拆除超时上限（主要供测试注入短超时）。
-func (s *Service) SetStartupRecoveryTimeout(d time.Duration) {
-	if d <= 0 {
-		return
-	}
-	s.lifecycleMu.Lock()
-	s.startupRecoveryTimeout = d
-	s.lifecycleMu.Unlock()
-}
-
-// SetStartupRecoveryContextFactoryForTest 注入启动恢复阶段单个 Exposure 超时上下文构造函数（仅供测试确定性触发超时）。
-func (s *Service) SetStartupRecoveryContextFactoryForTest(fn func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)) {
-	s.lifecycleMu.Lock()
-	s.startupRecoveryCtxFactory = fn
-	s.lifecycleMu.Unlock()
-}
-
 func (s *Service) newStartupRecoveryExpContext(parent context.Context) (context.Context, context.CancelFunc) {
 	s.lifecycleMu.Lock()
 	d := s.startupRecoveryTimeout

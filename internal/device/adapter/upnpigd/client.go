@@ -208,13 +208,6 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 }
 
-// SetSOAPCallHook 动态注册 SOAP 请求观测回调（用于测试与 §8 核查）。
-func (c *Client) SetSOAPCallHook(fn func(SOAPCallRecord)) {
-	c.hookMu.Lock()
-	c.onSOAPCall = fn
-	c.hookMu.Unlock()
-}
-
 // Name 实现 adapter.Adapter。
 func (c *Client) Name() string { return AdapterName }
 

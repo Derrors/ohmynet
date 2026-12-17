@@ -90,9 +90,14 @@ func TestServeStartupDataLockAndRestoreJournalRecovery(t *testing.T) {
 		_ = tdb.Close()
 
 		// 创建一份基准快照，随后人工构造「已将 live pb_data 与 traffic.db 移至备份、尚未 promote」的崩溃现场。
-		snap, err := update.CreateSnapshot(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+		releaseSnapLock, err := datalock.Acquire(dataDir)
 		if err != nil {
-			t.Fatalf("CreateSnapshot: %v", err)
+			t.Fatalf("acquire datalock for snapshot: %v", err)
+		}
+		snap, err := update.CreateSnapshotLocked(context.Background(), dataDir, "v0.1.0", time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC), func(string) (uint64, error) { return 1 << 30, nil })
+		releaseSnapLock()
+		if err != nil {
+			t.Fatalf("CreateSnapshotLocked: %v", err)
 		}
 
 		pbBackup := filepath.Join(dataDir, ".pb_data.pre-restore")

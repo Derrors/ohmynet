@@ -736,14 +736,6 @@ func (s *Service) SetSSEHeartbeatInterval(d time.Duration) {
 	}
 }
 
-// SetSSEWriteTimeout 配置隧道日志 SSE 单次写入与刷出截止时间（<=0 时使用默认值）。
-func (s *Service) SetSSEWriteTimeout(d time.Duration) {
-	if s == nil {
-		return
-	}
-	s.sseWriteTimeout.Store(int64(d))
-}
-
 func (s *Service) sseWriteTimeoutValue() time.Duration {
 	if s != nil {
 		if d := time.Duration(s.sseWriteTimeout.Load()); d > 0 {

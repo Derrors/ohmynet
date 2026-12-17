@@ -147,16 +147,6 @@ func (b *BatchBuffer) TrafficDropped() int64 {
 	return b.trafficDropped
 }
 
-// SetMaxGeoQueueSize 配置国家增量缓冲的硬容量上限（主要用于单元测试）。
-func (b *BatchBuffer) SetMaxGeoQueueSize(n int) {
-	if n <= 0 {
-		return
-	}
-	b.mu.Lock()
-	b.maxGeoEntries = n
-	b.mu.Unlock()
-}
-
 // GeoDropped 返回因触发国家队列硬上限而被丢弃的新增条目数。
 func (b *BatchBuffer) GeoDropped() int64 {
 	b.mu.Lock()

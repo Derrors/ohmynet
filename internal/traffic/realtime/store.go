@@ -502,14 +502,6 @@ func (s *Store) RecordCountryTraffic(instanceID string, loc *geoip.Location, upl
 	}
 }
 
-// SeedMinuteBucketForTest 仅供单元测试注入分钟桶数据。
-func (s *Store) SeedMinuteBucketForTest(instanceID, minuteKey string, upload, download, lastUpdatedMS int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	inst := s.getOrCreateLocked(instanceID)
-	inst.minutes[minuteKey] = &minuteBucket{upload: upload, download: download, lastUpdated: lastUpdatedMS}
-}
-
 // ClearTraffic 清空实例的全部流量未刷盘增量（刷盘成功后调用）。
 // 通过整体替换 trafficEpoch 实现 O(1) 隔离：被换下的旧 epoch 不再接收后续写入，
 // 已通过 PinInstance 钉住该 epoch 的并发慢查询可在 Store 读锁保护下继续读取旧视图，

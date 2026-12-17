@@ -143,13 +143,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// SetOUILookup 动态注入或替换 OUI 厂商查询函数。
-func (s *Service) SetOUILookup(fn OUILookupFunc) {
-	s.writeMu.Lock()
-	s.ouiLookup = fn
-	s.writeMu.Unlock()
-}
-
 func (s *Service) lookupOUI(mac string) string {
 	if s.ouiLookup == nil || mac == "" || IsRandomizedMAC(mac) {
 		return ""

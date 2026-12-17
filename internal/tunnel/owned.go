@@ -353,10 +353,6 @@ func (s *Service) UpsertOwnedProxy(ctx context.Context, owner, serverID string, 
 		return nil, err
 	}
 
-	if hook := s.getBeforeOwnedUpsertLockHook(); hook != nil {
-		hook(cleanSrvID)
-	}
-
 	unlock := s.lockServer(cleanSrvID)
 	if err := s.ensureServerNotPublishing(cleanSrvID); err != nil {
 		unlock()

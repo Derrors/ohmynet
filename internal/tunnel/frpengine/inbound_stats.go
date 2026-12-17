@@ -119,14 +119,6 @@ func (r *InboundTunnelRegistry) MarkServerDeleted(serverID string) {
 	r.mu.Unlock()
 }
 
-// Reset 清空注册表内全部计数（仅供测试隔离使用）。
-func (r *InboundTunnelRegistry) Reset() {
-	r.mu.Lock()
-	r.counters = make(map[TunnelCounterKey]*TunnelCounter)
-	r.deletedServers = make(map[string]bool)
-	r.mu.Unlock()
-}
-
 // SwapDeltas 原子交换并取出全部非零增量供每 30 秒刷盘使用；
 // 对已标记删除的 frp_server，若本次已将残留计数归零（或已为 0）且无活跃连接，则回收该计数桶。
 func (r *InboundTunnelRegistry) SwapDeltas() []InboundTunnelDelta {
@@ -174,11 +166,6 @@ var (
 // DefaultFallbackInboundRegistry 返回未绑定 server_id 的兜底注册表（存放 server_id="unknown" 桶，避免丢弃或 panic）。
 func DefaultFallbackInboundRegistry() *InboundTunnelRegistry {
 	return defaultFallbackInbound
-}
-
-// InboundFactoryInstallCount 返回进程内 RegisterProxyFactory 包装初始化的执行次数（供测试断言严格等于 1）。
-func InboundFactoryInstallCount() int64 {
-	return inboundFactoryInstallCount.Load()
 }
 
 func bindServerInboundRegistry(serverID string, reg *InboundTunnelRegistry) {
