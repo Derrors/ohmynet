@@ -49,7 +49,7 @@ func IsValidNeighborState(state int) bool {
 }
 
 // DiscoverNeighbors 从 netx.SysNet 读取 ARP/NDP 邻居表（仅物理网卡、仅有效状态，排除虚拟网卡、组播与假 IP）。
-// IPv6 链路本地地址（fe80::）作为该 MAC 的附属信息记录在 LinkLocalIP，绝不放入 discovered_ips。
+// IPv6 链路本地地址（fe80::/10）作为该 MAC 的附属信息记录在 LinkLocalIP，绝不放入 discovered_ips。
 func DiscoverNeighbors(sys netx.SysNet, ifaceName string, now time.Time) ([]device.ObservationInput, NeighborStats, error) {
 	if sys == nil {
 		return nil, NeighborStats{}, fmt.Errorf("sysnet is nil")

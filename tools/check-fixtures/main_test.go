@@ -138,4 +138,171 @@ func TestCheckFixturesEdgeShapes(t *testing.T) {
 			t.Errorf("%s: not detected: %q", name, line)
 		}
 	}
+
+	// 单字符分隔的相邻 MAC 均须命中（不得因尾边界消费分隔符而漏检第二个）。
+	adj := ScanContent("adjacent.txt", "aa:bb:cc:dd:ee:ff、AA-BB-CC-DD-EE-FF")
+	if len(adj) != 2 {
+		t.Fatalf("expected 2 adjacent MAC violations, got %d: %+v", len(adj), adj)
+	}
+}
+
+func TestScanTSTestFileStrictFixturesAndSingleLineVectors(t *testing.T) {
+	cleanTSX := `
+import { describe, expect, it, vi } from "vitest";
+
+describe("diagnostics", () => {
+  it("handles mock fixture and single-line protocol vectors", () => {
+    const pattern = /foo"bar{baz}/i;
+    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+      router: {
+        wan_ipv4: "192.168.1.2",
+        mac: "00:00:5e:00:53:01",
+      },
+      tun: {
+        route_checks: [
+          {
+            target: "239.255.255.250", // check-fixtures:ignore (SSDP standard multicast)
+          },
+        ],
+      },
+      dns: {
+        system_ips: ["198.18.0.12"], // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+      },
+    });
+    expect(pattern.test("x")).toBe(false);
+    expect(isPlaintextHttpDisallowedByCLI("http://100.64.1.2:8787")).toBe(true);
+    expect(isPlaintextHttpDisallowedByCLI("http://192.88.99.1:8787")).toBe(true);
+    expect(isPlaintextHttpDisallowedByCLI("http://[fd00::1]:8787")).toBe(false);
+    expect(isValidIP("fe80::1%eth0")).toBe(false);
+  });
+});
+`
+	if v := ScanTSTestFile("diagnostics-page.test.tsx", []byte(cleanTSX)); len(v) != 0 {
+		t.Fatalf("expected 0 violations on clean .test.tsx, got %+v", v)
+	}
+
+	dirtyTSX := `
+describe("dirty", () => {
+  it("blocks non-sanitized fixture values and bad vectors", () => {
+    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+      router: {
+        wan_ipv4: "192.168.100.2",
+        lan_other: "10.20.30.40",
+        cgnat_in_fixture: "100.64.1.2",
+        mac: "aa:bb:cc:dd:ee:ff",
+      },
+    });
+    expect(fn("192.168.100.2")).toBe(true);
+    expect(fn("1.2.3.4")).toBe(true);
+    render(<div>192.168.100.3</div>);
+  });
+});
+`
+	v := ScanTSTestFile("dirty-page.test.tsx", []byte(dirtyTSX))
+	if len(v) != 7 {
+		t.Fatalf("expected 7 violations in dirty .test.tsx (4 inline fixture + 2 bad single-line vectors + 1 JSX text), got %d: %+v", len(v), v)
+	}
+}
+
+func TestScanGeneralTextMarkdownAndJSONPolicies(t *testing.T) {
+	// Markdown 文档：放行带 CIDR 前缀长度的保留网段基址与标准组播协议地址，
+	// 但严格拦截落入这些网段的具体主机 IP、裸网段地址、非保留公网 IP 与非占位 MAC。
+	cleanMD := `# Network Rules
+- CGNAT: ` + "`100.64.0.0/10`" + `
+- Fake-IP: ` + "`198.18.0.0/15`" + ` and ` + "`fc00::/18`" + `
+- 6to4 Relay: ` + "`192.88.99.0/24`" + `
+- ULA / Link-Local / Multicast: ` + "`fc00::/7`" + `, ` + "`fe80::/10`" + `, ` + "`ff00::/8`" + `
+- SSDP / mDNS: ` + "`239.255.255.250`" + `, ` + "`224.0.0.251`" + `, ` + "`ff02::c`" + `, ` + "`ff05::c`" + `, ` + "`ff02::fb`" + `
+- Examples: ` + "`203.0.113.10`" + `, ` + "`2001:db8::10`" + `, ` + "`192.168.1.50`" + `, ` + "`00:00:5e:00:53:01`" + `, ` + "`02:00:00:00:00:01`" + `
+`
+	if v := ScanGeneralText("docs/guide.md", cleanMD); len(v) != 0 {
+		t.Fatalf("expected 0 violations on clean markdown, got %+v", v)
+	}
+
+	dirtyMD := `# Leaked Examples
+- Specific CGNAT host: 100.64.1.2
+- Non-base CIDR with host bits: 100.64.1.2/10
+- Bare prefix without mask: 100.64.0.0
+- Non-allowed LAN subnet: 192.168.100.2
+- Private host: 10.0.0.1
+- Public IP: 1.2.3.4
+- Non-placeholder MAC: aa:bb:cc:dd:ee:ff
+`
+	mdV := ScanGeneralText("docs/dirty.md", dirtyMD)
+	if len(mdV) != 7 {
+		t.Fatalf("expected 7 violations in dirty markdown, got %d: %+v", len(mdV), mdV)
+	}
+
+	// i18n JSON 语言包：放行合法示例与标准协议网段/组播，拦截非占位 MAC 与具体主机地址。
+	cleanJSON := `{
+  "device": {
+    "macPlaceholder": "00:00:5e:00:53:01",
+    "ipsPlaceholder": "192.168.1.50",
+    "cgnatHint": "Carrier-grade NAT (100.64.0.0/10)",
+    "mdnsHint": "Query 224.0.0.251 and ff02::fb"
+  }
+}`
+	if v := ScanGeneralText("web/src/i18n/locales/en.json", cleanJSON); len(v) != 0 {
+		t.Fatalf("expected 0 violations on clean i18n JSON, got %+v", v)
+	}
+
+	dirtyJSON := `{
+  "device": {
+    "macPlaceholder": "aa:bb:cc:dd:ee:ff",
+    "wanExample": "192.168.100.2",
+    "cgnatHost": "100.64.1.2"
+  }
+}`
+	jsonV := ScanGeneralText("web/src/i18n/locales/en.json", dirtyJSON)
+	if len(jsonV) != 3 {
+		t.Fatalf("expected 3 violations in dirty i18n JSON, got %d: %+v", len(jsonV), jsonV)
+	}
+}
+
+func TestScanGoTestFileSupports6to4AndChecksComments(t *testing.T) {
+	cleanGo := []byte("package demo_test\nfunc TestSpecial() {\n\t_ = \"192.88.99.1\"\n\t_ = \"100.64.1.2\"\n}\n")
+	if v, err := ScanGoTestFile("special_test.go", cleanGo); err != nil || len(v) != 0 {
+		t.Fatalf("expected 0 violations for RFC 7526 6to4 / CGNAT single-line test vectors, got err=%v v=%+v", err, v)
+	}
+
+	dirtyCommentGo := []byte("package demo_test\n// leaked real public IP 1.2.3.4 in comment\nfunc TestX() {}\n")
+	v, err := ScanGoTestFile("comment_test.go", dirtyCommentGo)
+	if err != nil {
+		t.Fatalf("ScanGoTestFile: %v", err)
+	}
+	if len(v) != 1 || v[0].Value != "1.2.3.4" {
+		t.Fatalf("expected 1 violation from Go test comment, got %+v", v)
+	}
+}
+
+func TestScanRootsCoversFullRepoAndSkipsLockfiles(t *testing.T) {
+	tmp := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(tmp, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("docs/bad.md", "Host IP 10.0.0.1 and MAC aa:bb:cc:dd:ee:ff\n")
+	mustWrite("web/src/i18n/locales/en.json", `{"macPlaceholder": "aa:bb:cc:dd:ee:ff"}`+"\n")
+	mustWrite("web/src/pages/bad.test.tsx", "mockResolvedValue({ router: { wan_ipv4: \"192.168.100.2\" } });\n")
+	// 锁文件应被跳过
+	mustWrite("go.sum", "example.com/pkg v1.2.3 h1:1.2.3.4\n")
+	mustWrite("web/pnpm-lock.yaml", "resolution: { integrity: aa:bb:cc:dd:ee:ff }\n")
+
+	v, checked, err := ScanRoots([]string{tmp})
+	if err != nil {
+		t.Fatalf("ScanRoots: %v", err)
+	}
+	if checked != 3 {
+		t.Fatalf("expected 3 scanned files (excluding go.sum and pnpm-lock.yaml), got %d", checked)
+	}
+	if len(v) != 4 {
+		t.Fatalf("expected 4 violations across .md/.json/.test.tsx, got %d: %+v", len(v), v)
+	}
 }

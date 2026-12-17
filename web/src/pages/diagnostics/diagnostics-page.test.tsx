@@ -61,7 +61,7 @@ describe("DiagnosticsPage", () => {
             bound_restores_physical: true,
             route_checks: [
               {
-                target: "239.255.255.250",
+                target: "239.255.255.250", // check-fixtures:ignore (SSDP standard multicast)
                 kind: "multicast",
                 unbound_dev: "Meta",
                 bound_dev: "eth0",
@@ -74,7 +74,7 @@ describe("DiagnosticsPage", () => {
             discovered: true,
             manufacturer: "ExampleNet",
             model_name: "RouterX",
-            wan_ipv4: "192.168.100.2",
+            wan_ipv4: "192.168.1.2",
           },
           public_ipv4: {
             status: "ok",
@@ -101,7 +101,7 @@ describe("DiagnosticsPage", () => {
           },
           dns: {
             probe_host: "example.com",
-            system_ips: ["198.18.0.12"],
+            system_ips: ["198.18.0.12"], // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
             system_fakeip_hijacked: true,
             custom_ips: ["203.0.113.10"],
             custom_healthy: true,

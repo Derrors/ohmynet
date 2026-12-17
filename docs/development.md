@@ -322,16 +322,17 @@ ohmynet 使用 `go/ast` 单元测试在每次 `go test` 时强约束关键安全
   - `internal/mcp/guard_test.go`：禁止 `internal/mcp` 导入任何业务写路径包、强校验 `*Reader` 方法仅以 `Get`/`List`/`Query` 开头，且 `internal/mcp/stdio` 禁止导入 PocketBase / `dbx` 或业务包；
   - `internal/exposure/ast_guard_test.go`、`internal/agent/ast_guard_test.go`、`internal/tunnel/ast_guard_test.go`、`internal/proxy/ast_guard_test.go`、`internal/mihomo/runtime/ast_guard_test.go`、`internal/device/adapter/{upnpigd,zteont}/guard_test.go`、`internal/netdiag/linkprobe/guard_test.go`：各自守卫对应模块的只读/写路径隔离与跨模块依赖边界。
 
-### 9.2 Fixture 隐私与私钥头扫描（`tools/check-fixtures`）
+### 9.2 全仓隐私与私钥头扫描（`tools/check-fixtures`）
 
 ```bash
 CGO_ENABLED=0 go run ./tools/check-fixtures .
 ```
 
-该工具已集成到 `make lint` 中，扫描全仓库测试固件与 `*_test.go` 内联字面量，强拦截：
-- 非保留 IPv4/IPv6 地址（仅放行 RFC 5737 `192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、RFC 3849 `2001:db8::/32`、`192.168.1.0/24`、回环与知名公共 DNS）；
-- 非占位 MAC 地址；
-- 任何 PEM / OpenSSH / PGP 私钥头（防误提交真实私钥）。
+该工具已集成到 `make lint` 与 CI 中，扫描全仓库所有非二进制文本文件（Go 生产与测试源码、前端源码/测试/i18n/脚本、`testdata/`/`fixtures/`、Markdown 文档以及部署/构建配置；仅跳过构建产物与锁文件 `go.sum`、`web/pnpm-lock.yaml`），按分层策略强拦截：
+- **测试固件与结构化内联 fixture**（`testdata/`、`fixtures/`，以及 `*_test.go`、`*.test.ts`、`*.test.tsx` 中的多行/对象内联 fixture）：执行最严格允许名单，仅放行 RFC 5737（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）、RFC 3849（`2001:db8::/32`）、`192.168.1.0/24`、回环、知名公共 DNS 以及占位 MAC（`02:00:00:xx:xx:xx`、RFC 7042 `00:00:5e:00:53:xx`、全零/广播）；
+- **单行测试向量**（`*_test.go`、`*.test.ts`、`*.test.tsx`）：额外放行 IANA 特殊用途协议边界段（含 `100.64.0.0/10`、`192.88.99.0/24`、`198.18.0.0/15`、`fc00::/7`、`fe80::/10` 等）及同行 `check-fixtures:ignore` 显式豁免注释；
+- **生产源码、文档、i18n 语言包与配置**：除严格允许名单外，仅放行标准协议规范中带 CIDR 前缀长度的保留网段基址（如 `100.64.0.0/10`、`198.18.0.0/15`、`192.88.99.0/24`、`fc00::/7`、`fe80::/10`）、标准组播协议地址（SSDP `239.255.255.250`/`ff02::c`/`ff05::c`、mDNS `224.0.0.251`/`ff02::fb`）与少量固定协议常量（云元数据 SSRF 阻断地址及默认公共 DNS IPv6 上游），任何具体主机地址、非保留公网 IP 或非占位 MAC 一律报错；
+- **私钥头零容忍**：全仓文本文件严禁任何 PEM / OpenSSH / PGP 私钥头（防误提交真实私钥）。
 
 ### 9.3 前端质量守卫（`web/scripts/`）
 

@@ -1368,7 +1368,7 @@ func parseValidWANIPv6Prefix(raw string) (string, bool) {
 }
 
 func parseValidWANIPv6Gateway(raw string) (string, bool) {
-	// IPv6 网关常为运营商 BRAS 的 link-local 地址（fe80::...），允许合法单播 IPv6（禁止 zone/unspecified/loopback/multicast）。
+	// IPv6 网关常为运营商 BRAS 的 link-local 地址（fe80::/10），允许合法单播 IPv6（禁止 zone/unspecified/loopback/multicast）。
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexByte(s, '/'); idx >= 0 {
 		s = s[:idx]

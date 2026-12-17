@@ -1088,7 +1088,7 @@
       },
       "interfaceLabel": "Interface Name (blank = auto physical egress)",
       "ipv6SuffixLabel": "Static IPv6 Interface ID Suffix (optional)",
-      "ipv6SuffixPlaceholder": "::1234:5678:9abc:def0",
+      "ipv6SuffixPlaceholder": "::1",
       "prefixLenLabel": "Prefix Length (48-64, default 64)",
       "matchPrefixLabel": "Match Prefix CIDR Filter (optional)",
       "matchPrefixPlaceholder": "2001:db8::/48",
@@ -1481,7 +1481,7 @@
       "client": "Client"
     },
     "mac": "MAC Address (Optional)",
-    "macPlaceholder": "aa:bb:cc:dd:ee:ff",
+    "macPlaceholder": "00:00:5e:00:53:01",
     "vendor": "Vendor (Optional)",
     "vendorPlaceholder": "Manually set vendor will not be overwritten by OUI",
     "model": "Model (Optional)",

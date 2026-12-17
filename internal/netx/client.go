@@ -979,7 +979,7 @@ func checkDirectLANByTopology(
 		}
 		if localIP.Is6() && localIP.IsLinkLocalUnicast() {
 			// 链路本地 IPv6 按接口 zone 隔离：仅当对端无 zone 或 zone 命中该虚拟接口时才视为虚拟接口对端，
-			// 避免 docker0 的 fe80::/64 误拦来自物理网卡 eth0 的 fe80::...%eth0。
+			// 避免 docker0 的 fe80::/64 误拦来自物理网卡 eth0 的 fe80::/10 链路本地地址（带 %eth0 zone）。
 			if bare.Is6() && bare.IsLinkLocalUnicast() && (norm.Zone() == "" || isZoneMatchingAddr(norm.Zone(), a)) {
 				return false, "virtual_interface_peer"
 			}

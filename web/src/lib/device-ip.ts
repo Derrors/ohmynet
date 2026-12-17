@@ -15,7 +15,7 @@ export function normalizeIP(raw: string): string {
   if (s.startsWith("[") && s.endsWith("]")) {
     s = s.slice(1, -1).trim();
   }
-  // 去掉可能存在的 zone id（如 fe80::1%eth0）
+  // 去掉可能存在的 zone id（如 2001:db8::1%eth0 或 fe80::/10 链路本地地址携带的 %eth0）
   const pct = s.indexOf("%");
   if (pct !== -1) {
     s = s.slice(0, pct);
@@ -86,7 +86,7 @@ function parseIPv6(s: string): number[] | null {
     embeddedV4 = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
     working = working.slice(0, lastColon);
     if (working.endsWith(":")) {
-      // e.g. "::192.168.1.1" -> working became ":"
+      // 例如前导 "::" 后直接紧跟内嵌 IPv4（如 192.168.1.1），截掉尾段后 working 变为 ":"
       working = `${working}:`;
     }
   }

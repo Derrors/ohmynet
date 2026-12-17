@@ -329,7 +329,7 @@ func ValidateKind(raw string, allowEmpty bool) (string, error) {
 	return k, nil
 }
 
-// NormalizeMAC 将常见 MAC 写法（aa:bb:cc:dd:ee:ff、AA-BB-CC-DD-EE-FF、aabb.ccdd.eeff、aabbccddeeff）
+// NormalizeMAC 将常见 MAC 写法（00:00:5e:00:53:01、00-00-5E-00-53-01、0000.5e00.5301、00005e005301）
 // 规范化为小写冒号分隔格式；空串原样返回空串。
 func NormalizeMAC(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
