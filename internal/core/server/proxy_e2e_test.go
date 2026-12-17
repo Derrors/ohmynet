@@ -242,7 +242,8 @@ func buildReferenceConfigForE2E(subURL string) string {
 	sb.WriteString("  # custom dns comment\n")
 	sb.WriteString("  enable: true\n")
 	sb.WriteString("  enhanced-mode: fake-ip\n")
-	sb.WriteString("  fake-ip-range: 198.18.0.1/16\n") // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+	const testMihomoFakeIPRange = "198.18.0.1/16"
+	sb.WriteString("  fake-ip-range: " + testMihomoFakeIPRange + "\n")
 	sb.WriteString("  nameserver:\n")
 	sb.WriteString("    - 192.0.2.53\n")
 	sb.WriteString("tun:\n")

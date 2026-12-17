@@ -7,8 +7,19 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func ScanContent(path, content string) []Violation {
+	return scanContentWithPolicy(path, content, 1, policyStrictFixture, nil)
+}
+
+func ScanGeneralText(path, content string) []Violation {
+	return scanContentWithPolicy(path, content, 1, policyGeneralText, nil)
+}
 
 func TestScanContentDetectsNonReservedIPsAndRealMACs(t *testing.T) {
 	clean := `
@@ -151,8 +162,11 @@ func TestScanTSTestFileStrictFixturesAndSingleLineVectors(t *testing.T) {
 import { describe, expect, it, vi } from "vitest";
 
 describe("diagnostics", () => {
-  it("handles mock fixture and single-line protocol vectors", () => {
+  it("handles mock fixture with named protocol constants and single-line vectors", () => {
     const pattern = /foo"bar{baz}/i;
+    const TEST_SSDP_MULTICAST_V4 = "239.255.255.250";
+    const TEST_MIHOMO_FAKE_IP_V4 = "198.18.0.12";
+    const TEST_IPV6_SUFFIX = "::1234:5678:9abc:def0"; // check-fixtures:ignore (IPv6 interface suffix)
     vi.spyOn(api, "netdiagLatest").mockResolvedValue({
       router: {
         wan_ipv4: "192.168.1.2",
@@ -161,14 +175,15 @@ describe("diagnostics", () => {
       tun: {
         route_checks: [
           {
-            target: "239.255.255.250", // check-fixtures:ignore (SSDP standard multicast)
+            target: TEST_SSDP_MULTICAST_V4,
           },
         ],
       },
       dns: {
-        system_ips: ["198.18.0.12"], // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+        system_ips: [TEST_MIHOMO_FAKE_IP_V4],
       },
     });
+    expect(TEST_IPV6_SUFFIX).toBeTruthy();
     expect(pattern.test("x")).toBe(false);
     expect(isPlaintextHttpDisallowedByCLI("http://100.64.1.2:8787")).toBe(true);
     expect(isPlaintextHttpDisallowedByCLI("http://192.88.99.1:8787")).toBe(true);
@@ -183,7 +198,7 @@ describe("diagnostics", () => {
 
 	dirtyTSX := `
 describe("dirty", () => {
-  it("blocks non-sanitized fixture values and bad vectors", () => {
+  it("blocks non-sanitized fixture values and ignores inline check-fixtures:ignore on strict fixtures", () => {
     vi.spyOn(api, "netdiagLatest").mockResolvedValue({
       router: {
         wan_ipv4: "192.168.100.2",
@@ -191,6 +206,7 @@ describe("dirty", () => {
         cgnat_in_fixture: "100.64.1.2",
         mac: "aa:bb:cc:dd:ee:ff",
       },
+      sneaky: { target: "239.255.255.250", wan: "192.168.100.9" }, // check-fixtures:ignore
     });
     expect(fn("192.168.100.2")).toBe(true);
     expect(fn("1.2.3.4")).toBe(true);
@@ -199,8 +215,8 @@ describe("dirty", () => {
 });
 `
 	v := ScanTSTestFile("dirty-page.test.tsx", []byte(dirtyTSX))
-	if len(v) != 7 {
-		t.Fatalf("expected 7 violations in dirty .test.tsx (4 inline fixture + 2 bad single-line vectors + 1 JSX text), got %d: %+v", len(v), v)
+	if len(v) != 9 {
+		t.Fatalf("expected 9 violations in dirty .test.tsx (4 fixture + 2 ignored-line fixture fields + 2 bad vectors + 1 JSX text), got %d: %+v", len(v), v)
 	}
 }
 
@@ -273,9 +289,19 @@ func TestScanGoTestFileSupports6to4AndChecksComments(t *testing.T) {
 	if len(v) != 1 || v[0].Value != "1.2.3.4" {
 		t.Fatalf("expected 1 violation from Go test comment, got %+v", v)
 	}
+
+	// 严格内联 fixture（反引号/JSON/XML/多行）绝不接受整行 check-fixtures:ignore 豁免。
+	sneakyGo := []byte("package demo_test\nfunc TestFixtureIgnore() {\n\t_ = `{\"target\":\"239.255.255.250\",\"wan\":\"192.168.100.2\"}` // check-fixtures:ignore\n}\n")
+	sv, err := ScanGoTestFile("fixture_ignore_test.go", sneakyGo)
+	if err != nil {
+		t.Fatalf("ScanGoTestFile: %v", err)
+	}
+	if len(sv) != 2 {
+		t.Fatalf("expected 2 violations (strict Go inline fixture must reject check-fixtures:ignore), got %d: %+v", len(sv), sv)
+	}
 }
 
-func TestScanRootsCoversFullRepoAndSkipsLockfiles(t *testing.T) {
+func TestScanRootsCoversFullRepoRetainsLockfileKeyScanAndSkipsGitFile(t *testing.T) {
 	tmp := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -288,21 +314,132 @@ func TestScanRootsCoversFullRepoAndSkipsLockfiles(t *testing.T) {
 		}
 	}
 
+	mustWrite(".git", "gitdir: /tmp/external/10.20.30.40/worktree\n")
 	mustWrite("docs/bad.md", "Host IP 10.0.0.1 and MAC aa:bb:cc:dd:ee:ff\n")
 	mustWrite("web/src/i18n/locales/en.json", `{"macPlaceholder": "aa:bb:cc:dd:ee:ff"}`+"\n")
 	mustWrite("web/src/pages/bad.test.tsx", "mockResolvedValue({ router: { wan_ipv4: \"192.168.100.2\" } });\n")
-	// 锁文件应被跳过
+	// 锁文件跳过 IP/MAC 哈希误报，但仍计入扫描并拦截私钥头。
 	mustWrite("go.sum", "example.com/pkg v1.2.3 h1:1.2.3.4\n")
-	mustWrite("web/pnpm-lock.yaml", "resolution: { integrity: aa:bb:cc:dd:ee:ff }\n")
+	mustWrite("web/pnpm-lock.yaml", "resolution:\n  integrity: aa:bb:cc:dd:ee:ff\n  leaked: -----BEGIN RSA PRIVATE KEY-----\n")
 
 	v, checked, err := ScanRoots([]string{tmp})
 	if err != nil {
 		t.Fatalf("ScanRoots: %v", err)
 	}
-	if checked != 3 {
-		t.Fatalf("expected 3 scanned files (excluding go.sum and pnpm-lock.yaml), got %d", checked)
+	if checked != 5 {
+		t.Fatalf("expected 5 scanned files (3 source/doc + 2 lockfiles, excluding .git pointer file), got %d", checked)
 	}
-	if len(v) != 4 {
-		t.Fatalf("expected 4 violations across .md/.json/.test.tsx, got %d: %+v", len(v), v)
+	if len(v) != 5 {
+		t.Fatalf("expected 5 violations (4 IP/MAC + 1 lockfile private-key), got %d: %+v", len(v), v)
 	}
+	foundLockKey := false
+	for _, item := range v {
+		if strings.HasSuffix(filepath.ToSlash(item.Path), "web/pnpm-lock.yaml") && item.Kind == "private-key" {
+			foundLockKey = true
+		}
+		if filepath.Base(item.Path) == ".git" {
+			t.Fatalf(".git worktree pointer file must be skipped, got violation %+v", item)
+		}
+	}
+	if !foundLockKey {
+		t.Fatalf("expected private-key violation in web/pnpm-lock.yaml, got %+v", v)
+	}
+}
+
+func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
+	// 1. 超过 1 MiB 的单行文本之后的违规 IP 必须被完整扫出（不得因 bufio.Scanner 截断静默放行）。
+	t.Run("line_over_1MiB", func(t *testing.T) {
+		tmp := t.TempDir()
+		longLine := strings.Repeat("a", 1200*1024) + "\nwan: 192.168.100.2\n"
+		if err := os.WriteFile(filepath.Join(tmp, "long.md"), []byte(longLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		v, checked, err := ScanRoots([]string{tmp})
+		if err != nil {
+			t.Fatalf("ScanRoots: %v", err)
+		}
+		if checked != 1 || len(v) != 1 || v[0].Value != "192.168.100.2" {
+			t.Fatalf("expected 1 violation after >1MiB line, got checked=%d v=%+v", checked, v)
+		}
+	})
+
+	// 2. 超过 10 MiB 的纯文本文件必须完整扫描（不得按文件大小静默跳过）。
+	t.Run("text_file_over_10MiB", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := filepath.Join(tmp, "large.txt")
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := strings.Repeat("safe documentation text line without addresses\n", 2048) // ~96 KiB
+		for written := 0; written < 11*1024*1024; written += len(chunk) {
+			if _, wErr := f.WriteString(chunk); wErr != nil {
+				_ = f.Close()
+				t.Fatal(wErr)
+			}
+		}
+		if _, wErr := f.WriteString("leaked_wan: 10.20.30.40\n"); wErr != nil {
+			_ = f.Close()
+			t.Fatal(wErr)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		v, checked, err := ScanRoots([]string{tmp})
+		if err != nil {
+			t.Fatalf("ScanRoots: %v", err)
+		}
+		if checked != 1 || len(v) != 1 || v[0].Value != "10.20.30.40" {
+			t.Fatalf("expected 1 violation in >10MiB text file, got checked=%d v=%+v", checked, v)
+		}
+	})
+
+	// 3. 扫描根内的符号链接绝不跟随，不得打开或泄露根外文件内容。
+	t.Run("symlink_not_followed_and_rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		outsideSecret := filepath.Join(outside, "outside.md")
+		if err := os.WriteFile(outsideSecret, []byte("secret_wan: 192.168.100.77\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		scanRoot := t.TempDir()
+		linkPath := filepath.Join(scanRoot, "linked.md")
+		if err := os.Symlink(outsideSecret, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		v, checked, err := ScanRoots([]string{scanRoot})
+		if err != nil {
+			t.Fatalf("ScanRoots: %v", err)
+		}
+		if checked != 0 {
+			t.Fatalf("symlink must not be opened/counted as scanned text, got checked=%d", checked)
+		}
+		if len(v) != 1 || v[0].Kind != "symlink" {
+			t.Fatalf("expected exactly 1 symlink violation, got %+v", v)
+		}
+		if strings.Contains(v[0].String(), "192.168.100.77") {
+			t.Fatalf("symlink target content leaked into violation output: %s", v[0].String())
+		}
+	})
+
+	// 4. FIFO 等非普通文件在打开前即拒绝，绝不阻塞读取。
+	t.Run("fifo_not_opened_and_rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO test requires POSIX")
+		}
+		scanRoot := t.TempDir()
+		fifoPath := filepath.Join(scanRoot, "pipe.txt")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		v, checked, err := ScanRoots([]string{scanRoot})
+		if err != nil {
+			t.Fatalf("ScanRoots: %v", err)
+		}
+		if checked != 0 || len(v) != 1 || v[0].Kind != "special-file" {
+			t.Fatalf("expected 1 special-file violation with checked=0, got checked=%d v=%+v", checked, v)
+		}
+	})
 }

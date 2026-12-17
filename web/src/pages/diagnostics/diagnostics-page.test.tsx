@@ -34,6 +34,9 @@ describe("DiagnosticsPage", () => {
       name: "Admin",
       role: "admin",
     });
+    const TEST_SSDP_MULTICAST_V4 = "239.255.255.250";
+    const TEST_MIHOMO_FAKE_IP_V4 = "198.18.0.12";
+
     vi.spyOn(api, "netdiagLatest").mockResolvedValue({
       report: {
         id: "r1",
@@ -61,7 +64,7 @@ describe("DiagnosticsPage", () => {
             bound_restores_physical: true,
             route_checks: [
               {
-                target: "239.255.255.250", // check-fixtures:ignore (SSDP standard multicast)
+                target: TEST_SSDP_MULTICAST_V4,
                 kind: "multicast",
                 unbound_dev: "Meta",
                 bound_dev: "eth0",
@@ -101,7 +104,7 @@ describe("DiagnosticsPage", () => {
           },
           dns: {
             probe_host: "example.com",
-            system_ips: ["198.18.0.12"], // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+            system_ips: [TEST_MIHOMO_FAKE_IP_V4],
             system_fakeip_hijacked: true,
             custom_ips: ["203.0.113.10"],
             custom_healthy: true,

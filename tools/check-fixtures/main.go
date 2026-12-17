@@ -1,6 +1,7 @@
 // Command check-fixtures 扫描全仓非二进制文本文件（含 testdata/fixtures、Go/前端源码与测试、
-// Markdown 文档、i18n 语言包、部署与构建配置），按分层策略强制拦截非保留 IPv4/IPv6 地址、
-// 非占位 MAC 地址以及任何 PEM/OpenSSH/PGP 私钥头，纳入 make lint 与 CI。
+// Markdown 文档、i18n 语言包、部署与构建配置以及依赖锁文件私钥头），按分层策略强制拦截
+// 非保留 IPv4/IPv6 地址、非占位 MAC 地址、未跟随符号链接/特殊文件以及任何 PEM/OpenSSH/PGP 私钥头，
+// 纳入 make lint 与 CI。
 package main
 
 import (
@@ -11,6 +12,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -18,13 +20,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type scanPolicy int
 
 const (
 	// policyStrictFixture 适用于 testdata/、fixtures/ 以及 *_test.go / *.test.ts(x) 中的多行或结构化内联 fixture：
-	// 执行最严格的 IsAllowedFixtureIP + IsAllowedFixtureMAC 允许名单。
+	// 执行最严格的 IsAllowedFixtureIP + IsAllowedFixtureMAC 允许名单，绝不接受整行 check-fixtures:ignore 豁免。
 	policyStrictFixture scanPolicy = iota
 
 	// policyTestVector 适用于 *_test.go、*.test.ts、*.test.tsx 中的单行测试向量与测试注释：
@@ -34,7 +37,7 @@ const (
 
 	// policyGeneralText 适用于生产源码、Markdown 文档、i18n 语言包、部署与构建配置等非测试文本文件：
 	// 除严格允许名单外，仅放行带标准 CIDR 前缀长度的保留网段基址、标准组播协议地址以及固定全局协议常量；
-	// 任何落入保留网段的具体主机地址、非保留公网 IP 或非占位 MAC 一律报错拦截。
+	// 任何落入保留网段的具体主机地址、非保留公网 IP 或非占位 MAC 一律报错拦截，不接受整行 ignore 豁免。
 	policyGeneralText
 )
 
@@ -168,7 +171,7 @@ var (
 	}
 )
 
-// Violation 表示单条隐私或私钥头违规记录。
+// Violation 表示单条隐私、私钥头或文件安全违规记录。
 type Violation struct {
 	Path   string
 	Line   int
@@ -283,161 +286,175 @@ func isAllowedTestNonFixtureMAC(raw string) bool {
 	return (b0&0x02) != 0 && (b0&0x01) == 0
 }
 
-// ScanContent 按严格 fixture 允许名单扫描单份文本内容，返回全部非保留 IP 或非占位 MAC 违规记录。
-func ScanContent(path, content string) []Violation {
-	return scanContentWithPolicy(path, content, 1, policyStrictFixture, nil)
-}
-
-// ScanGeneralText 按生产源码、文档与 i18n 语言包的分层策略扫描单份非测试文本文件。
-func ScanGeneralText(path, content string) []Violation {
-	return scanContentWithPolicy(path, content, 1, policyGeneralText, nil)
+// scanLinesFromReader 流式逐行读取任意长度文本行（无 1 MiB 截断上限），并完整传播任何底层读取错误。
+func scanLinesFromReader(r io.Reader, baseLine int, fn func(lineNo int, line string)) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	lineNo := baseLine
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			fn(lineNo, strings.TrimRight(line, "\r\n"))
+			lineNo++
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func scanContentWithPolicy(path, content string, baseLine int, policy scanPolicy, ignoredLines map[int]bool) []Violation {
 	var out []Violation
-	sc := bufio.NewScanner(strings.NewReader(content))
-	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-	offset := 0
-	for sc.Scan() {
-		lineNo := baseLine + offset
-		offset++
-		if ignoredLines[lineNo] {
+	// strings.Reader 永不返回非 EOF 错误。
+	_ = scanLinesFromReader(strings.NewReader(content), baseLine, func(lineNo int, line string) {
+		out = append(out, scanLineWithPolicy(path, lineNo, line, policy, ignoredLines)...)
+	})
+	return out
+}
+
+func scanLineWithPolicy(path string, lineNo int, line string, policy scanPolicy, ignoredLines map[int]bool) []Violation {
+	// 仅单行测试向量（policyTestVector）允许同行 check-fixtures:ignore 豁免；
+	// 严格 fixture（policyStrictFixture）与非测试文本（policyGeneralText）绝不接受整行豁免。
+	if policy == policyTestVector && ignoredLines[lineNo] {
+		return nil
+	}
+
+	var out []Violation
+
+	// 1. 先收集本行所有 MAC 形态（冒号/横杠、Cisco 点分、无分隔大写 12 位十六进制），避免被 IPv6 正则重复匹配。
+	macSet := make(map[string]bool)
+	checkMAC := func(val string) {
+		if macSet[val] {
+			return
+		}
+		macSet[val] = true
+		ok := IsAllowedFixtureMAC(val)
+		if !ok && policy == policyTestVector {
+			ok = isAllowedTestNonFixtureMAC(val)
+		}
+		if !ok {
+			out = append(out, Violation{
+				Path:   path,
+				Line:   lineNo,
+				Kind:   "mac",
+				Value:  val,
+				Reason: "MAC address must use sanitized 02:00:00:xx:xx:xx or RFC 7042 00:00:5e:00:53:xx",
+			})
+		}
+	}
+
+	for _, idx := range macSepPattern.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[2], idx[3]
+		if start > 0 && isASCIIHex(line[start-1]) {
 			continue
 		}
-		line := sc.Text()
+		if end < len(line) && isASCIIHex(line[end]) {
+			continue
+		}
+		checkMAC(line[start:end])
+	}
+	for _, idx := range macNoSepPattern.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[2], idx[3]
+		if start > 0 && isASCIIAlnum(line[start-1]) {
+			continue
+		}
+		if end < len(line) && isASCIIAlnum(line[end]) {
+			continue
+		}
+		val := line[start:end]
+		if !hasDigitAndHexLetter(val) {
+			continue
+		}
+		// 排除标准 UUID（8-4-4-4-12）末尾 12 位十六进制，避免 Aliyun RequestId 等误报。
+		if start >= 24 && uuidPrefixRe.MatchString(line[:start]) {
+			continue
+		}
+		checkMAC(val)
+	}
 
-		// 1. 先收集本行所有 MAC 形态（冒号/横杠、Cisco 点分、无分隔大写 12 位十六进制），避免被 IPv6 正则重复匹配。
-		macSet := make(map[string]bool)
-		checkMAC := func(val string) {
-			if macSet[val] {
-				return
-			}
-			macSet[val] = true
-			ok := IsAllowedFixtureMAC(val)
-			if !ok && policy == policyTestVector {
-				ok = isAllowedTestNonFixtureMAC(val)
+	// 2. IPv4 匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
+	for _, idx := range ipv4Pattern.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[2], idx[3]
+		if start > 0 && (isASCIIDigit(line[start-1]) || line[start-1] == '.') {
+			continue
+		}
+		if end < len(line) && isASCIIDigit(line[end]) {
+			continue
+		}
+		if end+1 < len(line) && line[end] == '.' && isASCIIDigit(line[end+1]) {
+			continue
+		}
+		val := line[start:end]
+		if ip, err := netip.ParseAddr(val); err == nil {
+			ok := IsAllowedFixtureIP(ip)
+			if !ok {
+				switch policy {
+				case policyTestVector:
+					ok = isAllowedSpecialTestIP(ip)
+				case policyGeneralText:
+					ok = isAllowedProtocolCIDR(line, start, end) || isAllowedProtocolIP(ip)
+				}
 			}
 			if !ok {
 				out = append(out, Violation{
 					Path:   path,
 					Line:   lineNo,
-					Kind:   "mac",
+					Kind:   "ipv4",
 					Value:  val,
-					Reason: "MAC address must use sanitized 02:00:00:xx:xx:xx or RFC 7042 00:00:5e:00:53:xx",
+					Reason: "IPv4 must use RFC 5737 (192.0.2/198.51.100/203.0.113), CLAUDE.md public DNS, 127.0.0.1, or 192.168.1.0/24",
 				})
 			}
 		}
+	}
 
-		for _, idx := range macSepPattern.FindAllStringSubmatchIndex(line, -1) {
-			start, end := idx[2], idx[3]
-			if start > 0 && isASCIIHex(line[start-1]) {
-				continue
-			}
-			if end < len(line) && isASCIIHex(line[end]) {
-				continue
-			}
-			checkMAC(line[start:end])
+	// 3. IPv6 匹配（含 ::ffff:a.b.c.d IPv4-mapped 与大写 2001:DB8:...）。
+	for _, idx := range ipv6Pattern.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[2], idx[3]
+		if start > 0 && (isASCIIHex(line[start-1]) || line[start-1] == ':') {
+			continue
 		}
-		for _, idx := range macNoSepPattern.FindAllStringSubmatchIndex(line, -1) {
-			start, end := idx[2], idx[3]
-			if start > 0 && isASCIIAlnum(line[start-1]) {
-				continue
-			}
-			if end < len(line) && isASCIIAlnum(line[end]) {
-				continue
-			}
-			val := line[start:end]
-			if !hasDigitAndHexLetter(val) {
-				continue
-			}
-			// 排除标准 UUID（8-4-4-4-12）末尾 12 位十六进制，避免 Aliyun RequestId 等误报。
-			if start >= 24 && uuidPrefixRe.MatchString(line[:start]) {
-				continue
-			}
-			checkMAC(val)
+		if end < len(line) && (isASCIIHex(line[end]) || line[end] == ':') {
+			continue
 		}
-
-		// 2. IPv4 匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
-		for _, idx := range ipv4Pattern.FindAllStringSubmatchIndex(line, -1) {
-			start, end := idx[2], idx[3]
-			if start > 0 && (isASCIIDigit(line[start-1]) || line[start-1] == '.') {
-				continue
-			}
-			if end < len(line) && isASCIIDigit(line[end]) {
-				continue
-			}
-			if end+1 < len(line) && line[end] == '.' && isASCIIDigit(line[end+1]) {
-				continue
-			}
-			val := line[start:end]
-			if ip, err := netip.ParseAddr(val); err == nil {
-				ok := IsAllowedFixtureIP(ip)
-				if !ok {
-					switch policy {
-					case policyTestVector:
-						ok = isAllowedSpecialTestIP(ip)
-					case policyGeneralText:
-						ok = isAllowedProtocolCIDR(line, start, end) || isAllowedProtocolIP(ip)
-					}
-				}
-				if !ok {
-					out = append(out, Violation{
-						Path:   path,
-						Line:   lineNo,
-						Kind:   "ipv4",
-						Value:  val,
-						Reason: "IPv4 must use RFC 5737 (192.0.2/198.51.100/203.0.113), CLAUDE.md public DNS, 127.0.0.1, or 192.168.1.0/24",
-					})
-				}
-			}
+		val := line[start:end]
+		if macSet[val] || clockTimePattern.MatchString(val) {
+			continue
 		}
-
-		// 3. IPv6 匹配（含 ::ffff:a.b.c.d IPv4-mapped 与大写 2001:DB8:...）。
-		for _, idx := range ipv6Pattern.FindAllStringSubmatchIndex(line, -1) {
-			start, end := idx[2], idx[3]
-			if start > 0 && (isASCIIHex(line[start-1]) || line[start-1] == ':') {
-				continue
-			}
-			if end < len(line) && (isASCIIHex(line[end]) || line[end] == ':') {
-				continue
-			}
-			val := line[start:end]
-			if macSet[val] || clockTimePattern.MatchString(val) {
-				continue
-			}
-			if !strings.Contains(val, "::") && strings.Count(val, ":") < 3 {
-				continue
-			}
-			// 排除紧跟 ASCII 字母的编程语言双冒号标识符（如 file::memory:、navigation.tsx::child）。
-			if end < len(line) && isASCIILetter(line[end]) {
-				continue
-			}
-			// 排除紧跟 .<digit> 的截断片段，以及符号占位写法（如 ::ffff:a.b.c.d）。
-			if !strings.Contains(val, ".") && end+1 < len(line) && line[end] == '.' && (isASCIIDigit(line[end+1]) || isASCIILetter(line[end+1])) {
-				continue
-			}
-			if ip, err := netip.ParseAddr(val); err == nil && ip.Is6() {
-				ok := IsAllowedFixtureIP(ip)
-				if !ok {
-					switch policy {
-					case policyTestVector:
-						ok = isAllowedSpecialTestIP(ip)
-					case policyGeneralText:
-						ok = isAllowedProtocolCIDR(line, start, end) || isAllowedProtocolIP(ip)
-					}
+		if !strings.Contains(val, "::") && strings.Count(val, ":") < 3 {
+			continue
+		}
+		// 排除紧跟 ASCII 字母的编程语言双冒号标识符（如 file::memory:、navigation.tsx::child）。
+		if end < len(line) && isASCIILetter(line[end]) {
+			continue
+		}
+		// 排除紧跟 .<digit> 的截断片段，以及符号占位写法（如 ::ffff:a.b.c.d）。
+		if !strings.Contains(val, ".") && end+1 < len(line) && line[end] == '.' && (isASCIIDigit(line[end+1]) || isASCIILetter(line[end+1])) {
+			continue
+		}
+		if ip, err := netip.ParseAddr(val); err == nil && ip.Is6() {
+			ok := IsAllowedFixtureIP(ip)
+			if !ok {
+				switch policy {
+				case policyTestVector:
+					ok = isAllowedSpecialTestIP(ip)
+				case policyGeneralText:
+					ok = isAllowedProtocolCIDR(line, start, end) || isAllowedProtocolIP(ip)
 				}
-				if !ok {
-					out = append(out, Violation{
-						Path:   path,
-						Line:   lineNo,
-						Kind:   "ipv6",
-						Value:  val,
-						Reason: "IPv6 must use RFC 3849 (2001:db8::/32)",
-					})
-				}
+			}
+			if !ok {
+				out = append(out, Violation{
+					Path:   path,
+					Line:   lineNo,
+					Kind:   "ipv6",
+					Value:  val,
+					Reason: "IPv6 must use RFC 3849 (2001:db8::/32)",
+				})
 			}
 		}
 	}
+
 	return out
 }
 
@@ -472,9 +489,10 @@ func hasDigitAndHexLetter(s string) bool {
 }
 
 // ScanGoTestFile 解析单个 *_test.go 中的字符串字面量与注释：
-//   - 原始反引号字面量、多行字面量或含 XML/HTML/JSON/HTTP 载荷的内联 fixture 使用与 testdata/ 相同的严格允许名单；
+//   - 原始反引号字面量、多行字面量或含 XML/HTML/JSON/HTTP 载荷的内联 fixture 使用与 testdata/ 相同的严格允许名单
+//     （不接受 check-fixtures:ignore 整行豁免）；
 //   - 其余单行字面量与注释采用单行测试向量策略，拦截非保留公网 IP、非 192.168.1.0/24 私网 IP 与真实厂商 MAC；
-//   - 带 `// check-fixtures:ignore` 注释的行豁免（用于明确测试 Clash fake-ip-range 等固定协议段）。
+//   - 仅单行测试向量支持同行 `// check-fixtures:ignore` 显式豁免注释。
 func ScanGoTestFile(path string, src []byte) ([]Violation, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
@@ -510,14 +528,18 @@ func ScanGoTestFile(path string, src []byte) ([]Violation, error) {
 		}
 		startLine := fset.Position(lit.Pos()).Line
 		endLine := fset.Position(lit.End()).Line
-		if ignoredLines[startLine] && startLine == endLine {
+		isFixture := isInlineFixtureLiteral(lit.Value, val)
+		if !isFixture && ignoredLines[startLine] && startLine == endLine {
 			return true
 		}
 		policy := policyTestVector
-		if isInlineFixtureLiteral(lit.Value, val) {
+		var lineIgnores map[int]bool
+		if isFixture {
 			policy = policyStrictFixture
+		} else {
+			lineIgnores = ignoredLines
 		}
-		out = append(out, scanContentWithPolicy(path, val, startLine, policy, ignoredLines)...)
+		out = append(out, scanContentWithPolicy(path, val, startLine, policy, lineIgnores)...)
 		return true
 	})
 	return out, nil
@@ -541,9 +563,8 @@ func isInlineFixtureLiteral(rawToken, unquoted string) bool {
 
 // ScanTSTestFile 扫描前端 *.test.ts / *.test.tsx 测试文件：
 //   - 模板字面量、多行字符串、结构化载荷字面量、对象字面量（如 mock 响应对象）内的值以及非字符串/JSX 文本
-//     执行最严格的 policyStrictFixture 策略；
-//   - 对象字面量之外的单行字符串测试向量与注释执行 policyTestVector 策略；
-//   - 支持同行 `// check-fixtures:ignore` 或 `/* check-fixtures:ignore */` 显式豁免注释。
+//     执行最严格的 policyStrictFixture 策略（不接受整行 check-fixtures:ignore 豁免）；
+//   - 对象字面量之外的单行字符串测试向量与注释执行 policyTestVector 策略，支持同行 `check-fixtures:ignore`。
 func ScanTSTestFile(path string, src []byte) []Violation {
 	type tsSpan struct {
 		text      string
@@ -690,7 +711,7 @@ func ScanTSTestFile(path string, src []byte) []Violation {
 			continue
 		}
 
-		// 反引号模板字面量（整段按严格 fixture 策略扫描；忽略 ${...} 结构边界差异，直接扫内容）
+		// 反引号模板字面量（整段按严格 fixture 策略扫描）
 		if c == '`' {
 			flushCodeBuf()
 			startLine := line
@@ -755,7 +776,6 @@ func ScanTSTestFile(path string, src []byte) []Violation {
 				prevSig = "REGEX"
 				continue
 			}
-			// 未闭合时回退为普通斜杠
 			i = start + 1
 			prevSig = "/"
 			continue
@@ -821,13 +841,17 @@ func ScanTSTestFile(path string, src []byte) []Violation {
 
 	var out []Violation
 	for _, sp := range spans {
-		out = append(out, scanContentWithPolicy(path, sp.text, sp.startLine, sp.policy, ignoredLines)...)
+		var lineIgnores map[int]bool
+		if sp.policy == policyTestVector {
+			lineIgnores = ignoredLines
+		}
+		out = append(out, scanContentWithPolicy(path, sp.text, sp.startLine, sp.policy, lineIgnores)...)
 	}
 	return out
 }
 
 // ScanPrivateKeys 检查文件内容是否包含 PEM / OpenSSH / PGP 私钥头。
-// 非 Go 测试文件（含源码、脚本、前端测试、配置、文档、testdata/fixtures）对任意私钥头零容忍；
+// 非 Go 测试文件（含源码、脚本、前端测试、锁文件、配置、文档、testdata/fixtures）对任意私钥头零容忍；
 // Go 测试文件对强类型私钥头（RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP）零容忍，
 // 对通用 BEGIN PRIVATE KEY 则拦截携带真实 base64 密钥体（≥20 base64 字符或解码 ≥16B）的字面量，
 // 同时放行既有脱敏单测里的极短占位串（如 TEST、SYNTHETIC-KEY、TUlJQg==）。
@@ -888,6 +912,20 @@ func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
 	return out
 }
 
+func scanPrivateKeyLineNonTest(path string, lineNo int, line string) []Violation {
+	match := privateKeyHeaderPattern.FindString(line)
+	if match == "" {
+		return nil
+	}
+	return []Violation{{
+		Path:   path,
+		Line:   lineNo,
+		Kind:   "private-key",
+		Value:  match,
+		Reason: "PEM/OpenSSH private key header is forbidden in repository",
+	}}
+}
+
 func hasRealKeyPayload(expanded string) bool {
 	loc := privateKeyHeaderPattern.FindStringIndex(expanded)
 	if loc == nil {
@@ -923,7 +961,26 @@ func isLikelyBinary(raw []byte) bool {
 	return bytes.IndexByte(raw[:checkLen], 0) >= 0
 }
 
-// ScanRoots 递归扫描给定根目录下的全仓非二进制文本文件（按 fixture / 测试向量 / 非测试文本分层策略 + 私钥头扫描）。
+func openRegularNoFollow(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("non-regular file %s (%s)", path, info.Mode().String())
+	}
+	return f, nil
+}
+
+// ScanRoots 递归扫描给定根目录下的全仓非二进制文本文件（按 fixture / 测试向量 / 非测试文本 / 锁文件私钥头分层策略）。
+// 对符号链接不跟随（直接按路径报违规），不打开 FIFO/设备等非普通文件；对所有纳入扫描的文本文件完整流式扫描，
+// 不因单行长度或文件大小静默截断跳过。
 func ScanRoots(roots []string) ([]Violation, int, error) {
 	var violations []Violation
 	filesChecked := 0
@@ -932,13 +989,21 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 		if _, err := os.Stat(root); os.IsNotExist(err) {
 			continue
 		}
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		cleanRoot := filepath.Clean(root)
+		err := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
+			// 统一跳过 Git 元数据：既包含常规仓库的 .git/ 目录，也包含 detached worktree 的 .git 普通指针文件。
+			if d.Name() == ".git" {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if d.IsDir() {
 				switch d.Name() {
-				case ".git", ".local", "node_modules", "bin", "data", "pb_data":
+				case ".local", "node_modules", "bin", "data", "pb_data":
 					return filepath.SkipDir
 				}
 				sl := filepath.ToSlash(path)
@@ -948,33 +1013,74 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 				return nil
 			}
 
+			// 打开前严格按 lstat 类型判定，禁止跟随符号链接或打开 FIFO/socket/设备文件。
+			mode := d.Type()
+			if path != cleanRoot && mode&os.ModeSymlink != 0 {
+				violations = append(violations, Violation{
+					Path:   path,
+					Line:   1,
+					Kind:   "symlink",
+					Value:  filepath.ToSlash(path),
+					Reason: "symbolic links are not followed by check-fixtures",
+				})
+				return nil
+			}
+			if !mode.IsRegular() {
+				violations = append(violations, Violation{
+					Path:   path,
+					Line:   1,
+					Kind:   "special-file",
+					Value:  filepath.ToSlash(path),
+					Reason: fmt.Sprintf("non-regular file (%s) cannot be opened for text scanning", mode.String()),
+				})
+				return nil
+			}
+
 			sl := filepath.ToSlash(path)
-			if isSkippedFile(sl) {
-				return nil
-			}
-			info, sErr := d.Info()
-			if sErr != nil {
-				return sErr
-			}
-			// 跳过超大非文本二进制文件（如预构建产物），避免内存抖动。
-			if info.Size() > 10*1024*1024 {
+			if isCheckFixturesSelfTest(sl) {
 				return nil
 			}
 
-			raw, rErr := os.ReadFile(path)
-			if rErr != nil {
-				return rErr
+			f, oErr := openRegularNoFollow(path)
+			if oErr != nil {
+				return fmt.Errorf("open %s: %w", path, oErr)
 			}
-			if isLikelyBinary(raw) {
+			defer f.Close()
+
+			// 先嗅探前 8 KiB 判断是否为二进制文件；二进制文件无论体积大小均跳过，文本文件无论体积大小均完整扫描。
+			head := make([]byte, 8192)
+			n, rErr := io.ReadFull(f, head)
+			if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+				return fmt.Errorf("read %s: %w", path, rErr)
+			}
+			head = head[:n]
+			if isLikelyBinary(head) {
 				return nil
 			}
 
+			fullReader := io.MultiReader(bytes.NewReader(head), f)
 			filesChecked++
+
 			switch {
+			case isLockfile(sl):
+				// 依赖锁文件跳过哈希引发的 IP/MAC 误报，但仍完整执行私钥头零容忍检查。
+				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
+					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				}); sErr != nil {
+					return fmt.Errorf("scan %s: %w", path, sErr)
+				}
 			case isUnderFixtureDir(sl):
-				violations = append(violations, ScanContent(path, string(raw))...)
-				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
+				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
+					violations = append(violations, scanLineWithPolicy(path, lineNo, line, policyStrictFixture, nil)...)
+					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				}); sErr != nil {
+					return fmt.Errorf("scan %s: %w", path, sErr)
+				}
 			case strings.HasSuffix(sl, "_test.go"):
+				raw, readErr := io.ReadAll(fullReader)
+				if readErr != nil {
+					return fmt.Errorf("read %s: %w", path, readErr)
+				}
 				v, pErr := ScanGoTestFile(path, raw)
 				if pErr != nil {
 					return fmt.Errorf("parse %s: %w", path, pErr)
@@ -982,11 +1088,19 @@ func ScanRoots(roots []string) ([]Violation, int, error) {
 				violations = append(violations, v...)
 				violations = append(violations, ScanPrivateKeys(path, raw, true)...)
 			case isTSTestFile(sl):
+				raw, readErr := io.ReadAll(fullReader)
+				if readErr != nil {
+					return fmt.Errorf("read %s: %w", path, readErr)
+				}
 				violations = append(violations, ScanTSTestFile(path, raw)...)
 				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
 			default:
-				violations = append(violations, ScanGeneralText(path, string(raw))...)
-				violations = append(violations, ScanPrivateKeys(path, raw, false)...)
+				if sErr := scanLinesFromReader(fullReader, 1, func(lineNo int, line string) {
+					violations = append(violations, scanLineWithPolicy(path, lineNo, line, policyGeneralText, nil)...)
+					violations = append(violations, scanPrivateKeyLineNonTest(path, lineNo, line)...)
+				}); sErr != nil {
+					return fmt.Errorf("scan %s: %w", path, sErr)
+				}
 			}
 			return nil
 		})
@@ -1011,10 +1125,7 @@ func isTSTestFile(slashPath string) bool {
 	return strings.HasSuffix(slashPath, ".test.ts") || strings.HasSuffix(slashPath, ".test.tsx")
 }
 
-func isSkippedFile(slashPath string) bool {
-	if isCheckFixturesSelfTest(slashPath) {
-		return true
-	}
+func isLockfile(slashPath string) bool {
 	base := filepath.Base(slashPath)
 	return base == "go.sum" || base == "pnpm-lock.yaml"
 }

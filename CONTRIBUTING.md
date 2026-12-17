@@ -47,7 +47,7 @@ Every pull request must uphold these invariants (enforced automatically by `make
 
 1. **Privacy first (zero real environment data):** Never commit real public/private IPs, personal domains, hostnames, MAC addresses, tokens, subscription URLs, or private keys.
    - Allowed example addresses: RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 3849 (`2001:db8::/32`), `192.168.1.0/24`, loopback (`127.0.0.1` / `::1`), `example.com`, and sanitized placeholder MACs (`02:00:00:xx:xx:xx` or RFC 7042 `00:00:5e:00:53:xx`).
-   - Verified automatically across all non-binary repository text files (Go/frontend source & tests, fixtures, docs, i18n locales, and configs) by `CGO_ENABLED=0 go run ./tools/check-fixtures .`.
+   - Verified automatically across all non-binary repository text files (Go/frontend source & tests, fixtures, docs, i18n locales, configs, plus private-key scanning on `go.sum` / `pnpm-lock.yaml`) by `CGO_ENABLED=0 go run ./tools/check-fixtures .`.
 2. **All outbound network calls go through `internal/netx`:** Never construct raw `http.Client`, `http.Transport`, `net.Dialer`, `net.Resolver`, or `tls.Dialer` outside `internal/netx`. Enforced by `internal/netx/guard_test.go`.
 3. **Module boundaries & schema ownership:**
    - All PocketBase collection schemas live strictly in `migrations/`.

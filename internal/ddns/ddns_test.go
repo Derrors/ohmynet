@@ -257,7 +257,8 @@ func TestDDNSFullFakeLifecycleScheduledSyncAndPlanGuardrails(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &prov)
 
 	// 3. 创建 IPv6 interface 来源（含后缀拼接）
-	w = env.do(http.MethodPost, "/api/ddns/ip-sources", env.adminTok, `{"name":"nas-v6","kind":"interface","family":6,"params":{"interface":"eth0","ipv6_suffix":"::10","prefix_len":64}}`) // check-fixtures:ignore (IPv6 suffix, not an IP address)
+	const testIPv6Suffix = "::10"
+	w = env.do(http.MethodPost, "/api/ddns/ip-sources", env.adminTok, `{"name":"nas-v6","kind":"interface","family":6,"params":{"interface":"eth0","ipv6_suffix":"`+testIPv6Suffix+`","prefix_len":64}}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create ip source: %d %s", w.Code, w.Body.String())
 	}

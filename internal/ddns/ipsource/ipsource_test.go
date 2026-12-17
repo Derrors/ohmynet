@@ -195,10 +195,11 @@ func TestInterfaceIPv6SuffixSplicePrefixChangeAndNon64Bits(t *testing.T) {
 		},
 	}
 	res := ipsource.NewResolver(netx.NewManager(netx.Config{Sys: sys}), nil, nil)
+	const testIPv6Suffix = "::cafe:1"
 	srcCfg := ipsource.Config{
 		Kind:   ipsource.KindInterface,
 		Family: netx.FamilyV6,
-		Params: json.RawMessage(`{"ipv6_suffix":"::cafe:1","prefix_len":64}`), // check-fixtures:ignore (IPv6 suffix, not an IP address)
+		Params: json.RawMessage(`{"ipv6_suffix":"` + testIPv6Suffix + `","prefix_len":64}`),
 	}
 	ip1, err := res.Resolve(context.Background(), srcCfg)
 	if err != nil || ip1 != netip.MustParseAddr("2001:db8:100::cafe:1") {
