@@ -572,8 +572,11 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 	overflowAllHaveStart := c.overflowAllHaveStartMS
 
 	// 1. 线性归类本帧连接：区分已跟踪与新增（同帧重复 ID 仅处理首次），避免遍历期间被后续新连接连锁驱逐。
+	// 若已跟踪活动对象与当前样本均具备可信 Start 且不等，说明同一 ID 已被新连接复用，
+	// 结算前直接移除旧活动对象并转交既有新连接路径，确保帧末逐出记忆留存本帧新身份与基线。
 	existingIndices := make([]int, 0, len(data.Connections))
 	newIndices := make([]int, 0)
+	var activeDiffStart map[string]struct{}
 	for i := range data.Connections {
 		id := data.Connections[i].ID
 		if id == "" {
@@ -583,7 +586,18 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 			continue
 		}
 		currentIDs[id] = struct{}{}
-		if _, ok := c.activeConnections[id]; ok {
+		if existing, ok := c.activeConnections[id]; ok {
+			if existing.hasStartMS {
+				if startMS, hasStartMS := ParseConnectionStartMS(data.Connections[i].Start); hasStartMS && existing.startMS != startMS {
+					delete(c.activeConnections, id)
+					if activeDiffStart == nil {
+						activeDiffStart = make(map[string]struct{})
+					}
+					activeDiffStart[id] = struct{}{}
+					newIndices = append(newIndices, i)
+					continue
+				}
+			}
 			existingIndices = append(existingIndices, i)
 		} else {
 			newIndices = append(newIndices, i)
@@ -686,7 +700,11 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 
 		startMS, hasStartMS := ParseConnectionStartMS(conn.Start)
 		preexisting := IsPreexistingConnection(conn.Start, c.startedAtMS)
+		_, replacedActiveDiffStart := activeDiffStart[conn.ID]
 		evictedPrev, wasEvicted := c.consumeCapacityEvictedLocked(conn.ID)
+		if replacedActiveDiffStart {
+			evictedPrev, wasEvicted = nil, false
+		}
 
 		var (
 			uploadDelta      int64
@@ -745,9 +763,9 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 				baselinedCount++
 			}
 		} else {
-			if !preexisting && !evictedAmbiguous && !evictedDiffStart && inOverflowAtFrameStart {
-				// 超限降级期间，仅对确实未知的连接按高水位猜测降级：若已命中驱逐记忆且双方均具备不同可信 Start
-				// （evictedDiffStart），则身份已确证为新连接，不再被超限高水位压成未知基线（启动前仍受 preexisting 约束）；
+			if !preexisting && !evictedAmbiguous && !evictedDiffStart && !replacedActiveDiffStart && inOverflowAtFrameStart {
+				// 超限降级期间，仅对确实未知的连接按高水位猜测降级：若已命中驱逐记忆或原活动对象且双方均具备不同可信 Start
+				// （evictedDiffStart / replacedActiveDiffStart），则身份已确证为新连接，不再被超限高水位压成未知基线（启动前仍受 preexisting 约束）；
 				// 否则仅当所有被遗忘连接均具备合法启动时间且本连接启动时间严格更晚时才确认新连接。
 				if !(overflowAllHaveStart && hasStartMS && startMS > overflowMaxStart) {
 					overflowBaseline = true

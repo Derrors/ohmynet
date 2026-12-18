@@ -4021,3 +4021,147 @@ func TestCollectorOverflowPrioritizesRememberedDifferentStartIdentity(t *testing
 		}
 	})
 }
+
+func TestCollectorActiveChangedStartIdentityUpdatesEvictionBaseline(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	t.Run("changed_start_evicted_on_first_appearance_not_counted_twice", func(t *testing.T) {
+		instID := "inst-active-diff-evicted"
+		rtStore := realtime.NewStore(60, quietLogger())
+		col := collector.New(collector.Options{
+			InstanceID:           instID,
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		t1 := baseNow.Add(10 * time.Second).Format(time.RFC3339Nano)
+		t2 := baseNow.Add(20 * time.Second).Format(time.RFC3339Nano)
+		t3 := baseNow.Add(30 * time.Second).Format(time.RFC3339Nano)
+		t4 := baseNow.Add(40 * time.Second).Format(time.RFC3339Nano)
+
+		// Frame 1 (cap=1): conn-b 以旧 Start=t1 活跃建档（100/50/1）。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: t1, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 100 || sd != 50 || sc != 1 {
+			t.Fatalf("frame 1 SummaryDelta = %d/%d/%d, want 100/50/1", su, sd, sc)
+		}
+
+		// Frame 2 (cap=1): 同 ID 的 conn-b 以明确不同的新 Start=t2 携带 40/0 出现，同时另两条连接（合计 20/0）触发超限驱逐：
+		// conn-b (t2) 保留在有界驱逐记忆中，conn-z (t4) 留在活跃表，conn-a (t3) 落入超限遗忘 -> 合计应为 160/50/4。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-a", Start: t3, Upload: 10, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "192.0.2.1"}},
+				{ID: "conn-b", Start: t2, Upload: 40, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+				{ID: "conn-z", Start: t4, Upload: 10, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "z.example.com", DestinationIP: "192.0.2.3"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 50 || sc != 4 {
+			t.Fatalf("frame 2 SummaryDelta = %d/%d/%d, want 160/50/4", su, sd, sc)
+		}
+
+		// Frame 3: conn-b 以相同新 Start=t2 增长至 50/0：有界驱逐记忆已更新为 t2/40/0，仅计确认差值 +10/0，不得重复计全量或新连接 -> 170/50/4。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: t2, Upload: 50, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 170 || sd != 50 || sc != 4 {
+			t.Fatalf("frame 3 SummaryDelta = %d/%d/%d, want 170/50/4", su, sd, sc)
+		}
+	})
+
+	t.Run("changed_start_kept_active_updates_baseline_and_counts_incrementally", func(t *testing.T) {
+		instID := "inst-active-diff-kept"
+		rtStore := realtime.NewStore(60, quietLogger())
+		col := collector.New(collector.Options{
+			InstanceID:           instID,
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 4,
+		})
+		defer col.Stop(ctx)
+
+		t1 := baseNow.Add(10 * time.Second).Format(time.RFC3339Nano)
+		t2 := baseNow.Add(20 * time.Second).Format(time.RFC3339Nano)
+
+		// Frame 1: conn-b (t1, 100/50) 活跃 -> 100/50/1。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: t1, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+
+		// Frame 2: conn-b 以不同 Start=t2 且更高字节 120/60 出现（不触发回退，但确证为新连接）且未被逐出 -> 计全量 120/60 与新连接 220/110/2。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: t2, Upload: 120, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 220 || sd != 110 || sc != 2 {
+			t.Fatalf("frame 2 (changed Start kept active) SummaryDelta = %d/%d/%d, want 220/110/2", su, sd, sc)
+		}
+
+		// Frame 3: 同新 Start=t2 继续增长至 150/80 -> 仅计差值 +30/+20 -> 250/130/2。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: t2, Upload: 150, Download: 80, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 250 || sd != 130 || sc != 2 {
+			t.Fatalf("frame 3 SummaryDelta = %d/%d/%d, want 250/130/2", su, sd, sc)
+		}
+	})
+
+	t.Run("changed_start_from_active_under_overflow_and_preexisting_grace", func(t *testing.T) {
+		instID := "inst-active-diff-overflow"
+		rtStore := realtime.NewStore(60, quietLogger())
+		col := collector.New(collector.Options{
+			InstanceID:           instID,
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		// Frame 1: 触发超限（conn-a 12:00:10 遗忘，conn-b 12:00:20 记忆，conn-c 12:00:30 活跃）-> 300/0/3。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-a", Start: baseNow.Add(10 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "192.0.2.1"}},
+				{ID: "conn-b", Start: baseNow.Add(20 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+				{ID: "conn-c", Start: baseNow.Add(30 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "192.0.2.3"}},
+			},
+		})
+
+		// Frame 2: 活跃表中的 conn-c 在超限状态下出现不同可信 Start=12:00:05（<= overflowMaxStart，>= startedAtMS）与 40/0 -> 身份确证为新连接，计 340/0/4。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-c", Start: baseNow.Add(5 * time.Second).Format(time.RFC3339Nano), Upload: 40, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "192.0.2.3"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 340 || sd != 0 || sc != 4 {
+			t.Fatalf("active changed-Start under overflow SummaryDelta = %d/%d/%d, want 340/0/4", su, sd, sc)
+		}
+
+		// Frame 3: 活跃表中的 conn-c 若切换为早于启动宽限期的旧 Start（-5m），仍遵循 preexisting 仅建基线不计 25/0 -> 保持 340/0/4。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-c", Start: baseNow.Add(-5 * time.Minute).Format(time.RFC3339Nano), Upload: 25, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "192.0.2.3"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 340 || sd != 0 || sc != 4 {
+			t.Fatalf("active changed-Start preexisting SummaryDelta = %d/%d/%d, want 340/0/4", su, sd, sc)
+		}
+	})
+}
