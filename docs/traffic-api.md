@@ -367,6 +367,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
   "geoip_custom_asn_url": "",
   "geoip_custom_country_url": "",
   "favicon_provider": "off",
+  "favicon_cache_clear_pending": false,
   "geoip_status": {
     "configured_mode": "local_first",
     "effective_mode": "local",
@@ -417,11 +418,14 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 | 路径 | 权限 | 说明 |
 |---|---|---|
-| `GET /api/traffic/favicon/config` | `RequireUser` | 零出网轻量配置视图，返回 `{ "enabled": boolean, "provider": "off" \| "faviconim" \| "google" }`（供 `viewer` 与 `admin` 读取当前开关状态，不暴露 admin 流量设置） |
+| `GET /api/traffic/favicon/config` | `RequireUser` | 零出网轻量配置视图，返回 `{ "enabled": boolean, "provider": "off" \| "faviconim" \| "google", "cache_clear_pending": boolean }`（供 `viewer` 与 `admin` 读取当前开关状态，不暴露 admin 流量设置） |
 | `GET /api/traffic/favicon?domain=<host>` | `RequireUser` | 后端代理拉取域名图标，返回二进制位图/ico 响应、`Cache-Control: private, max-age=86400`、`Content-Disposition: inline`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox` |
 
 安全与隐私约束：
-- **默认关闭**（`favicon_provider: "off"`）：关闭时 `GET /api/traffic/favicon` 直接返回 `403 Forbidden`，零出网；前端不发起图标请求，统一渲染首字母占位头像。管理员将设置切回 `"off"` 时会立即清空磁盘缓存目录 `<dir>/favicons/` 与内存失败冷却表，避免残留历史访问域名痕迹。
+- **默认关闭与清理状态语义**（`favicon_provider: "off"`）：关闭时配置与代理生效状态原子同步生效，`GET /api/traffic/favicon` 立即返回 `403 Forbidden`（零出网），同时取消旧代次已登记或尚在途的上游请求并清空 `<dir>/favicons/` 磁盘缓存与内存失败冷却表。接口通过 `enabled`、`provider` 与 `cache_clear_pending`（以及 `/api/traffic/settings` 的 `favicon_cache_clear_pending`）显式区分三种状态：
+  1. **已启用**：`enabled: true`、`provider: "faviconim" | "google"`、`cache_clear_pending: false`；
+  2. **已禁用且物理清空完成**：`enabled: false`、`provider: "off"`、`cache_clear_pending: false`；
+  3. **已禁用但缓存清理待完成**：`enabled: false`、`provider: "off"`、`cache_clear_pending: true`（例如缓存目录临时只读或 I/O 异常导致删除失败时，代理仍处于禁用状态且拒绝一切旧缓存命中，但不会谎报物理删除完成；待清理意图会同时保存在独立于 `<dir>/favicons/` 的 `traffic.db` 及持久 `off` 配置中并在重启后自动延续；在文件系统恢复并彻底清空旧文件前，尝试重新启用将返回 `503 Service Unavailable`（`code: "favicon_cache_clear_pending"`），绝不越过未完成清理采纳旧缓存）。
 - 管理员在 `/settings/traffic` 开启前必须经过二次确认弹窗明确告知「开启后，访问过的域名会发送给 `<服务商>`」。
 - 开启后仅由后端通过 `netx` 出网请求所选服务商（`https://favicon.im/<domain>?larger=true` 或 `https://www.google.com/s2/favicons?domain=<domain>&sz=128`），**绝不直接访问目标域名**（无 SSRF）。
 - 域名校验严格拒绝 IP 字面量、URL/路径、单标签主机、尾标签全为数字的地址片段（如 `192.168.1`、`127.1`）及 `.local`/`.lan`/`.arpa`/`.internal`/`.localhost`/`.localdomain` 等内网与基础设施后缀；国际化域名（IDN）需由调用方先转为 punycode（`xn--...`）后再请求。

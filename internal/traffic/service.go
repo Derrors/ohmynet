@@ -161,11 +161,12 @@ type Service struct {
 	// commitStatesMu 保护按实例维度的无锁乐观提交代状态表：
 	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间递增提交代为奇数（永不等待读者），
 	// 查询路径通过只读 WAL 事务 + RealtimeStore 零拷贝读锁视图校验提交代一致，彻底消除读写锁反转。
-	commitStatesMu        sync.Mutex
-	commitStates          map[string]*instanceCommitState
-	afterReadTxPinHook    func(instanceID string, attempt int)
-	afterRealtimePinHook  func(instanceID string, attempt int)
-	consistentReadRetries atomic.Int64
+	commitStatesMu           sync.Mutex
+	commitStates             map[string]*instanceCommitState
+	afterReadTxPinHook       func(instanceID string, attempt int)
+	afterRealtimePinHook     func(instanceID string, attempt int)
+	beforeSettingsUnlockHook func()
+	consistentReadRetries    atomic.Int64
 
 	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合，
 	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
@@ -560,7 +561,42 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		collectors:           make(map[string]*collector.Collector),
 		commitStates:         make(map[string]*instanceCommitState),
 	}
-	svc.favicon.SetProvider(initialSettings.FaviconProvider)
+	svc.favicon.onClearCompleted = func() {
+		if svc.db == nil {
+			return
+		}
+		clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := svc.db.SetFaviconClearPending(clearCtx, false); err != nil {
+			svc.logger.Warn("failed to clear persisted favicon clear pending state", "error", err)
+		}
+	}
+	dbClearPending, pendingErr := db.GetFaviconClearPending(context.Background())
+	if pendingErr != nil {
+		logger.Warn("failed to load persisted favicon clear pending state; assuming clear pending conservatively", "error", pendingErr)
+		dbClearPending = true
+	}
+	if initialSettings.FaviconProvider == FaviconProviderOff {
+		_ = svc.favicon.SetProvider(FaviconProviderOff)
+		if clearErr := svc.favicon.ClearCache(); clearErr != nil {
+			logger.Warn("favicon cache clear incomplete at startup; proxy disabled and clear remains pending until filesystem recovers",
+				"error", clearErr)
+			if !dbClearPending {
+				if setErr := db.SetFaviconClearPending(context.Background(), true); setErr != nil {
+					logger.Warn("failed to persist favicon clear pending state after startup clear error", "error", setErr)
+				}
+			}
+		}
+	} else {
+		if dbClearPending {
+			svc.favicon.MarkClearPending()
+		}
+		if err := svc.favicon.SetProvider(initialSettings.FaviconProvider); err != nil {
+			logger.Warn("failed to clear pending favicon cache at startup; keeping favicon proxy disabled until filesystem recovers",
+				"provider", initialSettings.FaviconProvider, "error", err)
+			svc.settings.FaviconProvider = FaviconProviderOff
+		}
+	}
 	svc.ws = newWSServer(svc)
 
 	if cfg.Mihomo != nil {
@@ -830,13 +866,15 @@ func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID stri
 func (s *Service) GetFaviconConfig() FaviconConfigView {
 	s.settingsMu.RLock()
 	prov := s.settings.FaviconProvider
+	clearPending := s.favicon != nil && s.favicon.ClearPending()
 	s.settingsMu.RUnlock()
 	if prov == "" {
 		prov = FaviconProviderOff
 	}
 	return FaviconConfigView{
-		Enabled:  prov != FaviconProviderOff,
-		Provider: prov,
+		Enabled:           prov != FaviconProviderOff,
+		Provider:          prov,
+		CacheClearPending: clearPending,
 	}
 }
 
@@ -853,10 +891,12 @@ func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResu
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
 	cfg := s.settings
+	clearPending := s.favicon != nil && s.favicon.ClearPending()
 	s.settingsMu.RUnlock()
 	return SettingsResponse{
-		Settings:    cfg.maskedForResponse(),
-		GeoIPStatus: s.geo.Status(),
+		Settings:                 cfg.maskedForResponse(),
+		GeoIPStatus:              s.geo.Status(),
+		FaviconCacheClearPending: clearPending,
 	}
 }
 
@@ -918,23 +958,48 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 		}
 	}
 
+	// 重新启用网站图标代理前必须先完成任何尚未结束的旧缓存清理，避免越过失败清理重建或复用旧缓存。
+	if s.favicon != nil && norm.FaviconProvider != FaviconProviderOff {
+		if err := s.favicon.EnsureClearCompleted(); err != nil {
+			return SettingsResponse{}, fmt.Errorf("%w: %w", ErrFaviconClearPending, err)
+		}
+	}
+
+	// 关闭网站图标代理时先在独立于 favicons/ 目录的 traffic.db 中记录待清理意图，
+	// 即使缓存目录只读导致 .clear-pending 无法落盘，重启后依然能够强制补清理。
+	if norm.FaviconProvider == FaviconProviderOff && s.db != nil {
+		if err := s.db.SetFaviconClearPending(ctx, true); err != nil {
+			s.logger.Warn("failed to persist favicon clear pending state before disable; falling back to persisted off setting",
+				"error", err)
+		}
+	}
+
 	if s.app != nil {
 		if err := settings.Set(s.app, SettingsKey, norm); err != nil {
 			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
 		}
 	}
 
+	// 在同一把 settingsMu 写锁内同步切换内存配置与代理生效 provider/代次（零磁盘 I/O），
+	// 彻底闭合「配置已为 off 但代理仍按旧 provider 接收请求」的可见性窗口。
 	s.settingsMu.Lock()
+	if s.favicon != nil {
+		if norm.FaviconProvider == FaviconProviderOff {
+			s.favicon.disableSyncLocked()
+		} else {
+			s.favicon.setEnabledProviderSync(norm.FaviconProvider)
+		}
+	}
 	s.settings = norm
+	if hook := s.beforeSettingsUnlockHook; hook != nil {
+		hook()
+	}
 	s.settingsMu.Unlock()
 
-	if s.favicon != nil {
-		s.favicon.SetProvider(norm.FaviconProvider)
-		if norm.FaviconProvider == FaviconProviderOff {
-			if clearErr := s.favicon.ClearCache(); clearErr != nil {
-				s.logger.Warn("favicon cache clear incomplete; pending clear barrier stays active until filesystem recovers",
-					"error", clearErr)
-			}
+	if s.favicon != nil && norm.FaviconProvider == FaviconProviderOff {
+		if clearErr := s.favicon.ClearCache(); clearErr != nil {
+			s.logger.Warn("favicon cache clear incomplete; proxy disabled and clear remains pending until filesystem recovers",
+				"error", clearErr)
 		}
 	}
 
@@ -951,13 +1016,14 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 			Result: audit.ResultOK,
 			IP:     sourceIP,
 			Detail: map[string]any{
-				"retention_minute_days":     norm.RetentionMinuteDays,
-				"retention_hourly_days":     norm.RetentionHourlyDays,
-				"retention_cumulative_days": norm.RetentionCumulativeDays,
-				"auto_cleanup":              norm.AutoCleanup,
-				"geoip_mode":                norm.GeoIPMode,
-				"geoip_auto_download":       norm.GeoIPAutoDownload,
-				"favicon_provider":          norm.FaviconProvider,
+				"retention_minute_days":       norm.RetentionMinuteDays,
+				"retention_hourly_days":       norm.RetentionHourlyDays,
+				"retention_cumulative_days":   norm.RetentionCumulativeDays,
+				"auto_cleanup":                norm.AutoCleanup,
+				"geoip_mode":                  norm.GeoIPMode,
+				"geoip_auto_download":         norm.GeoIPAutoDownload,
+				"favicon_provider":            norm.FaviconProvider,
+				"favicon_cache_clear_pending": s.favicon != nil && s.favicon.ClearPending(),
 			},
 		})
 	}

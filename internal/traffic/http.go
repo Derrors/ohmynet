@@ -659,6 +659,17 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 				"missing_mmdb_files": mmdbErr.Missing,
 			})
 		}
+		if errors.Is(err, ErrFaviconClearPending) {
+			return httperr.Write5xx(
+				e,
+				s.logger,
+				http.StatusServiceUnavailable,
+				"favicon_cache_clear_pending",
+				"favicon cache clear is still pending",
+				err,
+				map[string]any{"favicon_cache_clear_pending": true},
+			)
+		}
 		if errors.Is(err, ErrInvalidSettings) {
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}

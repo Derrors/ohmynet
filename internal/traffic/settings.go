@@ -80,10 +80,11 @@ type Settings struct {
 	FaviconProvider           string `json:"favicon_provider"`
 }
 
-// SettingsResponse 为 GET/PUT /api/traffic/settings 返回的完整结构（含当前只读 GeoIP 状态）。
+// SettingsResponse 为 GET/PUT /api/traffic/settings 返回的完整结构（含当前只读 GeoIP 状态与图标缓存清理状态）。
 type SettingsResponse struct {
 	Settings
-	GeoIPStatus geoip.Status `json:"geoip_status"`
+	GeoIPStatus              geoip.Status `json:"geoip_status"`
+	FaviconCacheClearPending bool         `json:"favicon_cache_clear_pending"`
 }
 
 // DefaultSettings 返回默认配置（7 天分钟级 / 30 天小时级 / 90 天累计保留 / local_first / 自动下载关闭）。

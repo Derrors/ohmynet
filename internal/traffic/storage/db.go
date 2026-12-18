@@ -363,7 +363,49 @@ var AllInstanceTables = []string{
 	"rule_ip_traffic",
 }
 
-const pendingInstanceCleanupPrefix = "pending_instance_cleanup:"
+const (
+	pendingInstanceCleanupPrefix = "pending_instance_cleanup:"
+	faviconClearPendingMetaKey   = "favicon_clear_pending"
+)
+
+// GetFaviconClearPending 读取 traffic_meta 中持久化的网站图标磁盘缓存待清理标记。
+// 当缓存目录自身处于只读或不可写故障时，该标记仍可在独立于 favicons/ 目录的 traffic.db 中跨重启保留清理意图。
+func (d *DB) GetFaviconClearPending(ctx context.Context) (bool, error) {
+	var val string
+	err := d.readDB.QueryRowContext(ctx,
+		`SELECT value FROM traffic_meta WHERE key = ?`,
+		faviconClearPendingMetaKey,
+	).Scan(&val)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read favicon clear pending state: %w", err)
+	}
+	return strings.TrimSpace(val) == "1", nil
+}
+
+// SetFaviconClearPending 持久化或清除网站图标磁盘缓存待清理标记。
+func (d *DB) SetFaviconClearPending(ctx context.Context, pending bool) error {
+	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if pending {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR REPLACE INTO traffic_meta (key, value) VALUES (?, '1')`,
+				faviconClearPendingMetaKey,
+			); err != nil {
+				return fmt.Errorf("set favicon clear pending state: %w", err)
+			}
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM traffic_meta WHERE key = ?`,
+			faviconClearPendingMetaKey,
+		); err != nil {
+			return fmt.Errorf("clear favicon clear pending state: %w", err)
+		}
+		return nil
+	})
+}
 
 // PendingInstanceCleanup 表示记录在 traffic.db 中、待完成最终清理的 mihomo 实例标记。
 type PendingInstanceCleanup struct {

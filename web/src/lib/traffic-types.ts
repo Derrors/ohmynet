@@ -390,11 +390,13 @@ export interface TrafficSettings {
 
 export interface TrafficSettingsResponse extends TrafficSettings {
   geoip_status: GeoIPStatus;
+  favicon_cache_clear_pending?: boolean;
 }
 
 export interface FaviconConfigView {
   enabled: boolean;
   provider: FaviconProvider;
+  cache_clear_pending?: boolean;
 }
 
 export interface InstanceStatusView {

@@ -44,11 +44,16 @@ const (
 	faviconDefaultFailCooldown = 10 * time.Minute
 	faviconDefaultRatePerMin   = 60
 	faviconHTTPTimeout         = 5 * time.Second
+	faviconClearRetryInitial   = 5 * time.Second
+	faviconClearRetryMax       = 30 * time.Second
 )
 
 var (
 	// ErrFaviconDisabled 表示网站图标代理当前处于关闭状态。
 	ErrFaviconDisabled = errors.New("favicon proxy is disabled")
+	// ErrFaviconClearPending 表示此前关闭网站图标代理时的磁盘缓存清理尚未完成，
+	// 在文件系统恢复并彻底清除旧缓存前禁止重新启用代理或重建旧缓存。
+	ErrFaviconClearPending = errors.New("favicon cache clear is still pending")
 	// ErrFaviconInvalidDomain 表示传入的域名不合法或属于本地/IP 地址，禁止发往第三方。
 	ErrFaviconInvalidDomain = errors.New("invalid domain for favicon lookup")
 	// ErrFaviconRateLimited 表示超过每分钟上游抓取速率限制。
@@ -82,9 +87,11 @@ func isAllowedFaviconContentType(mediaType string) bool {
 }
 
 // FaviconConfigView 返回给已登录用户（含 viewer）的只读网站图标配置视图（零出网）。
+// CacheClearPending 为 true 表示代理已禁用但磁盘缓存清理因文件系统异常仍在等待完成。
 type FaviconConfigView struct {
-	Enabled  bool   `json:"enabled"`
-	Provider string `json:"provider"`
+	Enabled           bool   `json:"enabled"`
+	Provider          string `json:"provider"`
+	CacheClearPending bool   `json:"cache_clear_pending"`
 }
 
 // FaviconResult 为后端代理返回的图片字节与规范化 Content-Type。
@@ -179,14 +186,21 @@ type faviconProxy struct {
 	mu                 sync.Mutex
 	closed             bool
 	configuredProvider string
+	genCtx             context.Context
+	genCancel          context.CancelFunc
 	failed             map[string]time.Time
 	rateHits           []time.Time
 	inflight           map[string]*faviconInflight
 
 	clearGen               atomic.Uint64
+	clearPendingAtomic     atomic.Bool
 	diskMu                 sync.RWMutex
 	clearMarkerChecked     bool
 	clearPending           bool
+	clearRetryBase         time.Duration
+	clearFailStreak        int
+	nextClearRetryAt       time.Time
+	onClearCompleted       func()
 	ledgerLoaded           bool
 	ledger                 map[string]*faviconLedgerEntry
 	ledgerHeap             faviconLedgerHeap
@@ -195,15 +209,16 @@ type faviconProxy struct {
 	ledgerRemoveFailures   atomic.Int64
 
 	// 以下钩子仅在同包测试中用于确定性并发屏障与 I/O 计数；生产路径均保持默认实现或 nil。
-	beforeFinishHook       func()
-	onInflightJoinHook     func()
-	beforeExpireDeleteHook func()
-	afterClearFailedHook   func()
-	afterDiskMissHook      func()
-	readDirFn              func(string) ([]os.DirEntry, error)
-	readFileFn             func(string) ([]byte, error)
-	atomicWriteFn          func(string, []byte) error
-	removeFileFn           func(string) error
+	beforeFinishHook        func()
+	beforeUpstreamStartHook func()
+	onInflightJoinHook      func()
+	beforeExpireDeleteHook  func()
+	afterClearFailedHook    func()
+	afterDiskMissHook       func()
+	readDirFn               func(string) ([]os.DirEntry, error)
+	readFileFn              func(string) ([]byte, error)
+	atomicWriteFn           func(string, []byte) error
+	removeFileFn            func(string) error
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -240,26 +255,30 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 		gBase = defaultFaviconGoogleBaseURL
 	}
 	pCtx, pCancel := context.WithCancel(context.Background())
+	gCtx, gCancel := context.WithCancel(pCtx)
 	return &faviconProxy{
-		cacheDir:      strings.TrimSpace(opts.CacheDir),
-		netMgr:        netMgr,
-		logger:        slog.Default(),
-		now:           nowFn,
-		cacheTTL:      ttl,
-		maxCacheBytes: maxCache,
-		failCooldown:  cooldown,
-		maxReqPerMin:  rateLimit,
-		faviconIMBase: fimBase,
-		googleBase:    gBase,
-		ctx:           pCtx,
-		cancel:        pCancel,
-		failed:        make(map[string]time.Time),
-		inflight:      make(map[string]*faviconInflight),
-		ledger:        make(map[string]*faviconLedgerEntry),
-		readDirFn:     os.ReadDir,
-		readFileFn:    os.ReadFile,
-		atomicWriteFn: atomicWriteFile,
-		removeFileFn:  os.Remove,
+		cacheDir:       strings.TrimSpace(opts.CacheDir),
+		netMgr:         netMgr,
+		logger:         slog.Default(),
+		now:            nowFn,
+		cacheTTL:       ttl,
+		maxCacheBytes:  maxCache,
+		failCooldown:   cooldown,
+		maxReqPerMin:   rateLimit,
+		faviconIMBase:  fimBase,
+		googleBase:     gBase,
+		ctx:            pCtx,
+		cancel:         pCancel,
+		genCtx:         gCtx,
+		genCancel:      gCancel,
+		clearRetryBase: faviconClearRetryInitial,
+		failed:         make(map[string]time.Time),
+		inflight:       make(map[string]*faviconInflight),
+		ledger:         make(map[string]*faviconLedgerEntry),
+		readDirFn:      os.ReadDir,
+		readFileFn:     os.ReadFile,
+		atomicWriteFn:  atomicWriteFile,
+		removeFileFn:   os.Remove,
 	}
 }
 
@@ -271,8 +290,12 @@ func (p *faviconProxy) Stop() {
 		return
 	}
 	p.closed = true
+	genCancel := p.genCancel
 	p.mu.Unlock()
 
+	if genCancel != nil {
+		genCancel()
+	}
 	p.cancel()
 	p.wg.Wait()
 }
@@ -331,33 +354,154 @@ func normalizeFaviconDomain(raw string) (string, error) {
 	return d, nil
 }
 
-// SetProvider 原子更新生效的网站图标服务商配置；切换为 off 时同步递增 clearGen 并清空失败冷却与在途单飞表，
-// 防止关闭前已进入流程的旧请求继续回写缓存或被新代次复用。
-func (p *faviconProxy) SetProvider(provider string) {
+func (p *faviconProxy) advanceGenerationLocked() {
+	p.clearGen.Add(1)
+	if p.genCancel != nil {
+		p.genCancel()
+	}
+	if !p.closed {
+		p.genCtx, p.genCancel = context.WithCancel(p.ctx)
+	}
+	clear(p.failed)
+	clear(p.inflight)
+}
+
+func (p *faviconProxy) ClearPending() bool {
+	return p.clearPendingAtomic.Load()
+}
+
+func (p *faviconProxy) markClearPendingLocked() {
+	p.clearPending = true
+	p.clearPendingAtomic.Store(true)
+	p.ledgerLoaded = false
+	p.resetLedgerLocked()
+	p.clearFailStreak = 0
+	p.nextClearRetryAt = time.Time{}
+}
+
+func (p *faviconProxy) MarkClearPending() {
+	p.diskMu.Lock()
+	p.markClearPendingLocked()
+	p.diskMu.Unlock()
+}
+
+func (p *faviconProxy) recordClearFailureLocked() {
+	p.clearFailStreak++
+	shift := p.clearFailStreak - 1
+	if shift > 3 {
+		shift = 3
+	}
+	base := p.clearRetryBase
+	if base <= 0 {
+		base = faviconClearRetryInitial
+	}
+	delay := base << shift
+	if delay > faviconClearRetryMax {
+		delay = faviconClearRetryMax
+	}
+	p.nextClearRetryAt = p.now().Add(delay)
+}
+
+func (p *faviconProxy) inClearRetryBackoffLocked() bool {
+	return !p.nextClearRetryAt.IsZero() && p.now().Before(p.nextClearRetryAt)
+}
+
+func (p *faviconProxy) notifyClearCompleted() {
+	if cb := p.onClearCompleted; cb != nil {
+		cb()
+	}
+}
+
+// disableSyncLocked 供 Service.UpdateSettings 在持有 s.settingsMu 写锁期间调用（零磁盘 I/O）：
+// 在配置对外部可见变为 off 的同一临界区内原子停用服务商、推进代次、取消旧代上下文并立起待清理状态，
+// 消除「配置已 off 但代理仍按旧 provider 接收请求」或旧代已登记请求继续启动上游的窗口。
+func (p *faviconProxy) disableSyncLocked() {
+	p.mu.Lock()
+	p.configuredProvider = FaviconProviderOff
+	p.advanceGenerationLocked()
+	p.clearPendingAtomic.Store(true)
+	p.mu.Unlock()
+}
+
+// setEnabledProviderSync 供 Service.UpdateSettings 在确认旧缓存已彻底清理并持久化设置后，
+// 在持有 s.settingsMu 写锁期间原子发布已启用的服务商（零磁盘 I/O）。
+func (p *faviconProxy) setEnabledProviderSync(provider string) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	if prov != FaviconProviderFaviconIM && prov != FaviconProviderGoogle {
 		prov = FaviconProviderOff
 	}
 	p.mu.Lock()
 	p.configuredProvider = prov
-	if prov == FaviconProviderOff {
-		p.clearGen.Add(1)
-		clear(p.failed)
-		clear(p.inflight)
-	}
 	p.mu.Unlock()
 }
 
+// EnsureClearCompleted 在启用代理前同步确认不存在未完成的待清理意图（绕过读/写路径的退避窗口立即重试）。
+// 若此前关闭或重启前的缓存清理仍因目录 I/O 故障失败，则返回错误并保持待清理屏障生效，绝不越过失败清理采纳旧文件。
+func (p *faviconProxy) EnsureClearCompleted() error {
+	p.diskMu.Lock()
+	if p.clearPendingAtomic.Load() && !p.clearPending {
+		p.clearPending = true
+		p.ledgerLoaded = false
+		p.resetLedgerLocked()
+	}
+	if !p.clearMarkerChecked {
+		if err := p.checkClearMarkerErrLocked(); err != nil {
+			p.recordClearFailureLocked()
+			p.diskMu.Unlock()
+			return err
+		}
+	}
+	var (
+		clearedNow bool
+		clearErr   error
+	)
+	if p.clearPending {
+		clearedNow, clearErr = p.completePendingClearLocked()
+	}
+	p.diskMu.Unlock()
+	if clearedNow {
+		p.notifyClearCompleted()
+	}
+	return clearErr
+}
+
+// SetProvider 原子更新生效的网站图标服务商配置：
+//   - 切换为 off 时同步递增 clearGen、取消旧代上下文、清空失败冷却与在途单飞表，并标记 clearPending=true，
+//     使持久 off 状态即使在只读缓存目录无法写入 .clear-pending 时仍能在重启与再次启用前保证彻底补清理；
+//   - 切换为启用服务商前必须先完成全部待清理工作，若清理仍失败则拒绝启用并返回 ErrFaviconClearPending。
+func (p *faviconProxy) SetProvider(provider string) error {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov != FaviconProviderFaviconIM && prov != FaviconProviderGoogle {
+		prov = FaviconProviderOff
+	}
+	if prov == FaviconProviderOff {
+		p.mu.Lock()
+		p.configuredProvider = FaviconProviderOff
+		p.advanceGenerationLocked()
+		p.mu.Unlock()
+
+		p.diskMu.Lock()
+		p.markClearPendingLocked()
+		p.diskMu.Unlock()
+		return nil
+	}
+	if err := p.EnsureClearCompleted(); err != nil {
+		return fmt.Errorf("%w: %w", ErrFaviconClearPending, err)
+	}
+	p.mu.Lock()
+	p.configuredProvider = prov
+	p.mu.Unlock()
+	return nil
+}
+
 // ClearCache 清空磁盘缓存目录、内存账本、在途单飞表与失败冷却表（关闭 favicon 代理时调用）。
-//   - 在 p.mu 内先推进 clearGen 再清空 failed 与 inflight，确保清空前已启动的旧请求（无论处于读盘、登记还是上游阶段）
-//     均无法加入新代、无法回写旧文件，也无法发布旧失败冷却；
-//   - 在 p.diskMu 内先持久化 .clear-pending 标记并置 clearPending=true，仅当目录内旧文件与标记全部清理成功后才结束待清理状态；
-//     若枚举或删除失败，则返回错误并保留待清理状态（重启后同样生效），旧缓存绝不继续命中，也不会被普通账本重建重新承认。
+//   - 在 p.mu 内先推进 clearGen、取消旧代上下文再清空 failed 与 inflight，确保清空前已启动或已登记的旧请求
+//     均无法启动上游抓取、无法加入新代、无法回写旧文件，也无法发布旧失败冷却；
+//   - 在 p.diskMu 内先置 clearPending=true 并尽力持久化 .clear-pending 标记，仅当目录内旧文件与标记全部清理成功后才结束待清理状态；
+//     若枚举或删除失败，则返回错误、设置退避窗口并保留待清理状态，旧缓存绝不继续命中，也不会被普通账本重建重新承认。
 func (p *faviconProxy) ClearCache() error {
 	p.mu.Lock()
-	p.clearGen.Add(1)
-	clear(p.failed)
-	clear(p.inflight)
+	p.advanceGenerationLocked()
 	hook := p.afterClearFailedHook
 	p.mu.Unlock()
 
@@ -366,76 +510,104 @@ func (p *faviconProxy) ClearCache() error {
 	}
 
 	p.diskMu.Lock()
-	defer p.diskMu.Unlock()
 	p.resetLedgerLocked()
 
 	if p.cacheDir == "" {
+		wasPending := p.clearPending || p.clearPendingAtomic.Load()
 		p.clearPending = false
+		p.clearPendingAtomic.Store(false)
 		p.clearMarkerChecked = true
 		p.ledgerLoaded = true
+		p.clearFailStreak = 0
+		p.nextClearRetryAt = time.Time{}
+		p.diskMu.Unlock()
+		if wasPending {
+			p.notifyClearCompleted()
+		}
 		return nil
 	}
 	p.clearPending = true
+	p.clearPendingAtomic.Store(true)
 	p.clearMarkerChecked = true
 	markerPath := filepath.Join(p.cacheDir, faviconClearMarkerName)
 	if err := p.atomicWriteFn(markerPath, []byte("pending\n")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		p.logger.Warn("failed to persist favicon pending clear marker; keeping in-memory clear barrier",
+		p.logger.Warn("failed to persist favicon pending clear marker; keeping durable clear barrier",
 			"error", err)
 	}
-	return p.completePendingClearLocked()
+	clearedNow, err := p.completePendingClearLocked()
+	p.diskMu.Unlock()
+	if clearedNow {
+		p.notifyClearCompleted()
+	}
+	return err
 }
 
-// checkClearMarkerLocked 在首次访问磁盘缓存目录时核验是否存在未完成的 .clear-pending 标记。
-// 返回 false 表示标记状态因底层 I/O 异常无法核验，调用方必须保守拒绝对旧缓存的读取或账本采纳。
-func (p *faviconProxy) checkClearMarkerLocked() bool {
+// checkClearMarkerErrLocked 在首次访问磁盘缓存目录时核验是否存在未完成的 .clear-pending 标记。
+// 返回非 nil 错误表示标记状态因底层 I/O 异常无法核验，调用方必须保守拒绝对旧缓存的读取或账本采纳。
+func (p *faviconProxy) checkClearMarkerErrLocked() error {
 	if p.clearMarkerChecked {
-		return true
+		return nil
 	}
 	if p.cacheDir == "" {
 		p.clearMarkerChecked = true
-		return true
+		return nil
 	}
 	markerPath := filepath.Join(p.cacheDir, faviconClearMarkerName)
 	_, err := p.readFileFn(markerPath)
 	if err == nil {
 		p.clearPending = true
+		p.clearPendingAtomic.Store(true)
 		p.clearMarkerChecked = true
-		return true
+		return nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		p.clearMarkerChecked = true
-		return true
+		return nil
 	}
 	p.ledgerRecoveryFailures.Add(1)
 	p.logger.Warn("failed to inspect favicon pending clear marker; deferring disk cache access", "error", err)
-	return false
+	return err
+}
+
+func (p *faviconProxy) checkClearMarkerLocked() bool {
+	return p.checkClearMarkerErrLocked() == nil
 }
 
 // completePendingClearLocked 在 p.diskMu 写锁下执行待清理目录的彻底清除：
 // 先删除全部遗留缓存文件，全部成功后最后删除 .clear-pending 标记并置 ledgerLoaded=true；
-// 任一步失败均保持 clearPending=true、ledgerLoaded=false 并返回错误，确保旧文件绝不被重新采纳。
-func (p *faviconProxy) completePendingClearLocked() error {
+// 任一步失败均保持 clearPending=true、ledgerLoaded=false、记录有界重试退避并返回错误，确保旧文件绝不被重新采纳。
+func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, err error) {
 	if p.cacheDir == "" {
+		wasPending := p.clearPending || p.clearPendingAtomic.Load()
 		p.clearPending = false
+		p.clearPendingAtomic.Store(false)
 		p.clearMarkerChecked = true
 		p.ledgerLoaded = true
-		return nil
+		p.clearFailStreak = 0
+		p.nextClearRetryAt = time.Time{}
+		return wasPending, nil
 	}
 	p.resetLedgerLocked()
 	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			wasPending := p.clearPending || p.clearPendingAtomic.Load()
 			p.clearPending = false
+			p.clearPendingAtomic.Store(false)
 			p.clearMarkerChecked = true
 			p.ledgerLoaded = true
-			return nil
+			p.clearFailStreak = 0
+			p.nextClearRetryAt = time.Time{}
+			return wasPending, nil
 		}
 		p.clearPending = true
+		p.clearPendingAtomic.Store(true)
 		p.ledgerLoaded = false
+		p.recordClearFailureLocked()
 		p.ledgerRecoveryFailures.Add(1)
 		p.logger.Warn("failed to enumerate favicon cache directory during pending clear; old cache remains blocked",
 			"error", err)
-		return err
+		return false, err
 	}
 	var firstErr error
 	for _, ent := range entries {
@@ -457,21 +629,29 @@ func (p *faviconProxy) completePendingClearLocked() error {
 	}
 	if firstErr != nil {
 		p.clearPending = true
+		p.clearPendingAtomic.Store(true)
 		p.ledgerLoaded = false
-		return firstErr
+		p.recordClearFailureLocked()
+		return false, firstErr
 	}
 	markerPath := filepath.Join(p.cacheDir, faviconClearMarkerName)
 	if rErr := p.removeFileFn(markerPath); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 		p.clearPending = true
+		p.clearPendingAtomic.Store(true)
 		p.ledgerLoaded = false
+		p.recordClearFailureLocked()
 		p.ledgerRemoveFailures.Add(1)
 		p.logger.Warn("failed to remove favicon pending clear marker after clearing files", "error", rErr)
-		return rErr
+		return false, rErr
 	}
+	wasPending := p.clearPending || p.clearPendingAtomic.Load()
 	p.clearPending = false
+	p.clearPendingAtomic.Store(false)
 	p.clearMarkerChecked = true
 	p.ledgerLoaded = true
-	return nil
+	p.clearFailStreak = 0
+	p.nextClearRetryAt = time.Time{}
+	return wasPending, nil
 }
 
 func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*FaviconResult, error) {
@@ -552,17 +732,34 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 	}
 
 	call := &faviconInflight{done: make(chan struct{})}
+	genCtx := p.genCtx
 	p.inflight[cacheKey] = call
 	p.wg.Add(1)
 	p.mu.Unlock()
 
-	// 合并抓取运行在独立子上下文（派生自 faviconProxy 生命周期上下文而非首个调用方 ctx），
-	// 防止首个调用方取消连带中断其余等待者或错误写入失败冷却。
+	// 合并抓取运行在当前代次的子上下文（派生自 faviconProxy 生命周期上下文而非首个调用方 ctx）：
+	// 既防止首个调用方取消连带中断其余等待者或错误写入失败冷却，又确保关闭开关或 ClearCache 时立即取消该代待发与在途请求。
 	go func() {
 		defer p.wg.Done()
 		defer close(call.done)
 
-		fetchCtx, fetchCancel := context.WithTimeout(p.ctx, faviconHTTPTimeout)
+		if hook := p.beforeUpstreamStartHook; hook != nil {
+			hook()
+		}
+		if p.clearGen.Load() != startGen || genCtx.Err() != nil {
+			p.mu.Lock()
+			if p.inflight[cacheKey] == call {
+				delete(p.inflight, cacheKey)
+			}
+			p.mu.Unlock()
+			call.err = ErrFaviconDisabled
+			if hook := p.beforeFinishHook; hook != nil {
+				hook()
+			}
+			return
+		}
+
+		fetchCtx, fetchCancel := context.WithTimeout(genCtx, faviconHTTPTimeout)
 		defer fetchCancel()
 
 		res, fetchErr := p.fetchFromUpstream(fetchCtx, prov, domain)
@@ -576,7 +773,7 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 		}
 		p.mu.Unlock()
 
-		if fetchErr == nil && res != nil {
+		if fetchErr == nil && res != nil && p.clearGen.Load() == startGen {
 			p.writeDiskCache(prov, domain, res.Data, res.ContentType, startGen)
 		}
 
@@ -705,8 +902,10 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 	metaPath := filepath.Join(p.cacheDir, stem+".meta")
 
 	// 0. 快速检查是否存在未完成的待清理状态或首次启动标记；常态已核验且无待清理时完全走并发 RLock。
+	//    若正处于持久失败后的有界重试退避期内，直接拒绝旧缓存命中且不触发目录扫描。
 	p.diskMu.RLock()
-	needClearCheck := !p.clearMarkerChecked || p.clearPending
+	pending := p.clearPending || p.clearPendingAtomic.Load()
+	needClearCheck := !p.clearMarkerChecked || pending
 	if !needClearCheck {
 		if p.clearGen.Load() != expectedGen {
 			p.diskMu.RUnlock()
@@ -726,30 +925,48 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 		}
 		return p.handleExpiredReadDiskCache(stem, binPath, metaPath, expectedGen)
 	}
+	if p.inClearRetryBackoffLocked() {
+		p.diskMu.RUnlock()
+		return nil, false
+	}
 	p.diskMu.RUnlock()
 
-	// 1. 慢路径：首次启动核验 .clear-pending 标记，或在存在未完成清理时先尝试完成清理；
+	// 1. 慢路径：首次启动核验 .clear-pending 标记，或在退避期满后合并重试完成待清理；
 	//    待清理期间绝不命中任何旧文件。
+	var clearedNow bool
 	p.diskMu.Lock()
+	if p.clearPendingAtomic.Load() && !p.clearPending {
+		p.clearPending = true
+		p.ledgerLoaded = false
+		p.resetLedgerLocked()
+	}
+	if (!p.clearMarkerChecked || p.clearPending) && p.inClearRetryBackoffLocked() {
+		p.diskMu.Unlock()
+		return nil, false
+	}
 	if !p.checkClearMarkerLocked() {
+		p.recordClearFailureLocked()
 		p.diskMu.Unlock()
 		return nil, false
 	}
 	if p.clearPending {
-		_ = p.completePendingClearLocked()
+		clearedNow, _ = p.completePendingClearLocked()
 		p.diskMu.Unlock()
+		if clearedNow {
+			p.notifyClearCompleted()
+		}
 		return nil, false
 	}
 	p.diskMu.Unlock()
 
 	// 标记已核验且无待清理，回落至常规并发读路径。
 	p.diskMu.RLock()
-	if p.clearPending || p.clearGen.Load() != expectedGen {
+	if p.clearPending || p.clearPendingAtomic.Load() || p.clearGen.Load() != expectedGen {
 		p.diskMu.RUnlock()
 		return nil, false
 	}
 	res, expired, ok := p.readDiskFilesLocked(binPath, metaPath)
-	validGen := !p.clearPending && p.clearGen.Load() == expectedGen
+	validGen := !p.clearPending && !p.clearPendingAtomic.Load() && p.clearGen.Load() == expectedGen
 	p.diskMu.RUnlock()
 	if !validGen {
 		return nil, false
@@ -822,11 +1039,26 @@ func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, cont
 	if p.cacheDir == "" || len(data) == 0 || len(data) > faviconMaxBodyBytes {
 		return
 	}
+	var clearedNow bool
+	defer func() {
+		if clearedNow {
+			p.notifyClearCompleted()
+		}
+	}()
+
 	p.diskMu.Lock()
 	defer p.diskMu.Unlock()
 
 	// 若清空缓存发生在本次请求绑定代次之后，拒绝把旧结果重新发布到磁盘缓存。
 	if p.clearGen.Load() != expectedGen {
+		return
+	}
+	if p.clearPendingAtomic.Load() && !p.clearPending {
+		p.clearPending = true
+		p.ledgerLoaded = false
+		p.resetLedgerLocked()
+	}
+	if (p.clearPending || !p.clearMarkerChecked) && p.inClearRetryBackoffLocked() {
 		return
 	}
 	if err := os.MkdirAll(p.cacheDir, 0o700); err != nil {
@@ -835,15 +1067,22 @@ func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, cont
 	// 先核验未完成清理标记；若此前 ClearCache 尚未完成，必须先彻底删除旧缓存文件再写入新项，
 	// 绝不允许把待清理目录降级为普通账本重建并采纳遗留文件。
 	if !p.checkClearMarkerLocked() {
+		p.recordClearFailureLocked()
 		return
 	}
 	if p.clearPending {
-		if err := p.completePendingClearLocked(); err != nil {
+		var clearErr error
+		clearedNow, clearErr = p.completePendingClearLocked()
+		if clearErr != nil {
 			return
 		}
 	}
 	// 仅在账本成功重建后才允许落盘写入，避免在目录枚举失败、账本低估的状态下继续扩张磁盘缓存。
-	if !p.ensureLedgerLoadedLocked() {
+	loaded, ledgerCleared := p.ensureLedgerLoadedLocked()
+	if ledgerCleared {
+		clearedNow = true
+	}
+	if !loaded {
 		return
 	}
 
@@ -963,15 +1202,16 @@ func atomicWriteFile(path string, data []byte) error {
 // ensureLedgerLoadedLocked 仅在首次写盘或重启/故障恢复时扫描一次目录，清理上次异常中断遗留的临时文件
 // 与单边孤儿文件（仅 .bin 或仅 .meta），重建有界磁盘账本与最小堆并按 TTL/容量收敛。
 // 仅当目录枚举与基础清理全部成功时才将 ledgerLoaded 置真；失败时保持未加载以便后续自动重试恢复。
-func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
+func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, clearedNow bool) {
 	if !p.checkClearMarkerLocked() {
-		return false
+		return false, false
 	}
 	if p.clearPending {
-		return p.completePendingClearLocked() == nil
+		cleared, err := p.completePendingClearLocked()
+		return err == nil, cleared
 	}
 	if p.ledgerLoaded {
-		return true
+		return true, false
 	}
 	p.resetLedgerLocked()
 
@@ -979,12 +1219,12 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			p.ledgerLoaded = true
-			return true
+			return true, false
 		}
 		p.ledgerRecoveryFailures.Add(1)
 		p.logger.Warn("failed to scan favicon cache directory; deferring disk cache writes until recovery",
 			"error", err)
-		return false
+		return false, false
 	}
 
 	type scannedPair struct {
@@ -1004,14 +1244,16 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 		if name == faviconClearMarkerName {
 			// 扫描中意外发现遗留待清理标记：立刻转入待清理流程而非采纳旧文件。
 			p.clearPending = true
-			return p.completePendingClearLocked() == nil
+			p.clearPendingAtomic.Store(true)
+			cleared, cErr := p.completePendingClearLocked()
+			return cErr == nil, cleared
 		}
 		if strings.HasPrefix(name, ".fav-") {
 			if rErr := p.removeFileFn(filepath.Join(p.cacheDir, name)); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 				p.ledgerRemoveFailures.Add(1)
 				p.logger.Warn("failed to remove leftover favicon temp file; deferring ledger load",
 					"file", name, "error", rErr)
-				return false
+				return false, false
 			}
 			continue
 		}
@@ -1035,7 +1277,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 			p.ledgerRecoveryFailures.Add(1)
 			p.logger.Warn("failed to stat favicon cache file during ledger rebuild",
 				"file", name, "error", infoErr)
-			return false
+			return false, false
 		}
 		sp := byStem[stem]
 		if sp == nil {
@@ -1065,7 +1307,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 			// 清理上次中断遗留的单边孤儿文件或损坏元数据；若删除失败则不宣称已加载，防止低估实际磁盘占用。
 			if !p.removeCachePairLocked(stem) {
 				p.resetLedgerLocked()
-				return false
+				return false, false
 			}
 			continue
 		}
@@ -1083,7 +1325,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 	heap.Init(&p.ledgerHeap)
 	p.ledgerLoaded = true
 	p.pruneLedgerLocked()
-	return p.ledgerLoaded
+	return p.ledgerLoaded, false
 }
 
 // pruneLedgerLocked 基于最小堆执行「先清过期、超限再按 (cachedAt ASC, stem ASC) 确定性淘汰」：
