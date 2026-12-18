@@ -1223,4 +1223,3 @@ func TestAgentPoolDisableRaceManualEphemeralAndReenableLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 pooled entries after Stop, got %d", got)
 	}
 }
-

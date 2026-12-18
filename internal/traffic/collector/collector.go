@@ -161,9 +161,9 @@ type Collector struct {
 	activeConnections map[string]*trackedConnection
 	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID 及其最新驱逐代数（有界 FIFO），
 	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量。
-	evictedSeq       uint64
-	evictedIDs       map[string]uint64
-	evictedOrder     []evictedEntry
+	evictedSeq   uint64
+	evictedIDs   map[string]uint64
+	evictedOrder []evictedEntry
 	// 当单帧容量驱逐量超出有界驱逐记忆容量导致部分仍存活被逐连接 ID 被遗忘时进入超限降级：
 	// 无法确认为新连接的未跟踪观察仅建基线而不再次全量累计；当后续单帧不再遗忘时自动退出。
 	overflowDegraded       bool

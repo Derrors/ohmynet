@@ -1514,4 +1514,3 @@ func TestCollectorRebaselineDoesNotEvictGrowingConnection(t *testing.T) {
 		})
 	}
 }
-

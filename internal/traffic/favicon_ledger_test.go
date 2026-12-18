@@ -687,4 +687,3 @@ func BenchmarkFaviconLedgerSteadyStateWrite(b *testing.B) {
 		})
 	}
 }
-

@@ -808,4 +808,3 @@ func TestMigrateV3LegacyGoTimeStringAndMultiPageKeysetRollback(t *testing.T) {
 		t.Fatalf("keyset migration query must seek INTEGER PRIMARY KEY without temp sort: %s", keysetPlan)
 	}
 }
-

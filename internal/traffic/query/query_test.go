@@ -608,4 +608,3 @@ func TestSameSecondMixedPrecisionLastSeenReadAndRealtimeMerge(t *testing.T) {
 		t.Fatalf("MergeDomainsPage sortBy=lastSeen desc inverted same-second precision: %+v", mergedPage.Data)
 	}
 }
-

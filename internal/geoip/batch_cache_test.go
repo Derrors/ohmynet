@@ -658,4 +658,3 @@ func TestGeoIPRealSQLiteBatchCoalescingCloseTimeoutClockSkewAndErrorRedaction(t 
 		t.Fatalf("warning log leaked destination IP %s: %s", secretDestIP, warnLogs)
 	}
 }
-

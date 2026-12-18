@@ -1199,10 +1199,9 @@ func TestSecretValueRevisionAtomicAndOpaque(t *testing.T) {
 	if err := brokenApp.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap bare app: %v", err)
 	}
-	t.Cleanup(func() { _ = brokenApp.ResetBootstrapState() })
+	t.Cleanup(func() { _ = brokenApp.ClearBootstrap() })
 	_, dbErr := svc.ValueRevisionInApp(brokenApp, created.ID)
 	if dbErr == nil || errors.Is(dbErr, secret.ErrNotFound) {
 		t.Fatalf("expected non-ErrNotFound DB error when secrets table is unavailable, got %v", dbErr)
 	}
 }
-

@@ -1210,4 +1210,3 @@ func TestRefreshSourceSurfacesSecretRevisionReadErrorInTx(t *testing.T) {
 		t.Fatalf("expected 0 secret Get calls during RefreshSource commit verification, got %d", got)
 	}
 }
-
