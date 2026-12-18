@@ -582,56 +582,65 @@ func (d *DB) GetGeoIPCacheBatch(ctx context.Context, ips []string) (map[string]*
 }
 
 // SaveGeoIPCache 实现 geoip.CacheStore：将单条查询结果写入 geoip_cache（不再双写已退役的 asn_cache）。
+// 零值 QueriedAt 会在获取 SQLite 写锁后统一以当前参考时刻补齐，避免等待写锁期间校时导致时间戳与判断基准漂移。
 func (d *DB) SaveGeoIPCache(ctx context.Context, ip string, loc *geoip.Location) error {
 	if strings.TrimSpace(ip) == "" || loc == nil {
 		return nil
 	}
 	return d.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{{
-		IP:        ip,
-		Location:  loc,
-		QueriedAt: d.currentTime(),
+		IP:       ip,
+		Location: loc,
 	}})
 }
 
 // SaveGeoIPCacheBatch 实现 geoip.BatchCacheStore：
-// 在单个 SQLite 写事务内按 IP 合并去重并批量落盘至 geoip_cache；
-// 条件更新确保同 IP 的较新有效记录不会被迟到的旧批次覆写。
+// 在实际取得 SQLite 写锁后的单个写事务内，采样统一的参考时刻完成按 IP 合并去重与批量条件落盘；
+// 条件更新与批内去重共享同一参考时刻，防止等待写锁期间发生正向/反向校时造成误拒或误覆写。
 func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-
-	now := d.currentTime()
-	futureLimit := now.Add(geoip.CacheFutureSkewTolerance)
-	futureLimitStr := normalize.FormatCanonicalUTC(futureLimit)
-
-	order := make([]string, 0, len(entries))
-	merged := make(map[string]geoip.CacheEntry, len(entries))
+	hasValid := false
 	for _, ent := range entries {
-		ip := strings.TrimSpace(ent.IP)
-		if ip == "" || ent.Location == nil {
-			continue
-		}
-		ts := ent.QueriedAt
-		if ts.IsZero() {
-			ts = now
-		} else {
-			ts = ts.UTC()
-		}
-		if prev, exists := merged[ip]; exists {
-			if geoip.ShouldReplaceCacheTimestamp(prev.QueriedAt, ts, now) {
-				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
-			}
-		} else {
-			order = append(order, ip)
-			merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+		if strings.TrimSpace(ent.IP) != "" && ent.Location != nil {
+			hasValid = true
+			break
 		}
 	}
-	if len(order) == 0 {
+	if !hasValid {
 		return nil
 	}
 
 	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		now := d.currentTime()
+		futureLimitStr := normalize.FormatCanonicalUTC(now.Add(geoip.CacheFutureSkewTolerance))
+
+		order := make([]string, 0, len(entries))
+		merged := make(map[string]geoip.CacheEntry, len(entries))
+		for _, ent := range entries {
+			ip := strings.TrimSpace(ent.IP)
+			if ip == "" || ent.Location == nil {
+				continue
+			}
+			ts := ent.QueriedAt
+			if ts.IsZero() {
+				ts = now
+			} else {
+				ts = ts.UTC()
+			}
+			if prev, exists := merged[ip]; exists {
+				if geoip.ShouldReplaceCacheTimestamp(prev.QueriedAt, ts, now) {
+					merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+				}
+			} else {
+				order = append(order, ip)
+				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+			}
+		}
+		if len(order) == 0 {
+			return nil
+		}
+
 		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name, queried_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -737,18 +746,19 @@ func (d *DB) PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries i
 			}
 		}
 
-		// 1b. 清理因宿主机时钟曾超前而遗留的不合理未来 queried_at 行（沿 idx_geoip_cache_queried_at 尾端范围扫描）
-		refNow := d.currentTime()
-		if cutoff.UTC().After(refNow) {
-			refNow = cutoff.UTC()
-		}
-		futureCutoffStr := normalize.FormatCanonicalUTC(refNow.Add(geoip.CacheFutureSkewTolerance))
+		// 1b. 清理因宿主机时钟曾超前而遗留的不合理未来 queried_at 行（沿 idx_geoip_cache_queried_at 尾端范围扫描）；
+		//     在真正取得写锁后采样当前参考时刻，避免等锁期间时钟校前误删刚进入合法窗口的记录。
 		for {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return expiredDeleted, evictedDeleted, ctxErr
 			}
 			var deleted int64
 			txErr := d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+				refNow := d.currentTime()
+				if cutoff.UTC().After(refNow) {
+					refNow = cutoff.UTC()
+				}
+				futureCutoffStr := normalize.FormatCanonicalUTC(refNow.Add(geoip.CacheFutureSkewTolerance))
 				res, execErr := tx.ExecContext(ctx, `
 					DELETE FROM geoip_cache
 					WHERE rowid IN (

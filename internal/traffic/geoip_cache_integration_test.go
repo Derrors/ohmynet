@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/geoip"
@@ -192,4 +193,240 @@ func TestGeoIPSQLiteBatchPruneSharedIPAndStatsIntegrity(t *testing.T) {
 	if err := <-holderDone; err != nil {
 		t.Fatalf("lock holder tx failed: %v", err)
 	}
+}
+
+// TestGeoIPBatchSamplesCutoffAfterAcquiringSQLiteWriteLock 验证等待 SQLite 写入口期间发生正向或反向校时时，
+// SaveGeoIPCacheBatch 的批内去重与 SQL 条件更新使用在真正取得写权限后采样的同一参考时刻，
+// 且 PruneGeoIPCache 的异常未来时间清理同样在获写锁后采样参考时刻。
+func TestGeoIPBatchSamplesCutoffAfterAcquiringSQLiteWriteLock(t *testing.T) {
+	t.Run("forward_clock_step_while_waiting_accepts_newly_valid_entry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			var clockMu sync.Mutex
+			curNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			db, err := storage.OpenWithClock(":memory:", nowFn)
+			if err != nil {
+				t.Fatalf("open memory traffic.db: %v", err)
+			}
+			defer db.Close()
+
+			t1200 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			t1202 := time.Date(2026, 12, 19, 12, 2, 0, 0, time.UTC)
+			if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+				{IP: "203.0.113.10", Location: &geoip.Location{Country: "JP", City: "Tokyo"}, QueriedAt: t1200},
+				{IP: "203.0.113.11", Location: &geoip.Location{Country: "JP", City: "Osaka"}, QueriedAt: t1200},
+			}); err != nil {
+				t.Fatalf("seed JP: %v", err)
+			}
+
+			// 占住写锁，使待测批次确定性阻塞在写入口等待。
+			lockHeld := make(chan struct{})
+			releaseLock := make(chan struct{})
+			holderDone := make(chan error, 1)
+			go func() {
+				holderDone <- db.WithWriteTx(ctx, func(_ *sql.Tx) error {
+					close(lockHeld)
+					<-releaseLock
+					return nil
+				})
+			}()
+			<-lockHeld
+
+			saveDone := make(chan error, 1)
+			go func() {
+				// 此时时钟仍为 12:00；包含单条 12:02 DE 与同批冲突 (12:00 JP vs 12:02 DE)。
+				saveDone <- db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+					{IP: "203.0.113.10", Location: &geoip.Location{Country: "DE", City: "Berlin"}, QueriedAt: t1202},
+					{IP: "203.0.113.11", Location: &geoip.Location{Country: "JP", City: "OldDup"}, QueriedAt: t1200},
+					{IP: "203.0.113.11", Location: &geoip.Location{Country: "DE", City: "Munich"}, QueriedAt: t1202},
+				})
+			}()
+			synctest.Wait()
+
+			// 在等待写锁期间时钟正向校正至 12:02，再放行写锁。
+			setNow(t1202)
+			close(releaseLock)
+
+			if err := <-holderDone; err != nil {
+				t.Fatalf("lock holder failed: %v", err)
+			}
+			if err := <-saveDone; err != nil {
+				t.Fatalf("SaveGeoIPCacheBatch failed: %v", err)
+			}
+
+			for _, ip := range []string{"203.0.113.10", "203.0.113.11"} {
+				got, err := db.GetGeoIPCache(ctx, ip)
+				if err != nil {
+					t.Fatalf("GetGeoIPCache(%s): %v", ip, err)
+				}
+				if got == nil || got.Country != "DE" {
+					t.Fatalf("expected %s updated to DE after forward clock correction during lock wait, got %+v", ip, got)
+				}
+			}
+		})
+	})
+
+	t.Run("backward_clock_step_while_waiting_rejects_future_skewed_entry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			var clockMu sync.Mutex
+			t1200 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			t1205 := time.Date(2026, 12, 19, 12, 5, 0, 0, time.UTC)
+			curNow := t1200
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			db, err := storage.OpenWithClock(":memory:", nowFn)
+			if err != nil {
+				t.Fatalf("open memory traffic.db: %v", err)
+			}
+			defer db.Close()
+
+			if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+				{IP: "198.51.100.20", Location: &geoip.Location{Country: "US", City: "Valid"}, QueriedAt: t1200},
+				{IP: "198.51.100.21", Location: &geoip.Location{Country: "US", City: "Valid2"}, QueriedAt: t1200},
+			}); err != nil {
+				t.Fatalf("seed US: %v", err)
+			}
+
+			// 模拟批次进入时时钟偏快为 12:05。
+			setNow(t1205)
+
+			lockHeld := make(chan struct{})
+			releaseLock := make(chan struct{})
+			holderDone := make(chan error, 1)
+			go func() {
+				holderDone <- db.WithWriteTx(ctx, func(_ *sql.Tx) error {
+					close(lockHeld)
+					<-releaseLock
+					return nil
+				})
+			}()
+			<-lockHeld
+
+			saveDone := make(chan error, 1)
+			go func() {
+				saveDone <- db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+					{IP: "198.51.100.20", Location: &geoip.Location{Country: "FR", City: "FutureSkew"}, QueriedAt: t1205},
+					{IP: "198.51.100.21", Location: &geoip.Location{Country: "FR", City: "FutureSkew2"}, QueriedAt: t1205},
+					{IP: "198.51.100.21", Location: &geoip.Location{Country: "GB", City: "ValidNew"}, QueriedAt: t1200},
+				})
+			}()
+			synctest.Wait()
+
+			// 等待写锁期间时钟反向回拨至真实时间 12:00，再放行写锁。
+			setNow(t1200)
+			close(releaseLock)
+
+			if err := <-holderDone; err != nil {
+				t.Fatalf("lock holder failed: %v", err)
+			}
+			if err := <-saveDone; err != nil {
+				t.Fatalf("SaveGeoIPCacheBatch failed: %v", err)
+			}
+
+			got20, err := db.GetGeoIPCache(ctx, "198.51.100.20")
+			if err != nil || got20 == nil || got20.Country != "US" {
+				t.Fatalf("expected 198.51.100.20 to preserve valid US against future-skewed FR after backward step, got %+v err=%v", got20, err)
+			}
+			got21, err := db.GetGeoIPCache(ctx, "198.51.100.21")
+			if err != nil || got21 == nil || got21.Country != "GB" {
+				t.Fatalf("expected 198.51.100.21 to select valid GB over future-skewed FR in batch after backward step, got %+v err=%v", got21, err)
+			}
+		})
+	})
+
+	t.Run("prune_future_cutoff_sampled_at_write_lock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			var clockMu sync.Mutex
+			t1200 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			t1202 := time.Date(2026, 12, 19, 12, 2, 0, 0, time.UTC)
+			curNow := t1202
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			db, err := storage.OpenWithClock(":memory:", nowFn)
+			if err != nil {
+				t.Fatalf("open memory traffic.db: %v", err)
+			}
+			defer db.Close()
+
+			if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+				{IP: "192.0.2.55", Location: &geoip.Location{Country: "NL"}, QueriedAt: t1202},
+			}); err != nil {
+				t.Fatalf("seed NL: %v", err)
+			}
+
+			setNow(t1200)
+			lockHeld := make(chan struct{})
+			releaseLock := make(chan struct{})
+			holderDone := make(chan error, 1)
+			go func() {
+				holderDone <- db.WithWriteTx(ctx, func(_ *sql.Tx) error {
+					close(lockHeld)
+					<-releaseLock
+					return nil
+				})
+			}()
+			<-lockHeld
+
+			type pruneOut struct {
+				exp int64
+				err error
+			}
+			pruneDone := make(chan pruneOut, 1)
+			go func() {
+				exp, _, pErr := db.PruneGeoIPCache(ctx, t1200.Add(-30*24*time.Hour), 100)
+				pruneDone <- pruneOut{exp: exp, err: pErr}
+			}()
+			synctest.Wait()
+
+			// Prune 等待写锁期间时钟推进至 12:02，12:02 记录届时处于合法窗口不得被误删。
+			setNow(t1202)
+			close(releaseLock)
+
+			if err := <-holderDone; err != nil {
+				t.Fatalf("lock holder failed: %v", err)
+			}
+			out := <-pruneDone
+			if out.err != nil {
+				t.Fatalf("PruneGeoIPCache failed: %v", out.err)
+			}
+			if out.exp != 0 {
+				t.Fatalf("expected 0 rows pruned after forward step to 12:02, got %d", out.exp)
+			}
+			got, err := db.GetGeoIPCache(ctx, "192.0.2.55")
+			if err != nil || got == nil || got.Country != "NL" {
+				t.Fatalf("expected 192.0.2.55 NL preserved, got %+v err=%v", got, err)
+			}
+		})
+	})
 }
