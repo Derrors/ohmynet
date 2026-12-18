@@ -427,7 +427,7 @@
       "faviconGoogle": "Google Favicon (Backend Proxy)",
       "faviconPrivacyNotice": "When enabled, visited domains will be sent to {{provider}}.",
       "faviconClearPendingTitle": "Favicon Cache Clear Pending",
-      "faviconClearPendingDesc": "The favicon proxy is disabled, but the local cache directory has not been physically cleared yet due to a filesystem error. Background retries will continue with backoff while staying off, and re-enabling is blocked until cleanup finishes.",
+      "faviconClearPendingDesc": "The favicon proxy is temporarily unavailable while local cache cleanup, marker verification, or persistence confirmation completes. Background retries will continue with backoff until settled, and re-enabling is blocked in the meantime.",
       "savedFaviconClearPendingToast": "Settings saved, but favicon cache cleanup is still pending and will retry in the background",
       "faviconConfirmTitle": "Enable Website Favicon Proxy?",
       "faviconConfirmBody": "When enabled, visited domains will be sent to {{provider}} (proxied by ohmynet backend and cached for 7 days; local/LAN domains and IPs are never sent). Proceed?",

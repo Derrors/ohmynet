@@ -247,14 +247,24 @@ export function TrafficSettingsPage() {
     });
   };
 
+  const faviconClearPending = Boolean(
+    settingsQuery.data?.favicon_cache_clear_pending,
+  );
+  const prevFaviconClearPendingRef = React.useRef(faviconClearPending);
+  React.useEffect(() => {
+    if (prevFaviconClearPendingRef.current && !faviconClearPending) {
+      void queryClient.invalidateQueries({
+        queryKey: FAVICON_CONFIG_QUERY_KEY,
+      });
+    }
+    prevFaviconClearPendingRef.current = faviconClearPending;
+  }, [faviconClearPending, queryClient]);
+
   if (!isAdmin) {
     return <AdminOnlyGuard />;
   }
 
   const geoStatus = settingsQuery.data?.geoip_status ?? statusQuery.data?.geoip;
-  const faviconClearPending = Boolean(
-    settingsQuery.data?.favicon_cache_clear_pending,
-  );
   const writer = statusQuery.data?.writer;
   const collectors = statusQuery.data?.instances ?? [];
   const isOnlineGeoMode =

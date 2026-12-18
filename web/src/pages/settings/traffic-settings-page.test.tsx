@@ -193,19 +193,28 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
   it("displays pending alert immediately when initial GET already reports favicon_cache_clear_pending=true", async () => {
     await i18n.changeLanguage("en");
 
-    vi.spyOn(trafficApi, "getTrafficSettings").mockResolvedValue(
+    let pending = true;
+    vi.spyOn(trafficApi, "getTrafficSettings").mockImplementation(async () =>
       makeSettingsResponse({
-        favicon_provider: "off",
-        favicon_cache_clear_pending: true,
+        favicon_provider: "faviconim",
+        favicon_cache_clear_pending: pending,
       }),
     );
 
-    renderTrafficSettingsPage();
+    const { qc } = renderTrafficSettingsPage();
 
     await waitFor(() => {
       const alert = screen.getByTestId("favicon-clear-pending-alert");
       expect(alert).toHaveAttribute("role", "alert");
       expect(alert).toHaveTextContent("Favicon Cache Clear Pending");
+    });
+
+    // 确认后台恢复完成且后续 GET 返回 pending=false 时自动退警并保留已提交的 faviconim 配置。
+    pending = false;
+    await qc.invalidateQueries({ queryKey: ["traffic", "settings"] });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("favicon-clear-pending-alert")).toBeNull();
     });
   });
 });

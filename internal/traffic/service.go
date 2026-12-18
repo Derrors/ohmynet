@@ -149,11 +149,14 @@ type Service struct {
 	ws        *WSServer
 	favicon   *faviconProxy
 
-	settingsWriteMu sync.Mutex
-	settingsMu      sync.RWMutex
-	settings        Settings
-	clearMetaMu     sync.Mutex
-	saveSettingsFn  func(Settings) error
+	settingsWriteMu        sync.Mutex
+	settingsMu             sync.RWMutex
+	settings               Settings
+	settingsGen            uint64
+	startupPendingProvider string
+	startupPendingGen      uint64
+	clearMetaMu            sync.Mutex
+	saveSettingsFn         func(Settings) error
 
 	colMu      sync.Mutex
 	started    bool
@@ -578,14 +581,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		retention:            retSvc,
 		favicon:              newFaviconProxy(favOpts),
 		settings:             initialSettings,
+		settingsGen:          1,
 		collectors:           make(map[string]*collector.Collector),
 		commitStates:         make(map[string]*instanceCommitState),
 	}
-	svc.favicon.onClearCompleted = func() {
-		clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		svc.syncFaviconClearMeta(clearCtx)
-	}
+	svc.favicon.confirmClearFn = svc.clearFaviconMetaIfDone
+	svc.favicon.onRecoverySettled = svc.resumeStartupFaviconIfUnchanged
 	dbClearPending, pendingErr := db.GetFaviconClearPending(context.Background())
 	if pendingErr != nil {
 		logger.Warn("failed to load persisted favicon clear pending state; assuming clear pending conservatively", "error", pendingErr)
@@ -596,18 +597,23 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		if clearErr := svc.favicon.ClearCache(); clearErr != nil {
 			logger.Warn("favicon cache clear incomplete at startup; proxy disabled and clear remains pending until filesystem recovers",
 				"error", clearErr)
-			svc.syncFaviconClearMeta(context.Background())
+			if svc.favicon.ClearIntentPending() {
+				svc.persistFaviconClearIntent(context.Background())
+			}
 		}
 	} else {
 		if dbClearPending {
 			svc.favicon.MarkClearPending()
 		}
 		if err := svc.favicon.SetProvider(initialSettings.FaviconProvider); err != nil {
-			logger.Warn("failed to clear pending favicon cache at startup; keeping favicon proxy disabled until filesystem recovers",
+			// 启动阶段目录核验、旧清理或持久确认暂不可用时，保留已提交的管理员配置不被改写为 off，
+			// 仅将代理运行态暂时挂起并绑定当前设置代次；待后台恢复完成且期间无新的设置提交时自动恢复生效。
+			logger.Warn("favicon proxy temporarily paused at startup pending cache verification or clear confirmation",
 				"provider", initialSettings.FaviconProvider, "error", err)
-			svc.settings.FaviconProvider = FaviconProviderOff
+			svc.startupPendingProvider = initialSettings.FaviconProvider
+			svc.startupPendingGen = svc.settingsGen
 			if svc.favicon.ClearIntentPending() {
-				svc.syncFaviconClearMeta(context.Background())
+				svc.persistFaviconClearIntent(context.Background())
 			}
 		}
 	}
@@ -877,9 +883,13 @@ func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID stri
 // -----------------------------------------------------------------------------
 
 // GetFaviconConfig 返回只读网站图标开关视图（供已登录用户包括 viewer 查询，零出网请求）。
+// 反映代理当前实际生效状态（含启动临时挂起与待清理/待核验/待持久确认状态）。
 func (s *Service) GetFaviconConfig() FaviconConfigView {
 	s.settingsMu.RLock()
 	prov := s.settings.FaviconProvider
+	if s.favicon != nil {
+		prov = s.favicon.EffectiveProvider()
+	}
 	clearPending := s.favicon != nil && s.favicon.ClearPending()
 	s.settingsMu.RUnlock()
 	if prov == "" {
@@ -939,19 +949,70 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	return nil, nil
 }
 
-// syncFaviconClearMeta 在 clearMetaMu 串行保护下将已提交的待清理意图同步写入 traffic_meta，
-// 防止启动、设置更新与后台恢复完成回调并发交叉覆写持久标记。
-func (s *Service) syncFaviconClearMeta(ctx context.Context) {
+// persistFaviconClearIntent 在 clearMetaMu 串行保护下将已提交的待清理意图写入 traffic_meta。
+func (s *Service) persistFaviconClearIntent(ctx context.Context) {
 	if s.db == nil || s.favicon == nil {
 		return
 	}
 	s.clearMetaMu.Lock()
 	defer s.clearMetaMu.Unlock()
-	pending := s.favicon.ClearIntentPending()
-	if err := s.db.SetFaviconClearPending(ctx, pending); err != nil {
-		s.logger.Warn("failed to sync persisted favicon clear pending state",
-			"pending", pending, "error", err)
+	if !s.favicon.ClearIntentPending() {
+		return
 	}
+	if err := s.db.SetFaviconClearPending(ctx, true); err != nil {
+		s.logger.Warn("failed to persist favicon clear pending intent", "error", err)
+	}
+}
+
+// clearFaviconMetaIfDone 在 clearMetaMu 串行保护下确认清除 traffic_meta 中的旧待清理标记，
+// 返回底层写错误供 faviconProxy 决定是否保持 clearConfirmPending 并按退避仅重试确认写。
+func (s *Service) clearFaviconMetaIfDone(ctx context.Context) error {
+	if s.db == nil || s.favicon == nil {
+		return nil
+	}
+	s.clearMetaMu.Lock()
+	defer s.clearMetaMu.Unlock()
+	if s.favicon.ClearIntentPending() {
+		// 期间已提交新的关闭清理意图，保留 traffic_meta='1'。
+		return nil
+	}
+	return s.db.SetFaviconClearPending(ctx, false)
+}
+
+// resumeStartupFaviconIfUnchanged 在后台目录核验、旧清理或持久确认全部收敛后，
+// 仅当启动阶段暂挂的已授权配置代次未被后续设置更新取代时，原子恢复原已授权的 favicon 服务商。
+func (s *Service) resumeStartupFaviconIfUnchanged() {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	s.colMu.Lock()
+	stopped := s.stopped
+	s.colMu.Unlock()
+	if stopped || s.favicon == nil {
+		return
+	}
+
+	s.settingsMu.RLock()
+	targetProv := s.startupPendingProvider
+	targetGen := s.startupPendingGen
+	curGen := s.settingsGen
+	curProv := s.settings.FaviconProvider
+	s.settingsMu.RUnlock()
+
+	if targetProv == "" || targetProv == FaviconProviderOff || targetGen != curGen || curProv != targetProv {
+		return
+	}
+	if err := s.favicon.EnsureClearCompleted(); err != nil {
+		return
+	}
+
+	s.settingsMu.Lock()
+	if s.startupPendingProvider == targetProv && s.startupPendingGen == s.settingsGen && s.settings.FaviconProvider == targetProv && !s.favicon.ClearPending() {
+		s.favicon.setEnabledProviderSync(targetProv)
+		s.startupPendingProvider = ""
+		s.startupPendingGen = 0
+	}
+	s.settingsMu.Unlock()
 }
 
 // UpdateSettings 校验、持久化并热应用流量与 GeoIP 设置，同时写入审计日志。
@@ -1006,9 +1067,12 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 		}
 	}
 
-	// 在同一把 settingsMu 写锁内同步切换内存配置与代理生效 provider/代次（零磁盘 I/O），
-	// 彻底闭合「配置已为 off 但代理仍按旧 provider 接收请求」的可见性窗口。
+	// 在同一把 settingsMu 写锁内同步推进设置代次、清除启动暂挂状态并切换内存配置与代理生效 provider/代次（零磁盘 I/O），
+	// 彻底闭合「配置已为 off 但代理仍按旧 provider 接收请求」的可见性窗口，并确保并发关闭决策绝不被启动恢复覆写。
 	s.settingsMu.Lock()
+	s.settingsGen++
+	s.startupPendingProvider = ""
+	s.startupPendingGen = 0
 	if s.favicon != nil {
 		if norm.FaviconProvider == FaviconProviderOff {
 			s.favicon.disableSyncLocked()
@@ -1022,12 +1086,12 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 	}
 	s.settingsMu.Unlock()
 
-	// 仅在关闭设置已成功提交后才在独立于 favicons/ 目录的 traffic.db 中记录待清理意图并执行物理清理；
-	// 若目录只读或发生 I/O 异常，则保留待清理屏障并由后台退避协程在保持 off 期间自动恢复清空。
+	// 仅在关闭设置已成功提交后才在独立于 favicons/ 目录的 traffic.db 中记录待清理意图并执行物理清理与持久确认；
+	// 若目录只读、I/O 异常或持久确认写失败，则保留待完成屏障并由后台退避协程自动重试收敛。
 	if s.favicon != nil && norm.FaviconProvider == FaviconProviderOff {
-		s.syncFaviconClearMeta(ctx)
+		s.persistFaviconClearIntent(ctx)
 		if clearErr := s.favicon.ClearCache(); clearErr != nil {
-			s.logger.Warn("favicon cache clear incomplete; proxy disabled and clear remains pending until filesystem recovers",
+			s.logger.Warn("favicon cache clear or confirmation incomplete; proxy disabled and clear remains pending until recovery",
 				"error", clearErr)
 		}
 	}
