@@ -1055,19 +1055,20 @@ func TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict(t
 		env := setupTunnelTestEnv(t)
 		svc := setupLoopbackTunnelService(t, env, nil)
 
-		// 准备两台候选服务器，确保被改名的已发布服务器 ID 严格小于新创建的未发布服务器 ID，
-		// 以稳定覆盖未先删除未发布服务器时触发唯一索引冲突的顺序。
+		// 准备两台候选服务器，保留 ID 较小者作为已发布服务器、较大者作为未发布草稿，
+		// 确定性地满足 draftSrv.ID > pubSrv.ID，稳定覆盖未先删除未发布服务器时触发唯一索引冲突的顺序。
 		candA := newTestTunnelServer(t, svc, "reuse-a", false)
 		candB := newTestTunnelServer(t, svc, "reuse-b", false)
 		pubSrv := candA
-		otherCand := candB
+		draftSrv := candB
 		if candB.ID < candA.ID {
 			pubSrv = candB
-			otherCand = candA
+			draftSrv = candA
 		}
-		if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", otherCand.ID); err != nil {
-			t.Fatal(err)
+		if !(draftSrv.ID > pubSrv.ID) {
+			t.Fatalf("expected distinct ordered server IDs, got pubSrv=%q draftSrv=%q", pubSrv.ID, draftSrv.ID)
 		}
+		// 仅按单服务器 scope 发布较小 ID，保持较大 ID 处于未发布草稿态。
 		publishTunnelChanges(t, svc, pubSrv.ID)
 
 		origName := pubSrv.Name
@@ -1077,20 +1078,11 @@ func TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict(t
 			t.Fatal(err)
 		}
 
-		// 新建未发布服务器占用 origName，并确保其 ID 大于 pubSrv.ID。
-		var draftSrv *tunnel.ServerDTO
-		for i := 0; i < 32; i++ {
-			tmp := newTestTunnelServer(t, svc, origName, false)
-			if tmp.ID > pubSrv.ID {
-				draftSrv = tmp
-				break
-			}
-			if err := svc.DeleteServer(ctx, "admin", "127.0.0.1", tmp.ID); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if draftSrv == nil {
-			t.Fatal("failed to allocate draft server with ID > pubSrv.ID")
+		// 让已保留的较大 ID 未发布草稿占用 origName，不再依赖有限次数随机重抽。
+		if _, err := svc.UpdateServer(ctx, "admin", "127.0.0.1", draftSrv.ID, tunnel.ServerInput{
+			Name: origName, ServerAddr: "127.0.0.1", ServerPort: 7000, AuthMethod: "none",
+		}); err != nil {
+			t.Fatal(err)
 		}
 
 		if _, err := svc.DiscardPendingChanges(ctx, "admin", "127.0.0.1", ""); err != nil {
