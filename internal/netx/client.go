@@ -47,6 +47,8 @@ type Config struct {
 	Now func() time.Time
 	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试）。
 	LocalHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	// DialFunc 可选覆盖底层拨号入口（用于隔离测试替换真实网络拨号，并可观测目标协议族与绑定物理源地址）。
+	DialFunc func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error)
 }
 
 type transportPoolKey struct {
@@ -140,6 +142,7 @@ func NewManager(cfg Config) *Manager {
 		overrideV4:        cfg.OverrideSourceV4.Unmap(),
 		overrideV6:        cfg.OverrideSourceV6.Unmap(),
 		localHostLookup:   cfg.LocalHostLookup,
+		dialHook:          cfg.DialFunc,
 		now:               nowFn,
 		egressCacheTTL:    cacheTTL,
 		directLANCacheTTL: directLANTTL,
@@ -205,6 +208,35 @@ func (m *Manager) InvalidateDirectLANCache() {
 	m.directLANCache = nil
 	m.directLANCacheAt = time.Time{}
 	m.directLANMu.Unlock()
+}
+
+// BindingScope 描述 Manager 当前生效的物理绑定源与自建解析器作用域快照，
+// 供上层专用连接池隔离不同物理绑定或 DNS 上游配置，避免配置变更后命中旧闲置连接。
+type BindingScope struct {
+	SourceV4        netip.Addr
+	SourceV6        netip.Addr
+	DNSUpstreamsKey string
+	EgressGen       uint64
+}
+
+// BindingScope 返回当前生效的物理绑定源与 DNS 上游快照（只读）。
+func (m *Manager) BindingScope() BindingScope {
+	if m == nil {
+		return BindingScope{}
+	}
+	srcV4, srcV6 := m.currentSourceIPs()
+	m.mu.RLock()
+	dnsKey := strings.Join(m.dnsUpstreams, "\x00")
+	m.mu.RUnlock()
+	m.egressMu.RLock()
+	egressGen := m.egressGen
+	m.egressMu.RUnlock()
+	return BindingScope{
+		SourceV4:        srcV4.Unmap(),
+		SourceV6:        srcV6.Unmap(),
+		DNSUpstreamsKey: dnsKey,
+		EgressGen:       egressGen,
+	}
 }
 
 // CloseIdleConnections 关闭管理器连接池内所有复用的 HTTP Transport 空闲连接（供服务优雅停机调用）。
