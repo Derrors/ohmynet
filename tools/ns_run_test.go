@@ -1,5 +1,3 @@
-//go:build linux
-
 package tools_test
 
 import (
@@ -15,14 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -159,10 +155,182 @@ func runHelperMode(mode, parentNetNS string) int {
 	case "exit_seven":
 		return 7
 
+	case "subreaper_zombie_check":
+		return runSubreaperZombieHelper(flag.Args())
+
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode: %s\n", mode)
 		return 99
 	}
+}
+
+// runSubreaperZombieHelper 将自身设为子进程收割器（PR_SET_CHILD_SUBREAPER），
+// 在 runner 退出前刻意不回收同作业组后代形成的僵尸进程，验证 runner 能识别僵尸并及时完成退出。
+func runSubreaperZombieHelper(args []string) int {
+	if len(args) != 2 {
+		fmt.Fprintf(os.Stderr, "subreaper_zombie_check expects <scriptPath> <tmpDir>, got %v\n", args)
+		return 41
+	}
+	scriptPath, tmpDir := args[0], args[1]
+	if err := setChildSubreaper(); err != nil {
+		fmt.Fprintf(os.Stderr, "setChildSubreaper: %v\n", err)
+		return 42
+	}
+
+	grandchildScript := filepath.Join(tmpDir, "grandchild.sh")
+	leaderScript := filepath.Join(tmpDir, "leader.sh")
+	// 后代收到 SIGTERM 后稍停 50ms 正常退出，此时组长已被 runner 回收，后代被本 subreaper 接管并保持为未回收僵尸。
+	if err := os.WriteFile(grandchildScript, []byte(`#!/usr/bin/env bash
+set -euo pipefail
+sp=""
+on_term() {
+  if [ -n "${sp}" ]; then
+    kill "${sp}" 2>/dev/null || true
+  fi
+  sleep 0.05
+  exit 0
+}
+trap on_term TERM
+printf 'GRANDCHILD_PID=%d\n' "$$"
+sleep 30 &
+sp=$!
+wait "$sp" || true
+`), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "write grandchild.sh: %v\n", err)
+		return 43
+	}
+	if err := os.WriteFile(leaderScript, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+%q &
+printf 'LEADER_PID=%%d\n' "$$"
+wait
+`, grandchildScript)), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "write leader.sh: %v\n", err)
+		return 44
+	}
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "stdout pipe: %v\n", err)
+		return 45
+	}
+	stderrPath := filepath.Join(tmpDir, "subreaper-stderr.log")
+	stderrFile, err := os.Create(stderrPath)
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		fmt.Fprintf(os.Stderr, "create stderr file: %v\n", err)
+		return 46
+	}
+
+	cmd := exec.Command(scriptPath, leaderScript)
+	cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
+	cmd.Stdout = outW
+	cmd.Stderr = stderrFile
+	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = stderrFile.Close()
+		fmt.Fprintf(os.Stderr, "start ns-run.sh: %v\n", err)
+		return 47
+	}
+	_ = outW.Close()
+	_ = stderrFile.Close()
+	nsRunPID := cmd.Process.Pid
+
+	linesCh := make(chan string, 32)
+	var stdoutAll syncBuffer
+	go func() {
+		defer outR.Close()
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			line := sc.Text()
+			_, _ = stdoutAll.Write([]byte(line + "\n"))
+			linesCh <- line
+		}
+		close(linesCh)
+	}()
+
+	var leaderPID, grandchildPID int
+	deadline := time.After(5 * time.Second)
+	for leaderPID == 0 || grandchildPID == 0 {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				_, _, _ = waitSpecificPID(nsRunPID)
+				fmt.Fprintf(os.Stderr, "runner exited early; stdout:\n%s\n", stdoutAll.String())
+				return 48
+			}
+			if strings.HasPrefix(line, "LEADER_PID=") {
+				leaderPID, _ = strconv.Atoi(strings.TrimPrefix(line, "LEADER_PID="))
+			} else if strings.HasPrefix(line, "GRANDCHILD_PID=") {
+				grandchildPID, _ = strconv.Atoi(strings.TrimPrefix(line, "GRANDCHILD_PID="))
+			}
+		case <-deadline:
+			_ = cmd.Process.Kill()
+			_, _, _ = waitSpecificPID(nsRunPID)
+			fmt.Fprintf(os.Stderr, "timed out waiting for PIDs\n")
+			return 49
+		}
+	}
+
+	if err := signalSIGTERM(cmd.Process); err != nil {
+		fmt.Fprintf(os.Stderr, "signal ns-run.sh: %v\n", err)
+		return 50
+	}
+
+	// 只 wait nsRunPID，绝不在 runner 退出前回收 grandchildPID。
+	type waitRes struct {
+		bySIGTERM bool
+		desc      string
+		err       error
+	}
+	resCh := make(chan waitRes, 1)
+	go func() {
+		bySig, desc, wErr := waitSpecificPID(nsRunPID)
+		resCh <- waitRes{bySIGTERM: bySig, desc: desc, err: wErr}
+	}()
+
+	var res waitRes
+	select {
+	case res = <-resCh:
+	case <-time.After(4 * time.Second):
+		_ = cmd.Process.Kill()
+		if grandchildPID > 0 {
+			killPID(grandchildPID)
+			_, _, _ = waitSpecificPID(grandchildPID)
+		}
+		<-resCh
+		fmt.Fprintf(os.Stderr, "runner hung waiting on unreaped zombie grandchild pid=%d\nstdout:\n%s\n", grandchildPID, stdoutAll.String())
+		return 51
+	}
+
+	// 验证 runner 返回瞬间 grandchild 仍作为未回收僵尸存在于 /proc 中。
+	statRaw, statErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", grandchildPID))
+	isZombie := false
+	if statErr == nil {
+		if idx := strings.LastIndex(string(statRaw), ") "); idx >= 0 && idx+2 < len(statRaw) {
+			isZombie = statRaw[idx+2] == 'Z'
+		}
+	}
+	// 现在由本 subreaper 回收僵尸后代，确保零僵尸残留。
+	_, _, _ = waitSpecificPID(grandchildPID)
+	drainLinesBounded(linesCh, 2*time.Second)
+
+	if res.err != nil || !res.bySIGTERM {
+		fmt.Fprintf(os.Stderr, "expected ns-run.sh exit by SIGTERM, got err=%v desc=%s\n", res.err, res.desc)
+		return 52
+	}
+	if !isZombie {
+		fmt.Fprintf(os.Stderr, "expected grandchild pid %d to still be unreaped zombie when runner returned (statErr=%v stat=%q)\n", grandchildPID, statErr, string(statRaw))
+		return 53
+	}
+	if !strings.Contains(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0") {
+		fmt.Fprintf(os.Stderr, "expected LEAK-AFTER tx_packets=0 delta=0, got:\n%s\n", stdoutAll.String())
+		return 54
+	}
+	fmt.Println("SUBREAPER_ZOMBIE_OK")
+	return 0
 }
 
 func newHelperNonce(t *testing.T) string {
@@ -229,6 +397,10 @@ func TestNSRunTopLevelSentinel(t *testing.T) {
 }
 
 func TestNSRunScript(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ns-run.sh requires Linux network namespaces")
+	}
+
 	t.Run("non_root_loopback_zero_leak_succeeds", func(t *testing.T) {
 		out, code := runNSRunWithHelper(t, "loopback_ok")
 		if code != 0 {
@@ -513,7 +685,7 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, nonceSentinel, resul
 
 		callerPath := stubDir + ":/usr/local/bin:/usr/bin:/bin"
 		baseEnv := filterEnv(os.Environ(),
-			"OHMYNET_NS_RUN_ALLOW_SUDO", nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv, "BASH_ENV", "PATH",
+			"OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv, "BASH_ENV", "PATH",
 			"TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 			"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
 		)
@@ -555,6 +727,9 @@ exec %q %q`, proxySentinel, proxySentinel, noProxySentinel, nonceSentinel, resul
 		}
 		if !strings.Contains(logStr, "/usr/bin/env -i -- PATH=/usr/sbin:/sbin:/usr/bin:/bin NS_RUN_INNER_MODE=rootns unshare -n /bin/bash") {
 			t.Fatalf("CI privileged mode must run bootstrap bash with minimal env -i and trusted PATH:\n%s", logStr)
+		}
+		if !strings.Contains(logStr, "NS_RUN_INNER_MODE=rootns NS_RUN_DEPTH=1 unshare -n /bin/bash") {
+			t.Fatalf("expected nested inner rootns invocation to pass incremented NS_RUN_DEPTH=1:\n%s", logStr)
 		}
 		// 代理值与环境变量值绝不得出现在 sudo 命令行参数或诊断输出中。
 		for _, forbidden := range []string{"synthetic-proxy-marker", "192.0.2.55", "HTTP_PROXY=", "HTTPS_PROXY=", nonceSentinel, "BASH_ENV", "controlled-bash-env"} {
@@ -650,7 +825,7 @@ fi`, proxySentinel, processedLog))
 
 				callerPath := stubDir + ":/usr/local/bin:/usr/bin:/bin"
 				baseEnv := filterEnv(os.Environ(),
-					"OHMYNET_NS_RUN_ALLOW_SUDO", "PATH", "TMPDIR",
+					"OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", "PATH", "TMPDIR",
 					"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 					"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy",
 				)
@@ -675,22 +850,24 @@ fi`, proxySentinel, processedLog))
 					_ = inR.Close()
 					t.Fatalf("stdout os.Pipe: %v", err)
 				}
+				stderrFile, readStderr := newTestStderrFile(t, stubDir, "rootns-cancel-stderr.log")
 
 				cmd := exec.Command(scriptPath, workload)
 				cmd.Env = baseEnv
 				cmd.Stdin = inR
 				cmd.Stdout = outW
-				var stderrBuf syncBuffer
-				cmd.Stderr = &stderrBuf
+				cmd.Stderr = stderrFile
 
 				if err := cmd.Start(); err != nil {
 					_ = inR.Close()
 					_ = outR.Close()
 					_ = outW.Close()
+					_ = stderrFile.Close()
 					t.Fatalf("start ns-run.sh: %v", err)
 				}
 				_ = inR.Close()
 				_ = outW.Close()
+				_ = stderrFile.Close()
 
 				waitCh := make(chan error, 1)
 				go func() {
@@ -715,7 +892,7 @@ fi`, proxySentinel, processedLog))
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
-					<-waitCh
+					waitBounded(waitCh, 2*time.Second)
 				}
 				t.Cleanup(stopAndWait)
 
@@ -724,12 +901,12 @@ fi`, proxySentinel, processedLog))
 				case line, ok := <-readyCh:
 					if !ok {
 						stopAndWait()
-						t.Fatalf("workload exited before signaling ready; stderr:\n%s", stderrBuf.String())
+						t.Fatalf("workload exited before signaling ready; stderr:\n%s", readStderr())
 					}
 					readyLine = line
 				case <-time.After(5 * time.Second):
 					stopAndWait()
-					t.Fatalf("timed out waiting for workload ready signal; stderr:\n%s", stderrBuf.String())
+					t.Fatalf("timed out waiting for workload ready signal; stderr:\n%s", readStderr())
 				}
 
 				if !strings.HasPrefix(readyLine, "WORKLOAD_READY pid=") {
@@ -752,11 +929,11 @@ fi`, proxySentinel, processedLog))
 					case waitErr := <-waitCh:
 						waited = true
 						if waitErr != nil {
-							t.Fatalf("positive control expected exit 0, got %v\nstderr:\n%s", waitErr, stderrBuf.String())
+							t.Fatalf("positive control expected exit 0, got %v\nstderr:\n%s", waitErr, readStderr())
 						}
 					case <-time.After(5 * time.Second):
 						stopAndWait()
-						t.Fatalf("positive control timed out waiting for exit; stderr:\n%s", stderrBuf.String())
+						t.Fatalf("positive control timed out waiting for exit; stderr:\n%s", readStderr())
 					}
 					rawProc, readErr := os.ReadFile(processedLog)
 					if readErr != nil || strings.TrimSpace(string(rawProc)) != "PROCESSED:BEFORE_CANCEL" {
@@ -766,7 +943,7 @@ fi`, proxySentinel, processedLog))
 				}
 
 				// 仅向本次测试启动的外层 ns-run.sh PID 发送 SIGTERM。
-				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				if err := signalSIGTERM(cmd.Process); err != nil {
 					t.Fatalf("send SIGTERM to outer ns-run.sh: %v", err)
 				}
 
@@ -776,16 +953,16 @@ fi`, proxySentinel, processedLog))
 					waited = true
 				case <-time.After(5 * time.Second):
 					stopAndWait()
-					t.Fatalf("timed out waiting for outer ns-run.sh to exit after SIGTERM; stderr:\n%s", stderrBuf.String())
+					t.Fatalf("timed out waiting for outer ns-run.sh to exit after SIGTERM; stderr:\n%s", readStderr())
 				}
-				assertExitedBySignal(t, waitErr, syscall.SIGTERM, stderrBuf.String())
+				assertExitedBySIGTERM(t, waitErr, readStderr())
 
 				// 外层退出后立刻向仍保持打开的测试自有管道写端写入：所有读端进程必须已结束（返回 EPIPE），绝不返回成功或 os.ErrClosed。
 				_, postWriteErr := io.WriteString(inW, "AFTER_CANCEL\n")
-				if !errors.Is(postWriteErr, syscall.EPIPE) {
+				if !isBrokenPipe(postWriteErr) {
 					t.Fatalf("expected EPIPE writing to open test-owned pipe after runner exit (proving all readers exited), got err=%v", postWriteErr)
 				}
-				if killErr := syscall.Kill(workloadPID, 0); !errors.Is(killErr, syscall.ESRCH) {
+				if killErr := pidExists(workloadPID); !isPIDGone(killErr) {
 					t.Fatalf("workload pid %d must already be gone when outer ns-run.sh returns, got kill err=%v", workloadPID, killErr)
 				}
 
@@ -805,8 +982,9 @@ fi`, proxySentinel, processedLog))
 				if err != nil {
 					t.Fatalf("read sudo log: %v", err)
 				}
+				stderrText := readStderr()
 				for _, forbidden := range []string{"synthetic-cancel-marker", "192.0.2.56", "HTTP_PROXY="} {
-					if strings.Contains(string(rawSudo), forbidden) || strings.Contains(stderrBuf.String(), forbidden) {
+					if strings.Contains(string(rawSudo), forbidden) || strings.Contains(stderrText, forbidden) {
 						t.Fatalf("proxy sentinel %q leaked into argv/stderr", forbidden)
 					}
 				}
@@ -814,17 +992,134 @@ fi`, proxySentinel, processedLog))
 		}
 	})
 
-	t.Run("userns_cancellation_waits_for_descendant_cleanup_barrier", func(t *testing.T) {
+	// 退出观测对照测试：使用真实文件描述符（*os.File）接 stdout/stderr 时，即使测试自有的后台进程仍持有输出 FD，
+	// cmd.Wait() 也能在直接子进程退出后立刻返回，从而证明收尾屏障测试观测的是 runner 自身退出而非输出管道 EOF。
+	t.Run("direct_child_exit_observable_while_descendant_holds_output_fds", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		holderScript := filepath.Join(tmpDir, "holder.sh")
+		parentScript := filepath.Join(tmpDir, "parent.sh")
+		if err := os.WriteFile(holderScript, []byte(`#!/usr/bin/env bash
+set -euo pipefail
+printf 'HOLDER_PID=%d\n' "$$"
+IFS= read -r _ || true
+`), 0o755); err != nil {
+			t.Fatalf("write holder script: %v", err)
+		}
+		if err := os.WriteFile(parentScript, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+%q <&0 &
+exit 0
+`, holderScript)), 0o755); err != nil {
+			t.Fatalf("write parent script: %v", err)
+		}
+
+		holdR, holdW, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("hold pipe: %v", err)
+		}
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			_ = holdR.Close()
+			_ = holdW.Close()
+			t.Fatalf("stdout pipe: %v", err)
+		}
+		stderrFile, readStderr := newTestStderrFile(t, tmpDir, "holder-stderr.log")
+
+		cmd := exec.Command(parentScript)
+		cmd.Stdin = holdR
+		cmd.Stdout = outW
+		cmd.Stderr = stderrFile
+		if err := cmd.Start(); err != nil {
+			_ = holdR.Close()
+			_ = holdW.Close()
+			_ = outR.Close()
+			_ = outW.Close()
+			_ = stderrFile.Close()
+			t.Fatalf("start parent script: %v", err)
+		}
+		_ = holdR.Close()
+		_ = outW.Close()
+		_ = stderrFile.Close()
+
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
+
+		holderPIDCh := make(chan int, 1)
+		go func() {
+			defer outR.Close()
+			sc := bufio.NewScanner(outR)
+			for sc.Scan() {
+				if strings.HasPrefix(sc.Text(), "HOLDER_PID=") {
+					pid, _ := strconv.Atoi(strings.TrimPrefix(sc.Text(), "HOLDER_PID="))
+					holderPIDCh <- pid
+					return
+				}
+			}
+			holderPIDCh <- 0
+		}()
+
+		var holderPID int
+		t.Cleanup(func() {
+			_ = holdW.Close()
+			if holderPID > 0 && !isPIDGone(pidExists(holderPID)) {
+				killPID(holderPID)
+			}
+		})
+
+		select {
+		case holderPID = <-holderPIDCh:
+			if holderPID <= 0 {
+				t.Fatalf("failed to observe holder PID; stderr:\n%s", readStderr())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for holder PID; stderr:\n%s", readStderr())
+		}
+
+		// 直接子进程必须立刻返回，此时 holder 仍存活且持有 stdout/stderr FD。
+		select {
+		case waitErr := <-waitCh:
+			if waitErr != nil {
+				t.Fatalf("expected direct parent exit 0, got %v\nstderr:\n%s", waitErr, readStderr())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("cmd.Wait() blocked on output EOF while direct parent already exited; stderr:\n%s", readStderr())
+		}
+
+		if isPIDGone(pidExists(holderPID)) {
+			t.Fatalf("expected holder pid %d to still be alive holding output FDs when direct parent exited", holderPID)
+		}
+		// 释放测试自有 holder 并确认彻底退出。
+		_ = holdW.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for !isPIDGone(pidExists(holderPID)) {
+			if time.Now().After(deadline) {
+				t.Fatalf("holder pid %d did not exit after closing control pipe", holderPID)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	t.Run("cancellation_waits_for_descendant_cleanup_barrier", func(t *testing.T) {
 		scriptPath, err := filepath.Abs("ns-run.sh")
 		if err != nil {
 			t.Fatalf("resolve ns-run.sh path: %v", err)
 		}
 		tmpDir := t.TempDir()
 		cleanupLog := filepath.Join(tmpDir, "cleanup.log")
+		gateFIFO := filepath.Join(tmpDir, "cleanup-gate.fifo")
+		if err := createTestFIFO(gateFIFO); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		// 以 O_RDWR 打开本次测试私有 FIFO，避免读/写任意一端打开阻塞，且不依赖跨 sudo 透传 FD 3。
+		gateFD, err := os.OpenFile(gateFIFO, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open gate FIFO: %v", err)
+		}
+		t.Cleanup(func() { _ = gateFD.Close() })
 
 		descScript := filepath.Join(tmpDir, "descendant.sh")
 		leaderScript := filepath.Join(tmpDir, "leader.sh")
-		// 后代捕获 SIGTERM 后向 stdout 输出确认，阻塞等待测试方自有 FD 3 管道放行，完成后写入清理标记再退出。
+		// 后代捕获 SIGTERM 后输出确认，阻塞等待测试方自有 FIFO 放行，完成后写入清理标记再退出。
 		descBody := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 sleep_pid=""
@@ -833,7 +1128,7 @@ on_term() {
     kill "${sleep_pid}" 2>/dev/null || true
   fi
   echo "DESC_GOT_TERM"
-  if IFS= read -r gate <&3; then
+  if IFS= read -r gate < %q; then
     printf 'CLEANUP:%%s\n' "${gate}" > %q
   fi
   exit 0
@@ -843,14 +1138,14 @@ printf 'DESC_PID=%%d\n' "$$"
 sleep 30 &
 sleep_pid=$!
 wait "${sleep_pid}" || true
-`, cleanupLog)
+`, gateFIFO, cleanupLog)
 		if err := os.WriteFile(descScript, []byte(descBody), 0o755); err != nil {
 			t.Fatalf("write descendant script: %v", err)
 		}
 		// 组长保持默认 SIGTERM 处理（收到 SIGTERM 立即退出），后代与组长处于同一作业组。
 		leaderBody := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
-%q &
+%q <&0 &
 printf 'LEADER_PID=%%d\n' "$$"
 wait
 `, descScript)
@@ -862,41 +1157,31 @@ wait
 		if err != nil {
 			t.Fatalf("post pipe: %v", err)
 		}
-		gateR, gateW, err := os.Pipe()
-		if err != nil {
-			_ = postR.Close()
-			_ = postW.Close()
-			t.Fatalf("gate pipe: %v", err)
-		}
-		t.Cleanup(func() {
-			_ = postW.Close()
-			_ = gateW.Close()
-		})
+		t.Cleanup(func() { _ = postW.Close() })
 
 		outR, outW, err := os.Pipe()
 		if err != nil {
 			_ = postR.Close()
-			_ = gateR.Close()
 			t.Fatalf("stdout os.Pipe: %v", err)
 		}
+		stderrFile, readStderr := newTestStderrFile(t, tmpDir, "barrier-stderr.log")
 
 		cmd := exec.Command(scriptPath, leaderScript)
+		cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
 		cmd.Stdin = postR
-		cmd.ExtraFiles = []*os.File{gateR} // FD 3
 		cmd.Stdout = outW
-		var stderrBuf syncBuffer
-		cmd.Stderr = &stderrBuf
+		cmd.Stderr = stderrFile
 
 		if err := cmd.Start(); err != nil {
 			_ = postR.Close()
-			_ = gateR.Close()
 			_ = outR.Close()
 			_ = outW.Close()
+			_ = stderrFile.Close()
 			t.Fatalf("start ns-run.sh: %v", err)
 		}
 		_ = postR.Close()
-		_ = gateR.Close()
 		_ = outW.Close()
+		_ = stderrFile.Close()
 
 		waitCh := make(chan error, 1)
 		go func() {
@@ -909,15 +1194,16 @@ wait
 				return
 			}
 			waited = true
-			_ = gateW.Close()
+			_, _ = io.WriteString(gateFD, "ABORT\n")
+			_ = gateFD.Close()
 			_ = postW.Close()
 			if descPID > 0 {
-				_ = syscall.Kill(descPID, syscall.SIGKILL)
+				killPID(descPID)
 			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			<-waitCh
+			waitBounded(waitCh, 2*time.Second)
 		}
 		t.Cleanup(stopAndWait)
 
@@ -941,7 +1227,7 @@ wait
 			case line, ok := <-linesCh:
 				if !ok {
 					stopAndWait()
-					t.Fatalf("runner exited before leader/descendant ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+					t.Fatalf("runner exited before leader/descendant ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 				}
 				if strings.HasPrefix(line, "LEADER_PID=") {
 					leaderPID, _ = strconv.Atoi(strings.TrimPrefix(line, "LEADER_PID="))
@@ -950,12 +1236,12 @@ wait
 				}
 			case <-readyDeadline:
 				stopAndWait()
-				t.Fatalf("timed out waiting for leader/descendant PIDs; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+				t.Fatalf("timed out waiting for leader/descendant PIDs; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 			}
 		}
 
 		// 仅向外层 runner PID 发送 SIGTERM。
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if err := signalSIGTERM(cmd.Process); err != nil {
 			t.Fatalf("signal outer runner: %v", err)
 		}
 
@@ -967,20 +1253,20 @@ wait
 			case line, ok := <-linesCh:
 				if !ok {
 					stopAndWait()
-					t.Fatalf("runner exited before descendant finished cleanup; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+					t.Fatalf("runner exited before descendant finished cleanup; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 				}
 				if line == "DESC_GOT_TERM" {
 					sawDescTerm = true
 				}
 			case <-termDeadline:
 				stopAndWait()
-				t.Fatalf("timed out waiting for DESC_GOT_TERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+				t.Fatalf("timed out waiting for DESC_GOT_TERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 			}
 		}
 
-		// 确认组长已先于后代退出，但 runner 仍持续等待后代完成收尾而不会提前返回。
+		// 确认组长已先于后代退出，但 runner 自身（独立于输出 EOF）仍持续等待后代完成收尾而不会提前返回。
 		leaderExitDeadline := time.Now().Add(2 * time.Second)
-		for !errors.Is(syscall.Kill(leaderPID, 0), syscall.ESRCH) {
+		for !isPIDGone(pidExists(leaderPID)) {
 			if time.Now().After(leaderExitDeadline) {
 				stopAndWait()
 				t.Fatalf("expected leader pid %d to exit promptly on SIGTERM", leaderPID)
@@ -991,15 +1277,14 @@ wait
 		select {
 		case earlyErr := <-waitCh:
 			waited = true
-			t.Fatalf("runner returned prematurely while descendant was still running cleanup (err=%v); stdout:\n%s\nstderr:\n%s", earlyErr, stdoutAll.String(), stderrBuf.String())
+			t.Fatalf("runner returned prematurely while descendant was still running cleanup (err=%v); stdout:\n%s\nstderr:\n%s", earlyErr, stdoutAll.String(), readStderr())
 		case <-time.After(150 * time.Millisecond):
 		}
 
 		// 放行后代收尾，验证 runner 等待其完全结束并打印 delta=0 后才返回 SIGTERM 状态。
-		if _, wErr := io.WriteString(gateW, "RELEASED\n"); wErr != nil {
-			t.Fatalf("write cleanup gate: %v", wErr)
+		if _, wErr := io.WriteString(gateFD, "RELEASED\n"); wErr != nil {
+			t.Fatalf("write cleanup gate FIFO: %v", wErr)
 		}
-		_ = gateW.Close()
 
 		var waitErr error
 		select {
@@ -1007,22 +1292,21 @@ wait
 			waited = true
 		case <-time.After(5 * time.Second):
 			stopAndWait()
-			t.Fatalf("timed out waiting for runner exit after descendant finished cleanup; stderr:\n%s", stderrBuf.String())
+			t.Fatalf("timed out waiting for runner exit after descendant finished cleanup; stderr:\n%s", readStderr())
 		}
-		assertExitedBySignal(t, waitErr, syscall.SIGTERM, stderrBuf.String())
+		assertExitedBySIGTERM(t, waitErr, readStderr())
 
-		// 排干 stdout 扫描协程。
-		for range linesCh {
+		if killErr := pidExists(descPID); !isPIDGone(killErr) {
+			killPID(descPID)
+			t.Fatalf("descendant pid %d must already be gone when runner returns, got kill err=%v", descPID, killErr)
 		}
+		if _, wErr := io.WriteString(postW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
+			t.Fatalf("expected EPIPE writing to open post-cancel pipe after runner exit, got err=%v", wErr)
+		}
+		drainLinesBounded(linesCh, 2*time.Second)
 		rawCleanup, readErr := os.ReadFile(cleanupLog)
 		if readErr != nil || strings.TrimSpace(string(rawCleanup)) != "CLEANUP:RELEASED" {
 			t.Fatalf("expected descendant cleanup completed before runner exit, got err=%v content=%q", readErr, string(rawCleanup))
-		}
-		if killErr := syscall.Kill(descPID, 0); !errors.Is(killErr, syscall.ESRCH) {
-			t.Fatalf("descendant pid %d must already be gone when runner returns, got kill err=%v", descPID, killErr)
-		}
-		if _, wErr := io.WriteString(postW, "AFTER_CANCEL\n"); !errors.Is(wErr, syscall.EPIPE) {
-			t.Fatalf("expected EPIPE writing to open post-cancel pipe after runner exit, got err=%v", wErr)
 		}
 		if !strings.Contains(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0") {
 			t.Fatalf("expected LEAK-AFTER tx_packets=0 delta=0 after cancellation, got:\n%s", stdoutAll.String())
@@ -1136,21 +1420,24 @@ wait
 					_ = inR.Close()
 					t.Fatalf("stdout os.Pipe: %v", err)
 				}
+				stderrFile, readStderr := newTestStderrFile(t, tmpDir, "escalation-stderr.log")
 
 				cmd := exec.Command(scriptPath, entryScript)
+				cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
 				cmd.Stdin = inR
 				cmd.Stdout = outW
-				var stderrBuf syncBuffer
-				cmd.Stderr = &stderrBuf
+				cmd.Stderr = stderrFile
 
 				if err := cmd.Start(); err != nil {
 					_ = inR.Close()
 					_ = outR.Close()
 					_ = outW.Close()
+					_ = stderrFile.Close()
 					t.Fatalf("start ns-run.sh: %v", err)
 				}
 				_ = inR.Close()
 				_ = outW.Close()
+				_ = stderrFile.Close()
 
 				waitCh := make(chan error, 1)
 				go func() {
@@ -1165,12 +1452,12 @@ wait
 					waited = true
 					_ = inW.Close()
 					if targetPID > 0 {
-						_ = syscall.Kill(targetPID, syscall.SIGKILL)
+						killPID(targetPID)
 					}
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
-					<-waitCh
+					waitBounded(waitCh, 2*time.Second)
 				}
 				t.Cleanup(stopAndWait)
 
@@ -1194,7 +1481,7 @@ wait
 					case line, ok := <-linesCh:
 						if !ok {
 							stopAndWait()
-							t.Fatalf("runner exited before target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+							t.Fatalf("runner exited before target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 						}
 						if strings.HasPrefix(line, "TARGET_PID=") {
 							targetPID, _ = strconv.Atoi(strings.TrimPrefix(line, "TARGET_PID="))
@@ -1203,19 +1490,19 @@ wait
 						}
 					case <-readyDeadline:
 						stopAndWait()
-						t.Fatalf("timed out waiting for target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+						t.Fatalf("timed out waiting for target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 					}
 				}
 
 				cancelStart := time.Now()
-				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				if err := signalSIGTERM(cmd.Process); err != nil {
 					t.Fatalf("signal outer runner: %v", err)
 				}
 
 				if tc.twoLevel {
 					// 验证组长在 SIGTERM 后先退出，而不响应 TERM 的后代继续阻塞直至宽限期满被 SIGKILL 收回。
 					leaderExitDeadline := time.Now().Add(1 * time.Second)
-					for !errors.Is(syscall.Kill(leaderPID, 0), syscall.ESRCH) {
+					for !isPIDGone(pidExists(leaderPID)) {
 						if time.Now().After(leaderExitDeadline) {
 							stopAndWait()
 							t.Fatalf("expected leader pid %d to exit promptly on SIGTERM", leaderPID)
@@ -1230,17 +1517,17 @@ wait
 					waited = true
 				case <-time.After(6 * time.Second):
 					stopAndWait()
-					t.Fatalf("runner hung on unresponsive workload instead of bounded escalation; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), stderrBuf.String())
+					t.Fatalf("runner hung on unresponsive workload instead of bounded escalation; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 				}
 				elapsed := time.Since(cancelStart)
-				assertExitedBySignal(t, waitErr, syscall.SIGTERM, stderrBuf.String())
+				assertExitedBySIGTERM(t, waitErr, readStderr())
 
 				// 紧接 runner 返回后检查：不响应 TERM 的工作必须已被强杀收回，测试自有管道写端返回 EPIPE，无后续处理标记。
-				if killErr := syscall.Kill(targetPID, 0); !errors.Is(killErr, syscall.ESRCH) {
-					_ = syscall.Kill(targetPID, syscall.SIGKILL)
+				if killErr := pidExists(targetPID); !isPIDGone(killErr) {
+					killPID(targetPID)
 					t.Fatalf("unresponsive target pid %d still alive after runner returned (kill err=%v, elapsed=%v)", targetPID, killErr, elapsed)
 				}
-				if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !errors.Is(wErr, syscall.EPIPE) {
+				if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
 					t.Fatalf("expected EPIPE writing to open test-owned pipe after runner exit, got err=%v", wErr)
 				}
 				if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
@@ -1249,8 +1536,7 @@ wait
 				if elapsed < 1500*time.Millisecond {
 					t.Fatalf("expected runner to wait cooperative grace before SIGKILL escalation, exited too early in %v", elapsed)
 				}
-				for range linesCh {
-				}
+				drainLinesBounded(linesCh, 2*time.Second)
 				if !strings.Contains(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0") {
 					t.Fatalf("expected LEAK-AFTER tx_packets=0 delta=0 after escalation, got:\n%s", stdoutAll.String())
 				}
@@ -1264,10 +1550,10 @@ wait
 			t.Fatalf("resolve ns-run.sh path: %v", err)
 		}
 
-		// 1. userns 启动窗口：在 LEAK-BASELINE 刚打印（紧贴 run_supervised 登记 trap 与子作业组）时立即取消。
-		t.Run("userns_cancel_immediately_at_leak_baseline", func(t *testing.T) {
+		// 1. 启动窗口：在 LEAK-BASELINE 刚打印（紧贴 run_supervised 登记 trap 与子作业组）时立即取消。
+		t.Run("cancel_immediately_at_leak_baseline", func(t *testing.T) {
 			tmpDir := t.TempDir()
-			for i := 0; i < 3; i++ {
+			for i := 0; i < 8; i++ {
 				processedLog := filepath.Join(tmpDir, fmt.Sprintf("processed-%d.log", i))
 				workload := filepath.Join(tmpDir, fmt.Sprintf("workload-%d.sh", i))
 				if err := os.WriteFile(workload, []byte(fmt.Sprintf(`#!/usr/bin/env bash
@@ -1284,29 +1570,31 @@ fi
 				if err != nil {
 					t.Fatalf("os.Pipe: %v", err)
 				}
-
 				outR, outW, err := os.Pipe()
 				if err != nil {
 					_ = inR.Close()
 					_ = inW.Close()
 					t.Fatalf("stdout os.Pipe: %v", err)
 				}
+				stderrFile, readStderr := newTestStderrFile(t, tmpDir, fmt.Sprintf("baseline-stderr-%d.log", i))
 
 				cmd := exec.Command(scriptPath, workload)
+				cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
 				cmd.Stdin = inR
 				cmd.Stdout = outW
-				var stderrBuf syncBuffer
-				cmd.Stderr = &stderrBuf
+				cmd.Stderr = stderrFile
 
 				if err := cmd.Start(); err != nil {
 					_ = inR.Close()
 					_ = inW.Close()
 					_ = outR.Close()
 					_ = outW.Close()
+					_ = stderrFile.Close()
 					t.Fatalf("start ns-run.sh: %v", err)
 				}
 				_ = inR.Close()
 				_ = outW.Close()
+				_ = stderrFile.Close()
 
 				waitCh := make(chan error, 1)
 				go func() {
@@ -1320,7 +1608,7 @@ fi
 						if cmd.Process != nil {
 							_ = cmd.Process.Kill()
 						}
-						<-waitCh
+						waitBounded(waitCh, 2*time.Second)
 					}
 					_ = inW.Close()
 				}
@@ -1345,10 +1633,10 @@ fi
 				case <-baselineSeen:
 				case <-time.After(5 * time.Second):
 					cleanupIter()
-					t.Fatalf("iter %d: timed out waiting for LEAK-BASELINE; stderr:\n%s", i, stderrBuf.String())
+					t.Fatalf("iter %d: timed out waiting for LEAK-BASELINE; stderr:\n%s", i, readStderr())
 				}
 
-				_ = cmd.Process.Signal(syscall.SIGTERM)
+				_ = signalSIGTERM(cmd.Process)
 
 				var waitErr error
 				select {
@@ -1356,11 +1644,11 @@ fi
 					waited = true
 				case <-time.After(6 * time.Second):
 					cleanupIter()
-					t.Fatalf("iter %d: runner hung on startup-window SIGTERM; stderr:\n%s", i, stderrBuf.String())
+					t.Fatalf("iter %d: runner hung on startup-window SIGTERM; stderr:\n%s", i, readStderr())
 				}
-				assertExitedBySignal(t, waitErr, syscall.SIGTERM, stderrBuf.String())
+				assertExitedBySIGTERM(t, waitErr, readStderr())
 
-				if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !errors.Is(wErr, syscall.EPIPE) {
+				if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
 					_ = inW.Close()
 					t.Fatalf("iter %d: expected EPIPE on open test-owned pipe after startup-window cancel, got %v", i, wErr)
 				}
@@ -1398,18 +1686,20 @@ fi
 exit 99`, probeReadyFile))
 			workload := writeStub("never-run.sh", fmt.Sprintf("echo RAN > %q", startedLog))
 
+			stderrFile, readStderr := newTestStderrFile(t, stubDir, "probe-cancel-stderr.log")
 			cmd := exec.Command(scriptPath, workload)
 			cmd.Env = append(
-				filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "PATH", "TMPDIR"),
+				filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", "PATH", "TMPDIR"),
 				"PATH="+stubDir+":/usr/local/bin:/usr/bin:/bin",
 				"TMPDIR="+tmpRoot,
 				"OHMYNET_NS_RUN_ALLOW_SUDO=1",
 			)
-			var stderrBuf syncBuffer
-			cmd.Stderr = &stderrBuf
+			cmd.Stderr = stderrFile
 			if err := cmd.Start(); err != nil {
+				_ = stderrFile.Close()
 				t.Fatalf("start ns-run.sh: %v", err)
 			}
+			_ = stderrFile.Close()
 			waitCh := make(chan error, 1)
 			go func() { waitCh <- cmd.Wait() }()
 			waited := false
@@ -1421,7 +1711,7 @@ exit 99`, probeReadyFile))
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()
 				}
-				<-waitCh
+				waitBounded(waitCh, 2*time.Second)
 			}
 			t.Cleanup(stopAndWait)
 
@@ -1432,21 +1722,21 @@ exit 99`, probeReadyFile))
 				}
 				if time.Now().After(deadline) {
 					stopAndWait()
-					t.Fatalf("timed out waiting for sudo probe stub; stderr:\n%s", stderrBuf.String())
+					t.Fatalf("timed out waiting for sudo probe stub; stderr:\n%s", readStderr())
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
 
-			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			if err := signalSIGTERM(cmd.Process); err != nil {
 				t.Fatalf("send SIGTERM during probe: %v", err)
 			}
 			select {
 			case waitErr := <-waitCh:
 				waited = true
-				assertExitedBySignal(t, waitErr, syscall.SIGTERM, stderrBuf.String())
+				assertExitedBySIGTERM(t, waitErr, readStderr())
 			case <-time.After(5 * time.Second):
 				stopAndWait()
-				t.Fatalf("timed out waiting for probe-phase cancellation; stderr:\n%s", stderrBuf.String())
+				t.Fatalf("timed out waiting for probe-phase cancellation; stderr:\n%s", readStderr())
 			}
 			if _, err := os.Stat(startedLog); err == nil {
 				t.Fatalf("workload must not launch after probe-phase cancellation")
@@ -1459,6 +1749,279 @@ exit 99`, probeReadyFile))
 				t.Fatalf("expected empty TMPDIR after probe-phase cancellation, got %d entries", len(entries))
 			}
 		})
+
+		// 3. rootns 阶段交接取消（确定性测试）：probe 已成功退出 0、正处于 mktemp 建私有环境目录与第二次 run_supervised 之间，
+		// 此时向 runner 发 SIGTERM，单调 cancel_sig 绝不被重置，绝不启动工作进程，且已建目录被彻底清理。
+		t.Run("rootns_probe_to_launch_handoff_cancellation_never_lost", func(t *testing.T) {
+			stubDir := t.TempDir()
+			tmpRoot := t.TempDir()
+			startedLog := filepath.Join(stubDir, "started.log")
+			mktempReady := filepath.Join(stubDir, "mktemp.ready")
+			mktempGateFIFO := filepath.Join(stubDir, "mktemp.fifo")
+			if err := createTestFIFO(mktempGateFIFO); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			gateFD, err := os.OpenFile(mktempGateFIFO, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("open mktemp gate FIFO: %v", err)
+			}
+			t.Cleanup(func() { _ = gateFD.Close() })
+
+			realMktemp, err := exec.LookPath("mktemp")
+			if err != nil {
+				t.Fatalf("locate mktemp: %v", err)
+			}
+
+			writeStub := func(name, body string) string {
+				t.Helper()
+				p := filepath.Join(stubDir, name)
+				if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+					t.Fatalf("write stub %s: %v", name, err)
+				}
+				return p
+			}
+			writeStub("unshare", "exit 1")
+			writeStub("sudo", `set -euo pipefail
+if [[ "$*" == *"unshare -n true"* ]]; then
+  exit 0
+fi
+echo "UNEXPECTED_SECOND_SUDO" >&2
+exit 99`)
+			// mktemp 替身先调用真实 mktemp 创建私有目录，然后写就绪标记并等待测试放行，
+			// 将 SIGTERM 精确落点固定在 probe 成功返回之后、第二次 run_supervised 启动之前。
+			writeStub("mktemp", fmt.Sprintf(`set -euo pipefail
+created=$(%q "$@")
+printf '%%s\n' "${created}" > %q
+IFS= read -r _ < %q || true
+printf '%%s\n' "${created}"`, realMktemp, mktempReady, mktempGateFIFO))
+			workload := writeStub("never-run.sh", fmt.Sprintf("echo RAN > %q", startedLog))
+
+			stderrFile, readStderr := newTestStderrFile(t, stubDir, "handoff-stderr.log")
+			cmd := exec.Command(scriptPath, workload)
+			cmd.Env = append(
+				filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", "PATH", "TMPDIR"),
+				"PATH="+stubDir+":/usr/local/bin:/usr/bin:/bin",
+				"TMPDIR="+tmpRoot,
+				"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+			)
+			cmd.Stderr = stderrFile
+			if err := cmd.Start(); err != nil {
+				_ = stderrFile.Close()
+				t.Fatalf("start ns-run.sh: %v", err)
+			}
+			_ = stderrFile.Close()
+
+			waitCh := make(chan error, 1)
+			go func() { waitCh <- cmd.Wait() }()
+			waited := false
+			stopAndWait := func() {
+				if waited {
+					return
+				}
+				waited = true
+				_, _ = io.WriteString(gateFD, "ABORT\n")
+				_ = gateFD.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				waitBounded(waitCh, 2*time.Second)
+			}
+			t.Cleanup(stopAndWait)
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(mktempReady); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					stopAndWait()
+					t.Fatalf("timed out waiting for probe->mktemp handoff point; stderr:\n%s", readStderr())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// 在 probe 返回后、env_file/二次 run_supervised 之前注入 SIGTERM，再放行 mktemp。
+			if err := signalSIGTERM(cmd.Process); err != nil {
+				t.Fatalf("send SIGTERM at probe->launch handoff: %v", err)
+			}
+			if _, wErr := io.WriteString(gateFD, "GO\n"); wErr != nil {
+				t.Fatalf("release mktemp gate: %v", wErr)
+			}
+
+			select {
+			case waitErr := <-waitCh:
+				waited = true
+				assertExitedBySIGTERM(t, waitErr, readStderr())
+			case <-time.After(5 * time.Second):
+				stopAndWait()
+				t.Fatalf("runner hung or lost cancel_sig across probe->launch handoff; stderr:\n%s", readStderr())
+			}
+
+			if strings.Contains(readStderr(), "UNEXPECTED_SECOND_SUDO") {
+				t.Fatalf("runner unexpectedly entered second sudo launch after handoff SIGTERM:\n%s", readStderr())
+			}
+			if _, err := os.Stat(startedLog); err == nil {
+				t.Fatalf("workload must not launch after handoff SIGTERM")
+			}
+			entries, err := os.ReadDir(tmpRoot)
+			if err != nil {
+				t.Fatalf("read TMPDIR after handoff cancel: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected mktemp private env dir cleaned up after handoff cancel, found %d entries", len(entries))
+			}
+		})
+
+		// 4. 嵌套双层 ns-run.sh 取消：外层宽限期严格大于内层，确保内层有机会先 SIGKILL 自身不响应工作、打印 delta=0 并退出。
+		t.Run("nested_ns_run_cancellation_lets_inner_finish_and_kills_inner_workload", func(t *testing.T) {
+			tmpDir := t.TempDir()
+			processedLog := filepath.Join(tmpDir, "nested-processed.log")
+			workload := filepath.Join(tmpDir, "nested-workload.sh")
+			if err := os.WriteFile(workload, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+trap '' TERM
+printf 'TARGET_PID=%%d\n' "$$"
+if IFS= read -r line; then
+  printf 'PROCESSED:%%s\n' "${line}" > %q
+fi
+`, processedLog)), 0o755); err != nil {
+				t.Fatalf("write nested workload: %v", err)
+			}
+
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			t.Cleanup(func() { _ = inW.Close() })
+
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				_ = inR.Close()
+				t.Fatalf("stdout os.Pipe: %v", err)
+			}
+			stderrFile, readStderr := newTestStderrFile(t, tmpDir, "nested-stderr.log")
+
+			cmd := exec.Command(scriptPath, scriptPath, workload)
+			cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
+			cmd.Stdin = inR
+			cmd.Stdout = outW
+			cmd.Stderr = stderrFile
+
+			if err := cmd.Start(); err != nil {
+				_ = inR.Close()
+				_ = outR.Close()
+				_ = outW.Close()
+				_ = stderrFile.Close()
+				t.Fatalf("start nested ns-run.sh: %v", err)
+			}
+			_ = inR.Close()
+			_ = outW.Close()
+			_ = stderrFile.Close()
+
+			waitCh := make(chan error, 1)
+			go func() { waitCh <- cmd.Wait() }()
+			waited := false
+			var targetPID int
+			stopAndWait := func() {
+				if waited {
+					return
+				}
+				waited = true
+				_ = inW.Close()
+				if targetPID > 0 {
+					killPID(targetPID)
+				}
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				waitBounded(waitCh, 2*time.Second)
+			}
+			t.Cleanup(stopAndWait)
+
+			linesCh := make(chan string, 32)
+			var stdoutAll syncBuffer
+			go func() {
+				defer outR.Close()
+				sc := bufio.NewScanner(outR)
+				for sc.Scan() {
+					line := sc.Text()
+					_, _ = stdoutAll.Write([]byte(line + "\n"))
+					linesCh <- line
+				}
+				close(linesCh)
+			}()
+
+			readyDeadline := time.After(5 * time.Second)
+			for targetPID == 0 {
+				select {
+				case line, ok := <-linesCh:
+					if !ok {
+						stopAndWait()
+						t.Fatalf("nested runner exited before target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+					}
+					if strings.HasPrefix(line, "TARGET_PID=") {
+						targetPID, _ = strconv.Atoi(strings.TrimPrefix(line, "TARGET_PID="))
+					}
+				case <-readyDeadline:
+					stopAndWait()
+					t.Fatalf("timed out waiting for nested TARGET_PID; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+				}
+			}
+
+			if err := signalSIGTERM(cmd.Process); err != nil {
+				t.Fatalf("signal outer nested runner: %v", err)
+			}
+			var waitErr error
+			select {
+			case waitErr = <-waitCh:
+				waited = true
+			case <-time.After(5 * time.Second):
+				stopAndWait()
+				t.Fatalf("nested runner hung after outer SIGTERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+			}
+			assertExitedBySIGTERM(t, waitErr, readStderr())
+
+			if killErr := pidExists(targetPID); !isPIDGone(killErr) {
+				killPID(targetPID)
+				t.Fatalf("inner unresponsive target pid %d survived nested outer cancellation (kill err=%v)", targetPID, killErr)
+			}
+			if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
+				t.Fatalf("expected EPIPE on open test-owned pipe after nested runner exit, got %v", wErr)
+			}
+			if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
+				t.Fatalf("inner workload unexpectedly processed post-cancel stdin:\n%s", string(rawProc))
+			}
+			drainLinesBounded(linesCh, 2*time.Second)
+			if got := strings.Count(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0"); got != 2 {
+				t.Fatalf("expected both inner and outer runners to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", got, stdoutAll.String())
+			}
+		})
+
+		// 5. 同作业组仅剩未回收僵尸时，runner 能识别僵尸非活跃并及时完成退出，绝不无限循环发送 SIGKILL。
+		t.Run("unreaped_zombie_in_job_group_does_not_block_runner_exit", func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			nonce := newHelperNonce(t)
+			tmpDir := t.TempDir()
+			cmd := exec.Command(exe,
+				"-ns-run-helper-mode=subreaper_zombie_check",
+				"-ns-run-helper-nonce="+nonce,
+				"--", scriptPath, tmpDir,
+			)
+			cmd.Env = append(
+				filterEnv(os.Environ(), nsRunLegacyHelperModeEnv, nsRunHelperNonceEnv, "NS_RUN_DEPTH"),
+				nsRunHelperNonceEnv+"="+nonce,
+			)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("subreaper zombie check failed: %v\noutput:\n%s", runErr, string(out))
+			}
+			if !strings.Contains(string(out), "SUBREAPER_ZOMBIE_OK") {
+				t.Fatalf("expected SUBREAPER_ZOMBIE_OK marker, got:\n%s", string(out))
+			}
+		})
 	})
 
 	t.Run("preserves_inherited_fd3_and_reads_from_controlling_pty", func(t *testing.T) {
@@ -1467,42 +2030,181 @@ exit 99`, probeReadyFile))
 			t.Fatalf("resolve ns-run.sh path: %v", err)
 		}
 
-		t.Run("inherited_fd3_readable_like_direct_execution", func(t *testing.T) {
+		// 契约 A：默认 userns 模式不经 sudo，保留调用方继承的额外 FD（FD 3+）。
+		// 若当前宿主内核禁用无特权 userns（如受限 CI），则验证不关闭 FD 的替身下 ns-run.sh 自身不覆盖 FD 3 且真实运行保留标准流。
+		t.Run("userns_preserves_inherited_fd3", func(t *testing.T) {
 			dataPath := filepath.Join(t.TempDir(), "fd3.txt")
 			if err := os.WriteFile(dataPath, []byte("FD3_INHERITED_DATA\n"), 0o600); err != nil {
 				t.Fatalf("write fd3 data file: %v", err)
 			}
-			runWithFD3 := func(useRunner bool) string {
+			runDirect := func() string {
 				f, err := os.Open(dataPath)
 				if err != nil {
 					t.Fatalf("open fd3 data file: %v", err)
 				}
 				defer f.Close()
-
-				var cmd *exec.Cmd
-				if useRunner {
-					cmd = exec.Command(scriptPath, "bash", "-c", `IFS= read -r v <&3; printf 'FD3=%s\n' "$v"`)
-				} else {
-					cmd = exec.Command("bash", "-c", `IFS= read -r v <&3; printf 'FD3=%s\n' "$v"`)
-				}
-				cmd.ExtraFiles = []*os.File{f} // 映射到子进程 FD 3
+				cmd := exec.Command("bash", "-c", `IFS= read -r v <&3; printf 'FD3=%s\n' "$v"`)
+				cmd.ExtraFiles = []*os.File{f}
 				out, runErr := cmd.CombinedOutput()
 				if runErr != nil {
-					t.Fatalf("useRunner=%v failed: %v\noutput:\n%s", useRunner, runErr, string(out))
+					t.Fatalf("direct FD 3 failed: %v\noutput:\n%s", runErr, string(out))
 				}
 				return string(out)
 			}
-
-			directOut := runWithFD3(false)
-			if !strings.Contains(directOut, "FD3=FD3_INHERITED_DATA") {
+			if directOut := runDirect(); !strings.Contains(directOut, "FD3=FD3_INHERITED_DATA") {
 				t.Fatalf("direct execution failed to read FD 3:\n%s", directOut)
 			}
-			runnerOut := runWithFD3(true)
-			if !strings.Contains(runnerOut, "FD3=FD3_INHERITED_DATA") {
-				t.Fatalf("ns-run.sh clobbered inherited FD 3:\n%s", runnerOut)
+
+			if exec.Command("unshare", "-rn", "true").Run() == nil {
+				f, err := os.Open(dataPath)
+				if err != nil {
+					t.Fatalf("open fd3 data file: %v", err)
+				}
+				defer f.Close()
+				cmd := exec.Command(scriptPath, "bash", "-c", `IFS= read -r v <&3; printf 'FD3=%s\n' "$v"`)
+				// 显式关闭 sudo 回退，强制走默认无特权 userns 契约。
+				cmd.Env = filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH")
+				cmd.ExtraFiles = []*os.File{f}
+				out, runErr := cmd.CombinedOutput()
+				if runErr != nil {
+					t.Fatalf("userns FD 3 failed: %v\noutput:\n%s", runErr, string(out))
+				}
+				if !strings.Contains(string(out), "FD3=FD3_INHERITED_DATA") {
+					t.Fatalf("userns ns-run.sh clobbered inherited FD 3:\n%s", string(out))
+				}
+				if !strings.Contains(string(out), "LEAK-AFTER tx_packets=0 delta=0") {
+					t.Fatalf("expected delta=0 in userns FD 3 test, got:\n%s", string(out))
+				}
+				return
 			}
-			if !strings.Contains(runnerOut, "LEAK-AFTER tx_packets=0 delta=0") {
-				t.Fatalf("expected delta=0 in FD 3 test, got:\n%s", runnerOut)
+
+			// 受限内核不支持无特权 userns 时，使用不关闭 FD 的无特权替身验证 ns-run.sh 自身（run_supervised + exec_child）不覆盖 FD 3。
+			stubDir := t.TempDir()
+			tmpRoot := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stubDir, "unshare"), []byte("#!/usr/bin/env bash\nexit 1\n"), 0o755); err != nil {
+				t.Fatalf("write unshare stub: %v", err)
+			}
+			sudoStub := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"unshare -n true"* ]]; then exit 0; fi
+while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
+shift
+env_file=$4
+shift 5
+exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"
+`, scriptPath)
+			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoStub), 0o755); err != nil {
+				t.Fatalf("write sudo stub: %v", err)
+			}
+			f, err := os.Open(dataPath)
+			if err != nil {
+				t.Fatalf("open fd3 data file: %v", err)
+			}
+			defer f.Close()
+			cmd := exec.Command(scriptPath, "bash", "-c", `IFS= read -r v <&3; printf 'FD3=%s\n' "$v"`)
+			cmd.Env = append(
+				filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", "PATH", "TMPDIR"),
+				"PATH="+stubDir+":/usr/local/bin:/usr/bin:/bin",
+				"TMPDIR="+tmpRoot,
+				"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+			)
+			cmd.ExtraFiles = []*os.File{f}
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil || !strings.Contains(string(out), "FD3=FD3_INHERITED_DATA") {
+				t.Fatalf("ns-run.sh clobbered FD 3 in non-closing stub: err=%v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		// 契约 B：受限 CI rootns 模式经 sudo 默认 --close-from 策略，仅保证标准流（FD 0/1/2），不放宽 sudo 策略透传 FD 3+。
+		t.Run("rootns_sudo_default_closes_extra_fd_but_preserves_std_streams", func(t *testing.T) {
+			stubDir := t.TempDir()
+			tmpRoot := t.TempDir()
+			dataPath := filepath.Join(stubDir, "fd3.txt")
+			if err := os.WriteFile(dataPath, []byte("EXTRA_FD3_MUST_NOT_CROSS_SUDO\n"), 0o600); err != nil {
+				t.Fatalf("write fd3 file: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(stubDir, "unshare"), []byte("#!/usr/bin/env bash\nexit 1\n"), 0o755); err != nil {
+				t.Fatalf("write unshare stub: %v", err)
+			}
+			// 模拟 sudo(8) 默认行为（--close-from=3）：关闭所有 FD >= 3，仅保留 0/1/2 标准流。
+			sudoStub := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"unshare -n true"* ]]; then exit 0; fi
+for fd_path in /proc/$$/fd/*; do
+  fd=${fd_path##*/}
+  case "${fd}" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  if [ "${fd}" -ge 3 ]; then
+    eval "exec ${fd}<&-" 2>/dev/null || true
+  fi
+done
+while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
+shift
+env_file=$4
+shift 5
+exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"
+`, scriptPath)
+			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoStub), 0o755); err != nil {
+				t.Fatalf("write sudo stub: %v", err)
+			}
+
+			f3, err := os.Open(dataPath)
+			if err != nil {
+				t.Fatalf("open fd3 file: %v", err)
+			}
+			defer f3.Close()
+
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("stdin pipe: %v", err)
+			}
+			if _, wErr := io.WriteString(inW, "STD_STREAM_INPUT\n"); wErr != nil {
+				_ = inR.Close()
+				_ = inW.Close()
+				t.Fatalf("write stdin: %v", wErr)
+			}
+			_ = inW.Close()
+
+			stderrFile, readStderr := newTestStderrFile(t, stubDir, "rootns-fd-stderr.log")
+			cmd := exec.Command(scriptPath, "bash", "-c", `
+IFS= read -r line
+printf 'STDIN=%s\n' "$line"
+printf 'STDERR_OK\n' >&2
+if [ -e /proc/$$/fd/3 ]; then
+  echo "FD3_STATE=open"
+else
+  echo "FD3_STATE=closed"
+fi
+`)
+			cmd.Env = append(
+				filterEnv(os.Environ(), "OHMYNET_NS_RUN_ALLOW_SUDO", "NS_RUN_DEPTH", "PATH", "TMPDIR"),
+				"PATH="+stubDir+":/usr/local/bin:/usr/bin:/bin",
+				"TMPDIR="+tmpRoot,
+				"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+			)
+			cmd.Stdin = inR
+			cmd.ExtraFiles = []*os.File{f3}
+			cmd.Stderr = stderrFile
+
+			out, runErr := cmd.Output()
+			_ = inR.Close()
+			_ = stderrFile.Close()
+			if runErr != nil {
+				t.Fatalf("rootns std-streams contract failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), readStderr())
+			}
+			if !strings.Contains(string(out), "STDIN=STD_STREAM_INPUT") {
+				t.Fatalf("rootns must preserve stdin standard stream, got:\n%s", string(out))
+			}
+			if !strings.Contains(readStderr(), "STDERR_OK") {
+				t.Fatalf("rootns must preserve stderr standard stream, got:\n%s", readStderr())
+			}
+			if !strings.Contains(string(out), "FD3_STATE=closed") {
+				t.Fatalf("expected sudo-default stub to close FD 3, got:\n%s", string(out))
+			}
+			entries, err := os.ReadDir(tmpRoot)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("expected clean TMPDIR after rootns std-streams test, err=%v entries=%d", err, len(entries))
 			}
 		})
 
@@ -1517,24 +2219,27 @@ exit 99`, probeReadyFile))
 				var cmd *exec.Cmd
 				if useRunner {
 					cmd = exec.Command(scriptPath, "bash", "-c", `IFS= read -r line; printf 'PTY=%s\n' "$line"`)
+					cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
 				} else {
 					cmd = exec.Command("bash", "-c", `IFS= read -r line; printf 'PTY=%s\n' "$line"`)
 				}
 				cmd.Stdin = slave
-				var outBuf, errBuf syncBuffer
-				cmd.Stdout = &outBuf
-				cmd.Stderr = &errBuf
+				tmpDir := t.TempDir()
+				outFile, readOut := newTestStderrFile(t, tmpDir, "pty-stdout.log")
+				errFile, readErr := newTestStderrFile(t, tmpDir, "pty-stderr.log")
+				cmd.Stdout = outFile
+				cmd.Stderr = errFile
 				// 将测试自有的 PTY slave 设为进程组的控制终端，复现后台进程组读控制终端触发 SIGTTIN 的真实条件。
-				cmd.SysProcAttr = &syscall.SysProcAttr{
-					Setsid:  true,
-					Setctty: true,
-					Ctty:    0,
-				}
+				configurePTYControllingTerminal(cmd)
 				if err := cmd.Start(); err != nil {
 					_ = slave.Close()
+					_ = outFile.Close()
+					_ = errFile.Close()
 					t.Fatalf("start on PTY (useRunner=%v): %v", useRunner, err)
 				}
 				_ = slave.Close()
+				_ = outFile.Close()
+				_ = errFile.Close()
 
 				waitCh := make(chan error, 1)
 				go func() {
@@ -1550,7 +2255,7 @@ exit 99`, probeReadyFile))
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
-					<-waitCh
+					waitBounded(waitCh, 2*time.Second)
 				}
 				t.Cleanup(stopAndWait)
 
@@ -1563,13 +2268,13 @@ exit 99`, probeReadyFile))
 				case waitErr := <-waitCh:
 					waited = true
 					if waitErr != nil {
-						t.Fatalf("PTY command failed (useRunner=%v): %v\nstdout:\n%s\nstderr:\n%s", useRunner, waitErr, outBuf.String(), errBuf.String())
+						t.Fatalf("PTY command failed (useRunner=%v): %v\nstdout:\n%s\nstderr:\n%s", useRunner, waitErr, readOut(), readErr())
 					}
 				case <-time.After(5 * time.Second):
 					stopAndWait()
-					t.Fatalf("PTY command hung (possible SIGTTIN stop, useRunner=%v)\nstdout:\n%s\nstderr:\n%s", useRunner, outBuf.String(), errBuf.String())
+					t.Fatalf("PTY command hung (possible SIGTTIN stop, useRunner=%v)\nstdout:\n%s\nstderr:\n%s", useRunner, readOut(), readErr())
 				}
-				return outBuf.String()
+				return readOut()
 			}
 
 			directOut := runOnPTY(false)
@@ -1741,42 +2446,41 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func assertExitedBySignal(t *testing.T, waitErr error, want syscall.Signal, stderr string) {
+func newTestStderrFile(t *testing.T, dir, name string) (*os.File, func() string) {
 	t.Helper()
-	var exitErr *exec.ExitError
-	if !errors.As(waitErr, &exitErr) {
-		t.Fatalf("expected ExitError for signal %v, got %v\nstderr:\n%s", want, waitErr, stderr)
+	p := filepath.Join(dir, name)
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("create output file %s: %v", p, err)
 	}
-	ws, ok := exitErr.Sys().(syscall.WaitStatus)
-	if !ok {
-		t.Fatalf("unexpected WaitStatus type %T", exitErr.Sys())
+	readFn := func() string {
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return ""
+		}
+		return string(raw)
 	}
-	if !ws.Signaled() || ws.Signal() != want {
-		t.Fatalf("expected exit by signal %v, got signaled=%v sig=%v exitCode=%d\nstderr:\n%s",
-			want, ws.Signaled(), ws.Signal(), ws.ExitStatus(), stderr)
+	return f, readFn
+}
+
+func waitBounded(waitCh <-chan error, timeout time.Duration) {
+	select {
+	case <-waitCh:
+	case <-time.After(timeout):
 	}
 }
 
-// openTestPTY 仅打开测试自有的 Linux 伪终端（/dev/ptmx + /dev/pts/N），用于验证控制终端 stdin 读取。
-func openTestPTY() (master, slave *os.File, err error) {
-	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
-	if err != nil {
-		return nil, nil, err
+func drainLinesBounded(linesCh <-chan string, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-linesCh:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			return
+		}
 	}
-	if err = unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("unlock ptmx: %w", err)
-	}
-	ptyNum, err := unix.IoctlGetUint32(int(master.Fd()), unix.TIOCGPTN)
-	if err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("get pty number: %w", err)
-	}
-	slavePath := fmt.Sprintf("/dev/pts/%d", ptyNum)
-	slave, err = os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("open %s: %w", slavePath, err)
-	}
-	return master, slave, nil
 }
