@@ -147,6 +147,27 @@ type Status struct {
 	AutoDownload     bool     `json:"auto_download"`
 }
 
+// CacheFutureSkewTolerance 为 GeoIP 缓存时间戳相对参考时钟允许的正向漂移容差；
+// 超出该容差的未来时间戳视为异常时钟超前产物，排序优先级严格低于有效时钟窗口内的记录。
+const CacheFutureSkewTolerance = time.Minute
+
+// ShouldReplaceCacheTimestamp 统一定义 GeoIP 缓存新旧判定全序（供入队合并、批内去重与写库共享）：
+//  1. 有效时钟（<= refNow + CacheFutureSkewTolerance）严格优先于异常未来时钟（> refNow + CacheFutureSkewTolerance）；
+//  2. 同属有效或同属异常未来时，较新或相等时间戳（>=）覆盖较旧时间戳。
+func ShouldReplaceCacheTimestamp(existingTS, incomingTS, refNow time.Time) bool {
+	futureLimit := refNow.UTC().Add(CacheFutureSkewTolerance)
+	existingFuture := existingTS.UTC().After(futureLimit)
+	incomingFuture := incomingTS.UTC().After(futureLimit)
+	switch {
+	case existingFuture && !incomingFuture:
+		return true
+	case !existingFuture && incomingFuture:
+		return false
+	default:
+		return !incomingTS.UTC().Before(existingTS.UTC())
+	}
+}
+
 // CacheEntry 表示一条带写入时间戳的 GeoIP 持久缓存条目（用于按 IP 合并后的批量落盘）。
 type CacheEntry struct {
 	IP        string

@@ -31,12 +31,7 @@ import (
 // 将累计统计表与 geoip_cache 时间规整为规范 UTC 并补齐时间清理索引。
 const CurrentSchemaVersion = 3
 
-const (
-	geoIPPruneBatchSize = 5000
-	// geoIPFutureSkewTolerance 为允许的时钟微小正向抖动容忍度；
-	// 超过当前时钟该阈值的 queried_at 视为宿主机校时前的异常未来时间，允许被当前有效结果替换并在过期清理时回收。
-	geoIPFutureSkewTolerance = time.Minute
-)
+const geoIPPruneBatchSize = 5000
 
 // DB 封装独立的 traffic.db 读写连接与写序列化保护。
 type DB struct {
@@ -607,7 +602,7 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 	}
 
 	now := d.currentTime()
-	futureLimit := now.Add(geoIPFutureSkewTolerance)
+	futureLimit := now.Add(geoip.CacheFutureSkewTolerance)
 	futureLimitStr := normalize.FormatCanonicalUTC(futureLimit)
 
 	order := make([]string, 0, len(entries))
@@ -624,14 +619,7 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 			ts = ts.UTC()
 		}
 		if prev, exists := merged[ip]; exists {
-			prevFuture := prev.QueriedAt.After(futureLimit)
-			curFuture := ts.After(futureLimit)
-			switch {
-			case prevFuture && !curFuture:
-				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
-			case !prevFuture && curFuture:
-				continue
-			case !ts.Before(prev.QueriedAt):
+			if geoip.ShouldReplaceCacheTimestamp(prev.QueriedAt, ts, now) {
 				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
 			}
 		} else {
@@ -659,8 +647,11 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 				queried_at = excluded.queried_at
 			WHERE geoip_cache.queried_at IS NULL
 			   OR geoip_cache.queried_at < ?
-			   OR geoip_cache.queried_at <= excluded.queried_at
 			   OR (geoip_cache.queried_at > ? AND excluded.queried_at <= ?)
+			   OR (
+					(geoip_cache.queried_at <= ?) = (excluded.queried_at <= ?)
+					AND excluded.queried_at >= geoip_cache.queried_at
+			   )
 		`)
 		if err != nil {
 			return fmt.Errorf("prepare geoip_cache batch upsert: %w", err)
@@ -683,6 +674,8 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 				loc.ContinentName,
 				qTS,
 				normalize.CanonicalUTCMin,
+				futureLimitStr,
+				futureLimitStr,
 				futureLimitStr,
 				futureLimitStr,
 			); err != nil {
@@ -749,7 +742,7 @@ func (d *DB) PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries i
 		if cutoff.UTC().After(refNow) {
 			refNow = cutoff.UTC()
 		}
-		futureCutoffStr := normalize.FormatCanonicalUTC(refNow.Add(geoIPFutureSkewTolerance))
+		futureCutoffStr := normalize.FormatCanonicalUTC(refNow.Add(geoip.CacheFutureSkewTolerance))
 		for {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return expiredDeleted, evictedDeleted, ctxErr

@@ -666,12 +666,19 @@ func (s *Service) PruneDiskCache(ctx context.Context) (expiredDeleted, evictedDe
 	return s.prunableCache.PruneGeoIPCache(ctx, cutoff, s.diskCacheMaxEntries)
 }
 
+func (s *Service) classifyIP(rawIP string) (IPClass, netip.Addr) {
+	if s.testClassifyIP != nil {
+		return s.testClassifyIP(rawIP)
+	}
+	return ClassifyIP(rawIP)
+}
+
 func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Location {
 	// 二次安全防线：发往在线队列前再次确认当前非严格 local 模式，且只放行公网单播 IP。
 	if s.Config().Mode == ModeLocal {
 		return nil
 	}
-	if cls, _ := ClassifyIP(ip); cls != IPClassPublic {
+	if cls, _ := s.classifyIP(ip); cls != IPClassPublic {
 		return nil
 	}
 	if loc := s.getUnknownCache(ip); loc != nil {
@@ -828,7 +835,7 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	if cfg.Mode == ModeLocal {
 		return nil
 	}
-	if cls, _ := ClassifyIP(ip); cls != IPClassPublic {
+	if cls, _ := s.classifyIP(ip); cls != IPClassPublic {
 		return nil
 	}
 
@@ -935,10 +942,13 @@ func (s *Service) saveCaches(ctx context.Context, ip string, loc *Location) {
 // enqueuePersist 将可重建的 GeoIP 持久缓存写入按 IP 合并到有界缓冲，绝不阻塞采集热路径。
 // 若底层写库持续失败或慢写导致缓冲满，按 FIFO 丢弃最旧待落盘项并节流记录告警。
 func (s *Service) enqueuePersist(ip string, loc *Location) {
+	s.enqueuePersistWithTime(ip, loc, time.Time{})
+}
+
+func (s *Service) enqueuePersistWithTime(ip string, loc *Location, queriedAt time.Time) {
 	if ip == "" || loc == nil {
 		return
 	}
-	ts := s.now().UTC()
 	cp := *loc
 
 	s.persistMu.Lock()
@@ -946,10 +956,15 @@ func (s *Service) enqueuePersist(ip string, loc *Location) {
 		s.persistMu.Unlock()
 		return
 	}
+	// 在持锁临界区内读取统一参考时钟，确保队列新旧分类与到达顺序严格一致，
+	// 避免锁前读取时间戳引发异常未来条目在时钟回调后反向覆盖当前有效条目。
+	refNow := s.now().UTC()
+	ts := queriedAt.UTC()
+	if queriedAt.IsZero() {
+		ts = refNow
+	}
 	if existing, ok := s.persistPending[ip]; ok {
-		// 正常时序下较新结果覆盖较旧结果；若待落盘旧条目的时间戳不合理地超前当前时钟（校时回拨），
-		// 也允许当前有效结果替换该异常未来条目。
-		if !ts.Before(existing.QueriedAt) || existing.QueriedAt.After(ts.Add(time.Minute)) {
+		if ShouldReplaceCacheTimestamp(existing.QueriedAt, ts, refNow) {
 			s.persistPending[ip] = CacheEntry{IP: ip, Location: &cp, QueriedAt: ts}
 		}
 		s.persistMu.Unlock()
@@ -970,8 +985,8 @@ func (s *Service) enqueuePersist(ip string, loc *Location) {
 		}
 		s.persistDropped++
 		droppedTotal = s.persistDropped
-		if s.persistLastDropLog.IsZero() || ts.Sub(s.persistLastDropLog) >= 10*time.Second || droppedTotal == 1 {
-			s.persistLastDropLog = ts
+		if s.persistLastDropLog.IsZero() || refNow.Sub(s.persistLastDropLog) >= 10*time.Second || droppedTotal == 1 {
+			s.persistLastDropLog = refNow
 			shouldLogDrop = true
 		}
 	}

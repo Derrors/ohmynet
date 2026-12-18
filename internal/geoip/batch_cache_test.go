@@ -407,7 +407,8 @@ func TestGeoIPRealSQLiteBatchCoalescingCloseTimeoutClockSkewAndErrorRedaction(t 
 	var onlineHits atomic.Int64
 	onlineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		onlineHits.Add(1)
-		http.Error(w, "must not be called", http.StatusForbidden)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"country":"FR","country_name":"France","city":"Paris","asn":"AS64555","as_name":"ExampleSpy"}`))
 	}))
 	defer onlineSrv.Close()
 
@@ -481,11 +482,13 @@ func TestGeoIPRealSQLiteBatchCoalescingCloseTimeoutClockSkewAndErrorRedaction(t 
 		t.Fatalf("expected exactly 4 geoip_cache rows after prune, got %d", cacheRows)
 	}
 
-	// 验证严格 local 模式在无 MMDB 且磁盘未命中时绝不发往在线接口。
+	// 验证严格 local 模式在无 MMDB 且磁盘未命中时绝不发往在线接口，并用完全相同的合成地址与依赖
+	// 在 ModeLocalFirst 下做正对照，证明拦截来自严格 local 开关而非保留地址过滤器。
 	emptyMMDBDir := filepath.Join(tmpDir, "empty-mmdb")
 	if err := os.MkdirAll(emptyMMDBDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	allowLoopbackTarget := func(netip.Addr) error { return nil }
 	strictLocal := geoip.NewService(geoip.ServiceOptions{
 		Config: geoip.Config{
 			Mode:         geoip.ModeLocal,
@@ -497,12 +500,34 @@ func TestGeoIPRealSQLiteBatchCoalescingCloseTimeoutClockSkewAndErrorRedaction(t 
 		Now:    nowFn,
 	})
 	strictLocal.SetClassifyIPForTest(allowRFC5737AsPublic)
+	strictLocal.SetCheckTargetIPForTest(allowLoopbackTarget)
 	defer strictLocal.Close()
 	if loc := strictLocal.Lookup(ctx, "192.0.2.250"); loc != nil {
 		t.Fatalf("expected nil on strict local cache+MMDB miss, got %+v", loc)
 	}
 	if onlineHits.Load() != 0 {
 		t.Fatalf("strict local mode must never issue online requests, got %d hits", onlineHits.Load())
+	}
+
+	// 正对照：同地址、同分类器、同空 MMDB 与同 spy，在允许在线回退（ModeLocalFirst）时必能命中 spy。
+	onlineControl := geoip.NewService(geoip.ServiceOptions{
+		Config: geoip.Config{
+			Mode:         geoip.ModeLocalFirst,
+			MMDBDir:      emptyMMDBDir,
+			OnlineAPIURL: onlineSrv.URL,
+		},
+		NetMgr: newTestNetMgr(),
+		Now:    nowFn,
+	})
+	onlineControl.SetClassifyIPForTest(allowRFC5737AsPublic)
+	onlineControl.SetCheckTargetIPForTest(allowLoopbackTarget)
+	defer onlineControl.Close()
+	controlLoc := onlineControl.Lookup(ctx, "192.0.2.250")
+	if controlLoc == nil || controlLoc.Country != "FR" {
+		t.Fatalf("positive control under ModeLocalFirst expected spy response FR, got %+v", controlLoc)
+	}
+	if onlineHits.Load() != 1 {
+		t.Fatalf("positive control under ModeLocalFirst expected 1 online spy hit, got %d", onlineHits.Load())
 	}
 
 	// 2. 验证占住真实 SQLite 写锁时，Close() 在 PersistCloseTimeout 到期后于释放占锁事务之前退出。
@@ -615,6 +640,76 @@ func TestGeoIPRealSQLiteBatchCoalescingCloseTimeoutClockSkewAndErrorRedaction(t 
 	}
 	if gotKept, err := db.GetGeoIPCache(ctx, "198.51.100.20"); err != nil || gotKept == nil || gotKept.City != "NEW" {
 		t.Fatalf("expected valid row 198.51.100.20 retained, got %+v err=%v", gotKept, err)
+	}
+
+	// 3b. 跨批、同批双向与队列排空统一「时钟有效性优先，再按真实时间」全序：
+	//     先存异常未来 JP -> 校时后有效 DE 覆盖 -> 迟到独立批次的异常未来 JP 绝不得把 DE 覆写回 JP！
+	futureSkew := baseNow.Add(24 * time.Hour)
+	const crossBatchIP = "198.51.100.22"
+	if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: crossBatchIP, Location: &geoip.Location{Country: "JP", City: "SkewFuture"}, QueriedAt: futureSkew},
+	}); err != nil {
+		t.Fatalf("seed cross-batch future skew: %v", err)
+	}
+	if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: crossBatchIP, Location: &geoip.Location{Country: "DE", City: "ValidNow"}, QueriedAt: baseNow},
+	}); err != nil {
+		t.Fatalf("overwrite future skew with valid DE: %v", err)
+	}
+	if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: crossBatchIP, Location: &geoip.Location{Country: "JP", City: "LateFutureBatch"}, QueriedAt: futureSkew.Add(time.Hour)},
+	}); err != nil {
+		t.Fatalf("late future skew batch: %v", err)
+	}
+	if got, err := db.GetGeoIPCache(ctx, crossBatchIP); err != nil || got == nil || got.Country != "DE" || got.City != "ValidNow" {
+		t.Fatalf("late future-skew batch overwrote valid DE row: got %+v err=%v", got, err)
+	}
+
+	// 同批内两种排列：[future, valid] 与 [valid, future] 均保留 valid；正常新旧顺序旧不覆盖新。
+	if err := db.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: "198.51.100.23", Location: &geoip.Location{Country: "JP", City: "BatchFutureFirst"}, QueriedAt: futureSkew},
+		{IP: "198.51.100.23", Location: &geoip.Location{Country: "DE", City: "BatchValidSecond"}, QueriedAt: baseNow},
+		{IP: "198.51.100.24", Location: &geoip.Location{Country: "DE", City: "BatchValidFirst"}, QueriedAt: baseNow},
+		{IP: "198.51.100.24", Location: &geoip.Location{Country: "JP", City: "BatchFutureSecond"}, QueriedAt: futureSkew},
+		{IP: "198.51.100.25", Location: &geoip.Location{Country: "GB", City: "ValidNewer"}, QueriedAt: baseNow},
+		{IP: "198.51.100.25", Location: &geoip.Location{Country: "FR", City: "ValidOlder"}, QueriedAt: baseNow.Add(-10 * time.Minute)},
+	}); err != nil {
+		t.Fatalf("same-batch ordering check: %v", err)
+	}
+	for ip, want := range map[string]string{
+		"198.51.100.23": "DE",
+		"198.51.100.24": "DE",
+		"198.51.100.25": "GB",
+	} {
+		if got, err := db.GetGeoIPCache(ctx, ip); err != nil || got == nil || got.Country != want {
+			t.Fatalf("same-batch ordering for %s = %+v (err=%v), want Country=%s", ip, got, err, want)
+		}
+	}
+
+	// 待写队列与 Close() 排空路径：两种入队顺序（未来→有效、有效→迟到未来）与正常新→旧均严格一致。
+	svcQueue := geoip.NewService(geoip.ServiceOptions{
+		Config:               geoip.Config{Mode: geoip.ModeLocal, MMDBDir: mmdbDir},
+		NetMgr:               newTestNetMgr(),
+		Cache:                db,
+		Now:                  nowFn,
+		PersistBatchSize:     64,
+		PersistFlushInterval: time.Hour,
+	})
+	svcQueue.EnqueuePersistForTest("198.51.100.26", &geoip.Location{Country: "JP", City: "QFutureFirst"}, futureSkew)
+	svcQueue.EnqueuePersistForTest("198.51.100.26", &geoip.Location{Country: "DE", City: "QValidSecond"}, baseNow)
+	svcQueue.EnqueuePersistForTest("198.51.100.27", &geoip.Location{Country: "DE", City: "QValidFirst"}, baseNow)
+	svcQueue.EnqueuePersistForTest("198.51.100.27", &geoip.Location{Country: "JP", City: "QLateFuture"}, futureSkew.Add(time.Hour))
+	svcQueue.EnqueuePersistForTest("198.51.100.28", &geoip.Location{Country: "GB", City: "QNewerValid"}, baseNow)
+	svcQueue.EnqueuePersistForTest("198.51.100.28", &geoip.Location{Country: "FR", City: "QOlderValid"}, baseNow.Add(-5*time.Minute))
+	svcQueue.Close()
+	for ip, want := range map[string]string{
+		"198.51.100.26": "DE",
+		"198.51.100.27": "DE",
+		"198.51.100.28": "GB",
+	} {
+		if got, err := db.GetGeoIPCache(ctx, ip); err != nil || got == nil || got.Country != want {
+			t.Fatalf("persist queue drain ordering for %s = %+v (err=%v), want Country=%s", ip, got, err, want)
+		}
 	}
 
 	// 4. 合成 SQLite 写失败：错误与告警日志中不得出现原始目的 IP（192.0.2.99），仍可观测批大小与失败原因。
