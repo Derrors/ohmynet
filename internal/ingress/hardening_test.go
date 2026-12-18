@@ -1284,6 +1284,19 @@ func (c *controllableIdleConn) Close() error {
 	return c.closeErr
 }
 
+type pausedCloseIdleConn struct {
+	*controllableIdleConn
+	pauseCh <-chan struct{}
+}
+
+func (c *pausedCloseIdleConn) Close() error {
+	err := c.controllableIdleConn.Close()
+	if c.pauseCh != nil {
+		<-c.pauseCh
+	}
+	return err
+}
+
 type fakeTLSWrapperConn struct {
 	net.Conn
 	inner net.Conn
@@ -1411,6 +1424,8 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 
 		firstWait := make(chan struct{})
 		resumeFirstWait := make(chan struct{})
+		var resumeFirstOnce sync.Once
+		unblockFirstWait := func() { resumeFirstOnce.Do(func() { close(resumeFirstWait) }) }
 		secondWait := make(chan struct{})
 		var waitCalls atomic.Int32
 		lim.mu.Lock()
@@ -1431,6 +1446,14 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 			err  error
 		}
 		doneCh := make(chan res, 1)
+		drained := false
+		defer func() {
+			unblockFirstWait()
+			lim.close()
+			if !drained {
+				<-doneCh
+			}
+		}()
 		go func() {
 			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
 			doneCh <- res{slot: slot, ok: ok, err: err}
@@ -1439,6 +1462,7 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		select {
 		case <-firstWait:
 		case r := <-doneCh:
+			drained = true
 			t.Fatalf("c3 returned unexpectedly before first wait: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for c3 to enter first wait")
@@ -1451,11 +1475,12 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		if !ok || err != nil {
 			t.Fatalf("c4 acquire unrelated freed slot: ok=%v err=%v", ok, err)
 		}
-		close(resumeFirstWait)
+		unblockFirstWait()
 
 		select {
 		case <-secondWait:
 		case r := <-doneCh:
+			drained = true
 			t.Fatalf("c3 returned unexpectedly before re-entering wait: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected c3 to re-enter wait without evicting c2 when unrelated slot was released and taken")
@@ -1478,6 +1503,7 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		lim.releaseGlobal(s1, k1)
 		select {
 		case r := <-doneCh:
+			drained = true
 			if !r.ok || r.err != nil || r.slot == nil {
 				t.Fatalf("expected c3 to acquire slot once s1 released, got %+v", r)
 			}
@@ -1515,6 +1541,8 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 
 		enteredWait := make(chan struct{})
 		releaseC3Wake := make(chan struct{})
+		var releaseC3Once sync.Once
+		unblockC3 := func() { releaseC3Once.Do(func() { close(releaseC3Wake) }) }
 		var waitCalls atomic.Int32
 		lim.mu.Lock()
 		lim.beforeWaitSelect = func() {
@@ -1530,6 +1558,14 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 			err  error
 		}
 		doneCh := make(chan res, 1)
+		drained := false
+		defer func() {
+			unblockC3()
+			lim.close()
+			if !drained {
+				<-doneCh
+			}
+		}()
 		go func() {
 			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
 			if err != nil {
@@ -1546,6 +1582,7 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		select {
 		case <-enteredWait:
 		case r := <-doneCh:
+			drained = true
 			t.Fatalf("c3 returned unexpectedly before entering wait barrier: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for c3 to enter wait barrier")
@@ -1557,11 +1594,12 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		if !ok || err != nil {
 			t.Fatalf("c4 steal slot: ok=%v err=%v", ok, err)
 		}
-		close(releaseC3Wake)
+		unblockC3()
 
 		select {
 		case <-c2.closedCh:
 		case r := <-doneCh:
+			drained = true
 			t.Fatalf("c3 returned unexpectedly before c2 eviction: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected c3 to evict c2 after c4 stole c1 slot")
@@ -1569,6 +1607,7 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		lim.releaseGlobal(s2, k2)
 		select {
 		case r := <-doneCh:
+			drained = true
 			if r.err != nil || r.slot == nil {
 				t.Fatalf("c3 acquire after c2 eviction: %+v", r)
 			}
@@ -1693,6 +1732,17 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 			err  error
 		}
 		w1Done := make(chan res, 1)
+		w2Done := make(chan res, 1)
+		w1Drained, w2Drained, w2Started := false, false, false
+		defer func() {
+			lim.close()
+			if !w1Drained {
+				<-w1Done
+			}
+			if w2Started && !w2Drained {
+				<-w2Done
+			}
+		}()
 		go func() {
 			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
 			w1Done <- res{slot: slot, ok: ok, err: err}
@@ -1701,16 +1751,17 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		select {
 		case <-c1.closedCh:
 		case r := <-w1Done:
+			w1Drained = true
 			t.Fatalf("W1 returned unexpectedly before c1 close: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected W1 to close c1")
 		}
 		waitForConnLimiterState(t, lim, "W1 queued waiting for s1", func(l *connLimiter) bool {
-			return l.waitQueue.Len() == 1
+			return l.waitQueue.Len() == 1 && s1.evictorCount == 1 && s1.evictorElem != nil && s1.evictorElem.Value.(*connWaiter).evicted == s1
 		})
 
 		// W2 排在 W1 之后（无可用空闲连接，且尚未驱逐任何连接）。
-		w2Done := make(chan res, 1)
+		w2Started = true
 		go func() {
 			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(2*time.Second))
 			w2Done <- res{slot: slot, ok: ok, err: err}
@@ -1726,18 +1777,26 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		select {
 		case <-c2.closedCh:
 		case r := <-w1Done:
+			w1Drained = true
 			t.Fatalf("W1 returned unexpectedly while s1 unreleased: %+v", r)
 		case r := <-w2Done:
+			w2Drained = true
 			t.Fatalf("W2 returned unexpectedly before c2 eviction: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("W2 starved: blocked evictor W1 swallowed StateIdle wakeup for c2")
 		}
 
-		// 释放 c2 名额：W2 应立即获得名额，而 W1 仍在等待 s1。
+		// 确认第二个等待者已返回准入循环并在 lim.mu 下登记等待 s2 后再归还 s2，以确定性检验定向唤醒（而非在入队前触发合法的 FIFO 回退唤醒首位等待者）。
+		waitForConnLimiterState(t, lim, "W2 queued waiting for s2", func(l *connLimiter) bool {
+			return s2.evictorCount == 1 && s2.evictorElem != nil && s2.evictorElem.Value.(*connWaiter).evicted == s2
+		})
+
+		// 释放 c2 名额：signalSlotLocked 通过 s2.evictorElem O(1) 定向唤醒 W2，而 W1 仍在等待 s1。
 		lim.releaseGlobal(s2, k2)
 		var sW2 *connSlot
 		select {
 		case r := <-w2Done:
+			w2Drained = true
 			if !r.ok || r.err != nil || r.slot == nil {
 				t.Fatalf("expected W2 to acquire slot after c2 release, got %+v", r)
 			}
@@ -1746,11 +1805,12 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 			t.Fatal("timed out waiting for W2 admission after s2 release")
 		}
 
-		// 最后释放 c1 名额：W1 获得名额且整个账本回归干净。
+		// 最后释放 c1 名额：W1 获得名额且整个账本（含 evictorCount/evictorElem）回归干净。
 		lim.releaseGlobal(s1, k1)
 		var sW1 *connSlot
 		select {
 		case r := <-w1Done:
+			w1Drained = true
 			if !r.ok || r.err != nil || r.slot == nil {
 				t.Fatalf("expected W1 to acquire slot after s1 release, got %+v", r)
 			}
@@ -1763,10 +1823,134 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		idleLen := lim.idleList.Len()
 		qLen := lim.waitQueue.Len()
 		active := lim.activeTotal
+		s1Cnt, s2Cnt := s1.evictorCount, s2.evictorCount
+		s1Elem, s2Elem := s1.evictorElem, s2.evictorElem
 		lim.mu.Unlock()
-		if idleLen != 0 || qLen != 0 || active != 2 || lim.waiters.Load() != 0 {
-			t.Fatalf("unexpected final limiter state: idle=%d queue=%d active=%d waiters=%d",
-				idleLen, qLen, active, lim.waiters.Load())
+		if idleLen != 0 || qLen != 0 || active != 2 || lim.waiters.Load() != 0 || s1Cnt != 0 || s2Cnt != 0 || s1Elem != nil || s2Elem != nil {
+			t.Fatalf("unexpected final limiter state: idle=%d queue=%d active=%d waiters=%d s1=(%d,%v) s2=(%d,%v)",
+				idleLen, qLen, active, lim.waiters.Load(), s1Cnt, s1Elem, s2Cnt, s2Elem)
+		}
+		if got := c1.closeCalls.Load(); got != 1 {
+			t.Fatalf("expected c1 Close called once, got %d", got)
+		}
+		if got := c2.closeCalls.Load(); got != 1 {
+			t.Fatalf("expected c2 Close called once, got %d", got)
+		}
+		lim.releaseGlobal(sW1, k3)
+		lim.releaseGlobal(sW2, k4)
+	})
+
+	t.Run("release_s2_before_w2_enqueues_falls_back_to_fifo_without_extra_eviction", func(t *testing.T) {
+		lim := newConnLimiter(2, 10)
+		defer lim.close()
+		k1 := connSourceKeys{primary: "192.0.2.51"}
+		k2 := connSourceKeys{primary: "192.0.2.52"}
+		k3 := connSourceKeys{primary: "192.0.2.53"}
+		k4 := connSourceKeys{primary: "192.0.2.54"}
+
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
+		}
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		// c2 在 Close 返回前经通道暂停，确定性模拟「s2 在 W2 尚未重新入队等待 s2 前即完成归还」的合法调度。
+		c2Pause := make(chan struct{})
+		var c2ResumeOnce sync.Once
+		resumeC2 := func() { c2ResumeOnce.Do(func() { close(c2Pause) }) }
+		c2 := &pausedCloseIdleConn{
+			controllableIdleConn: newControllableIdleConn(s2, nil),
+			pauseCh:              c2Pause,
+		}
+		lim.onConnState(c1, http.StateIdle)
+
+		type res struct {
+			slot *connSlot
+			ok   bool
+			err  error
+		}
+		w1Done := make(chan res, 1)
+		w2Done := make(chan res, 1)
+		w1Drained, w2Drained, w2Started := false, false, false
+		defer func() {
+			resumeC2()
+			lim.close()
+			if !w1Drained {
+				<-w1Done
+			}
+			if w2Started && !w2Drained {
+				<-w2Done
+			}
+		}()
+
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			w1Done <- res{slot: slot, ok: ok, err: err}
+		}()
+		select {
+		case <-c1.closedCh:
+		case r := <-w1Done:
+			w1Drained = true
+			t.Fatalf("W1 returned unexpectedly before c1 close: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("expected W1 to close c1")
+		}
+		waitForConnLimiterState(t, lim, "W1 queued waiting for s1", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 1 && s1.evictorCount == 1
+		})
+
+		w2Started = true
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(2*time.Second))
+			w2Done <- res{slot: slot, ok: ok, err: err}
+		}()
+		waitForConnLimiterState(t, lim, "W1 and W2 queued", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 2
+		})
+
+		lim.onConnState(c2, http.StateIdle)
+		select {
+		case <-c2.closedCh:
+		case r := <-w1Done:
+			w1Drained = true
+			t.Fatalf("W1 returned unexpectedly before c2 close: %+v", r)
+		case r := <-w2Done:
+			w2Drained = true
+			t.Fatalf("W2 returned unexpectedly before c2 close: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("expected W2 to start closing c2")
+		}
+
+		// W2 仍停留在 c2.Close() 内（s2.evictorCount==0），此时归还 s2 触发 O(1) FIFO 回退先唤醒 W1。
+		lim.releaseGlobal(s2, k2)
+		var sW1 *connSlot
+		select {
+		case r := <-w1Done:
+			w1Drained = true
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected FIFO fallback to admit W1 first, got %+v", r)
+			}
+			sW1 = r.slot
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for W1 under FIFO fallback")
+		}
+
+		// 放行 W2 并在 s1 归还后确认 W2 正常准入，且 c1/c2 各自仅关闭一次。
+		resumeC2()
+		lim.releaseGlobal(s1, k1)
+		var sW2 *connSlot
+		select {
+		case r := <-w2Done:
+			w2Drained = true
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected W2 to acquire slot once s1 released, got %+v", r)
+			}
+			sW2 = r.slot
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for W2 after s1 release")
 		}
 		if got := c1.closeCalls.Load(); got != 1 {
 			t.Fatalf("expected c1 Close called once, got %d", got)

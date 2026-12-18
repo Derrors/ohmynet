@@ -67,8 +67,10 @@ type connSourceKeys struct {
 // connSlot 表示单条已准入连接在 connLimiter 内持有的具体名额；
 // 所有字段仅在 connLimiter.mu 保护下读写，使名额归还、空闲队列移除与等待者唤醒在同一临界区内原子生效。
 type connSlot struct {
-	released bool
-	idleConn net.Conn
+	released     bool
+	idleConn     net.Conn
+	evictorElem  *list.Element
+	evictorCount int
 }
 
 type idleConnEntry struct {
@@ -152,26 +154,55 @@ func sourceKeysFromAddr(addr net.Addr) connSourceKeys {
 	return connSourceKeys{primary: rateLimitKey(ipStr)}
 }
 
+func (l *connLimiter) pushWaiterLocked(waiter *connWaiter) *list.Element {
+	elem := l.waitQueue.PushBack(waiter)
+	if waiter.evicted != nil {
+		waiter.evicted.evictorCount++
+		if waiter.evicted.evictorElem == nil {
+			waiter.evicted.evictorElem = elem
+		}
+	}
+	return elem
+}
+
+func (l *connLimiter) removeWaiterLocked(elem *list.Element) *connWaiter {
+	waiter := elem.Value.(*connWaiter)
+	waiter.dequeued = true
+	l.waitQueue.Remove(elem)
+	if waiter.evicted != nil {
+		if waiter.evicted.evictorCount > 0 {
+			waiter.evicted.evictorCount--
+		}
+		if waiter.evicted.evictorElem == elem {
+			waiter.evicted.evictorElem = nil
+		}
+	}
+	return waiter
+}
+
 // signalOneLocked 仅唤醒队头单个等待者，避免每次名额释放广播唤醒全部等待协程。
 func (l *connLimiter) signalOneLocked() {
 	front := l.waitQueue.Front()
 	if front == nil {
 		return
 	}
-	waiter := front.Value.(*connWaiter)
-	waiter.dequeued = true
-	l.waitQueue.Remove(front)
+	waiter := l.removeWaiterLocked(front)
 	close(waiter.ch)
 }
 
-// signalSlotLocked 在具体名额归还时优先唤醒正在等待该名额的驱逐者；若无对应等待者则回退到队头 FIFO 唤醒。
+// signalSlotLocked 在具体名额归还时优先唤醒正在等待该名额的驱逐者；
+// 对未关联驱逐等待者的普通连接释放（evictorCount == 0）直接 O(1) 回退到队头 FIFO 唤醒，
+// 对单一驱逐等待者（evictorElem != nil）亦 O(1) 精准定位，不再为普通关闭扫描等待队列。
 func (l *connLimiter) signalSlotLocked(releasedSlot *connSlot) {
-	if releasedSlot != nil {
+	if releasedSlot != nil && releasedSlot.evictorCount > 0 {
+		if elem := releasedSlot.evictorElem; elem != nil {
+			waiter := l.removeWaiterLocked(elem)
+			close(waiter.ch)
+			return
+		}
 		for elem := l.waitQueue.Front(); elem != nil; elem = elem.Next() {
-			waiter := elem.Value.(*connWaiter)
-			if waiter.evicted == releasedSlot {
-				waiter.dequeued = true
-				l.waitQueue.Remove(elem)
+			if elem.Value.(*connWaiter).evicted == releasedSlot {
+				waiter := l.removeWaiterLocked(elem)
 				close(waiter.ch)
 				return
 			}
@@ -188,8 +219,7 @@ func (l *connLimiter) signalIdleLocked() {
 		if waiter.evicted != nil && !waiter.evicted.released {
 			continue
 		}
-		waiter.dequeued = true
-		l.waitQueue.Remove(elem)
+		l.removeWaiterLocked(elem)
 		close(waiter.ch)
 		return
 	}
@@ -208,9 +238,7 @@ func (l *connLimiter) close() {
 	l.mu.Lock()
 	l.closed = true
 	for front := l.waitQueue.Front(); front != nil; front = l.waitQueue.Front() {
-		waiter := front.Value.(*connWaiter)
-		waiter.dequeued = true
-		l.waitQueue.Remove(front)
+		waiter := l.removeWaiterLocked(front)
 		close(waiter.ch)
 	}
 	l.mu.Unlock()
@@ -314,7 +342,7 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 		}
 
 		waiter := &connWaiter{ch: make(chan struct{}), evicted: evictedSlot}
-		elem := l.waitQueue.PushBack(waiter)
+		elem := l.pushWaiterLocked(waiter)
 		curWaiters := l.waiters.Add(1)
 		for {
 			prev := l.waitersPeak.Load()
@@ -353,8 +381,7 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 		if waitErr != nil {
 			l.mu.Lock()
 			if !waiter.dequeued {
-				waiter.dequeued = true
-				l.waitQueue.Remove(elem)
+				l.removeWaiterLocked(elem)
 			} else if !l.closed {
 				l.relayWakeupLocked()
 			}
