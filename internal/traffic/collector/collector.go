@@ -127,6 +127,7 @@ type evictedBaseline struct {
 	startMS      int64
 	hasStartMS   bool
 	evictedAtSeq uint64
+	evictedEpoch uint64
 	elem         *list.Element
 }
 
@@ -178,9 +179,17 @@ type Collector struct {
 	overflowMaxStartMS     int64
 	overflowAllHaveStartMS bool
 	snapshotSeq            uint64
+	continuityEpoch        uint64
+	hasProducerMeta        bool
+	lastProducerSession    uint64
+	lastProducerSeq        uint64
 	startedAtMS            int64
 	lastSnapshotAtMS       int64
 	lastBroadcastMS        int64
+
+	// 测试钩子：仅供同包单测在订阅消费循环中设置确定性屏障，生产始终为 nil。
+	beforeSnapshotHook func()
+	afterSnapshotHook  func()
 
 	flushMu                sync.Mutex
 	flushBackoffInitial    time.Duration
@@ -356,12 +365,25 @@ func (c *Collector) Start(sub Subscription) {
 	stopCh := c.stopCh
 	c.runMu.Unlock()
 
+	c.connMu.Lock()
+	if c.snapshotSeq > 0 {
+		// 重新挂载快照流时前序帧与新订阅流之间无法证明无缺帧，主动推进连续性代次。
+		c.continuityEpoch++
+	}
+	c.hasProducerMeta = false
+	c.lastProducerSession = 0
+	c.lastProducerSeq = 0
+	c.connMu.Unlock()
+
 	// 快照消费协程
 	c.loopWG.Add(1)
 	go func() {
 		defer c.loopWG.Done()
 
-		var snapCh <-chan mihomo.Snapshot
+		var (
+			snapCh      <-chan mihomo.Snapshot
+			lastDropped int64
+		)
 		if sub != nil {
 			snapCh = sub.C()
 		}
@@ -375,7 +397,17 @@ func (c *Collector) Start(sub Subscription) {
 					snapCh = nil
 					continue
 				}
-				c.ProcessSnapshot(snap.Data)
+				if hook := c.beforeSnapshotHook; hook != nil {
+					hook()
+				}
+				var curDropped int64
+				if sub != nil {
+					curDropped = sub.Dropped()
+				}
+				c.processHubSnapshot(snap, curDropped, &lastDropped)
+				if hook := c.afterSnapshotHook; hook != nil {
+					hook()
+				}
 			}
 		}
 	}()
@@ -482,8 +514,39 @@ func (c *Collector) WaitGeo(ctx context.Context) error {
 	}
 }
 
+func (c *Collector) processHubSnapshot(snap mihomo.Snapshot, curDropped int64, lastDropped *int64) {
+	// 心跳/保活包（Connections 为 nil）既不构成连接缺席，也不推进生产序号或断档判定。
+	if snap.Data == nil || snap.Data.Connections == nil {
+		return
+	}
+
+	streamGap := false
+	hasSeqMeta := snap.CompleteSeq > 0 || snap.SessionID > 0
+	if hasSeqMeta {
+		c.connMu.Lock()
+		if c.hasProducerMeta {
+			if snap.SessionID != c.lastProducerSession || snap.CompleteSeq != c.lastProducerSeq+1 {
+				streamGap = true
+			}
+		}
+		c.hasProducerMeta = true
+		c.lastProducerSession = snap.SessionID
+		c.lastProducerSeq = snap.CompleteSeq
+		c.connMu.Unlock()
+	} else if curDropped > *lastDropped {
+		streamGap = true
+	}
+	*lastDropped = curDropped
+
+	c.processSnapshot(snap.Data, streamGap)
+}
+
 // ProcessSnapshot 处理单次 /connections 快照，计算增量并写入 BatchBuffer 与 RealtimeStore。
 func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
+	c.processSnapshot(data, false)
+}
+
+func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool) {
 	// 心跳/保活包（例如 {"memory": 1024}，Connections 为 nil）直接忽略，不更新 lastSnapshotAt 且不清理连接。
 	if data == nil || data.Connections == nil {
 		return
@@ -498,6 +561,9 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	overflowBaselinedCount := 0
 
 	c.connMu.Lock()
+	if streamGap {
+		c.continuityEpoch++
+	}
 	c.snapshotSeq++
 	c.lastSnapshotAtMS = nowMS
 	inOverflowAtFrameStart := c.overflowDegraded
@@ -631,15 +697,22 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		)
 
 		// 判定有界驱逐记忆重入时的连接身份：
-		//   - 双方均有启动时间且相等：凭可信启动时间确认同一连接；
+		//   - 双方均有启动时间且相等：凭可信启动时间确认同一连接（即使期间发生 Hub 丢帧或重连）；
 		//   - 双方均有启动时间但不同：ID 被新连接复用，按常规新连接路径处理；
-		//   - 双方均缺启动时间：仅在紧邻上一完整快照连续在场（nil 心跳不中断连续性）时确认同一连接，
-		//     一旦在任意完整快照中明确缺席则视为新连接，不继承旧计数与连接数；
-		//   - 仅一侧具备启动时间：连续在场时身份不可确认保守建基线，明确缺席后按新连接处理。
-		evictedContinuous := wasEvicted && c.snapshotSeq == evictedPrev.evictedAtSeq+1
-		evictedSameConn := wasEvicted && ((evictedPrev.hasStartMS && hasStartMS && evictedPrev.startMS == startMS) ||
-			(!evictedPrev.hasStartMS && !hasStartMS && evictedContinuous))
-		evictedAmbiguous := wasEvicted && (evictedPrev.hasStartMS != hasStartMS) && evictedContinuous
+		//   - 双方均缺启动时间：
+		//       * 紧邻上一完整快照且期间无生产端丢帧/重连断档（nil 心跳不中断连续性）：确认同一连接并精确算差；
+		//       * 紧邻上一已消费帧但期间发生已知丢帧/重连/重订阅断档：无法证实是否发生过关闭复用，按保守基线建档；
+		//       * 期间明确消费过不含该 ID 的完整快照（明示缺席）：确认为全新连接，按初始流量与新连接计费；
+		//   - 仅一侧具备启动时间：紧邻下一消费帧时身份不可确认按保守基线建档，明示缺席后按新连接处理。
+		nextConsumed := wasEvicted && c.snapshotSeq == evictedPrev.evictedAtSeq+1
+		noGap := wasEvicted && c.continuityEpoch == evictedPrev.evictedEpoch
+		evictedContinuous := nextConsumed && noGap
+		bothHaveStart := wasEvicted && evictedPrev.hasStartMS && hasStartMS
+		bothLackStart := wasEvicted && !evictedPrev.hasStartMS && !hasStartMS
+		evictedSameConn := wasEvicted && ((bothHaveStart && evictedPrev.startMS == startMS) ||
+			(bothLackStart && evictedContinuous))
+		evictedAmbiguous := wasEvicted && !evictedSameConn && nextConsumed &&
+			!(bothHaveStart && evictedPrev.startMS != startMS)
 
 		if evictedSameConn {
 			upReset := conn.Upload < evictedPrev.lastUpload
@@ -908,6 +981,7 @@ func (c *Collector) recordCapacityEvictedLocked(conn *trackedConnection) {
 		existing.startMS = conn.startMS
 		existing.hasStartMS = conn.hasStartMS
 		existing.evictedAtSeq = c.snapshotSeq
+		existing.evictedEpoch = c.continuityEpoch
 		c.evictedOrder.MoveToBack(existing.elem)
 		return
 	}
@@ -927,6 +1001,7 @@ func (c *Collector) recordCapacityEvictedLocked(conn *trackedConnection) {
 		startMS:      conn.startMS,
 		hasStartMS:   conn.hasStartMS,
 		evictedAtSeq: c.snapshotSeq,
+		evictedEpoch: c.continuityEpoch,
 	}
 	entry.elem = c.evictedOrder.PushBack(entry)
 	c.evictedIDs[conn.id] = entry

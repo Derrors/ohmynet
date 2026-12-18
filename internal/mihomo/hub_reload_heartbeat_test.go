@@ -118,3 +118,101 @@ func TestHubReloadBetweenResolveAndActiveCancelReconnectsToNewConfig(t *testing.
 	}
 	t.Fatal("did not receive snapshot from new controller after reload")
 }
+
+func TestHubStampsSessionAndCompleteSeqSkippingNilHeartbeats(t *testing.T) {
+	var connNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		n := connNum.Add(1)
+		if n == 1 {
+			// 第 1 次会话：完整帧 #1 -> 仅 memory 心跳帧（不递增 CompleteSeq）-> 完整帧 #2 -> 断开触发重连。
+			_ = ws.Write(r.Context(), websocket.MessageText, []byte(`{"connections":[{"id":"c1","upload":10,"download":20}]}`))
+			_ = ws.Write(r.Context(), websocket.MessageText, []byte(`{"memory":1024}`))
+			_ = ws.Write(r.Context(), websocket.MessageText, []byte(`{"connections":[{"id":"c1","upload":30,"download":40}]}`))
+			time.Sleep(80 * time.Millisecond)
+			_ = ws.Close(websocket.StatusNormalClosure, "reconnect test")
+			return
+		}
+		// 第 2 次会话：新 SessionID，CompleteSeq 从 1 重新计数。
+		_ = ws.Write(r.Context(), websocket.MessageText, []byte(`{"connections":[{"id":"c2","upload":5,"download":6}]}`))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	res := &mutableTestResolver{
+		cfg: map[string]*ConnectionConfig{
+			"inst-seq": {InstanceID: "inst-seq", ControllerURL: srv.URL, Enabled: true},
+		},
+	}
+	netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+	hub := NewHub(HubOptions{
+		Client:        NewReadOnlyClient(netMgr),
+		Resolver:      res,
+		ReconnectBase: 15 * time.Millisecond,
+		ReconnectMax:  30 * time.Millisecond,
+	})
+	defer hub.Close()
+
+	sub, err := hub.Subscribe("inst-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+
+	var (
+		firstSession uint64
+		seenSeq1     bool
+		seenSeq2     bool
+		seenNewSess  bool
+	)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !seenNewSess {
+		select {
+		case snap, ok := <-sub.C():
+			if !ok {
+				t.Fatal("subscription channel closed unexpectedly")
+			}
+			if snap.SessionID == 0 {
+				t.Fatalf("expected non-zero SessionID, got %+v", snap)
+			}
+			if firstSession == 0 {
+				firstSession = snap.SessionID
+			}
+			if snap.Data == nil || snap.Data.Connections == nil {
+				if snap.CompleteSeq != 0 {
+					t.Fatalf("nil-connections heartbeat must not advance CompleteSeq, got %+v", snap)
+				}
+				continue
+			}
+			if snap.SessionID == firstSession {
+				switch snap.CompleteSeq {
+				case 1:
+					seenSeq1 = true
+				case 2:
+					seenSeq2 = true
+				default:
+					t.Fatalf("unexpected CompleteSeq in first session: %+v", snap)
+				}
+			} else {
+				if snap.SessionID <= firstSession {
+					t.Fatalf("reconnect SessionID did not advance: first=%d next=%d", firstSession, snap.SessionID)
+				}
+				if snap.CompleteSeq != 1 {
+					t.Fatalf("expected CompleteSeq=1 on fresh session, got %+v", snap)
+				}
+				seenNewSess = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !seenSeq1 && !seenSeq2 {
+		t.Fatal("expected at least one complete snapshot from first session")
+	}
+	if !seenNewSess {
+		t.Fatal("expected snapshot from reconnected session with incremented SessionID")
+	}
+}

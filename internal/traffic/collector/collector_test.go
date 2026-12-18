@@ -2711,3 +2711,600 @@ func TestCollectorFlushReplayPreservesLiveMinuteShareAcrossSameAndDistinctKeys(t
 		}
 	})
 }
+
+type fakeHubSub struct {
+	mu      sync.Mutex
+	closed  bool
+	ch      chan mihomo.Snapshot
+	dropped atomic.Int64
+}
+
+func newFakeHubSub() *fakeHubSub {
+	return &fakeHubSub{ch: make(chan mihomo.Snapshot, 1)}
+}
+
+func (s *fakeHubSub) C() <-chan mihomo.Snapshot { return s.ch }
+func (s *fakeHubSub) Dropped() int64            { return s.dropped.Load() }
+func (s *fakeHubSub) Unsubscribe() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
+	s.mu.Unlock()
+}
+
+// deliver 复制 mihomo.Subscription.deliver 的 1-slot 覆盖缓冲语义。
+func (s *fakeHubSub) deliver(snap mihomo.Snapshot) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	select {
+	case s.ch <- snap:
+		return false
+	default:
+	}
+	var overwritten bool
+	select {
+	case <-s.ch:
+		overwritten = true
+	default:
+	}
+	select {
+	case s.ch <- snap:
+	default:
+	}
+	if overwritten {
+		s.dropped.Add(1)
+	}
+	return overwritten
+}
+
+func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
+
+	waitDone := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
+	t.Run("hub_overwrite_buffer_drops_absence_frame", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-hub-overwrite",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 8)
+		pauseGate := make(chan struct{})
+		pauseEntered := make(chan struct{}, 1)
+		var callCount atomic.Int32
+		col.SetSnapshotHooksForTest(
+			func() {
+				// 第 2 次进入消费（消费完第 1 帧后的下一次）时先停在屏障上，
+				// 让假 Hub 在 1-slot 缓冲中用第 3 帧覆盖掉第 2 帧完整缺席快照。
+				if callCount.Add(1) == 2 {
+					select {
+					case pauseEntered <- struct{}{}:
+					default:
+					}
+					<-pauseGate
+				}
+			},
+			func() {
+				frameDone <- struct{}{}
+			},
+		)
+
+		col.Start(sub)
+
+		// Frame 1 (Session=1, Seq=1): cap=1 按同帧平手字典序逐出无 Start 的 conn-a (100/50/1)，保留 conn-z (10/10/1)。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-overwrite",
+			ReceivedAt:  baseNow,
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 1")
+		if col.Status().CapacityEvictions != 1 {
+			t.Fatalf("expected 1 eviction on frame 1, got %d", col.Status().CapacityEvictions)
+		}
+
+		// 投递一个触发屏障的空心跳并等待消费协程停在屏障上，确保下面连续两次投递发生真正的 1-slot 覆盖。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-hub-overwrite",
+			ReceivedAt: baseNow.Add(500 * time.Millisecond),
+			SessionID:  1,
+			Data:       &mihomo.ConnectionsData{Memory: 512},
+		})
+		waitDone(t, pauseEntered, "pause barrier entered")
+
+		// Frame 2 (Seq=2, conn-a 缺席) 落入 1-slot 缓冲，随后被 Frame 3 (Seq=3, conn-a 125/60 无 Start) 覆盖丢弃！
+		if sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-overwrite",
+			ReceivedAt:  baseNow.Add(time.Second),
+			SessionID:   1,
+			CompleteSeq: 2,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		}) {
+			t.Fatal("frame 2 should occupy empty 1-slot channel")
+		}
+		if !sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-overwrite",
+			ReceivedAt:  baseNow.Add(2 * time.Second),
+			SessionID:   1,
+			CompleteSeq: 3,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		}) {
+			t.Fatal("frame 3 must overwrite unread frame 2 in 1-slot channel")
+		}
+		if sub.Dropped() != 1 {
+			t.Fatalf("expected Dropped()==1, got %d", sub.Dropped())
+		}
+
+		// 放行屏障：消费协程依次结束心跳并消费 Frame 3 (Seq=3 != 1+1)。
+		close(pauseGate)
+		waitDone(t, frameDone, "heartbeat")
+		waitDone(t, frameDone, "frame 3")
+
+		// 断档后身份不确定，conn-a 必须按保守基线建档（不减去旧 100/50 计入 25/10），合计保持 110/60/2 且 BaselinedConnections==1。
+		if got := col.Status().BaselinedConnections; got != 1 {
+			t.Fatalf("expected BaselinedConnections=1 after overwrite gap, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-hub-overwrite"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta after overwrite gap = %d/%d/%d, want conservative baseline 110/60/2", su, sd, sc)
+		}
+
+		// 随后连续 Frame 4 (Seq=4, conn-a 145/90) 必须从新基线精确累计差值 20/30 -> 130/90/2。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-overwrite",
+			ReceivedAt:  baseNow.Add(3 * time.Second),
+			SessionID:   1,
+			CompleteSeq: 4,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 145, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 4")
+		if su, sd, sc := rtStore.SummaryDelta("inst-hub-overwrite"); su != 130 || sd != 90 || sc != 2 {
+			t.Fatalf("SummaryDelta after continuous growth = %d/%d/%d, want 130/90/2", su, sd, sc)
+		}
+	})
+
+	t.Run("hub_reconnect_session_change_and_resubscribe", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-hub-reconnect",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 8)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+		col.Start(sub)
+
+		// Session 1 Seq 1 逐出无 Start 的 conn-a (100/50)。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-reconnect",
+			ReceivedAt:  baseNow,
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "session 1 frame 1")
+
+		// Hub 重连进入 Session 2 Seq 1：即便 Dropped==0，会话切换代表可能漏帧，必须按保守基线建档。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-reconnect",
+			ReceivedAt:  baseNow.Add(5 * time.Second),
+			SessionID:   2,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "session 2 frame 1")
+		if got := col.Status().BaselinedConnections; got != 1 {
+			t.Fatalf("expected BaselinedConnections=1 after session reconnect, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-hub-reconnect"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta after session reconnect = %d/%d/%d, want 110/60/2", su, sd, sc)
+		}
+
+		// 重连后在同一新会话内连续增长 (Session 2 Seq 2) 恢复精确算差。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hub-reconnect",
+			ReceivedAt:  baseNow.Add(6 * time.Second),
+			SessionID:   2,
+			CompleteSeq: 2,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 145, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "session 2 frame 2")
+		if su, sd, sc := rtStore.SummaryDelta("inst-hub-reconnect"); su != 130 || sd != 90 || sc != 2 {
+			t.Fatalf("SummaryDelta after post-reconnect growth = %d/%d/%d, want 130/90/2", su, sd, sc)
+		}
+	})
+
+	t.Run("resubscribe_after_prior_frames_uses_conservative_baseline", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-resub",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 4)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+
+		// 先消费第 1 帧逐出无 Start 的 conn-a，随后挂载新订阅流。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		col.Start(sub)
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-resub",
+			ReceivedAt:  baseNow.Add(time.Second),
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "resubscribe frame 1")
+		if got := col.Status().BaselinedConnections; got != 1 {
+			t.Fatalf("expected BaselinedConnections=1 after resubscribe, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-resub"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta after resubscribe = %d/%d/%d, want 110/60/2", su, sd, sc)
+		}
+	})
+
+	t.Run("overwritten_nil_heartbeat_preserves_continuity", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-hb-overwrite",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 8)
+		pauseGate := make(chan struct{})
+		pauseEntered := make(chan struct{}, 1)
+		var callCount atomic.Int32
+		col.SetSnapshotHooksForTest(
+			func() {
+				if callCount.Add(1) == 2 {
+					select {
+					case pauseEntered <- struct{}{}:
+					default:
+					}
+					<-pauseGate
+				}
+			},
+			func() { frameDone <- struct{}{} },
+		)
+		col.Start(sub)
+
+		// Frame 1 (Seq=1) 逐出无 Start 的 conn-a (100/50)。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hb-overwrite",
+			ReceivedAt:  baseNow,
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 1")
+
+		// 用一条心跳将消费协程停在屏障上，随后投递另一条 nil 心跳并立刻被完整 Frame 2 (Seq=2) 覆盖。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-hb-overwrite",
+			ReceivedAt: baseNow.Add(200 * time.Millisecond),
+			SessionID:  1,
+			Data:       &mihomo.ConnectionsData{Memory: 256},
+		})
+		waitDone(t, pauseEntered, "pause barrier")
+
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-hb-overwrite",
+			ReceivedAt: baseNow.Add(400 * time.Millisecond),
+			SessionID:  1,
+			Data:       &mihomo.ConnectionsData{Memory: 512},
+		})
+		if !sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-hb-overwrite",
+			ReceivedAt:  baseNow.Add(time.Second),
+			SessionID:   1,
+			CompleteSeq: 2,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		}) {
+			t.Fatal("expected frame 2 to overwrite unread nil heartbeat")
+		}
+		if sub.Dropped() != 1 {
+			t.Fatalf("expected Dropped()==1 for overwritten heartbeat, got %d", sub.Dropped())
+		}
+
+		close(pauseGate)
+		waitDone(t, frameDone, "barrier heartbeat")
+		waitDone(t, frameDone, "frame 2")
+
+		// 被覆盖的只是 nil 心跳，生产完整帧序号 1->2 连续，应精确计入差值 25/10（合计 135/70/2，零误基线）。
+		if got := col.Status().BaselinedConnections; got != 0 {
+			t.Fatalf("expected BaselinedConnections=0 when only nil heartbeat was overwritten, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-hb-overwrite"); su != 135 || sd != 70 || sc != 2 {
+			t.Fatalf("SummaryDelta after overwritten nil heartbeat = %d/%d/%d, want 135/70/2", su, sd, sc)
+		}
+	})
+
+	t.Run("known_start_survives_hub_drop_and_reconnect", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-start-gap",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 4)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+		col.Start(sub)
+
+		startStr := baseNow.Add(time.Second).Format(time.RFC3339Nano)
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-start-gap",
+			ReceivedAt:  baseNow,
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Start: startStr, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 1")
+
+		// 跨重连 + 缺帧（Session 2 Seq 5），但 Start 相同：仍按已知同一连接精确算差 25/10 -> 135/70/2。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-start-gap",
+			ReceivedAt:  baseNow.Add(5 * time.Second),
+			SessionID:   2,
+			CompleteSeq: 5,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Start: startStr, Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 2")
+		if got := col.Status().BaselinedConnections; got != 0 {
+			t.Fatalf("expected BaselinedConnections=0 for matching Start across gap, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-start-gap"); su != 135 || sd != 70 || sc != 2 {
+			t.Fatalf("SummaryDelta for matching Start across gap = %d/%d/%d, want 135/70/2", su, sd, sc)
+		}
+	})
+
+	t.Run("explicit_observed_absence_still_counts_as_new_connection", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-explicit-absence",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 6)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+		col.Start(sub)
+
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-explicit-absence",
+			ReceivedAt:  baseNow,
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 1")
+
+		// 明确消费到不含 conn-a 的完整帧 Seq=2。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-explicit-absence",
+			ReceivedAt:  baseNow.Add(time.Second),
+			SessionID:   1,
+			CompleteSeq: 2,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 2")
+
+		// Seq=3 同名无 Start conn-a 重现：已明确观测缺席，必须按全新连接计入 125/60/1 -> 合计 235/120/3。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-explicit-absence",
+			ReceivedAt:  baseNow.Add(2 * time.Second),
+			SessionID:   1,
+			CompleteSeq: 3,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 3")
+		if got := col.Status().BaselinedConnections; got != 0 {
+			t.Fatalf("expected BaselinedConnections=0 after explicit observed absence, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-explicit-absence"); su != 235 || sd != 120 || sc != 3 {
+			t.Fatalf("SummaryDelta after explicit absence = %d/%d/%d, want 235/120/3", su, sd, sc)
+		}
+	})
+
+	t.Run("fallback_dropped_counter_without_producer_seq", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-fallback-drop",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 6)
+		pauseGate := make(chan struct{})
+		pauseEntered := make(chan struct{}, 1)
+		var callCount atomic.Int32
+		col.SetSnapshotHooksForTest(
+			func() {
+				if callCount.Add(1) == 2 {
+					select {
+					case pauseEntered <- struct{}{}:
+					default:
+					}
+					<-pauseGate
+				}
+			},
+			func() { frameDone <- struct{}{} },
+		)
+		col.Start(sub)
+
+		// 不填 SessionID/CompleteSeq，验证退化到 sub.Dropped() 增量时同样拦截覆盖缺帧。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-fallback-drop",
+			ReceivedAt: baseNow,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "frame 1")
+
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-fallback-drop",
+			ReceivedAt: baseNow.Add(500 * time.Millisecond),
+			Data:       &mihomo.ConnectionsData{Memory: 128},
+		})
+		waitDone(t, pauseEntered, "pause barrier")
+
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-fallback-drop",
+			ReceivedAt: baseNow.Add(time.Second),
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		if !sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-fallback-drop",
+			ReceivedAt: baseNow.Add(2 * time.Second),
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		}) {
+			t.Fatal("expected overwrite in fallback drop test")
+		}
+
+		close(pauseGate)
+		waitDone(t, frameDone, "heartbeat")
+		waitDone(t, frameDone, "frame 3")
+
+		if got := col.Status().BaselinedConnections; got != 1 {
+			t.Fatalf("expected BaselinedConnections=1 in fallback dropped test, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-fallback-drop"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta in fallback dropped test = %d/%d/%d, want 110/60/2", su, sd, sc)
+		}
+	})
+}

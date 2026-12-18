@@ -269,10 +269,14 @@ func parseFlexibleCounter(raw json.RawMessage) int64 {
 }
 
 // Snapshot 封装从 mihomo /connections 收到的一次归一化连接快照及其接收时间。
+// SessionID 与 CompleteSeq 由 Hub 在生产端按 WS 会话与完整快照帧（Data.Connections != nil）单调递增，
+// 仅含 memory 的心跳帧不递增 CompleteSeq（保持为 0），供慢消费者准确区分连续观测、完整帧遗漏与重连断档。
 type Snapshot struct {
-	InstanceID string
-	ReceivedAt time.Time
-	Data       *ConnectionsData
+	InstanceID  string
+	ReceivedAt  time.Time
+	Data        *ConnectionsData
+	SessionID   uint64
+	CompleteSeq uint64
 }
 
 // HubInstanceStatus 描述 Hub 中某个 mihomo 实例的实时连接与订阅指标。
