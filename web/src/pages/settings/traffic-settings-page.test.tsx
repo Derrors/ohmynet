@@ -13,6 +13,11 @@ import i18n from "@/i18n";
 import { api } from "@/lib/api";
 import { trafficApi } from "@/lib/traffic-api";
 import * as authModule from "@/lib/auth";
+import {
+  clearFaviconMemoryCache,
+  getFaviconCacheStats,
+  useDomainFavicon,
+} from "@/lib/use-favicon";
 import type {
   TrafficSettingsResponse,
   TrafficStatusResponse,
@@ -216,5 +221,90 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("favicon-clear-pending-alert")).toBeNull();
     });
+  });
+
+  it("does not invalidate in-flight same-provider favicon requests when saving unrelated traffic settings", async () => {
+    clearFaviconMemoryCache();
+    await i18n.changeLanguage("zh");
+
+    let currentServer = makeSettingsResponse({
+      favicon_provider: "faviconim",
+      favicon_cache_clear_pending: false,
+      retention_minute_days: 7,
+    });
+    vi.spyOn(trafficApi, "getTrafficSettings").mockImplementation(async () => ({
+      ...currentServer,
+    }));
+    vi.spyOn(trafficApi, "getFaviconConfig").mockImplementation(async () => ({
+      enabled: currentServer.favicon_provider !== "off",
+      provider: currentServer.favicon_provider,
+      cache_clear_pending: currentServer.favicon_cache_clear_pending,
+    }));
+    const updateSpy = vi
+      .spyOn(trafficApi, "updateTrafficSettings")
+      .mockImplementation(async (body) => {
+        currentServer = makeSettingsResponse({
+          ...currentServer,
+          ...body,
+          favicon_provider: "faviconim",
+          favicon_cache_clear_pending: false,
+        });
+        return { ...currentServer };
+      });
+    vi.spyOn(toast, "success").mockImplementation(() => "");
+
+    let resolveIcon!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveIcon = resolve;
+        }),
+    );
+
+    function MountedIconProbe() {
+      const { dataUrl } = useDomainFavicon("same-provider-save.example.com");
+      return <span data-testid="mounted-icon-url">{dataUrl ?? "none"}</span>;
+    }
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <MountedIconProbe />
+          <TrafficSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // 1. 等待同 provider（faviconim）在途图标请求发出并挂起。
+    const saveBtn = await screen.findByRole("button", { name: /保存设置/ });
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. 仅保存无关设置（保持同一已启用 favicon_provider="faviconim" 且非 pending）：绝不得作废在途图标请求。
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // 3. 放行原在途响应：应成功缓存并渲染，且全程仅发起 1 次图标请求（不留占位图、不无谓重拉）。
+    resolveIcon(
+      new Response(new Blob(["same-provider-png"], { type: "image/png" }), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mounted-icon-url").textContent).toMatch(
+        /^data:image\/png;base64,/,
+      );
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(getFaviconCacheStats().entries).toBe(1);
+    clearFaviconMemoryCache();
   });
 });

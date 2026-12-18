@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getStoredToken } from "./api";
 import { isValidIP } from "./device-ip";
@@ -13,7 +13,7 @@ const FAVICON_FAILURE_MAX_ENTRIES = 500;
 
 interface FaviconFailureEntry {
   expiresAt: number;
-  /** 仅暂停/停用态返回的 403 标记为恢复时可提前清除；正常 404/400 等保持完整 60s TTL。 */
+  /** 仅暂停/停用态返回的 403 或临时传输异常标记为恢复时可提前清除；正常 404/400 等保持完整 60s TTL。 */
   retryOnResume: boolean;
 }
 
@@ -24,15 +24,35 @@ const faviconFailureCache = new Map<string, FaviconFailureEntry>();
 const faviconInflight = new Map<string, Promise<string | null>>();
 let faviconConfigEpoch = 0;
 let observedClearPending = false;
+const faviconEpochListeners = new Set<() => void>();
+
+function subscribeFaviconEpoch(listener: () => void): () => void {
+  faviconEpochListeners.add(listener);
+  return () => {
+    faviconEpochListeners.delete(listener);
+  };
+}
+
+function getFaviconConfigEpoch(): number {
+  return faviconConfigEpoch;
+}
+
+function advanceFaviconConfigEpoch() {
+  faviconConfigEpoch += 1;
+  for (const listener of faviconEpochListeners) {
+    listener();
+  }
+}
 
 export function clearFaviconMemoryCache() {
-  // 单调递增而非重置为 0，确保设置保存或清空前已在途的旧代请求永远无法再匹配新代并回写正/负缓存。
-  faviconConfigEpoch += 1;
+  // 单调递增而非重置为 0，确保设置保存或清空前已在途的旧代请求永远无法再匹配新代并回写正/负缓存；
+  // 同时通知仍挂载且处于启用状态的同 provider 消费者按新代做一次有界重拉，避免停留在占位图。
   observedClearPending = false;
   faviconDataCache.clear();
   faviconCacheBytes = 0;
   faviconFailureCache.clear();
   faviconInflight.clear();
+  advanceFaviconConfigEpoch();
 }
 
 function clearRetryablePauseFailures() {
@@ -230,8 +250,10 @@ export async function fetchFaviconDataURL(
       setCachedFavicon(cacheKey, dataUrl);
       return dataUrl;
     } catch {
+      // 传输异常（如后端重启/暂挂期间 fetch 抛出 TypeError）记为暂停恢复可清除的临时负缓存，
+      // 非暂停场景仍维持 60s 冷却避免风暴，实际观测到 pending→恢复时自动清除重拉。
       if (faviconConfigEpoch === startEpoch) {
-        setFailedFavicon(cacheKey);
+        setFailedFavicon(cacheKey, true);
       }
       return null;
     }
@@ -268,7 +290,6 @@ export function useFaviconConfig(enabled = true) {
         observedClearPending = true;
       } else if (observedClearPending) {
         observedClearPending = false;
-        faviconConfigEpoch += 1;
         faviconInflight.clear();
         if (!next.enabled || next.provider === "off") {
           // 正式关闭收敛：全量清空内存图标与失败缓存，不留存已停用期间的旧数据。
@@ -276,9 +297,10 @@ export function useFaviconConfig(enabled = true) {
           faviconCacheBytes = 0;
           faviconFailureCache.clear();
         } else {
-          // 从已观测暂停态恢复启用：仅清除暂停期留下的 403 负缓存，保留恢复前已存在的正常 404/400 负缓存至其 60s TTL。
+          // 从已观测暂停态恢复启用：仅清除暂停期留下的 403 与临时传输异常负缓存，保留恢复前已存在的正常 404/400 至其 60s TTL。
           clearRetryablePauseFailures();
         }
+        advanceFaviconConfigEpoch();
       }
       return next;
     },
@@ -304,6 +326,11 @@ export function useDomainFavicon(domain: string): {
   enabled: boolean;
 } {
   const config = useFaviconConfig(true);
+  const configEpoch = useSyncExternalStore(
+    subscribeFaviconEpoch,
+    getFaviconConfigEpoch,
+    getFaviconConfigEpoch,
+  );
   const cleaned = cleanFaviconDomain(domain);
   const canFetch =
     config.enabled &&
@@ -337,7 +364,7 @@ export function useDomainFavicon(domain: string): {
     return () => {
       cancelled = true;
     };
-  }, [canFetch, cacheKey, config.provider, cleaned]);
+  }, [canFetch, cacheKey, config.provider, cleaned, configEpoch]);
 
   return { dataUrl: canFetch ? dataUrl : null, enabled: config.enabled };
 }

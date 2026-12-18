@@ -397,4 +397,141 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     ).toBeNull();
     expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 3);
   });
+
+  it("clears pause-period transient transport errors after observing pending->resume while keeping pre-pause 404", async () => {
+    let serverConfig: FaviconConfigView = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+    vi.spyOn(trafficApi, "getFaviconConfig").mockImplementation(async () => ({
+      ...serverConfig,
+    }));
+
+    let transientFault = true;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("pre-404-transient.example.com")) {
+          return new Response("not found", { status: 404 });
+        }
+        if (transientFault) {
+          throw new TypeError("Failed to fetch");
+        }
+        return new Response(new Blob(["png-recovered"], { type: "image/png" }), {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      });
+
+    // 1. 暂停之前已存在正常 404 负缓存。
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-404-transient.example.com"),
+    ).toBeNull();
+    expect(getFaviconCacheStats().failureEntries).toBe(1);
+    const baseCalls = fetchSpy.mock.calls.length;
+
+    // 2. 暂停期 viewer 发出的图标 GET 抛出临时传输异常 TypeError。
+    const { qc } = renderViewerProbe("paused-neterr.example.com");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 1);
+    expect(getFaviconCacheStats().failureEntries).toBe(2);
+
+    // 3. 共享只读配置实际观测到 cache_clear_pending=true，5s 后恢复至同一 provider。
+    serverConfig = {
+      enabled: false,
+      provider: "off",
+      cache_clear_pending: true,
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["traffic", "favicon-config"] });
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    transientFault = false;
+    serverConfig = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    // 暂停期临时传输失败必须被清除并重新抓取（+1 次），同时恢复前的正常 404 仍留在负缓存中（failureEntries === 1）。
+    expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 2);
+    expect(getFaviconCacheStats().failureEntries).toBe(1);
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-404-transient.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 2);
+  });
+
+  it("refetches cleanly for a mounted same-provider consumer when an explicit clear invalidates its in-flight fetch", async () => {
+    vi.useRealTimers();
+    vi.spyOn(trafficApi, "getFaviconConfig").mockResolvedValue({
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    renderViewerProbe("mounted-clear-refetch.example.com");
+
+    // 1. 等待第 1 次在途请求发出并挂起。
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. 在途期间发生显式缓存清空（推进 epoch）：已挂载同 provider 消费者应发起一次有界新代重拉。
+    act(() => {
+      clearFaviconMemoryCache();
+    });
+
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    // 3. 放行旧代 403（绝不得写入新代负缓存），再放行新代 200（应渲染出 data: URI）。
+    resolvers[0](
+      new Response(JSON.stringify({ error: "favicon disabled" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getFaviconCacheStats().failureEntries).toBe(0);
+
+    resolvers[1](
+      new Response(new Blob(["fresh-png"], { type: "image/png" }), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toMatch(
+        /^data:image\/png;base64,/,
+      );
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(getFaviconCacheStats().entries).toBe(1);
+    expect(getFaviconCacheStats().failureEntries).toBe(0);
+  });
 });

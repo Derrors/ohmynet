@@ -28,6 +28,7 @@ import type {
   GeoIPDownloadSource,
   GeoIPMode,
   TrafficSettings,
+  TrafficSettingsResponse,
 } from "@/lib/traffic-types";
 import { AdminOnlyGuard } from "./admin-only-guard";
 import { Badge } from "@/components/ui/badge";
@@ -183,8 +184,24 @@ export function TrafficSettingsPage() {
         favicon_provider: updated.favicon_provider || "off",
       });
       setCumulativeDaysInput(String(cumulativeDays));
+      const prevSettings = queryClient.getQueryData<TrafficSettingsResponse>([
+        "traffic",
+        "settings",
+      ]);
+      const prevProvider = prevSettings?.favicon_provider || "off";
+      const nextProvider = updated.favicon_provider || "off";
+      const shouldResetFaviconCache =
+        prevProvider !== nextProvider ||
+        nextProvider === "off" ||
+        Boolean(prevSettings?.favicon_cache_clear_pending) ||
+        Boolean(updated.favicon_cache_clear_pending);
+
       queryClient.setQueryData(["traffic", "settings"], updated);
-      clearFaviconMemoryCache();
+      // 仅当网站图标服务商实际变化、切为关闭或涉及待清理/暂停状态切换时清空前端内存缓存与递增代次；
+      // 修改保留天数/GeoIP 等无关设置且维持同一稳定启用服务商时，不无谓作废同 provider 的在途图标请求。
+      if (shouldResetFaviconCache) {
+        clearFaviconMemoryCache();
+      }
       void queryClient.invalidateQueries({ queryKey: ["traffic", "settings"] });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       void queryClient.invalidateQueries({
