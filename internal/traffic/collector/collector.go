@@ -380,10 +380,7 @@ func (c *Collector) Start(sub Subscription) {
 	go func() {
 		defer c.loopWG.Done()
 
-		var (
-			snapCh      <-chan mihomo.Snapshot
-			lastDropped int64
-		)
+		var snapCh <-chan mihomo.Snapshot
 		if sub != nil {
 			snapCh = sub.C()
 		}
@@ -400,11 +397,7 @@ func (c *Collector) Start(sub Subscription) {
 				if hook := c.beforeSnapshotHook; hook != nil {
 					hook()
 				}
-				var curDropped int64
-				if sub != nil {
-					curDropped = sub.Dropped()
-				}
-				c.processHubSnapshot(snap, curDropped, &lastDropped)
+				c.processHubSnapshot(snap)
 				if hook := c.afterSnapshotHook; hook != nil {
 					hook()
 				}
@@ -514,16 +507,16 @@ func (c *Collector) WaitGeo(ctx context.Context) error {
 	}
 }
 
-func (c *Collector) processHubSnapshot(snap mihomo.Snapshot, curDropped int64, lastDropped *int64) {
+func (c *Collector) processHubSnapshot(snap mihomo.Snapshot) {
 	// 心跳/保活包（Connections 为 nil）既不构成连接缺席，也不推进生产序号或断档判定。
 	if snap.Data == nil || snap.Data.Connections == nil {
 		return
 	}
 
 	streamGap := false
-	hasSeqMeta := snap.CompleteSeq > 0 || snap.SessionID > 0
+	hasSeqMeta := snap.SessionID > 0 && snap.CompleteSeq > 0
+	c.connMu.Lock()
 	if hasSeqMeta {
-		c.connMu.Lock()
 		if c.hasProducerMeta {
 			if snap.SessionID != c.lastProducerSession || snap.CompleteSeq != c.lastProducerSeq+1 {
 				streamGap = true
@@ -532,11 +525,15 @@ func (c *Collector) processHubSnapshot(snap mihomo.Snapshot, curDropped int64, l
 		c.hasProducerMeta = true
 		c.lastProducerSession = snap.SessionID
 		c.lastProducerSeq = snap.CompleteSeq
-		c.connMu.Unlock()
-	} else if curDropped > *lastDropped {
+	} else {
+		// 订阅流帧未携带与消息原子同行的生产者序号元数据时，无法证实未发生覆盖丢帧，
+		// 统一走明确保守断档分支，不依赖另一次原子读 sub.Dropped() 猜测连续性。
+		c.hasProducerMeta = false
+		c.lastProducerSession = 0
+		c.lastProducerSeq = 0
 		streamGap = true
 	}
-	*lastDropped = curDropped
+	c.connMu.Unlock()
 
 	c.processSnapshot(snap.Data, streamGap)
 }
@@ -768,9 +765,18 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 				activityMS = nowMS
 				counted = true
 			} else {
-				// 启动前已产生流量的连接由旧进程计过连接数；身份不可确认或超限降级重入的连接同样只建立基线避免重复记账；
-				// 完全空闲(0/0)的连接在后续首次产生可确认流量时再计 1 次连接。
-				counted = rebaselined && (conn.Upload > 0 || conn.Download > 0)
+				switch {
+				case preexisting || overflowBaseline:
+					// 启动前已产生流量的连接由旧进程计过连接数；超限降级遗忘后无法知晓前次计数状态，有流量时保守置真避免重计。
+					counted = conn.Upload > 0 || conn.Download > 0
+				case evictedAmbiguous:
+					// 将「身份不可确认」与「前次是否曾计连接数」严格分离：
+					// 前次逐出记忆明确为未计数（counted=false）时，本次仅建立字节基线并保留 counted=false，
+					// 待后续首次观测到可确认增量时补计 1 次连接；前次已计过且当前有流量则保持不重计。
+					counted = evictedPrev.counted && (conn.Upload > 0 || conn.Download > 0)
+				default:
+					counted = false
+				}
 			}
 		}
 

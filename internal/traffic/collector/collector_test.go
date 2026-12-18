@@ -2790,6 +2790,9 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 
 		frameDone := make(chan struct{}, 8)
 		pauseGate := make(chan struct{})
+		var releasePauseOnce sync.Once
+		releasePause := func() { releasePauseOnce.Do(func() { close(pauseGate) }) }
+		defer releasePause()
 		pauseEntered := make(chan struct{}, 1)
 		var callCount atomic.Int32
 		col.SetSnapshotHooksForTest(
@@ -2870,7 +2873,7 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		}
 
 		// 放行屏障：消费协程依次结束心跳并消费 Frame 3 (Seq=3 != 1+1)。
-		close(pauseGate)
+		releasePause()
 		waitDone(t, frameDone, "heartbeat")
 		waitDone(t, frameDone, "frame 3")
 
@@ -3029,6 +3032,9 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 
 		frameDone := make(chan struct{}, 8)
 		pauseGate := make(chan struct{})
+		var releasePauseOnce sync.Once
+		releasePause := func() { releasePauseOnce.Do(func() { close(pauseGate) }) }
+		defer releasePause()
 		pauseEntered := make(chan struct{}, 1)
 		var callCount atomic.Int32
 		col.SetSnapshotHooksForTest(
@@ -3092,7 +3098,7 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 			t.Fatalf("expected Dropped()==1 for overwritten heartbeat, got %d", sub.Dropped())
 		}
 
-		close(pauseGate)
+		releasePause()
 		waitDone(t, frameDone, "barrier heartbeat")
 		waitDone(t, frameDone, "frame 2")
 
@@ -3224,11 +3230,11 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		}
 	})
 
-	t.Run("fallback_dropped_counter_without_producer_seq", func(t *testing.T) {
+	t.Run("missing_producer_metadata_always_conservatively_rebaselines", func(t *testing.T) {
 		rtStore := realtime.NewStore(60, quietLogger())
 		sub := newFakeHubSub()
 		col := collector.New(collector.Options{
-			InstanceID:           "inst-fallback-drop",
+			InstanceID:           "inst-no-seq-meta",
 			Writer:               &hookCommitWriter{},
 			Realtime:             rtStore,
 			Logger:               quietLogger(),
@@ -3238,26 +3244,13 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		defer col.Stop(ctx)
 
 		frameDone := make(chan struct{}, 6)
-		pauseGate := make(chan struct{})
-		pauseEntered := make(chan struct{}, 1)
-		var callCount atomic.Int32
-		col.SetSnapshotHooksForTest(
-			func() {
-				if callCount.Add(1) == 2 {
-					select {
-					case pauseEntered <- struct{}{}:
-					default:
-					}
-					<-pauseGate
-				}
-			},
-			func() { frameDone <- struct{}{} },
-		)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
 		col.Start(sub)
 
-		// 不填 SessionID/CompleteSeq，验证退化到 sub.Dropped() 增量时同样拦截覆盖缺帧。
+		// 无生产者序号元数据（SessionID/CompleteSeq 均为 0），即使 sub.Dropped()==0 也不能猜测连续性：
+		// Frame 1 逐出无 Start 的 conn-a (100/50)，Frame 2 紧随其后但缺元数据，必须走保守重基线。
 		sub.deliver(mihomo.Snapshot{
-			InstanceID: "inst-fallback-drop",
+			InstanceID: "inst-no-seq-meta",
 			ReceivedAt: baseNow,
 			Data: &mihomo.ConnectionsData{
 				Connections: []mihomo.Connection{
@@ -3269,42 +3262,205 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		waitDone(t, frameDone, "frame 1")
 
 		sub.deliver(mihomo.Snapshot{
-			InstanceID: "inst-fallback-drop",
-			ReceivedAt: baseNow.Add(500 * time.Millisecond),
-			Data:       &mihomo.ConnectionsData{Memory: 128},
-		})
-		waitDone(t, pauseEntered, "pause barrier")
-
-		sub.deliver(mihomo.Snapshot{
-			InstanceID: "inst-fallback-drop",
+			InstanceID: "inst-no-seq-meta",
 			ReceivedAt: baseNow.Add(time.Second),
-			Data: &mihomo.ConnectionsData{
-				Connections: []mihomo.Connection{
-					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
-				},
-			},
-		})
-		if !sub.deliver(mihomo.Snapshot{
-			InstanceID: "inst-fallback-drop",
-			ReceivedAt: baseNow.Add(2 * time.Second),
 			Data: &mihomo.ConnectionsData{
 				Connections: []mihomo.Connection{
 					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
 				},
 			},
-		}) {
-			t.Fatal("expected overwrite in fallback drop test")
+		})
+		waitDone(t, frameDone, "frame 2")
+
+		if sub.Dropped() != 0 {
+			t.Fatalf("expected Dropped()==0 in zero-drop no-metadata case, got %d", sub.Dropped())
 		}
-
-		close(pauseGate)
-		waitDone(t, frameDone, "heartbeat")
-		waitDone(t, frameDone, "frame 3")
-
 		if got := col.Status().BaselinedConnections; got != 1 {
-			t.Fatalf("expected BaselinedConnections=1 in fallback dropped test, got %d", got)
+			t.Fatalf("expected BaselinedConnections=1 when producer seq metadata missing (even with Dropped==0), got %d", got)
 		}
-		if su, sd, sc := rtStore.SummaryDelta("inst-fallback-drop"); su != 110 || sd != 60 || sc != 2 {
-			t.Fatalf("SummaryDelta in fallback dropped test = %d/%d/%d, want 110/60/2", su, sd, sc)
+		if su, sd, sc := rtStore.SummaryDelta("inst-no-seq-meta"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta without producer metadata = %d/%d/%d, want conservative baseline 110/60/2", su, sd, sc)
 		}
+	})
+
+	t.Run("gap_rebaseline_preserves_never_counted_and_already_counted_semantics", func(t *testing.T) {
+		t.Run("never_counted_evicted_connection_counts_on_first_confirmed_delta", func(t *testing.T) {
+			rtStore := realtime.NewStore(60, quietLogger())
+			sub := newFakeHubSub()
+			col := collector.New(collector.Options{
+				InstanceID:           "inst-gap-uncounted",
+				Writer:               &hookCommitWriter{},
+				Realtime:             rtStore,
+				Logger:               quietLogger(),
+				Clock:                func() time.Time { return baseNow },
+				MaxActiveConnections: 1,
+			})
+			defer col.Stop(ctx)
+
+			frameDone := make(chan struct{}, 8)
+			pauseGate := make(chan struct{})
+			var releasePauseOnce sync.Once
+			releasePause := func() { releasePauseOnce.Do(func() { close(pauseGate) }) }
+			defer releasePause()
+			pauseEntered := make(chan struct{}, 1)
+			var callCount atomic.Int32
+			col.SetSnapshotHooksForTest(
+				func() {
+					if callCount.Add(1) == 2 {
+						select {
+						case pauseEntered <- struct{}{}:
+						default:
+						}
+						<-pauseGate
+					}
+				},
+				func() { frameDone <- struct{}{} },
+			)
+			col.Start(sub)
+
+			// Frame 1 (Seq=1): conn-a 为 0/0（counted=false）且因活跃度低于 conn-z(10/10, counted=true) 被逐出。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-uncounted",
+				ReceivedAt:  baseNow,
+				SessionID:   1,
+				CompleteSeq: 1,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 0, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "192.0.2.1"}},
+						{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 1")
+			if su, sd, sc := rtStore.SummaryDelta("inst-gap-uncounted"); su != 10 || sd != 10 || sc != 1 {
+				t.Fatalf("after frame 1 SummaryDelta = %d/%d/%d, want 10/10/1", su, sd, sc)
+			}
+
+			// 屏障暂停后让 Frame 3 (Seq=3) 覆盖 Frame 2 (Seq=2)，制造真实 Hub 缺帧。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID: "inst-gap-uncounted",
+				ReceivedAt: baseNow.Add(500 * time.Millisecond),
+				SessionID:  1,
+				Data:       &mihomo.ConnectionsData{Memory: 256},
+			})
+			waitDone(t, pauseEntered, "pause barrier")
+
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-uncounted",
+				ReceivedAt:  baseNow.Add(time.Second),
+				SessionID:   1,
+				CompleteSeq: 2,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+					},
+				},
+			})
+			if !sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-uncounted",
+				ReceivedAt:  baseNow.Add(2 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 3,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			}) {
+				t.Fatal("expected frame 3 to overwrite unread frame 2")
+			}
+			releasePause()
+			waitDone(t, frameDone, "barrier heartbeat")
+			waitDone(t, frameDone, "frame 3")
+
+			// 缺帧重现 100/50 只建字节基线（绝不把 100/50 全量累计），仍为 10/10/1。
+			if got := col.Status().BaselinedConnections; got != 1 {
+				t.Fatalf("expected BaselinedConnections=1 after gap rebaseline, got %d", got)
+			}
+			if su, sd, sc := rtStore.SummaryDelta("inst-gap-uncounted"); su != 10 || sd != 10 || sc != 1 {
+				t.Fatalf("after frame 3 gap rebaseline SummaryDelta = %d/%d/%d, want 10/10/1", su, sd, sc)
+			}
+
+			// Frame 4 (Seq=4): 出现可确认增量 20/10（120/60），因前次明确未计数，必须补计 1 次连接 -> 30/20/2。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-uncounted",
+				ReceivedAt:  baseNow.Add(3 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 4,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 120, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 4")
+			if su, sd, sc := rtStore.SummaryDelta("inst-gap-uncounted"); su != 30 || sd != 20 || sc != 2 {
+				t.Fatalf("after first confirmed delta SummaryDelta = %d/%d/%d, want 30/20/2", su, sd, sc)
+			}
+		})
+
+		t.Run("already_counted_evicted_connection_does_not_double_count", func(t *testing.T) {
+			rtStore := realtime.NewStore(60, quietLogger())
+			sub := newFakeHubSub()
+			col := collector.New(collector.Options{
+				InstanceID:           "inst-gap-counted",
+				Writer:               &hookCommitWriter{},
+				Realtime:             rtStore,
+				Logger:               quietLogger(),
+				Clock:                func() time.Time { return baseNow },
+				MaxActiveConnections: 1,
+			})
+			defer col.Stop(ctx)
+
+			frameDone := make(chan struct{}, 8)
+			col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+			col.Start(sub)
+
+			// Frame 1 (Seq=1): conn-a (100/50, counted=true) 被逐出，conn-z (10/10, counted=true) 保留 -> 110/60/2。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted",
+				ReceivedAt:  baseNow,
+				SessionID:   1,
+				CompleteSeq: 1,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "counted.example.com", DestinationIP: "192.0.2.1"}},
+						{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 1")
+
+			// Seq=3 跳过 Seq=2 -> 保守重基线，前次已计过保持 counted=true。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted",
+				ReceivedAt:  baseNow.Add(2 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 3,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "counted.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 3")
+
+			// Seq=4 增长 20/30 -> 不得重复计连接数，应为 130/90/2。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted",
+				ReceivedAt:  baseNow.Add(3 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 4,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 145, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "counted.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 4")
+			if su, sd, sc := rtStore.SummaryDelta("inst-gap-counted"); su != 130 || sd != 90 || sc != 2 {
+				t.Fatalf("after growth of already-counted evicted conn SummaryDelta = %d/%d/%d, want 130/90/2", su, sd, sc)
+			}
+		})
 	})
 }
