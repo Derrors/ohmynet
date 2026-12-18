@@ -113,14 +113,30 @@ type FaviconProxyOptions struct {
 	FaviconIMBase   string
 	GoogleBase      string
 
-	// 以下未导出字段仅供同包测试在启动与重启前注入确定性 I/O 故障与退避基线。
-	clearRetryBase time.Duration
-	clearRetryMax  time.Duration
-	readDirFn      func(string) ([]os.DirEntry, error)
-	readFileFn     func(string) ([]byte, error)
-	atomicWriteFn  func(string, []byte) error
-	removeFileFn   func(string) error
+	// 以下未导出字段仅供同包测试在启动与重启前注入确定性 I/O 故障、退避基线与同步屏障。
+	clearRetryBase           time.Duration
+	clearRetryMax            time.Duration
+	afterRecoverySettledHook func()
+	readDirFn                func(string) ([]os.DirEntry, error)
+	readFileFn               func(string) ([]byte, error)
+	atomicWriteFn            func(string, []byte) error
+	removeFileFn             func(string) error
 }
+
+type clearConfirmOutcome int
+
+const (
+	clearConfirmDone clearConfirmOutcome = iota
+	clearConfirmSuperseded
+	clearConfirmFailed
+)
+
+type clearConfirmToken struct {
+	confirmGen  uint64
+	intentEpoch uint64
+}
+
+func (t clearConfirmToken) valid() bool { return t.confirmGen > 0 }
 
 type faviconCacheMeta struct {
 	ContentType string `json:"content_type"`
@@ -200,43 +216,47 @@ type faviconProxy struct {
 	rateHits           []time.Time
 	inflight           map[string]*faviconInflight
 
-	clearGen               atomic.Uint64
-	clearIntentAtomic      atomic.Bool
-	clearPendingAtomic     atomic.Bool
-	diskMu                 sync.RWMutex
-	diskClosed             bool
-	clearMarkerChecked     bool
-	clearMarkerUnverified  bool
-	clearPending           bool
-	clearConfirmPending    bool
-	clearConfirmGen        uint64
-	clearRetryBase         time.Duration
-	clearRetryMax          time.Duration
-	clearFailStreak        int
-	nextClearRetryAt       time.Time
-	lastClearRetryDelay    time.Duration
-	clearWorkerRunning     bool
-	clearRetryCh           chan struct{}
-	confirmClearFn         func(context.Context) error
-	onRecoverySettled      func()
-	ledgerLoaded           bool
-	ledger                 map[string]*faviconLedgerEntry
-	ledgerHeap             faviconLedgerHeap
-	ledgerBytes            int64
-	ledgerRecoveryFailures atomic.Int64
-	ledgerRemoveFailures   atomic.Int64
+	clearGen                atomic.Uint64
+	clearIntentEpoch        atomic.Uint64
+	absorbedIntentEpoch     atomic.Uint64
+	diskClearIntentAtomic   atomic.Bool
+	diskClearPendingAtomic  atomic.Bool
+	diskMu                  sync.RWMutex
+	diskClosed              bool
+	clearMarkerChecked      bool
+	clearMarkerUnverified   bool
+	clearPending            bool
+	clearConfirmPending     bool
+	clearConfirmGen         uint64
+	clearConfirmIntentEpoch uint64
+	clearRetryBase          time.Duration
+	clearRetryMax           time.Duration
+	clearFailStreak         int
+	nextClearRetryAt        time.Time
+	lastClearRetryDelay     time.Duration
+	clearWorkerRunning      bool
+	clearRetryCh            chan struct{}
+	confirmClearFn          func(context.Context, uint64) (clearConfirmOutcome, error)
+	onRecoverySettled       func()
+	ledgerLoaded            bool
+	ledger                  map[string]*faviconLedgerEntry
+	ledgerHeap              faviconLedgerHeap
+	ledgerBytes             int64
+	ledgerRecoveryFailures  atomic.Int64
+	ledgerRemoveFailures    atomic.Int64
 
 	// 以下钩子仅在同包测试中用于确定性并发屏障与 I/O 计数；生产路径均保持默认实现或 nil。
-	beforeFinishHook        func()
-	beforeUpstreamStartHook func()
-	onInflightJoinHook      func()
-	beforeExpireDeleteHook  func()
-	afterClearFailedHook    func()
-	afterDiskMissHook       func()
-	readDirFn               func(string) ([]os.DirEntry, error)
-	readFileFn              func(string) ([]byte, error)
-	atomicWriteFn           func(string, []byte) error
-	removeFileFn            func(string) error
+	beforeFinishHook         func()
+	beforeUpstreamStartHook  func()
+	onInflightJoinHook       func()
+	beforeExpireDeleteHook   func()
+	afterClearFailedHook     func()
+	afterDiskMissHook        func()
+	afterRecoverySettledHook func()
+	readDirFn                func(string) ([]os.DirEntry, error)
+	readFileFn               func(string) ([]byte, error)
+	atomicWriteFn            func(string, []byte) error
+	removeFileFn             func(string) error
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -302,30 +322,31 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 	pCtx, pCancel := context.WithCancel(context.Background())
 	gCtx, gCancel := context.WithCancel(pCtx)
 	return &faviconProxy{
-		cacheDir:       strings.TrimSpace(opts.CacheDir),
-		netMgr:         netMgr,
-		logger:         slog.Default(),
-		now:            nowFn,
-		cacheTTL:       ttl,
-		maxCacheBytes:  maxCache,
-		failCooldown:   cooldown,
-		maxReqPerMin:   rateLimit,
-		faviconIMBase:  fimBase,
-		googleBase:     gBase,
-		ctx:            pCtx,
-		cancel:         pCancel,
-		genCtx:         gCtx,
-		genCancel:      gCancel,
-		clearRetryBase: retryBase,
-		clearRetryMax:  retryMax,
-		clearRetryCh:   make(chan struct{}, 1),
-		failed:         make(map[string]time.Time),
-		inflight:       make(map[string]*faviconInflight),
-		ledger:         make(map[string]*faviconLedgerEntry),
-		readDirFn:      readDirFn,
-		readFileFn:     readFileFn,
-		atomicWriteFn:  atomicWriteFn,
-		removeFileFn:   removeFileFn,
+		cacheDir:                 strings.TrimSpace(opts.CacheDir),
+		netMgr:                   netMgr,
+		logger:                   slog.Default(),
+		now:                      nowFn,
+		cacheTTL:                 ttl,
+		maxCacheBytes:            maxCache,
+		failCooldown:             cooldown,
+		maxReqPerMin:             rateLimit,
+		faviconIMBase:            fimBase,
+		googleBase:               gBase,
+		ctx:                      pCtx,
+		cancel:                   pCancel,
+		genCtx:                   gCtx,
+		genCancel:                gCancel,
+		clearRetryBase:           retryBase,
+		clearRetryMax:            retryMax,
+		clearRetryCh:             make(chan struct{}, 1),
+		failed:                   make(map[string]time.Time),
+		inflight:                 make(map[string]*faviconInflight),
+		ledger:                   make(map[string]*faviconLedgerEntry),
+		afterRecoverySettledHook: opts.afterRecoverySettledHook,
+		readDirFn:                readDirFn,
+		readFileFn:               readFileFn,
+		atomicWriteFn:            atomicWriteFn,
+		removeFileFn:             removeFileFn,
 	}
 }
 
@@ -428,32 +449,64 @@ func (p *faviconProxy) EffectiveProvider() string {
 }
 
 func (p *faviconProxy) ClearPending() bool {
-	return p.clearPendingAtomic.Load()
+	absorbed := p.absorbedIntentEpoch.Load()
+	if p.diskClearPendingAtomic.Load() {
+		return true
+	}
+	return p.clearIntentEpoch.Load() != absorbed
 }
 
-// ClearIntentPending 仅在存在已提交的关闭/清理意图（含磁盘 .clear-pending 标记）尚未完成物理删除时返回 true，
-// 不包含「初次核验标记因 I/O 失败而尚未知是否有清理意图」或「物理删除已完成仅待持久确认」的情形。
+// ClearIntentPending 仅在存在已提交的关闭/清理意图（含尚未被 diskMu 吸收的同步关闭或磁盘 .clear-pending 标记）
+// 尚未完成物理删除时返回 true，不包含「初次核验标记因 I/O 失败」或「物理删除已完成仅待持久确认」的情形。
 func (p *faviconProxy) ClearIntentPending() bool {
-	return p.clearIntentAtomic.Load()
+	absorbed := p.absorbedIntentEpoch.Load()
+	if p.diskClearIntentAtomic.Load() {
+		return true
+	}
+	return p.clearIntentEpoch.Load() != absorbed
+}
+
+func (p *faviconProxy) ClearIntentEpoch() uint64 {
+	return p.clearIntentEpoch.Load()
 }
 
 func (p *faviconProxy) needsClearRecoveryLocked() bool {
-	return p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending
+	return p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.clearIntentEpoch.Load() != p.absorbedIntentEpoch.Load()
 }
 
 func (p *faviconProxy) syncClearPendingAtomicLocked() {
-	p.clearIntentAtomic.Store(p.clearPending)
-	p.clearPendingAtomic.Store(p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending)
+	p.diskClearIntentAtomic.Store(p.clearPending)
+	p.diskClearPendingAtomic.Store(p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending)
+}
+
+// advanceDiskClearIntentLocked 在 p.diskMu 写锁下开启新一轮带单调逻辑代次的待清理状态，
+// 先发布 diskClearIntentAtomic/diskClearPendingAtomic=true 再写入 absorbedIntentEpoch，
+// 确保无锁并发读与任何尚未返回的旧确认绝不误清本轮状态。
+func (p *faviconProxy) advanceDiskClearIntentLocked() {
+	p.clearPending = true
+	p.clearMarkerUnverified = false
+	p.clearConfirmPending = false
+	p.clearConfirmGen++
+	p.clearConfirmIntentEpoch = 0
+	p.diskClearIntentAtomic.Store(true)
+	p.diskClearPendingAtomic.Store(true)
+	cur := p.clearIntentEpoch.Add(1)
+	p.absorbedIntentEpoch.Store(cur)
 }
 
 func (p *faviconProxy) absorbPendingDisableLocked() {
-	if p.clearIntentAtomic.Load() && !p.clearPending {
+	curEpoch := p.clearIntentEpoch.Load()
+	if curEpoch != p.absorbedIntentEpoch.Load() {
 		p.clearPending = true
 		p.clearMarkerUnverified = false
 		p.clearConfirmPending = false
 		p.clearConfirmGen++
+		p.clearConfirmIntentEpoch = 0
 		p.ledgerLoaded = false
 		p.resetLedgerLocked()
+		p.diskClearIntentAtomic.Store(true)
+		p.diskClearPendingAtomic.Store(true)
+		p.absorbedIntentEpoch.Store(curEpoch)
 	}
 }
 
@@ -526,13 +579,19 @@ func (p *faviconProxy) runClearRecoveryLoop() {
 	}
 }
 
-// runClearConfirm 在不持有 p.diskMu 的前提下向持久存储确认旧清理意图已完成清除（零目录扫描）。
-// 若确认写失败，则保持 clearConfirmPending=true、ClearPending()==true 并按退避由后台协程重试确认；
-// 若期间产生新的清理代次（clearConfirmGen 变化），则旧代确认结果自动失效，不覆盖新状态。
-func (p *faviconProxy) runClearConfirm(confirmGen uint64) (confirmedNow bool, err error) {
+// runClearConfirm 在不持有 p.diskMu 的前提下按逻辑代次向持久存储确认旧清理意图已完成清除（零目录扫描）。
+// 严格区分「同代确认成功」「因新关闭意图产生而跳过（superseded）」「底层写失败」三种结果：
+// 若期间产生新的关闭意图或清理代次推进，旧确认绝不擦除新代待清理状态或发布完成通知。
+func (p *faviconProxy) runClearConfirm(tok clearConfirmToken) (confirmedNow bool, err error) {
+	if !tok.valid() {
+		return false, nil
+	}
 	if p.confirmClearFn == nil {
 		p.diskMu.Lock()
-		if p.clearConfirmPending && p.clearConfirmGen == confirmGen {
+		if p.clearConfirmPending && p.clearConfirmGen == tok.confirmGen &&
+			p.clearConfirmIntentEpoch == tok.intentEpoch &&
+			p.clearIntentEpoch.Load() == tok.intentEpoch &&
+			p.absorbedIntentEpoch.Load() == tok.intentEpoch {
 			p.clearConfirmPending = false
 			p.syncClearPendingAtomicLocked()
 			if !p.needsClearRecoveryLocked() {
@@ -542,42 +601,69 @@ func (p *faviconProxy) runClearConfirm(confirmGen uint64) (confirmedNow bool, er
 				p.signalClearWorker()
 				confirmedNow = true
 			}
+		} else {
+			p.absorbPendingDisableLocked()
+			p.syncClearPendingAtomicLocked()
 		}
 		p.diskMu.Unlock()
 		return confirmedNow, nil
 	}
 	confirmCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 	defer cancel()
-	if err := p.confirmClearFn(confirmCtx); err != nil {
+	outcome, confirmErr := p.confirmClearFn(confirmCtx, tok.intentEpoch)
+	switch outcome {
+	case clearConfirmSuperseded:
 		p.diskMu.Lock()
-		if !p.diskClosed && p.clearConfirmPending && p.clearConfirmGen == confirmGen {
+		p.absorbPendingDisableLocked()
+		p.syncClearPendingAtomicLocked()
+		p.diskMu.Unlock()
+		return false, nil
+	case clearConfirmFailed:
+		p.diskMu.Lock()
+		if !p.diskClosed && p.clearConfirmPending && p.clearConfirmGen == tok.confirmGen &&
+			p.clearConfirmIntentEpoch == tok.intentEpoch &&
+			p.clearIntentEpoch.Load() == tok.intentEpoch &&
+			p.absorbedIntentEpoch.Load() == tok.intentEpoch {
 			p.recordClearFailureLocked()
 			p.ensureClearRetryWorkerLocked()
 			p.syncClearPendingAtomicLocked()
+		} else {
+			p.absorbPendingDisableLocked()
+			p.syncClearPendingAtomicLocked()
 		}
 		p.diskMu.Unlock()
-		p.logger.Warn("failed to confirm persisted favicon clear completion; retrying confirmation with backoff", "error", err)
-		return false, err
-	}
-	p.diskMu.Lock()
-	if p.clearConfirmPending && p.clearConfirmGen == confirmGen {
-		p.clearConfirmPending = false
-		p.syncClearPendingAtomicLocked()
-		if !p.needsClearRecoveryLocked() {
-			p.clearFailStreak = 0
-			p.nextClearRetryAt = time.Time{}
-			p.lastClearRetryDelay = 0
-			p.signalClearWorker()
-			confirmedNow = true
+		p.logger.Warn("failed to confirm persisted favicon clear completion; retrying confirmation with backoff", "error", confirmErr)
+		return false, confirmErr
+	default:
+		p.diskMu.Lock()
+		if p.clearConfirmPending && p.clearConfirmGen == tok.confirmGen &&
+			p.clearConfirmIntentEpoch == tok.intentEpoch &&
+			p.clearIntentEpoch.Load() == tok.intentEpoch &&
+			p.absorbedIntentEpoch.Load() == tok.intentEpoch {
+			p.clearConfirmPending = false
+			p.syncClearPendingAtomicLocked()
+			if !p.needsClearRecoveryLocked() {
+				p.clearFailStreak = 0
+				p.nextClearRetryAt = time.Time{}
+				p.lastClearRetryDelay = 0
+				p.signalClearWorker()
+				confirmedNow = true
+			}
+		} else {
+			p.absorbPendingDisableLocked()
+			p.syncClearPendingAtomicLocked()
 		}
+		p.diskMu.Unlock()
+		return confirmedNow, nil
 	}
-	p.diskMu.Unlock()
-	return confirmedNow, nil
 }
 
 func (p *faviconProxy) notifyRecoverySettled() {
 	if cb := p.onRecoverySettled; cb != nil {
 		cb()
+	}
+	if hook := p.afterRecoverySettledHook; hook != nil {
+		hook()
 	}
 }
 
@@ -596,27 +682,27 @@ func (p *faviconProxy) tryRecoverClearStep() {
 		}
 	}
 	var (
-		confirmGen  uint64
-		needConfirm bool
-		settledNow  bool
+		confirmTok clearConfirmToken
+		settledNow bool
 	)
 	switch {
 	case p.clearPending:
-		clearedNow, cGen, cErr := p.completePendingClearLocked()
+		clearedNow, tok, cErr := p.completePendingClearLocked()
 		if cErr != nil {
 			p.diskMu.Unlock()
 			return
 		}
-		if clearedNow && cGen > 0 {
-			needConfirm = true
-			confirmGen = cGen
+		if clearedNow && tok.valid() {
+			confirmTok = tok
 		} else {
 			settledNow = !p.needsClearRecoveryLocked()
 		}
 	case p.clearConfirmPending:
 		// 物理目录已清空，仅重试持久确认写，绝不重新扫描目录。
-		needConfirm = true
-		confirmGen = p.clearConfirmGen
+		confirmTok = clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: p.clearConfirmIntentEpoch,
+		}
 	default:
 		p.clearMarkerUnverified = false
 		p.syncClearPendingAtomicLocked()
@@ -627,8 +713,8 @@ func (p *faviconProxy) tryRecoverClearStep() {
 	}
 	p.diskMu.Unlock()
 
-	if needConfirm {
-		confirmed, _ := p.runClearConfirm(confirmGen)
+	if confirmTok.valid() {
+		confirmed, _ := p.runClearConfirm(confirmTok)
 		settledNow = confirmed
 	}
 	if settledNow {
@@ -637,11 +723,7 @@ func (p *faviconProxy) tryRecoverClearStep() {
 }
 
 func (p *faviconProxy) markClearPendingLocked() {
-	p.clearPending = true
-	p.clearMarkerUnverified = false
-	p.clearConfirmPending = false
-	p.clearConfirmGen++
-	p.syncClearPendingAtomicLocked()
+	p.advanceDiskClearIntentLocked()
 	p.ledgerLoaded = false
 	p.resetLedgerLocked()
 	p.clearFailStreak = 0
@@ -691,8 +773,8 @@ func (p *faviconProxy) disableSyncLocked() {
 	p.mu.Lock()
 	p.configuredProvider = FaviconProviderOff
 	p.advanceGenerationLocked()
-	p.clearIntentAtomic.Store(true)
-	p.clearPendingAtomic.Store(true)
+	// 单调推进未吸收关闭代次（无需持 diskMu），使无锁读者与任何尚未返回的旧代确认立即感知新关闭意图。
+	p.clearIntentEpoch.Add(1)
 	p.mu.Unlock()
 }
 
@@ -718,7 +800,7 @@ func (p *faviconProxy) setEnabledProviderSync(provider string) {
 // 任一步骤失败均返回错误、保持 ClearPending()==true 并驱动后台退避恢复，绝不带可生效的旧清理意图打开新缓存。
 func (p *faviconProxy) EnsureClearCompleted() error {
 	p.diskMu.RLock()
-	if p.clearMarkerChecked && !p.clearPending && !p.clearMarkerUnverified && !p.clearConfirmPending && !p.clearIntentAtomic.Load() && !p.clearPendingAtomic.Load() {
+	if p.clearMarkerChecked && !p.clearPending && !p.clearMarkerUnverified && !p.clearConfirmPending && !p.ClearIntentPending() && !p.ClearPending() {
 		p.diskMu.RUnlock()
 		return nil
 	}
@@ -735,20 +817,21 @@ func (p *faviconProxy) EnsureClearCompleted() error {
 		}
 	}
 	var (
-		confirmGen  uint64
-		needConfirm bool
-		clearErr    error
+		confirmTok clearConfirmToken
+		clearErr   error
 	)
 	switch {
 	case p.clearPending:
 		var clearedNow bool
-		clearedNow, confirmGen, clearErr = p.completePendingClearLocked()
-		if clearErr == nil && clearedNow && confirmGen > 0 {
-			needConfirm = true
+		clearedNow, confirmTok, clearErr = p.completePendingClearLocked()
+		if clearErr != nil || !clearedNow {
+			confirmTok = clearConfirmToken{}
 		}
 	case p.clearConfirmPending:
-		needConfirm = true
-		confirmGen = p.clearConfirmGen
+		confirmTok = clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: p.clearConfirmIntentEpoch,
+		}
 	case p.clearMarkerUnverified:
 		p.clearMarkerUnverified = false
 		p.syncClearPendingAtomicLocked()
@@ -762,9 +845,18 @@ func (p *faviconProxy) EnsureClearCompleted() error {
 	if clearErr != nil {
 		return clearErr
 	}
-	if needConfirm {
-		_, err := p.runClearConfirm(confirmGen)
-		return err
+	if confirmTok.valid() {
+		confirmed, err := p.runClearConfirm(confirmTok)
+		if err != nil {
+			return err
+		}
+		if !confirmed && (p.ClearPending() || p.ClearIntentPending()) {
+			return ErrFaviconClearPending
+		}
+		return nil
+	}
+	if p.ClearPending() || p.ClearIntentPending() {
+		return ErrFaviconClearPending
 	}
 	return nil
 }
@@ -822,25 +914,21 @@ func (p *faviconProxy) ClearCache() error {
 	p.resetLedgerLocked()
 
 	if p.cacheDir == "" {
-		p.absorbPendingDisableLocked()
-		p.clearPending = true
-		p.clearMarkerUnverified = false
-		p.clearConfirmPending = false
-		p.clearConfirmGen++
-		p.syncClearPendingAtomicLocked()
-		clearedNow, confirmGen, _ := p.completePendingClearLocked()
+		p.advanceDiskClearIntentLocked()
+		clearedNow, confirmTok, _ := p.completePendingClearLocked()
 		p.diskMu.Unlock()
-		if clearedNow && confirmGen > 0 {
-			_, err := p.runClearConfirm(confirmGen)
-			return err
+		if clearedNow && confirmTok.valid() {
+			confirmed, err := p.runClearConfirm(confirmTok)
+			if err != nil {
+				return err
+			}
+			if !confirmed && (p.ClearPending() || p.ClearIntentPending()) {
+				return ErrFaviconClearPending
+			}
 		}
 		return nil
 	}
-	p.clearPending = true
-	p.clearMarkerUnverified = false
-	p.clearConfirmPending = false
-	p.clearConfirmGen++
-	p.syncClearPendingAtomicLocked()
+	p.advanceDiskClearIntentLocked()
 	p.clearMarkerChecked = true
 	p.clearFailStreak = 0
 	p.nextClearRetryAt = time.Time{}
@@ -850,7 +938,7 @@ func (p *faviconProxy) ClearCache() error {
 		p.logger.Warn("failed to persist favicon pending clear marker; keeping durable clear barrier",
 			"error", err)
 	}
-	clearedNow, confirmGen, err := p.completePendingClearLocked()
+	clearedNow, confirmTok, err := p.completePendingClearLocked()
 	if err != nil {
 		p.signalClearWorker()
 	}
@@ -858,9 +946,13 @@ func (p *faviconProxy) ClearCache() error {
 	if err != nil {
 		return err
 	}
-	if clearedNow && confirmGen > 0 {
-		if _, cErr := p.runClearConfirm(confirmGen); cErr != nil {
+	if clearedNow && confirmTok.valid() {
+		confirmed, cErr := p.runClearConfirm(confirmTok)
+		if cErr != nil {
 			return cErr
+		}
+		if !confirmed && (p.ClearPending() || p.ClearIntentPending()) {
+			return ErrFaviconClearPending
 		}
 	}
 	return nil
@@ -889,10 +981,8 @@ func (p *faviconProxy) checkClearMarkerErrLocked() error {
 	markerPath := filepath.Join(p.cacheDir, faviconClearMarkerName)
 	_, err := p.readFileFn(markerPath)
 	if err == nil {
-		p.clearPending = true
+		p.advanceDiskClearIntentLocked()
 		p.clearMarkerChecked = true
-		p.clearMarkerUnverified = false
-		p.syncClearPendingAtomicLocked()
 		return nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -919,8 +1009,15 @@ func (p *faviconProxy) checkClearMarkerLocked() bool {
 	return p.checkClearMarkerErrLocked() == nil
 }
 
-func (p *faviconProxy) finishPhysicalClearLocked() (clearedNow bool, confirmGen uint64) {
-	wasPending := p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.clearIntentAtomic.Load() || p.clearPendingAtomic.Load()
+func (p *faviconProxy) finishPhysicalClearLocked() (clearedNow bool, tok clearConfirmToken) {
+	absorbed := p.absorbedIntentEpoch.Load()
+	if p.clearIntentEpoch.Load() != absorbed {
+		// 物理删除期间同步发布了更新一轮关闭意图：立刻吸收新代次并保持待清理，绝不提前结束。
+		p.absorbPendingDisableLocked()
+		p.syncClearPendingAtomicLocked()
+		return false, clearConfirmToken{}
+	}
+	wasPending := p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.diskClearIntentAtomic.Load() || p.diskClearPendingAtomic.Load()
 	p.clearPending = false
 	p.clearMarkerUnverified = false
 	p.clearMarkerChecked = true
@@ -928,36 +1025,40 @@ func (p *faviconProxy) finishPhysicalClearLocked() (clearedNow bool, confirmGen 
 	if wasPending && p.confirmClearFn != nil {
 		p.clearConfirmPending = true
 		p.clearConfirmGen++
-		confirmGen = p.clearConfirmGen
+		p.clearConfirmIntentEpoch = absorbed
 		p.syncClearPendingAtomicLocked()
-		return true, confirmGen
+		return true, clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: absorbed,
+		}
 	}
 	p.clearConfirmPending = false
+	p.clearConfirmIntentEpoch = 0
 	p.syncClearPendingAtomicLocked()
 	p.clearFailStreak = 0
 	p.nextClearRetryAt = time.Time{}
 	p.lastClearRetryDelay = 0
 	p.signalClearWorker()
-	return wasPending, 0
+	return wasPending, clearConfirmToken{}
 }
 
 // completePendingClearLocked 在 p.diskMu 写锁下执行待清理目录的彻底清除：
 // 先删除全部遗留缓存文件，全部成功后最后删除 .clear-pending 标记并置 ledgerLoaded=true；
 // 任一步失败均保持 clearPending=true、ledgerLoaded=false、记录有界重试退避并启动后台单实例恢复协程，
 // 确保旧文件绝不被重新采纳，且保持 off 时文件系统恢复后仍能自动收敛到物理清空。
-// 当配置了 confirmClearFn 时，物理清空成功后转入 clearConfirmPending=true 并返回 confirmGen，
+// 当配置了 confirmClearFn 时，物理清空成功后转入 clearConfirmPending=true 并返回绑定当前逻辑代次的 clearConfirmToken，
 // 由调用方释放 p.diskMu 后执行持久确认（失败时仅重试确认写而不重新扫描目录）。
-func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, confirmGen uint64, err error) {
+func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, tok clearConfirmToken, err error) {
 	if p.cacheDir == "" {
-		clearedNow, confirmGen = p.finishPhysicalClearLocked()
-		return clearedNow, confirmGen, nil
+		clearedNow, tok = p.finishPhysicalClearLocked()
+		return clearedNow, tok, nil
 	}
 	p.resetLedgerLocked()
 	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			clearedNow, confirmGen = p.finishPhysicalClearLocked()
-			return clearedNow, confirmGen, nil
+			clearedNow, tok = p.finishPhysicalClearLocked()
+			return clearedNow, tok, nil
 		}
 		p.clearPending = true
 		p.clearMarkerUnverified = false
@@ -968,7 +1069,7 @@ func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, confirmGen
 		p.ledgerRecoveryFailures.Add(1)
 		p.logger.Warn("failed to enumerate favicon cache directory during pending clear; old cache remains blocked",
 			"error", err)
-		return false, 0, err
+		return false, clearConfirmToken{}, err
 	}
 	var firstErr error
 	for _, ent := range entries {
@@ -995,7 +1096,7 @@ func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, confirmGen
 		p.ledgerLoaded = false
 		p.recordClearFailureLocked()
 		p.ensureClearRetryWorkerLocked()
-		return false, 0, firstErr
+		return false, clearConfirmToken{}, firstErr
 	}
 	markerPath := filepath.Join(p.cacheDir, faviconClearMarkerName)
 	if rErr := p.removeFileFn(markerPath); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
@@ -1007,10 +1108,10 @@ func (p *faviconProxy) completePendingClearLocked() (clearedNow bool, confirmGen
 		p.ensureClearRetryWorkerLocked()
 		p.ledgerRemoveFailures.Add(1)
 		p.logger.Warn("failed to remove favicon pending clear marker after clearing files", "error", rErr)
-		return false, 0, rErr
+		return false, clearConfirmToken{}, rErr
 	}
-	clearedNow, confirmGen = p.finishPhysicalClearLocked()
-	return clearedNow, confirmGen, nil
+	clearedNow, tok = p.finishPhysicalClearLocked()
+	return clearedNow, tok, nil
 }
 
 func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*FaviconResult, error) {
@@ -1275,7 +1376,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 	// 0. 快速检查是否存在未完成的待清理状态或首次启动标记；常态已核验且无待清理时完全走并发 RLock。
 	//    若正处于持久失败后的有界重试退避期内，直接拒绝旧缓存命中且不触发目录扫描。
 	p.diskMu.RLock()
-	pending := p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.clearIntentAtomic.Load() || p.clearPendingAtomic.Load()
+	pending := p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.ClearIntentPending() || p.ClearPending()
 	needClearCheck := !p.clearMarkerChecked || pending
 	if !needClearCheck {
 		if p.clearGen.Load() != expectedGen {
@@ -1304,10 +1405,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 
 	// 1. 慢路径：首次启动核验 .clear-pending 标记，或在退避期满后合并重试完成待清理/持久确认；
 	//    待清理或待确认期间绝不命中任何旧文件。
-	var (
-		confirmGen  uint64
-		needConfirm bool
-	)
+	var confirmTok clearConfirmToken
 	p.diskMu.Lock()
 	p.absorbPendingDisableLocked()
 	if (!p.clearMarkerChecked || p.clearPending || p.clearConfirmPending) && p.inClearRetryBackoffLocked() {
@@ -1321,33 +1419,35 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 		return nil, false
 	}
 	if p.clearPending {
-		clearedNow, cGen, _ := p.completePendingClearLocked()
+		clearedNow, tok, _ := p.completePendingClearLocked()
 		p.diskMu.Unlock()
-		if clearedNow && cGen > 0 {
-			_, _ = p.runClearConfirm(cGen)
+		if clearedNow && tok.valid() {
+			_, _ = p.runClearConfirm(tok)
 		}
 		return nil, false
 	}
 	if p.clearConfirmPending {
-		needConfirm = true
-		confirmGen = p.clearConfirmGen
+		confirmTok = clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: p.clearConfirmIntentEpoch,
+		}
 	}
 	p.diskMu.Unlock()
 
-	if needConfirm {
-		if _, err := p.runClearConfirm(confirmGen); err != nil {
+	if confirmTok.valid() {
+		if _, err := p.runClearConfirm(confirmTok); err != nil {
 			return nil, false
 		}
 	}
 
 	// 标记已核验且无待清理/待确认，回落至常规并发读路径。
 	p.diskMu.RLock()
-	if p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.clearIntentAtomic.Load() || p.clearPendingAtomic.Load() || p.clearGen.Load() != expectedGen {
+	if p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.ClearIntentPending() || p.ClearPending() || p.clearGen.Load() != expectedGen {
 		p.diskMu.RUnlock()
 		return nil, false
 	}
 	res, expired, ok := p.readDiskFilesLocked(binPath, metaPath)
-	validGen := !p.clearPending && !p.clearMarkerUnverified && !p.clearConfirmPending && !p.clearIntentAtomic.Load() && !p.clearPendingAtomic.Load() && p.clearGen.Load() == expectedGen
+	validGen := !p.clearPending && !p.clearMarkerUnverified && !p.clearConfirmPending && !p.ClearIntentPending() && !p.ClearPending() && p.clearGen.Load() == expectedGen
 	p.diskMu.RUnlock()
 	if !validGen {
 		return nil, false
@@ -1369,7 +1469,7 @@ func (p *faviconProxy) handleExpiredReadDiskCache(stem, binPath, metaPath string
 	// 从读切换到删除必须重新核验：若并发写路径刚替换为新鲜缓存则不得误删，若已进入待清理或代次已变则直接退出。
 	p.diskMu.Lock()
 	defer p.diskMu.Unlock()
-	if p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.clearPendingAtomic.Load() || p.clearGen.Load() != expectedGen {
+	if p.clearPending || p.clearMarkerUnverified || p.clearConfirmPending || p.ClearPending() || p.clearGen.Load() != expectedGen {
 		return nil, false
 	}
 	freshRes, stillExpired, freshOK := p.readDiskFilesLocked(binPath, metaPath)
@@ -1444,42 +1544,45 @@ func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, cont
 		p.diskMu.Unlock()
 		return
 	}
-	var pendingConfirmGen uint64
+	var pendingConfirmTok clearConfirmToken
 	if p.clearPending {
-		clearedNow, cGen, clearErr := p.completePendingClearLocked()
+		clearedNow, tok, clearErr := p.completePendingClearLocked()
 		if clearErr != nil {
 			p.diskMu.Unlock()
 			return
 		}
-		if clearedNow && cGen > 0 {
-			pendingConfirmGen = cGen
+		if clearedNow && tok.valid() {
+			pendingConfirmTok = tok
 		}
 	} else if p.clearConfirmPending {
-		pendingConfirmGen = p.clearConfirmGen
+		pendingConfirmTok = clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: p.clearConfirmIntentEpoch,
+		}
 	}
-	if pendingConfirmGen > 0 {
+	if pendingConfirmTok.valid() {
 		p.diskMu.Unlock()
-		if _, err := p.runClearConfirm(pendingConfirmGen); err != nil {
+		if _, err := p.runClearConfirm(pendingConfirmTok); err != nil {
 			return
 		}
 		p.diskMu.Lock()
-		if p.clearGen.Load() != expectedGen || p.needsClearRecoveryLocked() || p.clearIntentAtomic.Load() {
+		if p.clearGen.Load() != expectedGen || p.needsClearRecoveryLocked() || p.ClearIntentPending() {
 			p.diskMu.Unlock()
 			return
 		}
 	}
 	// 仅在账本成功重建后才允许落盘写入，避免在目录枚举失败、账本低估的状态下继续扩张磁盘缓存。
-	loaded, ledgerConfirmGen := p.ensureLedgerLoadedLocked()
-	if ledgerConfirmGen > 0 {
+	loaded, ledgerConfirmTok := p.ensureLedgerLoadedLocked()
+	if ledgerConfirmTok.valid() {
 		p.diskMu.Unlock()
-		if _, err := p.runClearConfirm(ledgerConfirmGen); err != nil {
+		if _, err := p.runClearConfirm(ledgerConfirmTok); err != nil {
 			return
 		}
 		if !loaded {
 			return
 		}
 		p.diskMu.Lock()
-		if p.clearGen.Load() != expectedGen || p.needsClearRecoveryLocked() || p.clearIntentAtomic.Load() || !p.ledgerLoaded {
+		if p.clearGen.Load() != expectedGen || p.needsClearRecoveryLocked() || p.ClearIntentPending() || !p.ledgerLoaded {
 			p.diskMu.Unlock()
 			return
 		}
@@ -1605,19 +1708,22 @@ func atomicWriteFile(path string, data []byte) error {
 // ensureLedgerLoadedLocked 仅在首次写盘或重启/故障恢复时扫描一次目录，清理上次异常中断遗留的临时文件
 // 与单边孤儿文件（仅 .bin 或仅 .meta），重建有界磁盘账本与最小堆并按 TTL/容量收敛。
 // 仅当目录枚举与基础清理全部成功时才将 ledgerLoaded 置真；失败时保持未加载以便后续自动重试恢复。
-func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint64) {
+func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, tok clearConfirmToken) {
 	if !p.checkClearMarkerLocked() {
-		return false, 0
+		return false, clearConfirmToken{}
 	}
 	if p.clearPending {
-		_, cGen, err := p.completePendingClearLocked()
-		return err == nil, cGen
+		_, cTok, err := p.completePendingClearLocked()
+		return err == nil, cTok
 	}
 	if p.clearConfirmPending {
-		return false, p.clearConfirmGen
+		return false, clearConfirmToken{
+			confirmGen:  p.clearConfirmGen,
+			intentEpoch: p.clearConfirmIntentEpoch,
+		}
 	}
 	if p.ledgerLoaded {
-		return true, 0
+		return true, clearConfirmToken{}
 	}
 	p.resetLedgerLocked()
 
@@ -1625,12 +1731,12 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint6
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			p.ledgerLoaded = true
-			return true, 0
+			return true, clearConfirmToken{}
 		}
 		p.ledgerRecoveryFailures.Add(1)
 		p.logger.Warn("failed to scan favicon cache directory; deferring disk cache writes until recovery",
 			"error", err)
-		return false, 0
+		return false, clearConfirmToken{}
 	}
 
 	type scannedPair struct {
@@ -1649,18 +1755,16 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint6
 		name := ent.Name()
 		if name == faviconClearMarkerName {
 			// 扫描中意外发现遗留待清理标记：立刻转入待清理流程而非采纳旧文件。
-			p.clearPending = true
-			p.clearMarkerUnverified = false
-			p.syncClearPendingAtomicLocked()
-			_, cGen, cErr := p.completePendingClearLocked()
-			return cErr == nil, cGen
+			p.advanceDiskClearIntentLocked()
+			_, cTok, cErr := p.completePendingClearLocked()
+			return cErr == nil, cTok
 		}
 		if strings.HasPrefix(name, ".fav-") {
 			if rErr := p.removeFileFn(filepath.Join(p.cacheDir, name)); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 				p.ledgerRemoveFailures.Add(1)
 				p.logger.Warn("failed to remove leftover favicon temp file; deferring ledger load",
 					"file", name, "error", rErr)
-				return false, 0
+				return false, clearConfirmToken{}
 			}
 			continue
 		}
@@ -1684,7 +1788,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint6
 			p.ledgerRecoveryFailures.Add(1)
 			p.logger.Warn("failed to stat favicon cache file during ledger rebuild",
 				"file", name, "error", infoErr)
-			return false, 0
+			return false, clearConfirmToken{}
 		}
 		sp := byStem[stem]
 		if sp == nil {
@@ -1714,7 +1818,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint6
 			// 清理上次中断遗留的单边孤儿文件或损坏元数据；若删除失败则不宣称已加载，防止低估实际磁盘占用。
 			if !p.removeCachePairLocked(stem) {
 				p.resetLedgerLocked()
-				return false, 0
+				return false, clearConfirmToken{}
 			}
 			continue
 		}
@@ -1732,7 +1836,7 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() (loaded bool, confirmGen uint6
 	heap.Init(&p.ledgerHeap)
 	p.ledgerLoaded = true
 	p.pruneLedgerLocked()
-	return p.ledgerLoaded, 0
+	return p.ledgerLoaded, clearConfirmToken{}
 }
 
 // pruneLedgerLocked 基于最小堆执行「先清过期、超限再按 (cachedAt ASC, stem ASC) 确定性淘汰」：

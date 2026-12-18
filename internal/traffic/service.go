@@ -544,6 +544,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		if override.clearRetryMax > 0 {
 			favOpts.clearRetryMax = override.clearRetryMax
 		}
+		if override.afterRecoverySettledHook != nil {
+			favOpts.afterRecoverySettledHook = override.afterRecoverySettledHook
+		}
 		if override.readDirFn != nil {
 			favOpts.readDirFn = override.readDirFn
 		}
@@ -988,19 +991,24 @@ func (s *Service) persistFaviconClearIntent(ctx context.Context) {
 	}
 }
 
-// clearFaviconMetaIfDone 在 clearMetaMu 串行保护下确认清除 traffic_meta 中的旧待清理标记，
-// 返回底层写错误供 faviconProxy 决定是否保持 clearConfirmPending 并按退避仅重试确认写。
-func (s *Service) clearFaviconMetaIfDone(ctx context.Context) error {
+// clearFaviconMetaIfDone 在 clearMetaMu 串行保护下按逻辑清理代次确认清除 traffic_meta 中的旧待清理标记：
+//   - 若期间已提交新的关闭清理意图或清理代次已推进，则跳过删除并显式返回 clearConfirmSuperseded（绝不返回成功覆写新代状态）；
+//   - 若底层写失败，返回 clearConfirmFailed 与错误，供 faviconProxy 保持 clearConfirmPending 按退避仅重试确认写；
+//   - 仅当同代持久标记成功清除时返回 clearConfirmDone。
+func (s *Service) clearFaviconMetaIfDone(ctx context.Context, expectedEpoch uint64) (clearConfirmOutcome, error) {
 	if s.db == nil || s.favicon == nil {
-		return nil
+		return clearConfirmDone, nil
 	}
 	s.clearMetaMu.Lock()
 	defer s.clearMetaMu.Unlock()
-	if s.favicon.ClearIntentPending() {
-		// 期间已提交新的关闭清理意图，保留 traffic_meta='1'。
-		return nil
+	if s.favicon.ClearIntentPending() || s.favicon.ClearIntentEpoch() != expectedEpoch {
+		// 期间已提交新的关闭清理意图或代次已推进：保留 traffic_meta='1' 并显式回报已被新代取代。
+		return clearConfirmSuperseded, nil
 	}
-	return s.db.SetFaviconClearPending(ctx, false)
+	if err := s.db.SetFaviconClearPending(ctx, false); err != nil {
+		return clearConfirmFailed, err
+	}
+	return clearConfirmDone, nil
 }
 
 // resumeStartupFaviconIfUnchanged 在后台目录核验、旧清理或持久确认全部收敛后，

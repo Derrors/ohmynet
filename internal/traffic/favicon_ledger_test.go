@@ -2766,19 +2766,18 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 		}
 		svc1.Stop()
 
-		// 仅首次标记核验返回 EIO，随后立即恢复；在构造打印启动暂挂告警时等待后台第 2 次核验完成，
-		// 确定性复现「后台恢复早于构造返回」时序，验证零竞态且不丢失恢复通知。
+		// 仅首次标记核验返回 EIO，随后立即恢复；在构造打印启动暂挂告警时等待后台恢复回调真正执行完毕（事件屏障，零固定延时），
+		// 确定性复现「后台恢复回调早于构造返回完成」时序，验证零竞态且不丢失恢复通知。
 		var markerCalls atomic.Int32
-		retrySucceededCh := make(chan struct{})
-		var retryOnce sync.Once
+		settledDoneCh := make(chan struct{})
+		var settledOnce sync.Once
 		logger := slog.New(&testBlockingLogHandler{
 			onWarn: func(msg string) {
 				if strings.Contains(msg, "temporarily paused at startup") {
 					select {
-					case <-retrySucceededCh:
+					case <-settledDoneCh:
 					case <-time.After(2 * time.Second):
 					}
-					time.Sleep(25 * time.Millisecond)
 				}
 			},
 		})
@@ -2795,14 +2794,15 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				FaviconIMBase:  srv.URL,
 				clearRetryBase: time.Millisecond,
 				clearRetryMax:  5 * time.Millisecond,
+				afterRecoverySettledHook: func() {
+					settledOnce.Do(func() { close(settledDoneCh) })
+				},
 				readFileFn: func(path string) ([]byte, error) {
 					if strings.HasSuffix(path, faviconClearMarkerName) {
 						if markerCalls.Add(1) == 1 {
 							return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 						}
-						data, rErr := os.ReadFile(path)
-						retryOnce.Do(func() { close(retrySucceededCh) })
-						return data, rErr
+						return os.ReadFile(path)
 					}
 					return os.ReadFile(path)
 				},
@@ -2814,13 +2814,10 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 		defer svc2.Stop()
 		mux2 := buildMux(t, app, svc2)
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			cfg := svc2.GetFaviconConfig()
-			if cfg.Enabled && cfg.Provider == FaviconProviderFaviconIM && !cfg.CacheClearPending {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-settledDoneCh:
+		default:
+			t.Fatal("background recovery settled callback did not finish before constructor returned")
 		}
 		if cfg := svc2.GetFaviconConfig(); !cfg.Enabled || cfg.Provider != FaviconProviderFaviconIM || cfg.CacheClearPending {
 			t.Fatalf("fast startup recovery before constructor returned lost resume notification: %+v", cfg)
@@ -3189,6 +3186,166 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 		}
 		if cfg := svc2.GetFaviconConfig(); !cfg.Enabled || cfg.Provider != FaviconProviderFaviconIM || cfg.CacheClearPending {
 			t.Fatalf("empty-dir startup confirm recovery failed to restore authorized provider: %+v", cfg)
+		}
+	})
+
+	t.Run("old_confirmation_cannot_clear_new_disable_intent", func(t *testing.T) {
+		for _, mode := range []string{"new_disable_before_confirm_callback", "new_disable_during_confirm_callback"} {
+			t.Run(mode, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write(testValidPNG)
+				}))
+				defer srv.Close()
+
+				rootDir := t.TempDir()
+				cacheDir := filepath.Join(rootDir, "favicons")
+				dbPath := filepath.Join(rootDir, "traffic.db")
+				app, tok := newPBAppAndAdmin(t, filepath.Join(rootDir, "pb_data"))
+				netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+
+				var readDirCalls atomic.Int32
+				svc, err := NewService(ServiceConfig{
+					App:         app,
+					DataRootDir: rootDir,
+					DBPath:      dbPath,
+					NetMgr:      netMgr,
+					UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+					FaviconOptions: &FaviconProxyOptions{
+						CacheDir:       cacheDir,
+						FaviconIMBase:  srv.URL,
+						clearRetryBase: 10 * time.Second,
+						clearRetryMax:  30 * time.Second,
+						readDirFn: func(name string) ([]os.DirEntry, error) {
+							readDirCalls.Add(1)
+							return os.ReadDir(name)
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				defer svc.Stop()
+				mux := buildMux(t, app, svc)
+
+				if rec := doJSON(mux, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+					t.Fatalf("enable: %d %s", rec.Code, rec.Body.String())
+				}
+				if rec := doJSON(mux, tok, http.MethodGet, "/api/traffic/favicon?domain=old-confirm.example.com", ""); rec.Code != http.StatusOK {
+					t.Fatalf("warm cache: %d %s", rec.Code, rec.Body.String())
+				}
+
+				// 1. 阻断首次确认写，让上一轮物理清理完成并停留在 clearConfirmPending=true（长退避不自动触发）。
+				if err := svc.DB().WithWriteTx(context.Background(), func(tx *sql.Tx) error {
+					_, err := tx.Exec(`CREATE TRIGGER test_block_old_confirm_meta_clear BEFORE DELETE ON traffic_meta WHEN OLD.key = 'favicon_clear_pending' BEGIN SELECT RAISE(ABORT, 'simulated confirm block'); END;`)
+					return err
+				}); err != nil {
+					t.Fatalf("install trigger: %v", err)
+				}
+				if rec := doJSON(mux, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"off"}`); rec.Code != http.StatusOK {
+					t.Fatalf("first disable off: %d %s", rec.Code, rec.Body.String())
+				}
+				if !svc.favicon.ClearPending() || svc.favicon.ClearIntentPending() {
+					t.Fatalf("expected physical clear done + confirm pending: clearPending=%v intent=%v",
+						svc.favicon.ClearPending(), svc.favicon.ClearIntentPending())
+				}
+				if err := svc.DB().WithWriteTx(context.Background(), func(tx *sql.Tx) error {
+					_, err := tx.Exec(`DROP TRIGGER test_block_old_confirm_meta_clear`)
+					return err
+				}); err != nil {
+					t.Fatalf("drop trigger: %v", err)
+				}
+
+				// 2. 在下一轮旧确认回调前后安装确定性屏障，记录旧确认期间不得重扫目录且不得擦掉新关闭意图。
+				scansBeforeConfirm := readDirCalls.Load()
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				unlock := func() { releaseOnce.Do(func() { close(release) }) }
+				defer unlock()
+
+				origConfirm := svc.favicon.confirmClearFn
+				var hookedOnce sync.Once
+				var observedOutcome atomic.Int32
+				svc.favicon.confirmClearFn = func(ctx context.Context, expectedEpoch uint64) (clearConfirmOutcome, error) {
+					if mode == "new_disable_before_confirm_callback" {
+						hookedOnce.Do(func() { close(entered) })
+						<-release
+						out, cErr := origConfirm(ctx, expectedEpoch)
+						observedOutcome.Store(int32(out))
+						return out, cErr
+					}
+					out, cErr := origConfirm(ctx, expectedEpoch)
+					observedOutcome.Store(int32(out))
+					hookedOnce.Do(func() { close(entered) })
+					<-release
+					return out, cErr
+				}
+
+				confirmDone := make(chan error, 1)
+				go func() {
+					confirmDone <- svc.favicon.EnsureClearCompleted()
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s: old confirmation did not reach barrier", mode)
+				}
+
+				// 3. 在旧确认尚未返回（且新 ClearCache 尚未推进 clearConfirmGen）时同步发布新一轮关闭意图与持久标记。
+				svc.favicon.disableSyncLocked()
+				svc.persistFaviconClearIntent(context.Background())
+
+				// 4. 放行旧确认并等待返回；EnsureClearCompleted 亦不得对已被取代的确认返回 nil。
+				unlock()
+				var ensureErr error
+				select {
+				case ensureErr = <-confirmDone:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s: EnsureClearCompleted did not return after barrier release", mode)
+				}
+				if !errors.Is(ensureErr, ErrFaviconClearPending) {
+					t.Fatalf("%s: expected ErrFaviconClearPending when confirmation superseded by new disable, got %v", mode, ensureErr)
+				}
+
+				// 5. 核对三态回报、零目录重扫与新关闭意图/持久标记完整保留。
+				wantOutcome := clearConfirmSuperseded
+				if mode == "new_disable_during_confirm_callback" {
+					wantOutcome = clearConfirmDone
+				}
+				if gotOut := clearConfirmOutcome(observedOutcome.Load()); gotOut != wantOutcome {
+					t.Fatalf("%s: unexpected confirm callback outcome = %v, want %v", mode, gotOut, wantOutcome)
+				}
+				if gotScans := readDirCalls.Load(); gotScans != scansBeforeConfirm {
+					t.Fatalf("%s: confirmation unexpectedly re-scanned cache dir: before=%d after=%d", mode, scansBeforeConfirm, gotScans)
+				}
+				if dbPending, err := svc.DB().GetFaviconClearPending(context.Background()); err != nil || !dbPending {
+					t.Fatalf("%s: expected persisted traffic_meta pending=true preserved for new disable, got %v err=%v", mode, dbPending, err)
+				}
+				if !svc.favicon.ClearIntentPending() {
+					t.Fatalf("%s: old confirmation cleared new disable ClearIntentPending()", mode)
+				}
+				if !svc.favicon.ClearPending() {
+					t.Fatalf("%s: old confirmation cleared new disable ClearPending()", mode)
+				}
+				if cfg := svc.GetFaviconConfig(); cfg.Enabled || cfg.Provider != FaviconProviderOff || !cfg.CacheClearPending {
+					t.Fatalf("%s: old confirmation prematurely cleared visible CacheClearPending: %+v", mode, cfg)
+				}
+
+				// 6. 恢复原确认函数并执行新关闭的 ClearCache，验证同代清理与确认最终正常收敛。
+				svc.favicon.confirmClearFn = origConfirm
+				if err := svc.favicon.ClearCache(); err != nil {
+					t.Fatalf("%s: final ClearCache for new disable: %v", mode, err)
+				}
+				if svc.favicon.ClearPending() || svc.favicon.ClearIntentPending() {
+					t.Fatalf("%s: expected converged after final ClearCache: pending=%v intent=%v",
+						mode, svc.favicon.ClearPending(), svc.favicon.ClearIntentPending())
+				}
+				if dbPending, err := svc.DB().GetFaviconClearPending(context.Background()); err != nil || dbPending {
+					t.Fatalf("%s: expected traffic_meta=false after final ClearCache, got %v err=%v", mode, dbPending, err)
+				}
+			})
 		}
 	})
 }
