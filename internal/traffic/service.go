@@ -605,16 +605,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		if dbClearPending {
 			svc.favicon.MarkClearPending()
 		}
+		// 先在 settingsMu 写锁下安全登记启动待恢复目标与设置代次，再调用可能拉起后台恢复协程的 SetProvider：
+		// 即使后台协程在 SetProvider 返回前就完成核验/确认并触发回调，也能看到一致目标且零竞态收敛。
+		svc.settingsMu.Lock()
+		svc.startupPendingProvider = initialSettings.FaviconProvider
+		svc.startupPendingGen = svc.settingsGen
+		svc.settingsMu.Unlock()
 		if err := svc.favicon.SetProvider(initialSettings.FaviconProvider); err != nil {
 			// 启动阶段目录核验、旧清理或持久确认暂不可用时，保留已提交的管理员配置不被改写为 off，
 			// 仅将代理运行态暂时挂起并绑定当前设置代次；待后台恢复完成且期间无新的设置提交时自动恢复生效。
 			logger.Warn("favicon proxy temporarily paused at startup pending cache verification or clear confirmation",
 				"provider", initialSettings.FaviconProvider, "error", err)
-			svc.startupPendingProvider = initialSettings.FaviconProvider
-			svc.startupPendingGen = svc.settingsGen
 			if svc.favicon.ClearIntentPending() {
 				svc.persistFaviconClearIntent(context.Background())
 			}
+			// 若后台恢复已在 SetProvider 返回前提前收敛（ClearPending 变为 false），补做一次幂等恢复避免丢失通知。
+			if !svc.favicon.ClearPending() {
+				svc.resumeStartupFaviconIfUnchanged()
+			}
+		} else {
+			svc.settingsMu.Lock()
+			if svc.startupPendingGen == svc.settingsGen && svc.startupPendingProvider == initialSettings.FaviconProvider {
+				svc.startupPendingProvider = ""
+				svc.startupPendingGen = 0
+			}
+			svc.settingsMu.Unlock()
 		}
 	}
 	svc.ws = newWSServer(svc)
@@ -882,6 +897,15 @@ func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID stri
 // Settings & Status
 // -----------------------------------------------------------------------------
 
+// faviconClearPendingLocked 报告对外可见的待清理/待核验/待持久确认或启动暂挂恢复状态（调用方须持有 s.settingsMu 读锁或写锁）。
+// 只要启动暂挂目标尚未与有效 provider 原子同步恢复，对外始终保持 pending=true，消除「提前退警为已关闭且清空」的观察窗口。
+func (s *Service) faviconClearPendingLocked() bool {
+	if s.favicon != nil && s.favicon.ClearPending() {
+		return true
+	}
+	return s.startupPendingProvider != ""
+}
+
 // GetFaviconConfig 返回只读网站图标开关视图（供已登录用户包括 viewer 查询，零出网请求）。
 // 反映代理当前实际生效状态（含启动临时挂起与待清理/待核验/待持久确认状态）。
 func (s *Service) GetFaviconConfig() FaviconConfigView {
@@ -890,7 +914,7 @@ func (s *Service) GetFaviconConfig() FaviconConfigView {
 	if s.favicon != nil {
 		prov = s.favicon.EffectiveProvider()
 	}
-	clearPending := s.favicon != nil && s.favicon.ClearPending()
+	clearPending := s.faviconClearPendingLocked()
 	s.settingsMu.RUnlock()
 	if prov == "" {
 		prov = FaviconProviderOff
@@ -915,7 +939,7 @@ func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResu
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
 	cfg := s.settings
-	clearPending := s.favicon != nil && s.favicon.ClearPending()
+	clearPending := s.faviconClearPendingLocked()
 	s.settingsMu.RUnlock()
 	return SettingsResponse{
 		Settings:                 cfg.maskedForResponse(),
@@ -984,7 +1008,11 @@ func (s *Service) clearFaviconMetaIfDone(ctx context.Context) error {
 func (s *Service) resumeStartupFaviconIfUnchanged() {
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()
+	s.resumeStartupFaviconLocked()
+}
 
+// resumeStartupFaviconLocked 是后台回调与同步更新失败路径共享的启动暂挂收敛状态机（调用方须已持有 s.settingsWriteMu）。
+func (s *Service) resumeStartupFaviconLocked() {
 	s.colMu.Lock()
 	stopped := s.stopped
 	s.colMu.Unlock()
@@ -1049,20 +1077,30 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 	}
 
 	// 重新启用网站图标代理前必须先完成任何尚未结束的旧缓存清理，避免越过失败清理重建或复用旧缓存。
+	ensuredClear := false
 	if s.favicon != nil && norm.FaviconProvider != FaviconProviderOff {
 		if err := s.favicon.EnsureClearCompleted(); err != nil {
 			return SettingsResponse{}, fmt.Errorf("%w: %w", ErrFaviconClearPending, err)
 		}
+		ensuredClear = true
 	}
 
 	// 先持久化正式设置（唯一事实源）：保存失败时直接返回错误，不写 traffic_meta、不修改内存配置与代理状态，
 	// 防止一次返回 500 的失败关闭请求在重启后留下未提交清理意图并误清有效缓存。
+	// 若上述同步 EnsureClearCompleted 刚刚消耗了启动暂挂的最后一个 pending，则在此复用同一把 settingsWriteMu
+	// 立即补做启动暂挂恢复，避免旧已授权 provider 停留在 off 且后台协程因无 pending 退出。
 	if s.saveSettingsFn != nil {
 		if err := s.saveSettingsFn(norm); err != nil {
+			if ensuredClear {
+				s.resumeStartupFaviconLocked()
+			}
 			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
 		}
 	} else if s.app != nil {
 		if err := settings.Set(s.app, SettingsKey, norm); err != nil {
+			if ensuredClear {
+				s.resumeStartupFaviconLocked()
+			}
 			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
 		}
 	}
@@ -1102,6 +1140,9 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 	s.repo.Router().SetHourlyRetentionDays(norm.RetentionHourlyDays)
 
 	if s.audit != nil {
+		s.settingsMu.RLock()
+		auditClearPending := s.faviconClearPendingLocked()
+		s.settingsMu.RUnlock()
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "traffic.settings.update",
@@ -1116,7 +1157,7 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 				"geoip_mode":                  norm.GeoIPMode,
 				"geoip_auto_download":         norm.GeoIPAutoDownload,
 				"favicon_provider":            norm.FaviconProvider,
-				"favicon_cache_clear_pending": s.favicon != nil && s.favicon.ClearPending(),
+				"favicon_cache_clear_pending": auditClearPending,
 			},
 		})
 	}

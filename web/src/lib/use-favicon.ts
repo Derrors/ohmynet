@@ -201,13 +201,18 @@ export async function fetchFaviconDataURL(
   return promise;
 }
 
+export const FAVICON_CONFIG_PENDING_REFETCH_MS = 5_000;
+
 const DEFAULT_FAVICON_CONFIG: FaviconConfigView = {
   enabled: false,
   provider: "off",
+  cache_clear_pending: false,
 };
 
 /**
  * 查询只读的网站图标开关配置（RequireUser，viewer 可读，零出网）。
+ * 当后端处于待清理、待核验、待持久确认或启动暂挂恢复期（cache_clear_pending=true）时，
+ * 自动按固定周期重新验证，恢复生效或正式关闭收敛后立即停止轮询。
  */
 export function useFaviconConfig(enabled = true) {
   const query = useQuery({
@@ -215,6 +220,10 @@ export function useFaviconConfig(enabled = true) {
     queryFn: () => trafficApi.getFaviconConfig(),
     enabled,
     staleTime: 60_000,
+    refetchInterval: (q) =>
+      q.state.data?.cache_clear_pending
+        ? FAVICON_CONFIG_PENDING_REFETCH_MS
+        : false,
     retry: false,
   });
 

@@ -468,7 +468,11 @@ func (p *faviconProxy) signalClearWorker() {
 }
 
 func (p *faviconProxy) ensureClearRetryWorkerLocked() {
-	if p.diskClosed || p.clearWorkerRunning || p.cacheDir == "" || !p.needsClearRecoveryLocked() {
+	if p.diskClosed || p.clearWorkerRunning || !p.needsClearRecoveryLocked() {
+		return
+	}
+	// 无磁盘缓存目录时仅允许为待持久确认（clearConfirmPending）拉起确认专用退避协程。
+	if p.cacheDir == "" && !p.clearConfirmPending {
 		return
 	}
 	p.clearWorkerRunning = true
@@ -818,6 +822,12 @@ func (p *faviconProxy) ClearCache() error {
 	p.resetLedgerLocked()
 
 	if p.cacheDir == "" {
+		p.absorbPendingDisableLocked()
+		p.clearPending = true
+		p.clearMarkerUnverified = false
+		p.clearConfirmPending = false
+		p.clearConfirmGen++
+		p.syncClearPendingAtomicLocked()
 		clearedNow, confirmGen, _ := p.completePendingClearLocked()
 		p.diskMu.Unlock()
 		if clearedNow && confirmGen > 0 {
