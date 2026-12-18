@@ -7,6 +7,10 @@
 # 宿主机 Unix socket 或本地 DNS 缓存服务隔离；测试不得依赖宿主解析代理。
 #
 # 用法：./tools/ns-run.sh <命令> [参数...]
+# - 定位为非交互测试运行器：每次运行在独立会话与进程组（setsid）中监督执行，
+#   保留调用方标准输入（含管道与终端 FD 0，不触发后台进程组 SIGTTIN）及额外继承文件描述符（如 FD 3+）；
+#   收到 TERM/INT/HUP 时将取消信号传播至整个子作业组并等待组长与同组后代结束（提供有限协作宽限期，
+#   超时后仅对本次子作业组升级 SIGKILL 并等待退出），再读取最终 d0 TX 计数与清理私有环境文件；
 # - 默认/本机模式仅使用无特权用户与网络命名空间（unshare -rn），绝不探测或调用 sudo，失败即退出；
 # - 仅当显式设置 OHMYNET_NS_RUN_ALLOW_SUDO=1（专用于无特权 userns 受限的 CI Runner）时，
 #   才允许使用 sudo -n 以最小可信环境创建隔离网络命名空间，并在配置完成后通过 setpriv
@@ -15,59 +19,208 @@
 # - 两种模式均拒绝以 uid 0 执行测试。
 
 set -euo pipefail
+set +m
 
 TRUSTED_SYSTEM_PATH="/usr/sbin:/sbin:/usr/bin:/bin"
+INNER_CANCEL_GRACE_MS=2000
+OUTER_CANCEL_GRACE_MS=4000
 supervised_pid=""
 supervised_pgid=""
 supervised_cancel_sig=""
+supervised_pgid_signaled=0
+
+signal_to_exit_code() {
+  case "$1" in
+    HUP)  printf '129\n' ;;
+    INT)  printf '130\n' ;;
+    TERM) printf '143\n' ;;
+    *)    printf '143\n' ;;
+  esac
+}
+
+monotonic_ms() {
+  local up_s up_cs now_s
+  if IFS='. ' read -r up_s up_cs _ < /proc/uptime 2>/dev/null; then
+    printf '%s\n' "$((10#${up_s} * 1000 + 10#${up_cs} * 10))"
+    return 0
+  fi
+  now_s=$(PATH="${TRUSTED_SYSTEM_PATH}" date +%s)
+  printf '%s\n' "$((now_s * 1000))"
+}
+
+is_supervised_leader_alive() {
+  local pid=$1
+  local jp
+  [ -n "${pid}" ] || return 1
+  jp=$(jobs -p 2>/dev/null || true)
+  case $'\n'"${jp}"$'\n' in
+    *$'\n'"${pid}"$'\n'*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+is_supervised_group_alive() {
+  local pgid=$1
+  [ -n "${pgid}" ] || return 1
+  kill -0 -- "-${pgid}" 2>/dev/null
+}
 
 forward_supervised_signal() {
   local sig=$1
-  supervised_cancel_sig="${sig}"
+  if [ -z "${supervised_cancel_sig}" ]; then
+    supervised_cancel_sig="${sig}"
+  fi
   if [ -n "${supervised_pgid}" ]; then
-    kill -s "${sig}" -- "-${supervised_pgid}" 2>/dev/null || \
+    if kill -s "${sig}" -- "-${supervised_pgid}" 2>/dev/null; then
+      supervised_pgid_signaled=1
+    elif [ -n "${supervised_pid}" ]; then
       kill -s "${sig}" "${supervised_pid}" 2>/dev/null || true
+    fi
   elif [ -n "${supervised_pid}" ]; then
     kill -s "${sig}" "${supervised_pid}" 2>/dev/null || true
   fi
 }
 
-# run_supervised 在独立子进程组中启动目标命令并保留调用方标准输入，
-# 收到 TERM/INT/HUP 时仅向本次启动的子进程组转发终止信号并等待完全回收。
+# run_supervised 在独立会话与进程组（setsid）中启动目标命令，使用动态分配 FD 保留调用方 stdin
+# 而不覆盖 FD 3+，也不触发后台进程组 SIGTTIN；收到 TERM/INT/HUP（含启动登记窗口内）时
+# 传播取消信号至整个子作业组，等待组长及同组后代在 grace_ms 内协作退出，超时仅对该作业组升级 SIGKILL 并等待退出。
 run_supervised() {
+  local grace_ms=$1
+  shift
+
+  local sup_setsid_bin sup_env_bin sup_sleep_bin
+  sup_setsid_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v setsid || true)
+  sup_env_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v env || true)
+  sup_sleep_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v sleep || true)
+  if [ -z "${sup_setsid_bin}" ]; then
+    echo "ERROR: setsid is required by tools/ns-run.sh" >&2
+    exit 127
+  fi
+  if [ -z "${sup_env_bin}" ]; then
+    echo "ERROR: env is required by tools/ns-run.sh" >&2
+    exit 127
+  fi
+  if [ -z "${sup_sleep_bin}" ]; then
+    echo "ERROR: sleep is required by tools/ns-run.sh" >&2
+    exit 127
+  fi
+
   supervised_pid=""
   supervised_pgid=""
   supervised_cancel_sig=""
+  supervised_pgid_signaled=0
   trap 'forward_supervised_signal TERM' TERM
   trap 'forward_supervised_signal INT' INT
   trap 'forward_supervised_signal HUP' HUP
 
-  exec 3<&0
-  set -m
-  "$@" <&3 3<&- &
-  supervised_pid=$!
-  supervised_pgid="${supervised_pid}"
-  set +m
-  exec 3<&-
+  local cancel_rc=""
+  if [ -n "${supervised_cancel_sig}" ]; then
+    cancel_rc=$(signal_to_exit_code "${supervised_cancel_sig}")
+    return "${cancel_rc}"
+  fi
 
-  local rc=0 wait_rc=0
-  while true; do
+  local stdin_fd=""
+  if [ -e /proc/self/fd/0 ]; then
+    exec {stdin_fd}<&0
+  fi
+
+  if [ -n "${supervised_cancel_sig}" ]; then
+    if [ -n "${stdin_fd}" ]; then
+      exec {stdin_fd}<&-
+    fi
+    cancel_rc=$(signal_to_exit_code "${supervised_cancel_sig}")
+    return "${cancel_rc}"
+  fi
+
+  if [ -n "${stdin_fd}" ]; then
+    (
+      exec <&"${stdin_fd}"
+      exec {stdin_fd}<&-
+      exec "${sup_setsid_bin}" -- "${sup_env_bin}" --default-signal=INT,QUIT,TERM,HUP -- "$@"
+    ) &
+    supervised_pid=$!
+    supervised_pgid="${supervised_pid}"
+    exec {stdin_fd}<&-
+  else
+    (
+      exec "${sup_setsid_bin}" -- "${sup_env_bin}" --default-signal=INT,QUIT,TERM,HUP -- "$@"
+    ) &
+    supervised_pid=$!
+    supervised_pgid="${supervised_pid}"
+  fi
+
+  # 补发在启动窗口（子进程已 fork 至 PID/PGID 刚登记之间）到达的 pending 取消信号。
+  if [ -n "${supervised_cancel_sig}" ]; then
+    forward_supervised_signal "${supervised_cancel_sig}"
+  fi
+
+  local rc=0 wait_rc=0 leader_reaped=0
+  if [ -z "${supervised_cancel_sig}" ]; then
     set +e
     wait "${supervised_pid}"
     wait_rc=$?
     set -e
-    if [ -n "${supervised_cancel_sig}" ] && kill -0 "${supervised_pid}" 2>/dev/null; then
-      continue
+    if [ -z "${supervised_cancel_sig}" ]; then
+      rc=${wait_rc}
+      leader_reaped=1
+      # 若组长已退出但同一作业组内仍有活跃后代，继续等待直至整组结束（期间可响应取消信号）。
+      while [ -z "${supervised_cancel_sig}" ] && is_supervised_group_alive "${supervised_pgid}"; do
+        "${sup_sleep_bin}" 0.02 || true
+      done
     fi
-    rc=${wait_rc}
-    break
-  done
-  if [ -n "${supervised_cancel_sig}" ] && [ -n "${supervised_pgid}" ]; then
-    kill -s "${supervised_cancel_sig}" -- "-${supervised_pgid}" 2>/dev/null || true
   fi
+
+  if [ -n "${supervised_cancel_sig}" ]; then
+    local start_ms now_ms kill_sent=0 leader_alive=0 group_alive=0
+    start_ms=$(monotonic_ms)
+    while true; do
+      if [ "${supervised_pgid_signaled}" -eq 0 ] && is_supervised_group_alive "${supervised_pgid}"; then
+        kill -s "${supervised_cancel_sig}" -- "-${supervised_pgid}" 2>/dev/null || true
+        supervised_pgid_signaled=1
+      fi
+
+      leader_alive=0
+      group_alive=0
+      if [ "${leader_reaped}" -eq 0 ] && is_supervised_leader_alive "${supervised_pid}"; then
+        leader_alive=1
+      fi
+      if is_supervised_group_alive "${supervised_pgid}"; then
+        group_alive=1
+      fi
+
+      if [ "${leader_alive}" -eq 0 ] && [ "${group_alive}" -eq 0 ]; then
+        break
+      fi
+
+      now_ms=$(monotonic_ms)
+      if [ $((now_ms - start_ms)) -ge "${grace_ms}" ]; then
+        kill -s KILL -- "-${supervised_pgid}" 2>/dev/null || true
+        if [ "${leader_alive}" -eq 1 ]; then
+          kill -s KILL "${supervised_pid}" 2>/dev/null || true
+        fi
+        kill_sent=1
+      fi
+
+      "${sup_sleep_bin}" 0.02 || true
+    done
+
+    if [ "${leader_reaped}" -eq 0 ]; then
+      set +e
+      wait "${supervised_pid}"
+      wait_rc=$?
+      set -e
+    fi
+    if [ "${kill_sent}" -ne 0 ] || [ "${wait_rc}" -eq 0 ]; then
+      rc=$(signal_to_exit_code "${supervised_cancel_sig}")
+    else
+      rc=${wait_rc}
+    fi
+  fi
+
   supervised_pid=""
   supervised_pgid=""
-  trap - TERM INT HUP
   return "${rc}"
 }
 
@@ -307,7 +460,7 @@ run_inner() {
     if [ -n "${caller_home}" ]; then
       user_env+=("HOME=${caller_home}")
     fi
-    run_supervised "${unshare_bin}" --user --map-user="${uid}" --map-group="${gid}" -- \
+    run_supervised "${INNER_CANCEL_GRACE_MS}" "${unshare_bin}" --user --map-user="${uid}" --map-group="${gid}" -- \
       "${env_bin}" -- "${user_env[@]}" "$@" || rc=$?
   else
     setpriv_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v setpriv || true)
@@ -319,7 +472,7 @@ run_inner() {
     inner_script_path=$(resolve_script_path)
     # 一次性降权至调用方非 root UID/GID，降权后以最小环境启动内部加载入口再从 0600 私有文件加载白名单环境；
     # 特权父进程不读取该文件，且任何环境变量值（含 *_PROXY）绝不进入命令行参数。
-    run_supervised "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
+    run_supervised "${INNER_CANCEL_GRACE_MS}" "${setpriv_bin}" --reuid="${uid}" --regid="${gid}" --init-groups -- \
       "${env_bin}" -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash "${inner_script_path}" --__ns_run_exec_child__ "${env_file}" -- "$@" || rc=$?
   fi
 
@@ -382,6 +535,11 @@ if ! PATH="${PATH}:${TRUSTED_SYSTEM_PATH}" command -v ip >/dev/null 2>&1; then
   exit 127
 fi
 
+if ! PATH="${PATH}:${TRUSTED_SYSTEM_PATH}" command -v setsid >/dev/null 2>&1; then
+  echo "ERROR: setsid is required by tools/ns-run.sh" >&2
+  exit 127
+fi
+
 script_path=$(resolve_script_path)
 caller_path=${PATH}
 caller_home=${HOME:-}
@@ -418,7 +576,17 @@ trap 'cleanup_env_dir; trap - HUP EXIT; kill -s HUP "$$"' HUP
 
 # 提权阶段严禁使用 sudo -E、严禁将代理或环境变量值写入命令行 argv，亦不向特权解释器传入调用方环境；
 # 白名单环境变量以 NUL 分隔写入 0600 仅属主可读的私有文件，由 setpriv 降权后的子进程读取后立即销毁。
-if sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >/dev/null 2>&1; then
+probe_rc=0
+run_supervised "${INNER_CANCEL_GRACE_MS}" sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >/dev/null 2>&1 || probe_rc=$?
+if [ -n "${supervised_cancel_sig}" ]; then
+  cleanup_env_dir
+  trap - "${supervised_cancel_sig}" EXIT
+  kill -s "${supervised_cancel_sig}" "$$"
+fi
+if [ "${probe_rc}" -eq 0 ]; then
+  trap 'cleanup_env_dir; trap - TERM EXIT; kill -s TERM "$$"' TERM
+  trap 'cleanup_env_dir; trap - INT EXIT; kill -s INT "$$"' INT
+  trap 'cleanup_env_dir; trap - HUP EXIT; kill -s HUP "$$"' HUP
   env_dir=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/ohmynet-ns-run.XXXXXX")
   env_file="${env_dir}/child.env"
   (
@@ -439,7 +607,7 @@ if sudo -n -- /usr/bin/env -i -- "PATH=${TRUSTED_SYSTEM_PATH}" unshare -n true >
   )
 
   rc=0
-  run_supervised sudo -n -- /usr/bin/env -i -- \
+  run_supervised "${OUTER_CANCEL_GRACE_MS}" sudo -n -- /usr/bin/env -i -- \
     "PATH=${TRUSTED_SYSTEM_PATH}" \
     "NS_RUN_INNER_MODE=rootns" \
     unshare -n /bin/bash "${script_path}" --__ns_run_inner__ \
