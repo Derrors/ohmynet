@@ -3278,23 +3278,28 @@ try:
         anc1_dir = mod.create_ancestor_dir(sess_dir, anc1_tok, uid)
         anc2_dir = mod.create_ancestor_dir(sess_dir, anc2_tok, uid)
         try:
-            # 4b-1: 两个祖先，祖先二首次写回执遇合成 EAGAIN，随后恢复。
+            # 4b-1: 两个祖先，在 os.write 层验证单字节不可分割回执写入（无法发生半行短写）及祖先二瞬时 EAGAIN 重试收敛。
             import signal
             mod_ack = load_mod(sys.argv[1])
             mod_ack.sig_r = 99
             recs_retry = mod_ack.create_descendant_markers(sess_dir, [anc1_tok, anc2_tok], uid, self_pid=ppid)
+            orig_os_write_ack = os.write
             try:
                 inst_ack = (ppid, mod_ack.MY_TOKEN)
                 fd1, fd2 = recs_retry[0]["fd"], recs_retry[1]["fd"]
-                orig_write_all_ack = mod_ack.write_all
                 write_counts = {fd1: 0, fd2: 0}
-                def flaky_write_all(fd, data):
+                write_payloads = {fd1: [], fd2: []}
+                def flaky_os_write(fd, data):
                     import errno as _e
-                    write_counts[fd] = write_counts.get(fd, 0) + 1
-                    if fd == fd2 and write_counts[fd] == 1:
-                        raise OSError(_e.EAGAIN, "synthetic transient ack write error")
-                    return orig_write_all_ack(fd, data)
-                mod_ack.write_all = flaky_write_all
+                    if fd in write_counts:
+                        b = bytes(data)
+                        write_counts[fd] += 1
+                        write_payloads[fd].append(b)
+                        assert len(b) == 1 and b == mod_ack.MARKER_ACK_BYTE, f"ack must be single indivisible byte, got {b!r}"
+                        if fd == fd2 and write_counts[fd] == 1:
+                            raise OSError(_e.EAGAIN, "synthetic transient ack write error")
+                    return orig_os_write_ack(fd, data)
+                os.write = flaky_os_write
 
                 class FakeAckBackend:
                     def __init__(self):
@@ -3316,9 +3321,15 @@ try:
                     def poll(self, poller, timeout_sec):
                         self.poll_steps += 1
                         assert self.poll_steps < 20, "ack retry step budget exceeded"
-                        a1 = mod_ack.inspect_descendant_runners(sess_dir, anc1_tok, uid)[1].get(inst_ack, False)
-                        a2 = mod_ack.inspect_descendant_runners(sess_dir, anc2_tok, uid)[1].get(inst_ack, False)
-                        self.snapshots.append((ack_state["cancel_consumed"], ack_state["cancel_ack_done"], a1, a2, len(self.calls), ack_fn_calls["n"]))
+                        r1 = mod_ack.inspect_descendant_runners(sess_dir, anc1_tok, uid)
+                        r2 = mod_ack.inspect_descendant_runners(sess_dir, anc2_tok, uid)
+                        self.snapshots.append((
+                            ack_state["cancel_consumed"],
+                            ack_state["cancel_ack_done"],
+                            r1[0], r1[1].get(inst_ack, False),
+                            r2[0], r2[1].get(inst_ack, False),
+                            len(self.calls), ack_fn_calls["n"],
+                        ))
                         self.now += 0.05
                         if self.poll_steps >= 3 and 610 in self.live:
                             del self.live[610]
@@ -3335,40 +3346,32 @@ try:
                 def ack_fn():
                     ack_fn_calls["n"] += 1
                     return mod_ack.acknowledge_descendant_markers(recs_retry, uid)
-                ack_state = {
-                    "leader_reaped": False,
-                    "leader_rc": 0,
-                    "cancel_forwarded": False,
-                    "cancel_consumed": False,
-                    "cancel_ack_done": False,
-                    "cancel_first_seen": None,
-                    "grace_start": None,
-                    "kill_sent": False,
-                    "broadcast_pgids": set(),
-                    "broadcast_pids": set(),
-                    "directed_delivered": set(),
-                }
+                ack_state = mod_ack.make_reap_state()
                 mod_ack.cancel_sig = signal.SIGTERM
                 mod_ack.reap_subreaper_tree(
                     610, 2.0, fb_ack, lambda: ("none", {}), lambda: False,
                     poller=object(), forced_sig=0, state=ack_state, cancel_ack_fn=ack_fn,
                 )
-                # 第 1 拍：本地已消费，祖先一已回执，祖先二待重试；第 2 拍：重试仅写祖先二并收敛；第 3 拍不再调用 ack_fn。
-                assert fb_ack.snapshots[0] == (True, False, True, False, 1, 1), f"tick1 snapshot={fb_ack.snapshots}"
-                assert fb_ack.snapshots[1] == (True, True, True, True, 1, 2), f"tick2 snapshot={fb_ack.snapshots}"
-                assert fb_ack.snapshots[2] == (True, True, True, True, 1, 2), f"tick3 snapshot={fb_ack.snapshots}"
+                # 第 1 拍：本地已消费，祖先一已回执，祖先二仍为 active+False（绝不沦为 none）且待重试；
+                # 第 2 拍：重试仅写祖先二单字节回执并收敛；第 3 拍不再调用 ack_fn。
+                assert fb_ack.snapshots[0] == (True, False, "active", True, "active", False, 1, 1), f"tick1 snapshot={fb_ack.snapshots}"
+                assert fb_ack.snapshots[1] == (True, True, "active", True, "active", True, 1, 2), f"tick2 snapshot={fb_ack.snapshots}"
+                assert fb_ack.snapshots[2] == (True, True, "active", True, "active", True, 1, 2), f"tick3 snapshot={fb_ack.snapshots}"
                 assert write_counts[fd1] == 1 and write_counts[fd2] == 2, f"unexpected write counts={write_counts}"
-                assert open(recs_retry[0]["path"]).read() == anc1_tok + "\nack\n"
-                assert open(recs_retry[1]["path"]).read() == anc2_tok + "\nack\n"
+                assert write_payloads[fd1] == [b"A"] and write_payloads[fd2] == [b"A", b"A"]
+                assert open(recs_retry[0]["path"]).read() == anc1_tok + "\nA"
+                assert open(recs_retry[1]["path"]).read() == anc2_tok + "\nA"
                 assert fb_ack.calls == [("killpg", 610, signal.SIGTERM)], f"retry must not re-signal child: {fb_ack.calls}"
                 assert recs_retry[0]["fd"] == -1 and recs_retry[1]["fd"] == -1
             finally:
+                os.write = orig_os_write_ack
                 mod_ack.cleanup_descendant_markers(recs_retry)
 
-            # 4b-2: 两个祖先，祖先二遇永久错误（EROFS）应停止重试，不无限循环。
+            # 4b-2: 两个祖先，祖先二遇永久错误（EROFS）应停止重试，且标记文件仍保持合法的未回执活跃状态（不变成 none）。
             mod_perm = load_mod(sys.argv[1])
-            recs_perm = mod_perm.create_descendant_markers(sess_dir, [anc1_tok, anc2_tok], uid)
+            recs_perm = mod_perm.create_descendant_markers(sess_dir, [anc1_tok, anc2_tok], uid, self_pid=ppid)
             try:
+                inst_perm = (ppid, mod_perm.MY_TOKEN)
                 pfd2 = recs_perm[1]["fd"]
                 orig_write_all_perm = mod_perm.write_all
                 def erofs_write_all(fd, data):
@@ -3380,12 +3383,14 @@ try:
                 assert mod_perm.acknowledge_descendant_markers(recs_perm, uid) is True
                 assert recs_perm[0]["acked"] is True and recs_perm[0]["fd"] == -1
                 assert recs_perm[1]["acked"] is False and recs_perm[1]["terminal"] is True and recs_perm[1]["fd"] == -1
+                assert mod_perm.inspect_descendant_runners(sess_dir, anc1_tok, uid) == ("active", {inst_perm: True})
+                assert mod_perm.inspect_descendant_runners(sess_dir, anc2_tok, uid) == ("active", {inst_perm: False})
             finally:
                 mod_perm.cleanup_descendant_markers(recs_perm)
 
             # 4b-3: 同路径被替换为同属主 0600 普通文件时，回执不得写入替换文件，清理也不得误删替换文件。
             mod_swap = load_mod(sys.argv[1])
-            recs_swap = mod_swap.create_descendant_markers(sess_dir, [anc1_tok], uid)
+            recs_swap = mod_swap.create_descendant_markers(sess_dir, [anc1_tok], uid, self_pid=ppid)
             swap_path = recs_swap[0]["path"]
             try:
                 os.unlink(swap_path)
@@ -3401,6 +3406,25 @@ try:
                 mod_swap.cleanup_descendant_markers(recs_swap)
                 if os.path.exists(swap_path):
                     os.unlink(swap_path)
+
+            # 4b-4: 单字节回执格式幂等校验（重复 'A' 仍判 active+True，任意非 'A' 污染后缀判 none）。
+            idem_tok = f"{ppid}-4b4b4b4b"
+            idem_inst = (ppid, idem_tok)
+            idem_path = os.path.join(anc1_dir, f"r.{ppid}.{idem_tok}")
+            try:
+                for content, expected in [
+                    (anc1_tok + "\n", ("active", {idem_inst: False})),
+                    (anc1_tok + "\nA", ("active", {idem_inst: True})),
+                    (anc1_tok + "\nAA", ("active", {idem_inst: True})),
+                    (anc1_tok + "\nacack\n", ("none", {})),
+                ]:
+                    with open(idem_path, "w") as f:
+                        f.write(content)
+                    os.chmod(idem_path, 0o600)
+                    assert mod.inspect_descendant_runners(sess_dir, anc1_tok, uid) == expected, f"content={content!r}"
+            finally:
+                if os.path.exists(idem_path):
+                    os.unlink(idem_path)
         finally:
             shutil.rmtree(anc1_dir, ignore_errors=True)
             shutil.rmtree(anc2_dir, ignore_errors=True)
@@ -4219,8 +4243,8 @@ try:
     assert all(sig != signal.SIGKILL for _, _, sig in outer_be.calls), f"case9b early SIGKILL: {outer_be.calls}"
     assert outer_be.outer_observed_acked is True, "case9b expected outer to observe inner ack on subsequent tick"
     assert inner_state_9b["cancel_consumed"] is True and inner_state_9b["cancel_ack_done"] is True
-    assert inner_marker_content_before_cleanup["text"] == outer_tok_9b + "\nack\n", (
-        f"case9b marker must have exactly one ack line, got {inner_marker_content_before_cleanup['text']!r}"
+    assert inner_marker_content_before_cleanup["text"] == outer_tok_9b + "\nA", (
+        f"case9b marker must have exact single-byte ack, got {inner_marker_content_before_cleanup['text']!r}"
     )
     assert inner_recs_9b[0]["fd"] == -1
     assert inner_child_calls == [("killpg", 650, signal.SIGTERM)], f"case9b inner must forward cancel only once: {inner_child_calls}"

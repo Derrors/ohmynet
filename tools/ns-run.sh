@@ -26,7 +26,7 @@
 #   - 本地消费：单调取消状态贯穿探测、启动、等待、TX 校验与退出清理（清理完成后再裁定最终退出状态），
 #     同一取消请求在单个 runner 实例内只消费一次，重复送达绝不触发二次清理；
 #   - 逐祖先回执：嵌套子 runner 消费取消后，通过本次独占创建的专用描述符并核验对象身份，
-#     向每个祖先的标记分别发布回执（遇瞬时错误仅在剩余兜底窗口内重试未成功的祖先，永久错误或对象失效停止重试）；
+#     向每个祖先的标记分别追加单字节幂等回执（不可分割写，遇瞬时错误仅在剩余兜底窗口内重试未成功的祖先，永久错误或对象失效停止重试）；
 #   - 信号送达与所有权回收：正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环（启动负载前先验证内核子进程枚举能力可用）；
 #     单轮发信号严格依据当前活跃所有权（先确定所有已覆盖归属组各送达一次，再仅向未被覆盖的自有 PID 单发送达，
 #     已回收组长绝不复用旧缓存组号，失败送达不计入已送达），
@@ -67,6 +67,7 @@ ROOTNS_WRAPPER_GRACE_SEC = 3.5
 NESTED_BACKSTOP_SEC = 8.0
 PR_SET_CHILD_SUBREAPER = 36
 MAX_MARKER_BYTES = 256
+MARKER_ACK_BYTE = b"A"
 MAX_ANCESTOR_DESCENDANT_ENTRIES = 64
 
 OWNER_TOKEN_RE = re.compile(r"^[0-9]+-[0-9a-f]{8}$")
@@ -413,7 +414,7 @@ def acknowledge_descendant_markers(marker_records, expected_uid):
             or st.st_nlink == 0
             or st.st_dev != rec.get("dev")
             or st.st_ino != rec.get("ino")
-            or st.st_size + 4 > MAX_MARKER_BYTES
+            or st.st_size + len(MARKER_ACK_BYTE) > MAX_MARKER_BYTES
         ):
             rec["terminal"] = True
             rec["fd"] = -1
@@ -423,7 +424,8 @@ def acknowledge_descendant_markers(marker_records, expected_uid):
                 pass
             continue
         try:
-            write_all(fd, b"ack\n")
+            # 单字节回执在 POSIX write 下不可分割，不存在半行短写污染；遇瞬时错误 0 字节落盘后可安全重试。
+            write_all(fd, MARKER_ACK_BYTE)
         except OSError as exc:
             if exc.errno in TRANSIENT_OPEN_ERRNOS:
                 all_settled = False
@@ -521,10 +523,17 @@ def inspect_descendant_runners(
                     continue
                 if raw is None:
                     continue
-                lines = [ln.strip() for ln in raw.decode("ascii", errors="ignore").splitlines() if ln.strip()]
-                if not lines or lines[0] != owner_token or not all(ln == "ack" for ln in lines[1:]):
+                base_payload = (owner_token + "\n").encode("ascii")
+                if raw == base_payload:
+                    is_acked = False
+                elif (
+                    raw.startswith(base_payload)
+                    and len(raw) > len(base_payload)
+                    and all(b == MARKER_ACK_BYTE[0] for b in raw[len(base_payload):])
+                ):
+                    is_acked = True
+                else:
                     continue
-                is_acked = len(lines) >= 2
                 if pid_active_fn is None:
                     pid_state = check_pid_active_in_proc(pid)
                 else:
