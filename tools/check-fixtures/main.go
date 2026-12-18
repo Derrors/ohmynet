@@ -440,7 +440,7 @@ func isUUIDPrefix24(s string) bool {
 	return true
 }
 
-func emitScanContentWithPolicy(path, content string, baseLine int, policy scanPolicy, ignoredLines map[int]bool, emit func(Violation)) {
+func emitScanContentWithLimits(path, content string, baseLine int, policy scanPolicy, ignoredLines map[int]bool, lim scanLimits, emit func(Violation), onWindow func(int)) {
 	lineNo := baseLine
 	for {
 		nl := strings.IndexByte(content, '\n')
@@ -451,13 +451,60 @@ func emitScanContentWithPolicy(path, content string, baseLine int, policy scanPo
 			line = strings.TrimRight(content, "\r")
 		}
 		if len(line) > 0 || nl >= 0 {
-			emitScanLineWindowWithPolicy(path, lineNo, line, 0, -1, int64(len(line)), policy, ignoredLines, emit)
+			emitScanLineBounded(path, lineNo, line, policy, ignoredLines, lim, emit, onWindow)
 		}
 		if nl < 0 {
 			break
 		}
 		content = content[nl+1:]
 		lineNo++
+	}
+}
+
+func emitScanLineBounded(path string, lineNo int, line string, policy scanPolicy, ignoredLines map[int]bool, lim scanLimits, emit func(Violation), onWindow func(int)) {
+	chunkSize := lim.streamChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = defaultScanLimits.streamChunkBytes
+	}
+	tailMargin := lim.streamTailMargin
+	if tailMargin <= 0 {
+		tailMargin = defaultScanLimits.streamTailMargin
+	}
+	if tailMargin*4 > chunkSize {
+		tailMargin = chunkSize / 4
+	}
+	if len(line) <= chunkSize {
+		if onWindow != nil {
+			onWindow(len(line))
+		}
+		emitScanLineWindowWithPolicy(path, lineNo, line, 0, -1, int64(len(line)), policy, ignoredLines, emit)
+		return
+	}
+	keep := tailMargin * 2
+	var emittedUpTo int64 = -1
+	for base := 0; base < len(line); {
+		end := base + chunkSize
+		if end > len(line) {
+			end = len(line)
+		}
+		window := line[base:end]
+		if onWindow != nil {
+			onWindow(len(window))
+		}
+		var maxEmitEnd int64
+		if end == len(line) {
+			maxEmitEnd = int64(len(line))
+		} else {
+			maxEmitEnd = int64(end - tailMargin)
+		}
+		emitScanLineWindowWithPolicy(path, lineNo, window, int64(base), emittedUpTo, maxEmitEnd, policy, ignoredLines, emit)
+		if maxEmitEnd > emittedUpTo {
+			emittedUpTo = maxEmitEnd
+		}
+		if end == len(line) {
+			break
+		}
+		base = end - keep
 	}
 }
 
@@ -473,7 +520,8 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		return absEnd > minEmitEnd && absEnd <= maxEmitEnd
 	}
 
-	// 1. 先收集窗口内所有 MAC 形态供 IPv6 去重（macAllInWindow），仅对落入发射区间的结果去重上报（macEmitted）。
+	// 1. 逐个前向扫描窗口内所有 MAC 形态（不预建 FindAll 索引切片），收集供 IPv6 去重的 macAllInWindow，
+	// 仅对落入发射区间的结果去重上报（macEmitted）。
 	macAllInWindow := make(map[string]bool)
 	macEmitted := make(map[string]bool)
 	checkMAC := func(val string, end int) {
@@ -500,8 +548,17 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		}
 	}
 
-	for _, idx := range macSepPattern.FindAllStringSubmatchIndex(line, -1) {
-		start, end := idx[2], idx[3]
+	for pos := 0; pos < len(line); {
+		idx := macSepPattern.FindStringSubmatchIndex(line[pos:])
+		if idx == nil {
+			break
+		}
+		start, end := pos+idx[2], pos+idx[3]
+		if idx[1] <= 0 {
+			pos++
+		} else {
+			pos += idx[1]
+		}
 		if start > 0 && isASCIIHex(line[start-1]) {
 			continue
 		}
@@ -510,8 +567,17 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		}
 		checkMAC(line[start:end], end)
 	}
-	for _, idx := range macNoSepPattern.FindAllStringSubmatchIndex(line, -1) {
-		start, end := idx[2], idx[3]
+	for pos := 0; pos < len(line); {
+		idx := macNoSepPattern.FindStringSubmatchIndex(line[pos:])
+		if idx == nil {
+			break
+		}
+		start, end := pos+idx[2], pos+idx[3]
+		if idx[1] <= 0 {
+			pos++
+		} else {
+			pos += idx[1]
+		}
 		if start > 0 && isASCIIAlnum(line[start-1]) {
 			continue
 		}
@@ -529,9 +595,18 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		checkMAC(val, end)
 	}
 
-	// 2. IPv4 匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
-	for _, idx := range ipv4Pattern.FindAllStringSubmatchIndex(line, -1) {
-		start, end := idx[2], idx[3]
+	// 2. IPv4 逐个前向匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
+	for pos := 0; pos < len(line); {
+		idx := ipv4Pattern.FindStringSubmatchIndex(line[pos:])
+		if idx == nil {
+			break
+		}
+		start, end := pos+idx[2], pos+idx[3]
+		if idx[1] <= 0 {
+			pos++
+		} else {
+			pos += idx[1]
+		}
 		if !inEmitWindow(end) {
 			continue
 		}
@@ -567,9 +642,18 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		}
 	}
 
-	// 3. IPv6 匹配（含 ::ffff:a.b.c.d IPv4-mapped 与大写 2001:DB8:...）。
-	for _, idx := range ipv6Pattern.FindAllStringSubmatchIndex(line, -1) {
-		start, end := idx[2], idx[3]
+	// 3. IPv6 逐个前向匹配（含 ::ffff:a.b.c.d IPv4-mapped 与大写 2001:DB8:...）。
+	for pos := 0; pos < len(line); {
+		idx := ipv6Pattern.FindStringSubmatchIndex(line[pos:])
+		if idx == nil {
+			break
+		}
+		start, end := pos+idx[2], pos+idx[3]
+		if idx[1] <= 0 {
+			pos++
+		} else {
+			pos += idx[1]
+		}
 		if !inEmitWindow(end) {
 			continue
 		}
@@ -647,12 +731,12 @@ func hasDigitAndHexLetter(s string) bool {
 	return hasDig && hasHex
 }
 
-// emitGoTestFile 解析单个 *_test.go 中的字符串字面量与注释，发现违规后直接流式回调至 emit（不预建整文件诊断切片）：
+// emitGoTestFileWithLimits 解析单个 *_test.go 中的字符串字面量与注释，按有界窗口逐个前向匹配并直接流式回调至 emit：
 //   - 原始反引号字面量、多行字面量或含 XML/HTML/JSON/HTTP 载荷的内联 fixture 使用与 testdata/ 相同的严格允许名单
 //     （不接受 check-fixtures:ignore 整行豁免）；
 //   - 其余单行字面量与注释采用单行测试向量策略，拦截非保留公网 IP、非 192.168.1.0/24 私网 IP 与真实厂商 MAC；
 //   - 仅单行测试向量支持同行 `// check-fixtures:ignore` 显式豁免注释。
-func emitGoTestFile(path string, src []byte, emit func(Violation)) error {
+func emitGoTestFileWithLimits(path string, src []byte, lim scanLimits, emit func(Violation), onWindow func(int)) error {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
@@ -672,7 +756,7 @@ func emitGoTestFile(path string, src []byte, emit func(Violation)) error {
 	for _, cg := range f.Comments {
 		for _, c := range cg.List {
 			startLine := fset.Position(c.Pos()).Line
-			emitScanContentWithPolicy(path, c.Text, startLine, policyTestVector, ignoredLines, emit)
+			emitScanContentWithLimits(path, c.Text, startLine, policyTestVector, ignoredLines, lim, emit, onWindow)
 		}
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -697,7 +781,7 @@ func emitGoTestFile(path string, src []byte, emit func(Violation)) error {
 		} else {
 			lineIgnores = ignoredLines
 		}
-		emitScanContentWithPolicy(path, val, startLine, policy, lineIgnores, emit)
+		emitScanContentWithLimits(path, val, startLine, policy, lineIgnores, lim, emit, onWindow)
 		return true
 	})
 	return nil
@@ -719,11 +803,11 @@ func isInlineFixtureLiteral(rawToken, unquoted string) bool {
 	return false
 }
 
-// emitTSTestFile 扫描前端 *.test.ts / *.test.tsx 测试文件，发现违规后直接流式回调至 emit（不预建整文件诊断切片）：
+// emitTSTestFileWithLimits 扫描前端 *.test.ts / *.test.tsx 测试文件，按有界窗口逐个前向匹配并直接流式回调至 emit：
 //   - 模板字面量、多行字符串、结构化载荷字面量、对象字面量（如 mock 响应对象）内的值以及非字符串/JSX 文本
 //     执行最严格的 policyStrictFixture 策略（不接受整行 check-fixtures:ignore 豁免）；
 //   - 对象字面量之外的单行字符串测试向量与注释执行 policyTestVector 策略，支持同行 `check-fixtures:ignore`。
-func emitTSTestFile(path string, src []byte, emit func(Violation)) {
+func emitTSTestFileWithLimits(path string, src []byte, lim scanLimits, emit func(Violation), onWindow func(int)) {
 	type tsSpan struct {
 		text      string
 		startLine int
@@ -1002,74 +1086,90 @@ func emitTSTestFile(path string, src []byte, emit func(Violation)) {
 		if sp.policy == policyTestVector {
 			lineIgnores = ignoredLines
 		}
-		emitScanContentWithPolicy(path, sp.text, sp.startLine, sp.policy, lineIgnores, emit)
+		emitScanContentWithLimits(path, sp.text, sp.startLine, sp.policy, lineIgnores, lim, emit, onWindow)
 	}
 }
 
-// emitPrivateKeys 检查文件内容是否包含 PEM / OpenSSH / PGP 私钥头，发现违规后直接流式回调至 emit（不预建切片）。
-// 非 Go 测试文件（含源码、脚本、前端测试、锁文件、配置、文档、testdata/fixtures）对任意私钥头零容忍；
-// Go 测试文件对强类型私钥头（RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP）零容忍，
-// 对通用 BEGIN PRIVATE KEY 则拦截携带真实 base64 密钥体（≥20 base64 字符或解码 ≥16B）的字面量，
-// 同时放行既有脱敏单测里的极短占位串（如 TEST、SYNTHETIC-KEY、TUlJQg==）。
-func emitPrivateKeys(path string, raw []byte, isGoTestFile bool, emit func(Violation)) {
+type privateKeyScanStats struct {
+	headerRegexCalls    int
+	payloadBytesScanned int
+}
+
+// emitPrivateKeysWithStats 单次前向扫描文件内容中的 PEM / OpenSSH / PGP 私钥头，发现违规后直接流式回调至 emit。
+// 每次仅向前预读下一个私钥头位置且直接复用（不预建 FindAll 位置切片）；
+// 对 Go 测试文件中的通用 BEGIN PRIVATE KEY，仅检查当前头到下一个头（且最多跨 6 行、遇到 -----END 即停）之间的专属区间，
+// 保证整文件 O(N) 前向工作量，同一批后缀字节绝不被多个头重复扫描。
+func emitPrivateKeysWithStats(path string, raw []byte, isGoTestFile bool, emit func(Violation), stats *privateKeyScanStats) {
 	if len(raw) == 0 || isLikelyBinary(raw) {
 		return
 	}
 	content := string(raw)
-	if !privateKeyHeaderPattern.MatchString(content) {
+
+	findNext := func(from int) []int {
+		if from >= len(content) {
+			return nil
+		}
+		if stats != nil {
+			stats.headerRegexCalls++
+		}
+		loc := privateKeyHeaderPattern.FindStringIndex(content[from:])
+		if loc == nil {
+			return nil
+		}
+		return []int{from + loc[0], from + loc[1]}
+	}
+
+	loc := findNext(0)
+	if loc == nil {
 		return
 	}
 
 	lineNo := 1
-	for pos := 0; pos <= len(content); {
-		nl := strings.IndexByte(content[pos:], '\n')
-		lineEnd := len(content)
-		nextPos := len(content) + 1
-		if nl >= 0 {
-			lineEnd = pos + nl
-			nextPos = lineEnd + 1
+	countedUpTo := 0
+	for loc != nil {
+		matchStart, matchEnd := loc[0], loc[1]
+		lineNo += strings.Count(content[countedUpTo:matchStart], "\n")
+		countedUpTo = matchStart
+		match := content[matchStart:matchEnd]
+
+		if !isGoTestFile {
+			emit(Violation{
+				Path:   path,
+				Line:   lineNo,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "PEM/OpenSSH private key header is forbidden in repository",
+			})
+			loc = findNext(matchEnd)
+			continue
 		}
-		line := content[pos:lineEnd]
-		if locs := privateKeyHeaderPattern.FindAllStringIndex(line, -1); len(locs) > 0 {
-			for _, loc := range locs {
-				match := line[loc[0]:loc[1]]
-				if !isGoTestFile {
-					emit(Violation{
-						Path:   path,
-						Line:   lineNo,
-						Kind:   "private-key",
-						Value:  match,
-						Reason: "PEM/OpenSSH private key header is forbidden in repository",
-					})
-					continue
-				}
-				if typedPrivateKeyHeaderPattern.MatchString(match) {
-					emit(Violation{
-						Path:   path,
-						Line:   lineNo,
-						Kind:   "private-key",
-						Value:  match,
-						Reason: "typed PEM/OpenSSH private key header is forbidden in repository",
-					})
-					continue
-				}
-				// 通用 BEGIN PRIVATE KEY 出现在 *_test.go 中时，向后最多取 6 行检查是否携带真实 base64 密钥体。
-				snippet := takeUpToLines(content[pos+loc[0]:], 6)
-				// 展开 Go 字符串字面量中的 \n 以便按行检查载荷。
-				expanded := strings.ReplaceAll(snippet, `\n`, "\n")
-				if hasRealKeyPayload(expanded) {
-					emit(Violation{
-						Path:   path,
-						Line:   lineNo,
-						Kind:   "private-key",
-						Value:  match,
-						Reason: "PEM private key payload is forbidden in repository",
-					})
-				}
-			}
+		if typedPrivateKeyHeaderPattern.MatchString(match) {
+			emit(Violation{
+				Path:   path,
+				Line:   lineNo,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "typed PEM/OpenSSH private key header is forbidden in repository",
+			})
+			loc = findNext(matchEnd)
+			continue
 		}
-		pos = nextPos
-		lineNo++
+		nextLoc := findNext(matchEnd)
+		segLimit := len(content)
+		if nextLoc != nil && nextLoc[0] < segLimit {
+			segLimit = nextLoc[0]
+		}
+		seg := takeUpToLines(content[matchEnd:segLimit], 6)
+		if hasRealKeyPayloadInSegment(seg, stats) {
+			emit(Violation{
+				Path:   path,
+				Line:   lineNo,
+				Kind:   "private-key",
+				Value:  match,
+				Reason: "PEM private key payload is forbidden in repository",
+			})
+		}
+		loc = nextLoc
 	}
 }
 
@@ -1090,8 +1190,18 @@ func takeUpToLines(s string, maxLines int) string {
 }
 
 func emitPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff, minEmitEnd, maxEmitEnd int64, emit func(Violation)) {
-	for _, idx := range privateKeyHeaderPattern.FindAllStringIndex(window, -1) {
-		absEnd := baseOff + int64(idx[1])
+	for pos := 0; pos < len(window); {
+		idx := privateKeyHeaderPattern.FindStringIndex(window[pos:])
+		if idx == nil {
+			break
+		}
+		start, end := pos+idx[0], pos+idx[1]
+		if idx[1] <= 0 {
+			pos++
+		} else {
+			pos = end
+		}
+		absEnd := baseOff + int64(end)
 		if absEnd <= minEmitEnd || absEnd > maxEmitEnd {
 			continue
 		}
@@ -1099,33 +1209,70 @@ func emitPrivateKeyWindowNonTest(path string, lineNo int, window string, baseOff
 			Path:   path,
 			Line:   lineNo,
 			Kind:   "private-key",
-			Value:  window[idx[0]:idx[1]],
+			Value:  window[start:end],
 			Reason: "PEM/OpenSSH private key header is forbidden in repository",
 		})
 	}
 }
 
-func hasRealKeyPayload(expanded string) bool {
-	loc := privateKeyHeaderPattern.FindStringIndex(expanded)
-	if loc == nil {
-		return false
+func indexEndMarkerFold(s string) int {
+	const needle = "-----END"
+	for i := 0; i+len(needle) <= len(s); i++ {
+		if s[i] == '-' && strings.EqualFold(s[i:i+len(needle)], needle) {
+			return i
+		}
 	}
-	rest := expanded[loc[1]:]
-	if endIdx := strings.Index(strings.ToUpper(rest), "-----END"); endIdx >= 0 {
-		rest = rest[:endIdx]
+	return -1
+}
+
+func isPayloadSepAt(s string, i int) bool {
+	switch s[i] {
+	case ' ', '\t', '\r', '\n', '\v', '\f':
+		return true
+	case '\\':
+		if i+1 < len(s) {
+			switch s[i+1] {
+			case 'n', 'r', 't':
+				return true
+			}
+		}
 	}
-	for _, seg := range strings.Fields(rest) {
-		seg = strings.Trim(seg, "\"'`\\,;)}]")
-		if !base64KeyPayloadPattern.MatchString(seg) {
+	return false
+}
+
+func hasRealKeyPayloadInSegment(seg string, stats *privateKeyScanStats) bool {
+	if endIdx := indexEndMarkerFold(seg); endIdx >= 0 {
+		if stats != nil {
+			stats.payloadBytesScanned += endIdx + len("-----END")
+		}
+		seg = seg[:endIdx]
+	} else if stats != nil {
+		stats.payloadBytesScanned += len(seg)
+	}
+	for i := 0; i < len(seg); {
+		if isPayloadSepAt(seg, i) {
+			if seg[i] == '\\' && i+1 < len(seg) {
+				i += 2
+			} else {
+				i++
+			}
 			continue
 		}
-		if decoded, err := base64.StdEncoding.DecodeString(seg); err == nil && len(decoded) >= 16 {
+		start := i
+		for i < len(seg) && !isPayloadSepAt(seg, i) {
+			i++
+		}
+		tok := strings.Trim(seg[start:i], "\"'`\\,;)}]")
+		if !base64KeyPayloadPattern.MatchString(tok) {
+			continue
+		}
+		if decoded, err := base64.StdEncoding.DecodeString(tok); err == nil && len(decoded) >= 16 {
 			return true
 		}
-		if decoded, err := base64.RawStdEncoding.DecodeString(seg); err == nil && len(decoded) >= 16 {
+		if decoded, err := base64.RawStdEncoding.DecodeString(tok); err == nil && len(decoded) >= 16 {
 			return true
 		}
-		if len(seg) >= 32 {
+		if len(tok) >= 32 {
 			return true
 		}
 	}
@@ -1288,17 +1435,17 @@ func scanRootsWithLimits(roots []string, lim scanLimits) (ScanReport, error) {
 				if readErr != nil {
 					return fmt.Errorf("read %s: %w", path, readErr)
 				}
-				if pErr := emitGoTestFile(path, raw, report.record); pErr != nil {
+				if pErr := emitGoTestFileWithLimits(path, raw, lim, report.record, nil); pErr != nil {
 					return fmt.Errorf("parse %s: %w", path, pErr)
 				}
-				emitPrivateKeys(path, raw, true, report.record)
+				emitPrivateKeysWithStats(path, raw, true, report.record, nil)
 			case isTSTestFile(sl):
 				raw, readErr := readBoundedWholeFile(fullReader, info.Size(), lim.maxASTFileBytes, path)
 				if readErr != nil {
 					return fmt.Errorf("read %s: %w", path, readErr)
 				}
-				emitTSTestFile(path, raw, report.record)
-				emitPrivateKeys(path, raw, false, report.record)
+				emitTSTestFileWithLimits(path, raw, lim, report.record, nil)
+				emitPrivateKeysWithStats(path, raw, false, report.record, nil)
 			default:
 				if lim.maxStreamFileBytes > 0 && info.Size() > lim.maxStreamFileBytes {
 					return fmt.Errorf("scan %s: exceeds stream scan size limit (%d bytes)", path, lim.maxStreamFileBytes)

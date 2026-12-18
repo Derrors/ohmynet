@@ -18,19 +18,19 @@ import (
 
 func ScanContent(path, content string) []Violation {
 	var rep ScanReport
-	emitScanContentWithPolicy(path, content, 1, policyStrictFixture, nil, rep.record)
+	emitScanContentWithLimits(path, content, 1, policyStrictFixture, nil, defaultScanLimits, rep.record, nil)
 	return rep.Samples
 }
 
 func ScanGeneralText(path, content string) []Violation {
 	var rep ScanReport
-	emitScanContentWithPolicy(path, content, 1, policyGeneralText, nil, rep.record)
+	emitScanContentWithLimits(path, content, 1, policyGeneralText, nil, defaultScanLimits, rep.record, nil)
 	return rep.Samples
 }
 
 func ScanGoTestFile(path string, src []byte) ([]Violation, error) {
 	var rep ScanReport
-	if err := emitGoTestFile(path, src, rep.record); err != nil {
+	if err := emitGoTestFileWithLimits(path, src, defaultScanLimits, rep.record, nil); err != nil {
 		return nil, err
 	}
 	return rep.Samples, nil
@@ -38,13 +38,13 @@ func ScanGoTestFile(path string, src []byte) ([]Violation, error) {
 
 func ScanTSTestFile(path string, src []byte) []Violation {
 	var rep ScanReport
-	emitTSTestFile(path, src, rep.record)
+	emitTSTestFileWithLimits(path, src, defaultScanLimits, rep.record, nil)
 	return rep.Samples
 }
 
 func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
 	var rep ScanReport
-	emitPrivateKeys(path, raw, isGoTestFile, rep.record)
+	emitPrivateKeysWithStats(path, raw, isGoTestFile, rep.record, nil)
 	return rep.Samples
 }
 
@@ -739,26 +739,275 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 
 		t.Run("go_test_file_12_matches_cap_3", func(t *testing.T) {
 			verifyBoundedPath(t, "many_test.go", goSrc, "ipv4", func(emit func(Violation)) error {
-				return emitGoTestFile("many_test.go", goSrc, emit)
+				return emitGoTestFileWithLimits("many_test.go", goSrc, defaultScanLimits, emit, nil)
 			})
 		})
 		t.Run("ts_test_file_12_matches_cap_3", func(t *testing.T) {
 			verifyBoundedPath(t, "many.test.tsx", tsSrc, "ipv4", func(emit func(Violation)) error {
-				emitTSTestFile("many.test.tsx", tsSrc, emit)
+				emitTSTestFileWithLimits("many.test.tsx", tsSrc, defaultScanLimits, emit, nil)
 				return nil
 			})
 		})
 		t.Run("private_keys_payloadless_12_matches_cap_3", func(t *testing.T) {
 			verifyBoundedPath(t, "keys.test.tsx", keyTSSrc, "private-key", func(emit func(Violation)) error {
-				emitPrivateKeys("keys.test.tsx", keyTSSrc, false, emit)
+				emitPrivateKeysWithStats("keys.test.tsx", keyTSSrc, false, emit, nil)
 				return nil
 			})
 		})
 		t.Run("private_keys_go_test_typed_12_matches_cap_3", func(t *testing.T) {
 			verifyBoundedPath(t, "keys_test.go", keyGoSrc, "private-key", func(emit func(Violation)) error {
-				emitPrivateKeys("keys_test.go", keyGoSrc, true, emit)
+				emitPrivateKeysWithStats("keys_test.go", keyGoSrc, true, emit, nil)
 				return nil
 			})
+		})
+	})
+
+	// 5b. 单条长物理行多匹配：验证 Go AST、TS 与私钥分支按有界窗口逐个产生匹配，且通用私钥头后缀仅单遍线性扫描。
+	t.Run("single_line_multi_match_bounded_windows_and_linear_private_key_scan", func(t *testing.T) {
+		const (
+			wantTotal = 12
+			sampleCap = 3
+		)
+		smallLim := scanLimits{
+			streamChunkBytes:     128,
+			streamTailMargin:     32,
+			maxStreamFileBytes:   64 * 1024,
+			maxASTFileBytes:      64 * 1024,
+			maxDiagnosticSamples: sampleCap,
+		}
+
+		t.Run("go_test_single_long_line_12_matches_bounded_windows", func(t *testing.T) {
+			var parts []string
+			parts = append(parts, "ok=198.51.100.1")
+			for i := 1; i <= wantTotal; i++ {
+				parts = append(parts, fmt.Sprintf("entry_%02d_pad_xxxx=10.0.2.%d", i, i))
+			}
+			singleLine := strings.Join(parts, " | ")
+			goSrc := []byte("package oneline_test\nfunc TestOneLine() {\n\t_ = `" + singleLine + "`\n}\n")
+
+			rep := ScanReport{SampleLimit: sampleCap}
+			var windowCount, maxWindowLen, firstEmitAtWindow int
+			err := emitGoTestFileWithLimits("oneline_test.go", goSrc, smallLim, func(v Violation) {
+				if firstEmitAtWindow == 0 {
+					firstEmitAtWindow = windowCount
+				}
+				rep.record(v)
+			}, func(wLen int) {
+				windowCount++
+				if wLen > maxWindowLen {
+					maxWindowLen = wLen
+				}
+			})
+			if err != nil {
+				t.Fatalf("emitGoTestFileWithLimits: %v", err)
+			}
+			if rep.TotalViolations != wantTotal || len(rep.Samples) != sampleCap || !rep.Truncated {
+				t.Fatalf("expected total=%d samples=%d truncated=true, got %+v", wantTotal, sampleCap, rep)
+			}
+			if windowCount <= 2 || maxWindowLen > smallLim.streamChunkBytes {
+				t.Fatalf("expected multiple bounded windows (<=%d bytes), got count=%d maxWindowLen=%d",
+					smallLim.streamChunkBytes, windowCount, maxWindowLen)
+			}
+			if firstEmitAtWindow <= 0 || firstEmitAtWindow >= windowCount {
+				t.Fatalf("expected incremental emission before final window (firstEmitAtWindow=%d, windowCount=%d)",
+					firstEmitAtWindow, windowCount)
+			}
+
+			tmp := t.TempDir()
+			if err := os.WriteFile(filepath.Join(tmp, "oneline_test.go"), goSrc, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rootRep, err := scanRootsWithLimits([]string{tmp}, smallLim)
+			if err != nil {
+				t.Fatalf("scanRootsWithLimits: %v", err)
+			}
+			if rootRep.TotalViolations != wantTotal || len(rootRep.Samples) != sampleCap || !rootRep.Truncated {
+				t.Fatalf("root scan mismatch: %+v", rootRep)
+			}
+			var outBuf, errBuf bytes.Buffer
+			if code := writeScanResult(&outBuf, &errBuf, rootRep); code != 1 {
+				t.Fatalf("expected exit 1, got %d", code)
+			}
+			if !strings.Contains(errBuf.String(), "showing 3 of 12 total privacy violation(s)") {
+				t.Fatalf("expected truncation summary in stderr, got:\n%s", errBuf.String())
+			}
+		})
+
+		t.Run("ts_test_single_long_line_12_matches_bounded_windows", func(t *testing.T) {
+			var parts []string
+			parts = append(parts, "allowed=198.51.100.2,00:00:5e:00:53:01")
+			for i := 1; i <= 6; i++ {
+				parts = append(parts, fmt.Sprintf("ip_%02d_pad_xxxx=10.0.3.%d", i, i))
+			}
+			for i := 1; i <= 6; i++ {
+				parts = append(parts, fmt.Sprintf("mac_%02d_pad_xxx=aa:bb:cc:dd:ee:%02x", i, i))
+			}
+			singleLine := strings.Join(parts, " ; ")
+			tsSrc := []byte("export const fixture = { raw: \"" + singleLine + "\" };\n")
+
+			rep := ScanReport{SampleLimit: sampleCap}
+			var windowCount, maxWindowLen, firstEmitAtWindow int
+			emitTSTestFileWithLimits("oneline.test.tsx", tsSrc, smallLim, func(v Violation) {
+				if firstEmitAtWindow == 0 {
+					firstEmitAtWindow = windowCount
+				}
+				rep.record(v)
+			}, func(wLen int) {
+				windowCount++
+				if wLen > maxWindowLen {
+					maxWindowLen = wLen
+				}
+			})
+			if rep.TotalViolations != wantTotal || len(rep.Samples) != sampleCap || !rep.Truncated {
+				t.Fatalf("expected total=%d samples=%d truncated=true, got %+v", wantTotal, sampleCap, rep)
+			}
+			if windowCount <= 2 || maxWindowLen > smallLim.streamChunkBytes {
+				t.Fatalf("expected multiple bounded windows (<=%d bytes), got count=%d maxWindowLen=%d",
+					smallLim.streamChunkBytes, windowCount, maxWindowLen)
+			}
+			if firstEmitAtWindow <= 0 || firstEmitAtWindow >= windowCount {
+				t.Fatalf("expected incremental emission before final window (firstEmitAtWindow=%d, windowCount=%d)",
+					firstEmitAtWindow, windowCount)
+			}
+
+			tmp := t.TempDir()
+			if err := os.WriteFile(filepath.Join(tmp, "oneline.test.tsx"), tsSrc, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rootRep, err := scanRootsWithLimits([]string{tmp}, smallLim)
+			if err != nil {
+				t.Fatalf("scanRootsWithLimits: %v", err)
+			}
+			if rootRep.TotalViolations != wantTotal || len(rootRep.Samples) != sampleCap || !rootRep.Truncated {
+				t.Fatalf("root scan mismatch: %+v", rootRep)
+			}
+			var outBuf, errBuf bytes.Buffer
+			if code := writeScanResult(&outBuf, &errBuf, rootRep); code != 1 {
+				t.Fatalf("expected exit 1, got %d", code)
+			}
+			if !strings.Contains(errBuf.String(), "showing 3 of 12 total privacy violation(s)") {
+				t.Fatalf("expected truncation summary in stderr, got:\n%s", errBuf.String())
+			}
+		})
+
+		t.Run("private_key_single_line_generic_headers_linear_forward_work", func(t *testing.T) {
+			// A) 同一物理行含 12 个通用 BEGIN PRIVATE KEY 占位头 + 4 KiB 共享无害后缀（无 END 标记）：
+			//    必须零误报，且整行载荷扫描字节严格 <= len(raw)（单遍前向 O(N)，绝不为每个头重扫 4 KiB 后缀）。
+			var benignLine strings.Builder
+			benignLine.WriteString("package linear_test\nconst s = `")
+			for i := 0; i < wantTotal; i++ {
+				benignLine.WriteString("-----BEGIN PRIVATE KEY----- placeholder ")
+			}
+			benignLine.WriteString(strings.Repeat("note ", 820))
+			benignLine.WriteString("`\n")
+			benignRaw := []byte(benignLine.String())
+
+			var benignRep ScanReport
+			var benignStats privateKeyScanStats
+			emitPrivateKeysWithStats("linear_benign_test.go", benignRaw, true, benignRep.record, &benignStats)
+			if benignRep.TotalViolations != 0 {
+				t.Fatalf("expected 0 violations for placeholder generic headers, got %+v", benignRep)
+			}
+			if benignStats.headerRegexCalls != wantTotal+1 {
+				t.Fatalf("expected %d forward header regex calls (12 hits + 1 terminating nil), got %d",
+					wantTotal+1, benignStats.headerRegexCalls)
+			}
+			if benignStats.payloadBytesScanned > len(benignRaw) {
+				t.Fatalf("expected linear forward payload work <= %d bytes, got %d bytes (quadratic suffix rescan)",
+					len(benignRaw), benignStats.payloadBytesScanned)
+			}
+
+			// B) 同一物理行混排 12 个带真实 PKCS8 Base64 载荷的通用头与 2 个短占位头（*_test.go）：
+			//    必须精确命中 12 个（放行 2 个占位）、首条在最多 1 次前瞻后即刻发出、整文件载荷扫描字节 <= len(raw)。
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatalf("generate ed25519 key: %v", err)
+			}
+			pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+			if err != nil {
+				t.Fatalf("marshal pkcs8: %v", err)
+			}
+			privB64 := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(
+				string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})),
+				"-----BEGIN PRIVATE KEY-----\n"), "-----END PRIVATE KEY-----\n"))
+			privB64 = strings.ReplaceAll(privB64, "\n", "")
+
+			var mixedLine strings.Builder
+			mixedLine.WriteString("package linear_real_test\nconst s = `")
+			mixedLine.WriteString("-----BEGIN PRIVATE KEY----- TEST -----END PRIVATE KEY----- ")
+			for i := 0; i < wantTotal; i++ {
+				mixedLine.WriteString("-----BEGIN PRIVATE KEY----- ")
+				mixedLine.WriteString(privB64)
+				mixedLine.WriteString(" -----END PRIVATE KEY----- ")
+			}
+			mixedLine.WriteString("-----BEGIN PRIVATE KEY----- REDACTED -----END PRIVATE KEY-----`\n")
+			mixedRaw := []byte(mixedLine.String())
+
+			mixedRep := ScanReport{SampleLimit: sampleCap}
+			var mixedStats privateKeyScanStats
+			var callsAtFirstEmit int
+			emitPrivateKeysWithStats("linear_real_test.go", mixedRaw, true, func(v Violation) {
+				if callsAtFirstEmit == 0 {
+					callsAtFirstEmit = mixedStats.headerRegexCalls
+				}
+				mixedRep.record(v)
+			}, &mixedStats)
+			if mixedRep.TotalViolations != wantTotal || len(mixedRep.Samples) != sampleCap || !mixedRep.Truncated {
+				t.Fatalf("expected total=%d samples=%d truncated=true, got %+v", wantTotal, sampleCap, mixedRep)
+			}
+			// 首个占位头消费 2 次 regex（自身+下一个），随后第 1 个真实头在消费第 3 次 regex（下一个前瞻）后立即发射，远小于全部 15 次。
+			if callsAtFirstEmit <= 0 || callsAtFirstEmit > 3 {
+				t.Fatalf("expected immediate streaming emit after 1-header lookahead (callsAtFirstEmit=%d, totalCalls=%d)",
+					callsAtFirstEmit, mixedStats.headerRegexCalls)
+			}
+			if mixedStats.headerRegexCalls != wantTotal+2+1 {
+				t.Fatalf("expected %d forward header regex calls (14 headers + 1 nil), got %d",
+					wantTotal+3, mixedStats.headerRegexCalls)
+			}
+			if mixedStats.payloadBytesScanned > len(mixedRaw) {
+				t.Fatalf("expected linear forward payload work <= %d bytes, got %d bytes",
+					len(mixedRaw), mixedStats.payloadBytesScanned)
+			}
+
+			tmp := t.TempDir()
+			if err := os.WriteFile(filepath.Join(tmp, "linear_real_test.go"), mixedRaw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rootRep, err := scanRootsWithLimits([]string{tmp}, smallLim)
+			if err != nil {
+				t.Fatalf("scanRootsWithLimits(linear_real_test.go): %v", err)
+			}
+			if rootRep.TotalViolations != wantTotal || len(rootRep.Samples) != sampleCap || !rootRep.Truncated {
+				t.Fatalf("root scan mismatch for linear_real_test.go: %+v", rootRep)
+			}
+			var outBuf, errBuf bytes.Buffer
+			if code := writeScanResult(&outBuf, &errBuf, rootRep); code != 1 {
+				t.Fatalf("expected exit 1, got %d", code)
+			}
+			if !strings.Contains(errBuf.String(), "showing 3 of 12 total privacy violation(s)") {
+				t.Fatalf("expected truncation summary in stderr, got:\n%s", errBuf.String())
+			}
+
+			// C) 同一物理行 12 个无载荷私钥头（*.test.tsx 非 Go 测试分支）：零前瞻，第 1 次 regex 命中即刻发射。
+			tsKeyRaw := []byte("export const k = \"" + strings.Repeat("-----BEGIN PRIVATE KEY----- ", wantTotal) + "\";\n")
+			tsKeyRep := ScanReport{SampleLimit: sampleCap}
+			var tsKeyStats privateKeyScanStats
+			var tsCallsAtFirstEmit int
+			emitPrivateKeysWithStats("oneline_keys.test.tsx", tsKeyRaw, false, func(v Violation) {
+				if tsCallsAtFirstEmit == 0 {
+					tsCallsAtFirstEmit = tsKeyStats.headerRegexCalls
+				}
+				tsKeyRep.record(v)
+			}, &tsKeyStats)
+			if tsKeyRep.TotalViolations != wantTotal || len(tsKeyRep.Samples) != sampleCap || !tsKeyRep.Truncated {
+				t.Fatalf("expected total=%d samples=%d truncated=true for TS single-line keys, got %+v", wantTotal, sampleCap, tsKeyRep)
+			}
+			if tsCallsAtFirstEmit != 1 {
+				t.Fatalf("expected zero-lookahead emit on first regex hit (tsCallsAtFirstEmit=%d)", tsCallsAtFirstEmit)
+			}
+			if tsKeyStats.headerRegexCalls != wantTotal+1 {
+				t.Fatalf("expected %d forward regex calls, got %d", wantTotal+1, tsKeyStats.headerRegexCalls)
+			}
 		})
 	})
 
