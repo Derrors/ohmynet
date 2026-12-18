@@ -110,6 +110,22 @@ func assertExitedBySIGTERM(t *testing.T, waitErr error, stderr string) {
 	}
 }
 
+func assertExitedBySIGPIPE(t *testing.T, waitErr error, output string) {
+	t.Helper()
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("expected ExitError for SIGPIPE, got %v\noutput:\n%s", waitErr, output)
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("unexpected WaitStatus type %T", exitErr.Sys())
+	}
+	if !ws.Signaled() || ws.Signal() != syscall.SIGPIPE {
+		t.Fatalf("expected direct termination by SIGPIPE (-13), got signaled=%v sig=%v exitCode=%d\noutput:\n%s",
+			ws.Signaled(), ws.Signal(), ws.ExitStatus(), output)
+	}
+}
+
 // openTestPTY 仅打开测试自有的 Linux 伪终端（/dev/ptmx + /dev/pts/N），用于验证控制终端 stdin 读取。
 func openTestPTY() (master, slave *os.File, err error) {
 	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR, 0)

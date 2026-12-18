@@ -17,19 +17,23 @@
 #     不放宽 sudo 策略以透传额外 FD；
 # - 嵌套深度契约：仅接受显式字面量深度 0、1、2（最多 2 层嵌套 / 共 3 层，拒绝非约定字符串或超限深度），
 #   非法或超限深度在创建命名空间、调用 sudo 或启动任何负载前即退出码 2 拒绝；
-#   受支持的嵌套层通过仅属主可访问（0700）的会话状态目录（NS_RUN_SESSION_DIR）按祖先令牌传递有界非秘密完成标记，
+#   受支持的嵌套层通过仅属主可访问（0700）的会话目录（NS_RUN_SESSION_DIR）中按祖先令牌直接寻址的
+#   0700 子目录（a.<token>/）写入有界非秘密完成标记（不扫描无关兄弟，流式枚举超限时返回 unknown 而非无后代，
+#   且协调目录或元数据无法初始化/校验时在启动负载前明确失败，绝不静默降级），
 #   外层结合内核 PR_SET_CHILD_SUBREAPER 与 waitpid(-1)==ECHILD 原子等待整棵作业树结束；
 # - 单调取消状态贯穿探测、启动、等待、TX 校验与退出清理（清理完成后再裁定最终退出状态）；
-#   每次发信号严格依据当前活跃所有权（未回收组长按组发一次且仅在 ESRCH 时回退单发，
-#   已回收组长绝不复用旧缓存组号，仅对当前直系子进程持有的归属组/子 PID 发送），
-#   给予 2s 协作宽限期（如检测到更深层受支持子 runner 正在收尾，则等待其完成标记清除或安全兜底上限），
+#   正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环（启动负载前先验证内核子进程枚举能力可用）；
+#   每次发信号严格依据当前活跃所有权（先确定所有已覆盖归属组并各发一次，再仅向未被覆盖的自有 PID 单发，
+#   已回收组长绝不复用旧缓存组号，同组普通成员绝不收到重复信号），
+#   给予 2s 协作宽限期（如检测到更深层受支持子 runner 正在收尾或目录扫描超限，则等待完成或安全兜底上限），
 #   超时后仅对归属本次作业的活跃目标升级 SIGKILL 并回收到 ECHILD，再校验最终 d0 TX 计数；
 # - 默认/本机模式仅使用无特权用户与网络命名空间（unshare -rn），绝不探测或调用 sudo，失败即退出；
 # - 仅当显式设置 OHMYNET_NS_RUN_ALLOW_SUDO=1（专用于无特权 userns 受限的 CI Runner）时，
 #   才允许使用 sudo -n 以最小可信环境创建隔离网络命名空间，并在配置完成后通过 setpriv
 #   一次性降权回非 root UID/GID；调用方白名单环境变量（含 *_PROXY）经 Python tempfile.mkdtemp 创建的
-#   0700 目录内 0600 child.env 文件仅在降权后的 exec_child 中打开并加载，特权阶段绝不打开 child.env
-#   （非秘密会话协调元数据独立存放于有界 0600 session.meta），绝不进入 sudo/setpriv/env 的命令行参数或日志；
+#   0700 目录内 0600 child.env 文件仅在降权后的 exec_child 中打开并加载，特权阶段绝不打开 env_dir 内任何文件
+#   （非秘密会话协调目录路径与祖先令牌直接经可信参数通道传入并在启动前完成 FD 级所有权与权限核验），
+#   任何秘密或代理值绝不进入 sudo/setpriv/env 的命令行参数或日志；
 # - 两种模式均拒绝以 uid 0 执行测试。
 
 set -euo pipefail
@@ -56,9 +60,8 @@ GRACE_SEC = 2.0
 ROOTNS_WRAPPER_GRACE_SEC = 3.5
 NESTED_BACKSTOP_SEC = 8.0
 PR_SET_CHILD_SUBREAPER = 36
-MAX_SESSION_META_BYTES = 512
 MAX_MARKER_BYTES = 256
-MAX_SESSION_ENTRIES = 64
+MAX_ANCESTOR_DESCENDANT_ENTRIES = 64
 
 OWNER_TOKEN_RE = re.compile(r"^[0-9]+-[0-9a-f]{8}$")
 
@@ -144,14 +147,24 @@ def drain_wakeup():
     return saw_chld
 
 
-def open_validated_dir_fd(path, expected_uid):
-    if not path:
-        return -1
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    try:
-        dfd = os.open(path, flags)
-    except OSError:
-        return -1
+def parse_ancestors(raw, max_count):
+    if not raw:
+        return []
+    tokens = raw.split(",")
+    if len(tokens) > max_count:
+        raise ValueError(f"too many NS_RUN_ANCESTORS entries ({len(tokens)} > {max_count})")
+    seen = set()
+    out = []
+    for tok in tokens:
+        if not OWNER_TOKEN_RE.match(tok):
+            raise ValueError(f"invalid NS_RUN_ANCESTORS token {tok!r}")
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _check_dir_fd(dfd, expected_uid):
     try:
         st = os.fstat(dfd)
     except OSError:
@@ -165,6 +178,28 @@ def open_validated_dir_fd(path, expected_uid):
         os.close(dfd)
         return -1
     return dfd
+
+
+def open_validated_dir_fd(path, expected_uid):
+    if not path:
+        return -1
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        dfd = os.open(path, flags)
+    except OSError:
+        return -1
+    return _check_dir_fd(dfd, expected_uid)
+
+
+def open_validated_subdir_fd(parent_dfd, name, expected_uid):
+    if parent_dfd < 0 or not name or "/" in name or name in (".", ".."):
+        return -1
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        dfd = os.open(name, flags, dir_fd=parent_dfd)
+    except OSError:
+        return -1
+    return _check_dir_fd(dfd, expected_uid)
 
 
 def read_validated_regular_in_dir(dfd, name, expected_uid, max_bytes):
@@ -227,19 +262,75 @@ def validate_session_dir(path, expected_uid):
     return True
 
 
-def create_marker(session_dir, ancestors):
-    if not session_dir:
-        return ""
-    path = os.path.join(session_dir, f"runner.{os.getpid()}.{MY_TOKEN}.running")
-    payload = (ancestors + "\n").encode("ascii", errors="ignore")
-    if len(payload) > MAX_MARKER_BYTES:
-        payload = payload[:MAX_MARKER_BYTES]
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def validate_ancestor_dir(session_dir, owner_token, expected_uid):
+    if not owner_token or not OWNER_TOKEN_RE.match(owner_token):
+        return False
+    sfd = open_validated_dir_fd(session_dir, expected_uid)
+    if sfd < 0:
+        return False
     try:
-        write_all(fd, payload)
+        afd = open_validated_subdir_fd(sfd, f"a.{owner_token}", expected_uid)
+        if afd < 0:
+            return False
+        os.close(afd)
+        return True
     finally:
-        os.close(fd)
-    return path
+        os.close(sfd)
+
+
+def create_ancestor_dir(session_dir, owner_token, expected_uid):
+    if not owner_token or not OWNER_TOKEN_RE.match(owner_token):
+        raise ValueError(f"invalid owner token {owner_token!r}")
+    sfd = open_validated_dir_fd(session_dir, expected_uid)
+    if sfd < 0:
+        raise OSError(errno.EACCES, "session directory failed ownership/mode validation", session_dir)
+    name = f"a.{owner_token}"
+    old_umask = os.umask(0o077)
+    try:
+        os.mkdir(name, 0o700, dir_fd=sfd)
+    finally:
+        os.umask(old_umask)
+        os.close(sfd)
+    return os.path.join(session_dir, name)
+
+
+def create_descendant_markers(session_dir, prev_ancestors, expected_uid):
+    if not prev_ancestors:
+        return []
+    sfd = open_validated_dir_fd(session_dir, expected_uid)
+    if sfd < 0:
+        raise OSError(errno.EACCES, "session directory failed ownership/mode validation", session_dir)
+    created = []
+    marker_name = f"r.{os.getpid()}.{MY_TOKEN}"
+    old_umask = os.umask(0o077)
+    try:
+        for anc in prev_ancestors:
+            afd = open_validated_subdir_fd(sfd, f"a.{anc}", expected_uid)
+            if afd < 0:
+                raise OSError(errno.ENOENT, f"missing or invalid ancestor coordination dir for {anc}")
+            try:
+                payload = (anc + "\n").encode("ascii")
+                fd = os.open(
+                    marker_name,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=afd,
+                )
+                try:
+                    write_all(fd, payload)
+                finally:
+                    os.close(fd)
+                created.append(os.path.join(session_dir, f"a.{anc}", marker_name))
+            finally:
+                os.close(afd)
+        return created
+    except BaseException:
+        for path in created:
+            remove_file_quiet(path)
+        raise
+    finally:
+        os.umask(old_umask)
+        os.close(sfd)
 
 
 def remove_file_quiet(path):
@@ -272,62 +363,58 @@ def is_pid_active_in_proc(pid):
     return raw[idx + 2] not in ("Z", "X")
 
 
-def has_active_descendant_runner(session_dir, owner_token, expected_uid):
+def inspect_descendant_runners(
+    session_dir,
+    owner_token,
+    expected_uid,
+    max_entries=MAX_ANCESTOR_DESCENDANT_ENTRIES,
+    pid_active_fn=None,
+):
+    if not session_dir and not owner_token:
+        return "none"
     if not owner_token or not OWNER_TOKEN_RE.match(owner_token):
-        return False
-    dfd = open_validated_dir_fd(session_dir, expected_uid)
-    if dfd < 0:
-        return False
+        return "invalid"
+    sfd = open_validated_dir_fd(session_dir, expected_uid)
+    if sfd < 0:
+        return "invalid"
     try:
-        try:
-            names = os.listdir(dfd)[:MAX_SESSION_ENTRIES]
-        except OSError:
-            return False
-        for name in names:
-            if not name.startswith("runner.") or not name.endswith(".running"):
-                continue
-            parts = name.split(".")
-            if len(parts) < 4 or not parts[1].isdigit():
-                continue
-            pid = int(parts[1])
-            if pid <= 1 or pid == os.getpid():
-                continue
-            raw = read_validated_regular_in_dir(dfd, name, expected_uid, MAX_MARKER_BYTES)
-            if raw is None:
-                continue
-            anc = raw.decode("ascii", errors="ignore").strip().split(",")
-            if owner_token not in anc:
-                continue
-            if is_pid_active_in_proc(pid):
-                return True
-        return False
+        afd = open_validated_subdir_fd(sfd, f"a.{owner_token}", expected_uid)
     finally:
-        os.close(dfd)
+        os.close(sfd)
+    if afd < 0:
+        return "invalid"
 
+    if pid_active_fn is None:
+        pid_active_fn = is_pid_active_in_proc
 
-def read_session_meta_for_env_file(env_file, expected_uid):
-    env_dir = os.path.dirname(env_file)
-    dfd = open_validated_dir_fd(env_dir, expected_uid)
-    if dfd < 0:
-        return "", ""
     try:
-        raw = read_validated_regular_in_dir(dfd, "session.meta", expected_uid, MAX_SESSION_META_BYTES)
+        seen = 0
+        with os.scandir(afd) as it:
+            for entry in it:
+                seen += 1
+                if seen > max_entries:
+                    # 超过单次枚举上限且尚未完结：明确报告 unknown，绝不误判为无后代。
+                    return "unknown"
+                parts = entry.name.split(".")
+                if len(parts) != 3 or parts[0] != "r" or not parts[1].isdigit():
+                    continue
+                if not OWNER_TOKEN_RE.match(parts[2]):
+                    continue
+                pid = int(parts[1])
+                if pid <= 1 or pid == os.getpid():
+                    continue
+                raw = read_validated_regular_in_dir(afd, entry.name, expected_uid, MAX_MARKER_BYTES)
+                if raw is None:
+                    continue
+                if raw.decode("ascii", errors="ignore").strip() != owner_token:
+                    continue
+                if pid_active_fn(pid):
+                    return "active"
+        return "none"
+    except OSError:
+        return "unknown"
     finally:
-        os.close(dfd)
-    if raw is None:
-        return "", ""
-    sdir = ""
-    owner_token = ""
-    for line in raw.decode("utf-8", errors="surrogateescape").splitlines():
-        if line.startswith("dir="):
-            cand = line[4:]
-            if validate_session_dir(cand, expected_uid):
-                sdir = cand
-        elif line.startswith("tok="):
-            cand = line[4:]
-            if OWNER_TOKEN_RE.match(cand):
-                owner_token = cand
-    return sdir, owner_token
+        os.close(afd)
 
 
 def decode_wait_status(status):
@@ -385,14 +472,19 @@ class PosixProcessBackend:
 
     def list_direct_children(self):
         pids = []
-        try:
-            with open(f"/proc/self/task/{os.getpid()}/children", "r", encoding="ascii") as f:
-                for tok in f.read().split():
-                    if tok.isdigit():
-                        pids.append(int(tok))
-        except OSError:
-            pass
+        with open(f"/proc/self/task/{os.getpid()}/children", "r", encoding="ascii") as f:
+            for tok in f.read().split():
+                if tok.isdigit():
+                    pids.append(int(tok))
         return pids
+
+    def verify_children_enumeration(self):
+        try:
+            self.list_direct_children()
+        except OSError as exc:
+            raise RuntimeError(
+                f"kernel child enumeration unavailable (/proc/self/task/{os.getpid()}/children): {exc}"
+            ) from exc
 
     def monotonic(self):
         return time.monotonic()
@@ -463,80 +555,146 @@ class PosixProcessBackend:
 
 def signal_owned_targets(sig, leader_pid, leader_reaped, backend):
     my_pgid = backend.get_my_pgid()
-    signaled_pgids = set()
+    children = backend.list_direct_children()
+    child_pgids = {}
+    for cpid in children:
+        try:
+            child_pgids[cpid] = backend.getpgid(cpid)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            child_pgids[cpid] = -1
+
+    # Pass 1: 依据当前活跃所有权先汇总所有归属本次作业的进程组（绝不向已回收组长盲发旧组号）。
+    owned_pgids = []
+    owned_pgid_set = set()
+
+    def add_owned_pgid(pg):
+        if pg > 1 and pg != my_pgid and pg not in owned_pgid_set:
+            owned_pgid_set.add(pg)
+            owned_pgids.append(pg)
 
     if not leader_reaped:
-        # 组长尚未被 waitpid 回收：内核保证 leader_pid 及 PGID==leader_pid 均归属本次作业。
+        add_owned_pgid(leader_pid)
+    for cpid, pg in child_pgids.items():
+        if pg == leader_pid or pg == cpid:
+            add_owned_pgid(pg)
+
+    # Pass 2: 每个归属进程组只发一次组信号，记录成功覆盖的组与 ESRCH/EPERM 组。
+    covered_pgids = set()
+    esrch_pgids = set()
+    perm_err_pgids = set()
+    for pg in owned_pgids:
         try:
-            backend.killpg(leader_pid, sig)
-            signaled_pgids.add(leader_pid)
+            backend.killpg(pg, sig)
+            covered_pgids.add(pg)
         except ProcessLookupError:
-            # 仅在组不存在时回退向未回收组长单发，绝不对同一活跃组长重复发送同一请求。
+            esrch_pgids.add(pg)
+        except PermissionError:
+            perm_err_pgids.add(pg)
+
+    # Pass 3: 仅向未被已成功覆盖的进程组涵盖的自有 PID 单发，保证同组普通成员无论枚举顺序均只收到一次。
+    signaled_pids = set()
+    if not leader_reaped:
+        leader_pg = child_pgids.get(leader_pid, leader_pid)
+        if leader_pg in covered_pgids or leader_pid in perm_err_pgids:
+            signaled_pids.add(leader_pid)
+        elif leader_pid in esrch_pgids:
             try:
                 backend.kill(leader_pid, sig)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
-        except PermissionError:
-            pass
+            signaled_pids.add(leader_pid)
 
-    # 仅遍历内核维护的本 subreaper 活跃直系子进程，绝不向已回收的旧缓存组号盲发信号。
-    for cpid in backend.list_direct_children():
-        if not leader_reaped and cpid == leader_pid:
+    for cpid, pg in child_pgids.items():
+        if cpid in signaled_pids or pg in covered_pgids:
             continue
-        try:
-            pg = backend.getpgid(cpid)
-        except ProcessLookupError:
-            continue
-        except PermissionError:
-            pg = -1
-
-        if pg > 1 and pg != my_pgid and (pg == leader_pid or pg == cpid):
-            if pg in signaled_pgids:
-                continue
-            try:
-                backend.killpg(pg, sig)
-                signaled_pgids.add(pg)
-                continue
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                continue
-
         try:
             backend.kill(cpid, sig)
         except (ProcessLookupError, PermissionError):
             pass
+        signaled_pids.add(cpid)
 
 
-def emergency_reap_on_error(pid, leader_reaped, backend):
-    def drain_now():
-        nonlocal leader_reaped
+def reap_subreaper_tree(
+    pid,
+    grace_sec,
+    backend,
+    deeper_check,
+    wakeup_drain,
+    poller=None,
+    forced_sig=0,
+    state=None,
+):
+    if state is None:
+        state = {
+            "leader_reaped": False,
+            "leader_rc": 0,
+            "cancel_forwarded": False,
+            "cancel_first_seen": None,
+            "grace_start": None,
+            "kill_sent": False,
+        }
+
+    while True:
+        # 1. 先完整收取所有已退出的直接子进程与内核重挂载的后代；仅在 ECHILD 时整棵子树完全结束。
         while True:
             try:
-                wpid, _ = backend.waitpid_nohang()
+                wpid, status = backend.waitpid_nohang()
             except ChildProcessError:
-                return True
+                return state
             except InterruptedError:
                 continue
             if wpid == 0:
-                return False
+                break
             if wpid == pid:
-                leader_reaped = True
+                state["leader_reaped"] = True
+                state["leader_rc"] = decode_wait_status(status)
 
-    if drain_now():
-        return
-    signal_owned_targets(signal.SIGTERM, pid, leader_reaped, backend)
-    deadline = backend.monotonic() + 0.5
-    while backend.monotonic() < deadline:
-        if drain_now():
-            return
-        backend.sleep(0.02)
-    signal_owned_targets(signal.SIGKILL, pid, leader_reaped, backend)
-    kill_deadline = backend.monotonic() + 2.0
-    while backend.monotonic() < kill_deadline:
-        if drain_now():
-            return
-        backend.sleep(0.02)
+        # 2. 正常路径读取自管道唤醒；异常强制收尾路径（forced_sig != 0）不依赖可能已失效的唤醒/poller。
+        if forced_sig == 0 and wakeup_drain():
+            continue
+
+        eff_sig = forced_sig if forced_sig != 0 else cancel_sig
+        timeout = None
+        if eff_sig != 0:
+            now = backend.monotonic()
+            if not state["cancel_forwarded"]:
+                state["cancel_first_seen"] = now
+                signal_owned_targets(eff_sig, pid, state["leader_reaped"], backend)
+                state["cancel_forwarded"] = True
+
+            if forced_sig == 0:
+                deeper_state = deeper_check()
+                deeper_active = (
+                    (deeper_state is True or deeper_state in ("active", "unknown"))
+                    and state["cancel_first_seen"] is not None
+                    and (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
+                )
+            else:
+                deeper_active = False
+
+            if deeper_active:
+                state["grace_start"] = None
+                timeout = 0.05
+            else:
+                if state["grace_start"] is None:
+                    state["grace_start"] = now
+                elapsed = now - state["grace_start"]
+                if elapsed >= grace_sec:
+                    signal_owned_targets(signal.SIGKILL, pid, state["leader_reaped"], backend)
+                    state["kill_sent"] = True
+                    timeout = 0.02
+                else:
+                    timeout = min(0.05, max(0.005, grace_sec - elapsed))
+
+        try:
+            if forced_sig == 0 and poller is not None:
+                backend.poll(poller, timeout)
+            else:
+                backend.sleep(0.02 if timeout is None else timeout)
+        except InterruptedError:
+            pass
 
 
 def supervise_one(
@@ -554,7 +712,7 @@ def supervise_one(
     if backend is None:
         backend = PosixProcessBackend()
     if deeper_check is None:
-        deeper_check = lambda: has_active_descendant_runner(session_dir, owner_token, expected_uid)
+        deeper_check = lambda: inspect_descendant_runners(session_dir, owner_token, expected_uid)
     if wakeup_drain is None:
         wakeup_drain = drain_wakeup
 
@@ -562,81 +720,48 @@ def supervise_one(
     if cancel_sig != 0:
         return 128 + cancel_sig
 
+    # 启动任何负载前先核验内核子进程枚举能力可用，避免启动后把读取失败静默当作空列表。
+    backend.verify_children_enumeration()
+
     pid = backend.spawn(cmd, child_env, quiet_io)
-    leader_reaped = False
-    leader_rc = 0
-    cancel_forwarded = False
-    cancel_first_seen = None
-    grace_start = None
-    kill_sent = False
+    state = {
+        "leader_reaped": False,
+        "leader_rc": 0,
+        "cancel_forwarded": False,
+        "cancel_first_seen": None,
+        "grace_start": None,
+        "kill_sent": False,
+    }
 
     try:
         poller = backend.make_poller(sig_r) if sig_r >= 0 else None
-        while True:
-            # 1. 先完整收取所有已退出的直接子进程与内核重挂载的后代；仅在 ECHILD 时整棵子树完全结束。
-            all_gone = False
-            while True:
-                try:
-                    wpid, status = backend.waitpid_nohang()
-                except ChildProcessError:
-                    all_gone = True
-                    break
-                except InterruptedError:
-                    continue
-                if wpid == 0:
-                    break
-                if wpid == pid:
-                    leader_reaped = True
-                    leader_rc = decode_wait_status(status)
-
-            if all_gone:
-                break
-
-            # 2. 读取自管道信号通知；若期间有 SIGCHLD 到达则立刻回顶部重收，绝不遗漏短作业退出。
-            if wakeup_drain():
-                continue
-
-            timeout = None
-            if cancel_sig != 0:
-                now = backend.monotonic()
-                if not cancel_forwarded:
-                    cancel_first_seen = now
-                    signal_owned_targets(cancel_sig, pid, leader_reaped, backend)
-                    cancel_forwarded = True
-
-                deeper_active = (
-                    deeper_check()
-                    and cancel_first_seen is not None
-                    and (now - cancel_first_seen) < NESTED_BACKSTOP_SEC
-                )
-                if deeper_active:
-                    grace_start = None
-                    timeout = 0.05
-                else:
-                    if grace_start is None:
-                        grace_start = now
-                    elapsed = now - grace_start
-                    if elapsed >= grace_sec:
-                        signal_owned_targets(signal.SIGKILL, pid, leader_reaped, backend)
-                        kill_sent = True
-                        timeout = 0.02
-                    else:
-                        timeout = min(0.05, max(0.005, grace_sec - elapsed))
-
-            try:
-                if poller is not None:
-                    backend.poll(poller, timeout)
-                else:
-                    backend.sleep(0.01 if timeout is None else timeout)
-            except InterruptedError:
-                pass
+        reap_subreaper_tree(
+            pid,
+            grace_sec,
+            backend,
+            deeper_check,
+            wakeup_drain,
+            poller=poller,
+            forced_sig=0,
+            state=state,
+        )
     except BaseException:
-        emergency_reap_on_error(pid, leader_reaped, backend)
+        # 正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环，覆盖多代异步重挂载并保留原异常。
+        reap_subreaper_tree(
+            pid,
+            min(grace_sec, 0.5),
+            backend,
+            deeper_check,
+            wakeup_drain,
+            poller=None,
+            forced_sig=signal.SIGTERM,
+            state=state,
+        )
         raise
 
-    if cancel_sig != 0 and (kill_sent or leader_rc == 0):
+    if cancel_sig != 0 and (state["kill_sent"] or state["leader_rc"] == 0):
         return 128 + cancel_sig
-    return leader_rc
+    return state["leader_rc"]
 
 
 def finalize_outcome(rc, leak_detected, cleanup_fn, wakeup_drain=None):
@@ -659,7 +784,7 @@ def run_inner_mode(argv, supervise_fn=None):
     sep = argv.index("--")
     meta = argv[:sep]
     cmd = argv[sep + 1:]
-    mode, uid_s, gid_s, depth_s, ip_bin, helper_bin, arg1, arg2 = meta
+    mode, uid_s, gid_s, depth_s, ip_bin, helper_bin, arg1, arg2, arg3, arg4 = meta
     uid = int(uid_s)
     gid = int(gid_s)
     try:
@@ -673,7 +798,8 @@ def run_inner_mode(argv, supervise_fn=None):
 
     session_dir = ""
     own_session_dir = False
-    marker_path = ""
+    my_anc_dir = ""
+    marker_paths = []
     cleaned = False
 
     def cleanup():
@@ -681,7 +807,10 @@ def run_inner_mode(argv, supervise_fn=None):
         if cleaned:
             return
         cleaned = True
-        remove_file_quiet(marker_path)
+        for path in marker_paths:
+            remove_file_quiet(path)
+        if my_anc_dir:
+            shutil.rmtree(my_anc_dir, ignore_errors=True)
         if own_session_dir and session_dir:
             shutil.rmtree(session_dir, ignore_errors=True)
 
@@ -691,21 +820,34 @@ def run_inner_mode(argv, supervise_fn=None):
         if mode == "userns":
             owner_uid = os.getuid()
             caller_path, caller_home = arg1, arg2
-            prev_anc = ""
-            if cur_depth == 0:
-                session_dir = tempfile.mkdtemp(prefix="ohmynet-ns-run-sess.")
-                own_session_dir = True
-            else:
-                cand = os.environ.get("NS_RUN_SESSION_DIR", "")
-                if validate_session_dir(cand, owner_uid):
-                    session_dir = cand
-                    prev_anc = os.environ.get("NS_RUN_ANCESTORS", "")
-                else:
+            prev_anc_list = []
+            try:
+                if cur_depth == 0:
                     session_dir = tempfile.mkdtemp(prefix="ohmynet-ns-run-sess.")
                     own_session_dir = True
-            next_anc = f"{prev_anc},{MY_TOKEN}" if prev_anc else MY_TOKEN
+                else:
+                    cand = os.environ.get("NS_RUN_SESSION_DIR", "")
+                    raw_anc = os.environ.get("NS_RUN_ANCESTORS", "")
+                    if cand:
+                        if not validate_session_dir(cand, owner_uid):
+                            raise ValueError(f"invalid NS_RUN_SESSION_DIR {cand!r}")
+                        prev_anc_list = parse_ancestors(raw_anc, cur_depth)
+                        if not prev_anc_list:
+                            raise ValueError("missing NS_RUN_ANCESTORS for inherited NS_RUN_SESSION_DIR")
+                        session_dir = cand
+                    else:
+                        if raw_anc:
+                            raise ValueError("NS_RUN_ANCESTORS set without NS_RUN_SESSION_DIR")
+                        session_dir = tempfile.mkdtemp(prefix="ohmynet-ns-run-sess.")
+                        own_session_dir = True
+                my_anc_dir = create_ancestor_dir(session_dir, MY_TOKEN, owner_uid)
+                marker_paths = create_descendant_markers(session_dir, prev_anc_list, owner_uid)
+            except (OSError, ValueError) as exc:
+                sys.stderr.write(f"ERROR: failed to initialize userns coordination state: {exc}; refusing to run\n")
+                return finalize_outcome(2, False, cleanup)
+
+            next_anc = ",".join(prev_anc_list + [MY_TOKEN])
             owner_token = MY_TOKEN
-            marker_path = create_marker(session_dir, prev_anc)
 
             child_env = os.environ.copy()
             child_env.pop("NS_RUN_INNER_MODE", None)
@@ -718,9 +860,13 @@ def run_inner_mode(argv, supervise_fn=None):
             child_cmd = [helper_bin, "--user", f"--map-user={uid}", f"--map-group={gid}", "--"] + cmd
         elif mode == "rootns":
             owner_uid = uid
-            inner_script_path, env_file = arg1, arg2
-            # 特权阶段绝不打开包含代理/凭据的 child.env，仅通过 FD 校验读取同目录有界非秘密 session.meta。
-            session_dir, owner_token = read_session_meta_for_env_file(env_file, owner_uid)
+            inner_script_path, env_file, session_dir, owner_token = arg1, arg2, arg3, arg4
+            # 特权阶段绝不打开 env_dir 内任何文件（含 child.env）；非秘密协调路径与令牌经可信参数通道传入并在启动前强校验。
+            if not validate_ancestor_dir(session_dir, owner_token, owner_uid):
+                sys.stderr.write(
+                    "ERROR: invalid or missing rootns session coordination metadata; refusing to run\n"
+                )
+                return finalize_outcome(2, False, cleanup)
             child_env = {"PATH": TRUSTED_PATH}
             child_cmd = [
                 helper_bin, f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--",
@@ -799,7 +945,8 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
     env_dir = ""
     session_dir = ""
     own_session_dir = False
-    marker_path = ""
+    my_anc_dir = ""
+    marker_paths = []
     cleaned = False
 
     def cleanup():
@@ -807,7 +954,10 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
         if cleaned:
             return
         cleaned = True
-        remove_file_quiet(marker_path)
+        for path in marker_paths:
+            remove_file_quiet(path)
+        if my_anc_dir:
+            shutil.rmtree(my_anc_dir, ignore_errors=True)
         if env_dir:
             shutil.rmtree(env_dir, ignore_errors=True)
         if own_session_dir and session_dir:
@@ -828,31 +978,41 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
             return finalize_outcome(1, False, cleanup)
 
         tmp_base = os.environ.get("TMPDIR") or "/tmp"
-        # 直接使用 tempfile.mkdtemp（O_CREAT|O_EXCL，0700）创建私有目录，绝不解析外部命令 stdout 路径。
-        env_dir = mkdtemp_fn(prefix="ohmynet-ns-run.", dir=tmp_base)
+        prev_anc_list = []
+        try:
+            # 直接使用 tempfile.mkdtemp（O_CREAT|O_EXCL，0700）创建私有目录，绝不解析外部命令 stdout 路径。
+            env_dir = mkdtemp_fn(prefix="ohmynet-ns-run.", dir=tmp_base)
 
-        drain_wakeup()
-        if cancel_sig != 0:
-            return finalize_outcome(128 + cancel_sig, False, cleanup)
+            drain_wakeup()
+            if cancel_sig != 0:
+                return finalize_outcome(128 + cancel_sig, False, cleanup)
 
-        prev_anc = ""
-        if cur_depth == 0:
-            session_dir = mkdtemp_fn(prefix="ohmynet-ns-run-sess.", dir=tmp_base)
-            own_session_dir = True
-        else:
-            cand = os.environ.get("NS_RUN_SESSION_DIR", "")
-            if validate_session_dir(cand, uid):
-                session_dir = cand
-                prev_anc = os.environ.get("NS_RUN_ANCESTORS", "")
-            else:
+            if cur_depth == 0:
                 session_dir = mkdtemp_fn(prefix="ohmynet-ns-run-sess.", dir=tmp_base)
                 own_session_dir = True
-        next_anc = f"{prev_anc},{MY_TOKEN}" if prev_anc else MY_TOKEN
-        marker_path = create_marker(session_dir, prev_anc)
+            else:
+                cand = os.environ.get("NS_RUN_SESSION_DIR", "")
+                raw_anc = os.environ.get("NS_RUN_ANCESTORS", "")
+                if cand:
+                    if not validate_session_dir(cand, uid):
+                        raise ValueError(f"invalid NS_RUN_SESSION_DIR {cand!r}")
+                    prev_anc_list = parse_ancestors(raw_anc, cur_depth)
+                    if not prev_anc_list:
+                        raise ValueError("missing NS_RUN_ANCESTORS for inherited NS_RUN_SESSION_DIR")
+                    session_dir = cand
+                else:
+                    if raw_anc:
+                        raise ValueError("NS_RUN_ANCESTORS set without NS_RUN_SESSION_DIR")
+                    session_dir = mkdtemp_fn(prefix="ohmynet-ns-run-sess.", dir=tmp_base)
+                    own_session_dir = True
 
-        # 非秘密会话协调元数据独立写入 session.meta，避免特权阶段接触 child.env。
-        meta_file = os.path.join(env_dir, "session.meta")
-        meta_payload = f"dir={session_dir}\ntok={MY_TOKEN}\n".encode("utf-8", errors="surrogateescape")
+            my_anc_dir = create_ancestor_dir(session_dir, MY_TOKEN, uid)
+            marker_paths = create_descendant_markers(session_dir, prev_anc_list, uid)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"ERROR: failed to initialize rootns coordination state: {exc}; refusing to run\n")
+            return finalize_outcome(2, False, cleanup)
+
+        next_anc = ",".join(prev_anc_list + [MY_TOKEN])
         env_file = os.path.join(env_dir, "child.env")
         entries = [
             f"PATH={caller_path}",
@@ -867,17 +1027,14 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
 
         old_umask = os.umask(0o077)
         try:
-            if len(meta_payload) <= MAX_SESSION_META_BYTES:
-                mfd = os.open(meta_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                try:
-                    write_all(mfd, meta_payload)
-                finally:
-                    os.close(mfd)
             fd = os.open(env_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 write_all(fd, payload)
             finally:
                 os.close(fd)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR: failed to write private child environment file: {exc}; refusing to run\n")
+            return finalize_outcome(1, False, cleanup)
         finally:
             os.umask(old_umask)
 
@@ -885,6 +1042,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
         if cancel_sig != 0:
             return finalize_outcome(128 + cancel_sig, False, cleanup)
 
+        # 非秘密协调路径与令牌直接经可信参数传入内层，避免特权阶段打开 env_dir 内任何文件，且无损支持任意合法 POSIX 路径。
         sudo_cmd = [
             sudo_bin, "-n", "--", "/usr/bin/env", "-i", "--",
             f"PATH={TRUSTED_PATH}", "NS_RUN_INNER_MODE=rootns",
@@ -893,7 +1051,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
             sudo_cmd.append(f"NS_RUN_DEPTH={cur_depth}")
         sudo_cmd.extend([
             "unshare", "-n", "/bin/bash", script_path, "--__ns_run_inner__",
-            "rootns", str(uid), str(gid), env_file, "--",
+            "rootns", str(uid), str(gid), env_file, session_dir, MY_TOKEN, "--",
         ])
         sudo_cmd.extend(cmd)
 
@@ -1103,7 +1261,7 @@ run_inner() {
   # 引导与收尾全程使用固定可信系统 PATH，绝不把调用方 PATH 暴露给特权父 shell。
   export PATH="${TRUSTED_SYSTEM_PATH}"
 
-  local ip_bin python_bin helper_bin arg1="" arg2=""
+  local ip_bin python_bin helper_bin arg1="" arg2="" arg3="" arg4=""
   ip_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v ip || true)
   python_bin=$(PATH="${TRUSTED_SYSTEM_PATH}" command -v python3 || true)
   if [ -z "${ip_bin}" ]; then
@@ -1129,12 +1287,14 @@ run_inner() {
       exit 127
     fi
   elif [ "${mode}" = "rootns" ]; then
-    if [ "$#" -lt 3 ]; then
+    if [ "$#" -lt 5 ]; then
       echo "ERROR: malformed rootns invocation" >&2
       exit 2
     fi
     arg2=$1
-    shift
+    arg3=$2
+    arg4=$3
+    shift 3
     if [ "${1:-}" != "--" ]; then
       echo "ERROR: missing '--' command separator in rootns mode" >&2
       exit 2
@@ -1158,7 +1318,7 @@ run_inner() {
   setup_netns "${ip_bin}"
 
   exec "${python_bin}" -I -c "${SUPERVISOR_PY}" \
-    inner "${mode}" "${uid}" "${gid}" "${cur_depth}" "${ip_bin}" "${helper_bin}" "${arg1}" "${arg2}" -- "$@"
+    inner "${mode}" "${uid}" "${gid}" "${cur_depth}" "${ip_bin}" "${helper_bin}" "${arg1}" "${arg2}" "${arg3}" "${arg4}" -- "$@"
 }
 
 if [ "${1:-}" = "--__ns_run_inner__" ]; then

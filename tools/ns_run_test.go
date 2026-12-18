@@ -657,7 +657,8 @@ printf '2: d0: <BROADCAST,NOARP,UP> mtu 1500\n    RX: bytes packets\n    0 0\n  
 
 					var sudoBody string
 					if hasUserNS && realUnshare != "" {
-						// 在支持无特权 userns 的主机上，用真实 unshare -rn 配置真实 d0 并执行真实 rootns-inner Python 监督器。
+						// 在支持无特权 userns 的主机上，先经真实 unshare -rn 配置真实 d0，再映射回调用方非 root UID，
+						// 使真实 rootns-inner 对 session_dir/a.<token> 的 st_uid==uid 强校验与真实 d0 TX 读数均原样运行。
 						sudoBody = fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$*" == *"unshare -n true"* ]]; then
@@ -665,8 +666,8 @@ if [[ "$*" == *"unshare -n true"* ]]; then
 fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
-mode=$1; uid=$2; gid=$3; env_file=$4
-shift 5
+mode=$1; uid=$2; gid=$3; env_file=$4; session_dir=$5; owner_token=$6
+shift 7
 exec %q -rn bash -c '
   set -euo pipefail
   ip_bin=$(PATH=/usr/sbin:/sbin:/usr/bin:/bin command -v ip)
@@ -682,9 +683,9 @@ exec %q -rn bash -c '
   "${ip_bin}" link set d0 up
   "${ip_bin}" route add default dev d0
   "${ip_bin}" -6 route add default dev d0
-  exec /usr/bin/python3 -I "$1" inner "$2" "$3" "$4" "0" "${ip_bin}" "$5" "$6" "$7" -- "${@:8}"
-' -- %q "${mode}" "${uid}" "${gid}" %q %q "${env_file}" "$@"
-`, realUnshare, supPath, setprivShim, scriptPath)
+  exec "$1" --user --map-user="$4" --map-group="$5" -- /usr/bin/python3 -I "$2" inner "$3" "$4" "$5" "0" "${ip_bin}" "$6" "$7" "$8" "$9" "${10}" -- "${@:11}"
+' -- %q %q "${mode}" "${uid}" "${gid}" %q %q "${env_file}" "${session_dir}" "${owner_token}" "$@"
+`, realUnshare, realUnshare, supPath, setprivShim, scriptPath)
 					} else {
 						// 受限 CI 禁用 userns 时，同样运行真实 rootns-outer 与真实 rootns-inner Python 监督器（无真实 sudo）。
 						sudoBody = fmt.Sprintf(`#!/usr/bin/env bash
@@ -694,9 +695,9 @@ if [[ "$*" == *"unshare -n true"* ]]; then
 fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
-mode=$1; uid=$2; gid=$3; env_file=$4
-shift 5
-exec /usr/bin/python3 -I %q inner "${mode}" "${uid}" "${gid}" "0" %q %q %q "${env_file}" -- "$@"
+mode=$1; uid=$2; gid=$3; env_file=$4; session_dir=$5; owner_token=$6
+shift 7
+exec /usr/bin/python3 -I %q inner "${mode}" "${uid}" "${gid}" "0" %q %q %q "${env_file}" "${session_dir}" "${owner_token}" -- "$@"
 `, supPath, ipShim, setprivShim, scriptPath)
 					}
 					if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoBody), 0o755); err != nil {
@@ -964,15 +965,15 @@ fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
   shift
 done
-if [ "$#" -lt 7 ]; then
+if [ "$#" -lt 9 ]; then
   echo "malformed inner invocation in sudo stub: $*" >&2
   exit 91
 fi
 shift
 mode=$1
 env_file=$4
-delim=$5
-shift 5
+delim=$7
+shift 7
 if [ "${mode}" != "rootns" ] || [ "${delim}" != "--" ]; then
   echo "unexpected rootns args in sudo stub: mode=${mode} delim=${delim}" >&2
   exit 92
@@ -1133,7 +1134,7 @@ while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
 done
 shift
 env_file=$4
-shift 5
+shift 7
 %s/usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, invokePrefix, scriptPath)
 				writeStub("sudo", sudoBody)
 
@@ -2170,7 +2171,7 @@ if [[ "$*" == *"unshare -n true"* ]]; then exit 0; fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
 env_file=$4
-shift 5
+shift 7
 exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, scriptPath))
 
 			cmd := exec.Command(scriptPath, "true")
@@ -2488,7 +2489,7 @@ if [[ "$*" == *"unshare -n true"* ]]; then exit 0; fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
 env_file=$4
-shift 5
+shift 7
 exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"
 `, scriptPath)
 			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoStub), 0o755); err != nil {
@@ -2540,7 +2541,7 @@ done
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
 env_file=$4
-shift 5
+shift 7
 exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"
 `, scriptPath)
 			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoStub), 0o755); err != nil {
@@ -2718,7 +2719,7 @@ while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do
 done
 shift
 env_file=$4
-shift 5
+shift 7
 exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, sudoLog, scriptPath)
 		writeStub("sudo", sudoBody)
 
@@ -2811,10 +2812,10 @@ exit 19`, proxySentinel))
 		}
 	})
 
-	// 隔离 Python 解释器（-I）与特权阶段数据边界回归：
+	// 隔离 Python 解释器（-I）、特权阶段数据边界与无损嵌套协调回归：
 	//   1) 两个入口均传递 -I，宿主 cwd 与 PYTHONPATH 下的同名模块绝不进入导入路径；
-	//   2) rootns 特权内层绝不打开包含代理哨兵的 child.env，仅经 FD 校验读取有界非秘密 session.meta；
-	//   3) has_active_descendant_runner 经 dir_fd + O_NOFOLLOW|O_NONBLOCK + fstat 拒绝 FIFO/符号链接/超长/错权限文件而不阻塞。
+	//   2) rootns 特权内层绝不打开 env_dir 内任何文件（含 child.env），经可信参数接收 session_dir/owner_token 并在启动前强校验，支持长路径与含换行路径，缺失/失效时绝不静默降级；
+	//   3) inspect_descendant_runners 按祖先子目录直接寻址并流式枚举（不扫描无关兄弟，超限返回 unknown 而非 none），以单一活跃测试身份逐条件验证拒绝 FIFO/符号链接/超长/错权限。
 	t.Run("isolated_python_and_privileged_data_boundary", func(t *testing.T) {
 		scriptPath, err := filepath.Abs("ns-run.sh")
 		if err != nil {
@@ -2866,7 +2867,7 @@ if [[ "$*" == *"unshare -n true"* ]]; then exit 0; fi
 while [ "$#" -gt 0 ] && [ "$1" != "--__ns_run_inner__" ]; do shift; done
 shift
 env_file=$4
-shift 5
+shift 7
 exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_exec_child__ "${env_file}" -- "$@"`, scriptPath)
 			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(sudoStub), 0o755); err != nil {
 				t.Fatal(err)
@@ -2889,33 +2890,42 @@ exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_e
 			}
 		})
 
-		t.Run("rootns_privileged_stage_never_opens_child_env_and_validates_session_meta_fd", func(t *testing.T) {
+		t.Run("rootns_privileged_stage_never_opens_env_dir_and_validates_coordination_strictly", func(t *testing.T) {
+			scratchRoot := t.TempDir()
 			driver := `
 import builtins, importlib.util, os, shutil, sys, tempfile
 
-spec = importlib.util.spec_from_file_location("ns_run_sup", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
+def load_mod(p):
+    spec = importlib.util.spec_from_file_location("ns_run_sup", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+mod = load_mod(sys.argv[1])
+scratch_root = sys.argv[2]
 assert sys.flags.isolated == 1
 
 uid = os.getuid()
-env_dir = tempfile.mkdtemp(prefix="priv-env-")
-sess_dir = tempfile.mkdtemp(prefix="priv-sess-")
+gid = os.getgid()
+env_dir = tempfile.mkdtemp(prefix="priv-env-", dir=scratch_root)
+sess_dir = tempfile.mkdtemp(prefix="priv-sess-", dir=scratch_root)
 try:
     os.chmod(env_dir, 0o700)
     os.chmod(sess_dir, 0o700)
     child_env = os.path.join(env_dir, "child.env")
-    session_meta = os.path.join(env_dir, "session.meta")
     sentinel = "http://proxy-user:synthetic-proxy-sentinel@192.0.2.77:8080"
     with open(child_env, "wb") as f:
         f.write(f"HTTP_PROXY={sentinel}\x00".encode())
     os.chmod(child_env, 0o600)
     tok = f"{os.getpid()}-deadbeef"
-    with open(session_meta, "wb") as f:
-        f.write(f"dir={sess_dir}\ntok={tok}\n".encode())
-    os.chmod(session_meta, 0o600)
+    anc_dir = mod.create_ancestor_dir(sess_dir, tok, uid)
 
-    # 1. 记录特权阶段在调用 supervise_fn 前所有 os.open 与 builtins.open 路径：child.env 绝不得被打开。
+    ip_shim = os.path.join(scratch_root, "ip-shim.sh")
+    with open(ip_shim, "w") as f:
+        f.write("#!/usr/bin/env bash\nprintf '2: d0:\n    TX: bytes packets\n    0 0\n'\n")
+    os.chmod(ip_shim, 0o755)
+
+    # 1. 特权 rootns 内层通过可信参数接收 session_dir 与 owner_token，绝不打开 env_dir 内任何文件（含 child.env）。
     opened_paths = []
     real_os_open = os.open
     real_builtin_open = builtins.open
@@ -2936,16 +2946,11 @@ try:
         captured["cmd"] = cmd
         return 0
 
-    ip_shim = os.path.join(env_dir, "ip-shim.sh")
-    with open(ip_shim, "w") as f:
-        f.write("#!/usr/bin/env bash\nprintf '2: d0:\n    TX: bytes packets\n    0 0\n'\n")
-    os.chmod(ip_shim, 0o755)
-
     os.open = spy_os_open
     builtins.open = spy_builtin_open
     try:
         kind, code = mod.run_inner_mode(
-            ["rootns", str(uid), str(os.getgid()), "0", ip_shim, "/usr/bin/setpriv", "/unused/ns-run.sh", child_env, "--", "true"],
+            ["rootns", str(uid), str(gid), "0", ip_shim, "/usr/bin/setpriv", "/unused/ns-run.sh", child_env, sess_dir, tok, "--", "true"],
             supervise_fn=fake_supervise,
         )
     finally:
@@ -2953,57 +2958,184 @@ try:
         builtins.open = real_builtin_open
 
     assert (kind, code) == ("exit", 0), f"unexpected outcome {(kind, code)}"
-    assert captured["sdir"] == sess_dir and captured["owner_tok"] == tok, f"bad session meta {captured}"
+    assert captured["sdir"] == sess_dir and captured["owner_tok"] == tok, f"bad coordination {captured}"
     for p in opened_paths:
-        assert "child.env" not in str(p), f"privileged stage opened child.env: {opened_paths}"
-    meta_text = open(session_meta, "r").read()
-    assert sentinel not in meta_text, "session.meta must never hold proxy sentinel"
+        assert "child.env" not in str(p) and env_dir not in str(p), f"privileged stage opened env_dir path: {opened_paths}"
 
-    # 2. has_active_descendant_runner 必须拒绝 FIFO（不阻塞）、符号链接、超长文件与错权限文件。
-    os.mkfifo(os.path.join(sess_dir, "runner.999999.1-11111111.running"), 0o600)
-    os.symlink("/etc/hostname", os.path.join(sess_dir, "runner.999998.1-22222222.running"))
-    oversized = os.path.join(sess_dir, "runner.999997.1-33333333.running")
-    with open(oversized, "w") as f:
-        f.write(tok + "," + "x" * 1024)
-    os.chmod(oversized, 0o600)
-    world_readable = os.path.join(sess_dir, "runner.999996.1-44444444.running")
-    with open(world_readable, "w") as f:
-        f.write(tok + "\n")
-    os.chmod(world_readable, 0o644)
-    assert mod.has_active_descendant_runner(sess_dir, tok, uid) is False
+    # 2. 协调元数据缺失或校验失败时，rootns 内层必须在启动负载前显式退出 2，绝不静默降级运行。
+    called = {"n": 0}
+    def must_not_launch(*args, **kwargs):
+        called["n"] += 1
+        return 0
 
-    # 正向对照：合法属主 0600 普通标记文件且引用活跃非自身 PID 时返回 True。
+    for bad_sdir, bad_tok in [
+        ("", tok),
+        (sess_dir, ""),
+        (sess_dir, "not-a-valid-token"),
+        (os.path.join(scratch_root, "nonexistent-sess"), tok),
+        (sess_dir, f"{os.getpid()}-00000000"),
+    ]:
+        res = mod.run_inner_mode(
+            ["rootns", str(uid), str(gid), "0", ip_shim, "/usr/bin/setpriv", "/unused/ns-run.sh", child_env, bad_sdir, bad_tok, "--", "true"],
+            supervise_fn=must_not_launch,
+        )
+        assert res == ("exit", 2), f"expected fail-fast exit 2 for ({bad_sdir!r}, {bad_tok!r}), got {res}"
+    assert called["n"] == 0, f"workload launched despite missing/invalid coordination: {called}"
+
+    # 3. 合法超长 TMPDIR（>520 字节）与含换行符的合法 TMPDIR 在真实 run_rootns_outer -> rootns-inner 路径均无损传递并清理，
+    #    且任何代理哨兵绝不进入 sudo argv；不合法的继承 NS_RUN_SESSION_DIR 在启动负载前明确拒绝。
+    long_tmp = scratch_root
+    while len(long_tmp) < 522:
+        long_tmp = os.path.join(long_tmp, "seg-" + "a" * 40)
+    os.makedirs(long_tmp, mode=0o700, exist_ok=True)
+    newline_tmp = os.path.join(scratch_root, "nl-dir\nline2")
+    os.makedirs(newline_tmp, mode=0o700, exist_ok=True)
+
+    for label, tmp_candidate in [("long_522B", long_tmp), ("newline_path", newline_tmp)]:
+        mod_o = load_mod(sys.argv[1])
+        old_tmpdir = os.environ.get("TMPDIR")
+        old_proxy = os.environ.get("HTTP_PROXY")
+        os.environ["TMPDIR"] = tmp_candidate
+        os.environ["HTTP_PROXY"] = sentinel
+        seen_handoff = {}
+        def outer_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
+            if quiet_io:
+                return 0
+            for arg in cmd:
+                assert sentinel not in arg, f"{label}: proxy sentinel leaked into sudo argv"
+            idx = cmd.index("--__ns_run_inner__")
+            inner_mode, inner_uid, inner_gid, inner_env, inner_sdir, inner_tok, sep = cmd[idx+1:idx+8]
+            assert inner_mode == "rootns" and sep == "--"
+            assert inner_sdir == sdir and inner_tok == owner_tok
+            assert inner_sdir.startswith(tmp_candidate)
+            assert mod_o.validate_ancestor_dir(inner_sdir, inner_tok, uid)
+            seen_handoff["env_dir"] = os.path.dirname(inner_env)
+            seen_handoff["sess_dir"] = inner_sdir
+            return 0
+        try:
+            outcome = mod_o.run_rootns_outer(
+                ["/unused/ns-run.sh", str(uid), str(gid), "0", "--", "true"],
+                supervise_fn=outer_supervise,
+                enable_subreaper_fn=lambda: None,
+                sudo_bin_override="/usr/bin/sudo",
+            )
+        finally:
+            if old_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old_tmpdir
+            if old_proxy is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = old_proxy
+        assert outcome == ("exit", 0), f"{label}: expected exit 0, got {outcome}"
+        assert not os.path.exists(seen_handoff["env_dir"]), f"{label}: env_dir leaked"
+        assert not os.path.exists(seen_handoff["sess_dir"]), f"{label}: sess_dir leaked"
+
+    # depth=1 携带非法 NS_RUN_SESSION_DIR 时不得静默降级或启动负载。
+    mod_bad_nest = load_mod(sys.argv[1])
+    old_sdir = os.environ.get("NS_RUN_SESSION_DIR")
+    old_anc = os.environ.get("NS_RUN_ANCESTORS")
+    os.environ["NS_RUN_SESSION_DIR"] = os.path.join(scratch_root, "missing-parent-sess")
+    os.environ["NS_RUN_ANCESTORS"] = tok
+    launch_calls = {"n": 0}
+    def bad_nest_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
+        if quiet_io:
+            return 0
+        launch_calls["n"] += 1
+        return 0
+    try:
+        res_bad = mod_bad_nest.run_rootns_outer(
+            ["/unused/ns-run.sh", str(uid), str(gid), "1", "--", "true"],
+            supervise_fn=bad_nest_supervise,
+            enable_subreaper_fn=lambda: None,
+            sudo_bin_override="/usr/bin/sudo",
+        )
+    finally:
+        if old_sdir is None:
+            os.environ.pop("NS_RUN_SESSION_DIR", None)
+        else:
+            os.environ["NS_RUN_SESSION_DIR"] = old_sdir
+        if old_anc is None:
+            os.environ.pop("NS_RUN_ANCESTORS", None)
+        else:
+            os.environ["NS_RUN_ANCESTORS"] = old_anc
+    assert res_bad == ("exit", 2) and launch_calls["n"] == 0, f"expected fail-fast on bad inherited session dir, got {res_bad}, launches={launch_calls}"
+
+    # 4. 单一已知活跃测试身份（ppid）逐次仅改一个条件，同时直接断言 FD 读函数拒绝结果；
+    #    符号链接目标位于自有临时目录内且内容/权限本身均合法，确保仅由符号链接校验拒绝。
     ppid = os.getppid()
-    valid_marker = os.path.join(sess_dir, f"runner.{ppid}.{ppid}-55555555.running")
-    with open(valid_marker, "w") as f:
+    assert mod.is_pid_active_in_proc(ppid) is True, "expected parent test PID to be active"
+    marker_name = f"r.{ppid}.{ppid}-55555555"
+    marker_path = os.path.join(anc_dir, marker_name)
+    symlink_target = os.path.join(scratch_root, "valid-self-owned-target.txt")
+    with open(symlink_target, "w") as f:
         f.write(tok + "\n")
-    os.chmod(valid_marker, 0o600)
-    assert mod.has_active_descendant_runner(sess_dir, tok, uid) is True
-    os.unlink(valid_marker)
+    os.chmod(symlink_target, 0o600)
 
-    # 3. session.meta 为 FIFO / 符号链接 / 超长 / 组可读时也一律无阻塞拒绝。
-    os.unlink(session_meta)
-    os.mkfifo(session_meta, 0o600)
-    assert mod.read_session_meta_for_env_file(child_env, uid) == ("", "")
-    os.unlink(session_meta)
-    os.symlink(child_env, session_meta)
-    assert mod.read_session_meta_for_env_file(child_env, uid) == ("", "")
-    os.unlink(session_meta)
-    with open(session_meta, "w") as f:
-        f.write("dir=" + sess_dir + "\ntok=" + tok + "\n" + "z" * 600)
-    os.chmod(session_meta, 0o600)
-    assert mod.read_session_meta_for_env_file(child_env, uid) == ("", "")
-    os.unlink(session_meta)
-    with open(session_meta, "w") as f:
-        f.write(f"dir={sess_dir}\ntok={tok}\n")
-    os.chmod(session_meta, 0o640)
-    assert mod.read_session_meta_for_env_file(child_env, uid) == ("", "")
+    afd = os.open(anc_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> FD 读成功且 inspect 返回 active。
+        with open(marker_path, "w") as f:
+            f.write(tok + "\n")
+        os.chmod(marker_path, 0o600)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (tok + "\n").encode()
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "active"
+
+        # 仅改权限为 0644（其余与基线完全相同，含同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
+        os.chmod(marker_path, 0o644)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+
+        # 仅改权限为 0640 -> FD 读拒绝 None，inspect 返回 none。
+        os.chmod(marker_path, 0o640)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+
+        # 仅改大小超上限（恢复 0600、同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
+        with open(marker_path, "w") as f:
+            f.write(tok + "\n" + "x" * (mod.MAX_MARKER_BYTES + 64))
+        os.chmod(marker_path, 0o600)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        os.unlink(marker_path)
+
+        # 仅改类型为 0600 FIFO（同一活跃 ppid）-> 非阻塞拒绝 None，inspect 返回 none。
+        os.mkfifo(marker_path, 0o600)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        os.unlink(marker_path)
+
+        # 仅改类型为指向自有合法 0600 目标的符号链接（同一活跃 ppid）-> 拒绝 None，inspect 返回 none。
+        os.symlink(symlink_target, marker_path)
+        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        os.unlink(marker_path)
+    finally:
+        os.close(afd)
+
+    # 5. 小容量模型验证按祖先直接寻址与枚举超限：
+    #    a) 无关兄弟祖先目录下放 50 个文件，绝不影响本祖先（max_entries=3）的判定；
+    #    b) 本祖先目录超过 max_entries=3 且未扫完时，必须返回 "unknown" 而非 "none"。
+    sibling_tok = f"{os.getpid()}-cafebabe"
+    sibling_dir = mod.create_ancestor_dir(sess_dir, sibling_tok, uid)
+    for i in range(50):
+        with open(os.path.join(sibling_dir, f"unrelated-{i}"), "w") as f:
+            f.write("x\n")
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == "none"
+
+    for i in range(4):
+        p = os.path.join(anc_dir, f"note-{i}")
+        with open(p, "w") as f:
+            f.write("x\n")
+        os.chmod(p, 0o600)
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == "unknown"
 finally:
     shutil.rmtree(env_dir, ignore_errors=True)
     shutil.rmtree(sess_dir, ignore_errors=True)
 print("PRIVILEGED_BOUNDARY_OK")
 `
-			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath)
+			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath, scratchRoot)
 			out, runErr := cmd.CombinedOutput()
 			if runErr != nil || !strings.Contains(string(out), "PRIVILEGED_BOUNDARY_OK") {
 				t.Fatalf("privileged boundary test failed: err=%v\noutput:\n%s", runErr, string(out))
@@ -3015,7 +3147,9 @@ print("PRIVILEGED_BOUNDARY_OK")
 	//   1) 活跃组长只经 killpg 收到一次协作取消信号，不再重复单发 kill；
 	//   2) killpg 返回 ESRCH 时才对未回收组长回退单发一次 kill；
 	//   3) 组长已回收且后代位于独立进程组时，绝不再向已回收组长的旧组号/旧 PID 发信号；
-	//   4) 组长已回收但直系后代仍持有原组号时，按活跃后代所有权去重发一次 killpg。
+	//   4) 组长已回收但直系后代仍持有原组号时，按活跃后代所有权去重发一次 killpg；
+	//   5) 两个直系后代同属新子组时，两种枚举顺序下组长与普通成员均各只收到一次信号；
+	//   6) 子组组长已退出、仅剩孤立成员时，不猜旧子组号，仅对该活跃成员单发一次。
 	t.Run("supervisor_signal_ownership_and_no_stale_pgid", func(t *testing.T) {
 		scriptPath, err := filepath.Abs("ns-run.sh")
 		if err != nil {
@@ -3035,6 +3169,7 @@ class FakeBackend:
     def __init__(self, my_pgid=10):
         self.my_pgid = my_pgid
         self.calls = []
+        self.delivered = {}
         self.direct_children = []
         self.pgids = {}
         self.killpg_esrch = set()
@@ -3048,12 +3183,18 @@ class FakeBackend:
         return self.pgids[pid]
     def kill(self, pid, sig):
         self.calls.append(("kill", pid, sig))
+        self.delivered[pid] = self.delivered.get(pid, 0) + 1
     def killpg(self, pgid, sig):
         self.calls.append(("killpg", pgid, sig))
         if pgid in self.killpg_esrch:
             raise ProcessLookupError(pgid)
+        for pid, pg in self.pgids.items():
+            if pg == pgid:
+                self.delivered[pid] = self.delivered.get(pid, 0) + 1
     def list_direct_children(self):
         return list(self.direct_children)
+    def verify_children_enumeration(self):
+        self.list_direct_children()
     def monotonic(self): return self.now
     def sleep(self, sec): self.now += sec
     def make_poller(self, fd): return object()
@@ -3075,6 +3216,7 @@ b.direct_children = [500]
 b.pgids = {500: 500}
 mod.signal_owned_targets(signal.SIGTERM, 500, False, b)
 assert b.calls == [("killpg", 500, signal.SIGTERM)], f"case1: {b.calls}"
+assert b.delivered == {500: 1}, f"case1 delivered: {b.delivered}"
 
 # Case 2: 活跃组长但 killpg ESRCH -> 回退单发一次 kill(500, SIGTERM)
 b = FakeBackend()
@@ -3083,6 +3225,7 @@ b.pgids = {500: 500}
 b.killpg_esrch.add(500)
 mod.signal_owned_targets(signal.SIGTERM, 500, False, b)
 assert b.calls == [("killpg", 500, signal.SIGTERM), ("kill", 500, signal.SIGTERM)], f"case2: {b.calls}"
+assert b.delivered == {500: 1}, f"case2 delivered: {b.delivered}"
 
 # Case 3: 组长 500 已回收，重挂载后代 501 位于自建组 501 -> 绝不向旧数字 500 发任何信号，只发 killpg(501)
 mod = load_mod(sys.argv[1])
@@ -3090,7 +3233,6 @@ mod.sig_r = 99
 b = FakeBackend()
 b.direct_children = [501]
 b.pgids = {501: 501}
-# 模拟 supervise_one：第 1 次 drain 在 spawn 前无取消；第 2 次 drain 在组长 500 已回收后注入 SIGTERM，随后推进时钟触发 SIGKILL，最后 ECHILD
 step = {"n": 0}
 def fake_drain():
     step["n"] += 1
@@ -3106,7 +3248,7 @@ b.wait_script = [
 def poll_step(poller, timeout_sec):
     b.now += 2.5 if timeout_sec is not None else 0.05
 b.poll = poll_step
-rc = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=b, deeper_check=lambda: False, wakeup_drain=fake_drain)
+rc = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=b, deeper_check=lambda: "none", wakeup_drain=fake_drain)
 assert rc == 128 + signal.SIGTERM, f"case3 rc={rc}"
 for kind, target, sig in b.calls:
     assert target != 500, f"case3 signaled stale reaped leader/pgid 500: {b.calls}"
@@ -3119,6 +3261,27 @@ b.direct_children = [501, 502]
 b.pgids = {501: 500, 502: 500}
 mod.signal_owned_targets(signal.SIGTERM, 500, True, b)
 assert b.calls == [("killpg", 500, signal.SIGTERM)], f"case4: {b.calls}"
+assert b.delivered == {501: 1, 502: 1}, f"case4 delivered: {b.delivered}"
+
+# Case 5: 两个直系后代 501（子组组长）与 502（普通成员）同属新子组 501 -> 正反两种枚举顺序下均只发一次 killpg(501)，成员送达次数均为 1
+for order in ([501, 502], [502, 501]):
+    mod = load_mod(sys.argv[1])
+    b = FakeBackend()
+    b.direct_children = list(order)
+    b.pgids = {501: 501, 502: 501}
+    mod.signal_owned_targets(signal.SIGTERM, 500, True, b)
+    assert b.calls == [("killpg", 501, signal.SIGTERM)], f"case5 order={order}: {b.calls}"
+    assert b.delivered == {501: 1, 502: 1}, f"case5 order={order} delivered: {b.delivered}"
+
+# Case 6: 新子组组长 501 已退出，仅剩成员 502 仍挂在旧子组号 501 -> 不猜旧组号 501，仅对 502 单发一次 kill(502)
+mod = load_mod(sys.argv[1])
+b = FakeBackend()
+b.direct_children = [502]
+b.pgids = {502: 501}
+mod.signal_owned_targets(signal.SIGTERM, 500, True, b)
+assert b.calls == [("kill", 502, signal.SIGTERM)], f"case6: {b.calls}"
+assert b.delivered == {502: 1}, f"case6 delivered: {b.delivered}"
+
 print("SIGNAL_OWNERSHIP_OK")
 `
 		cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath)
@@ -3128,7 +3291,7 @@ print("SIGNAL_OWNERSHIP_OK")
 		}
 	})
 
-	// 监督器信号与等待契约回归：恢复子进程标准 SIGPIPE 处置、poll 支持高编号 FD（>=1024）、等待异常必先回收已启动工作、清理期间取消优先于成功返回。
+	// 监督器信号、等待原语、统一异常回收与清理后取消裁定回归（各子用例彼此独立，不互相阻塞）。
 	t.Run("supervisor_signal_poll_exception_and_cleanup_cancel_semantics", func(t *testing.T) {
 		scriptPath, err := filepath.Abs("ns-run.sh")
 		if err != nil {
@@ -3137,26 +3300,60 @@ print("SIGNAL_OWNERSHIP_OK")
 		supPath := writeExtractedSupervisorPy(t, scriptPath)
 
 		t.Run("child_preserves_default_sigpipe_disposition", func(t *testing.T) {
-			// 直接运行与经 ns-run.sh 运行同一生产者写已关闭管道命令：均因 SIGPIPE 终止（exit 141），绝不继续走到 exit 42。
-			probeScript := filepath.Join(t.TempDir(), "sigpipe-probe.sh")
+			// 使用自有 FIFO + ack 同步精确控制最后一个读端状态（零调度竞态、零 sleep/retry）：
+			//   - 读端仍打开时写成功并走到 exit 42（正向对照）；
+			//   - 读端在写前已彻底关闭并 wait 回收后：直跑因 SIGPIPE（-13）终止，经 ns-run.sh 运行返回 141 且 delta=0。
+			workBase := t.TempDir()
+			probeScript := filepath.Join(workBase, "sigpipe-probe.sh")
 			if err := os.WriteFile(probeScript, []byte(`#!/usr/bin/env bash
 set -u
-# 子进程显式向已关闭读端的管道写入并随后 exit 42；若 SIGPIPE 被错误忽略则会返回 42。
-bash -c 'printf "hello\n"; exit 42' | true
-rc=${PIPESTATUS[0]}
-exit "${rc}"
+mode=$1
+work=$2
+mkfifo "$work/pipe" "$work/ack"
+if [ "$mode" = "closed" ]; then
+  ( exec 4<"$work/pipe"; exec 4<&-; printf 'closed\n' >"$work/ack" ) &
+  reader_pid=$!
+  exec 3>"$work/pipe"
+  read -r _ <"$work/ack"
+  wait "$reader_pid"
+  printf 'hello\n' >&3
+  exit 42
+else
+  ( exec 4<"$work/pipe"; printf 'open\n' >"$work/ack"; read -r _ <&4; exec 4<&- ) &
+  reader_pid=$!
+  exec 3>"$work/pipe"
+  read -r _ <"$work/ack"
+  printf 'hello\n' >&3
+  exec 3>&-
+  wait "$reader_pid"
+  exit 42
+fi
 `), 0o755); err != nil {
 				t.Fatalf("write sigpipe probe: %v", err)
 			}
 
-			directCmd := exec.Command(probeScript)
-			_, directErr := directCmd.CombinedOutput()
-			var directExit *exec.ExitError
-			if !errors.As(directErr, &directExit) || directExit.ExitCode() != 141 {
-				t.Fatalf("direct execution expected SIGPIPE exit 141, got err=%v", directErr)
+			openDir := filepath.Join(workBase, "open")
+			closedDirectDir := filepath.Join(workBase, "closed-direct")
+			closedRunnerDir := filepath.Join(workBase, "closed-runner")
+			for _, d := range []string{openDir, closedDirectDir, closedRunnerDir} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
 			}
 
-			runCmd := exec.Command(scriptPath, probeScript)
+			// 1. 正向对照：读端保持打开时写成功并正常走到 exit 42。
+			openOut, openErr := exec.Command(probeScript, "open", openDir).CombinedOutput()
+			var openExit *exec.ExitError
+			if !errors.As(openErr, &openExit) || openExit.ExitCode() != 42 {
+				t.Fatalf("open-pipe positive control expected exit 42, got err=%v\noutput:\n%s", openErr, string(openOut))
+			}
+
+			// 2. 直跑已关闭读端：确定性触发内核 SIGPIPE（-13）。
+			directOut, directErr := exec.Command(probeScript, "closed", closedDirectDir).CombinedOutput()
+			assertExitedBySIGPIPE(t, directErr, string(directOut))
+
+			// 3. 经 ns-run.sh 运行已关闭读端：返回 141（128+SIGPIPE）且外发 delta=0，绝不走到 exit 42。
+			runCmd := exec.Command(scriptPath, probeScript, "closed", closedRunnerDir)
 			runCmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
 			runOut, runErr := runCmd.CombinedOutput()
 			var runExit *exec.ExitError
@@ -3168,9 +3365,65 @@ exit "${rc}"
 			}
 		})
 
-		t.Run("poll_high_fd_exception_reap_and_cleanup_cancel_outcome", func(t *testing.T) {
+		t.Run("poll_handles_normal_fd_and_high_fd_when_rlimit_permits", func(t *testing.T) {
+			// 独立于异常回收与清理断言，绝不修改宿主 RLIMIT_NOFILE：
+			//   - 任何软上限下均验证普通 FD 的生产 poll 路径；
+			//   - 当当前软上限本身 >= 1100 时，额外验证 FD 1050 触发 select.select ValueError 而生产 poll 正常观测。
 			driver := `
-import importlib.util, os, resource, select, signal, sys
+import importlib.util, os, resource, select, sys
+
+spec = importlib.util.spec_from_file_location("ns_run_sup", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+backend = mod.PosixProcessBackend()
+
+# 1. 普通 FD（任意 RLIMIT_NOFILE 平台必跑）
+r_norm, w_norm = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+try:
+    poller = backend.make_poller(r_norm)
+    os.write(w_norm, b"n")
+    backend.poll(poller, 0.1)
+    assert os.read(r_norm, 1) == b"n"
+finally:
+    os.close(r_norm)
+    os.close(w_norm)
+
+# 2. 若当前进程软上限已 >= 1100（不修改任何 rlimit），对照验证高编号 FD 1050。
+soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft >= 1100:
+    r0, w0 = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    high_fd = 1050
+    os.dup2(r0, high_fd)
+    os.close(r0)
+    try:
+        try:
+            select.select([high_fd], [], [], 0)
+            raise AssertionError("expected select.select to fail on FD >= 1024")
+        except ValueError:
+            pass
+        poller = backend.make_poller(high_fd)
+        os.write(w0, b"x")
+        backend.poll(poller, 0.1)
+        assert os.read(high_fd, 1) == b"x"
+    finally:
+        os.close(high_fd)
+        os.close(w0)
+print("POLL_OK")
+`
+			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil || !strings.Contains(string(out), "POLL_OK") {
+				t.Fatalf("poll verification failed: err=%v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("exception_reap_unifies_echild_for_second_wave_and_checks_children_enum", func(t *testing.T) {
+			// 完全不依赖 RLIMIT_NOFILE；纯假时钟与假作业树验证：
+			//   1) 等待循环异常后，第一代忽略 TERM，在 SIGKILL 退出时将第二代重挂载给收割器；
+			//      统一回收循环必须继续重新枚举所有权、向第二代发 SIGKILL 并一直等待到 ECHILD 才抛出原异常；
+			//   2) 子进程枚举能力不可用时，启动任何负载前明确失败（绝不调用 spawn，也不把读取失败当作空列表）。
+			driver := `
+import builtins, errno, importlib.util, signal, sys
 
 def load_mod(p):
     spec = importlib.util.spec_from_file_location("ns_run_sup", p)
@@ -3178,83 +3431,155 @@ def load_mod(p):
     spec.loader.exec_module(mod)
     return mod
 
-# 1. 验证高编号 FD（>=1024）下 select.select 报 ValueError，而生产 poll 路径可正常观测且不关闭调用方 FD。
-soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-if soft < 1100 and hard >= 1100:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (1100, hard))
-soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-assert soft >= 1100, f"RLIMIT_NOFILE too low: {soft}"
-r0, w0 = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-high_fd = 1050
-os.dup2(r0, high_fd)
-os.close(r0)
-try:
-    try:
-        select.select([high_fd], [], [], 0)
-        raise AssertionError("expected select.select to fail on FD >= 1024")
-    except ValueError:
-        pass
-    mod = load_mod(sys.argv[1])
-    backend = mod.PosixProcessBackend()
-    poller = backend.make_poller(high_fd)
-    os.write(w0, b"x")
-    backend.poll(poller, 0.1)
-    assert os.read(high_fd, 1) == b"x"
-finally:
-    os.close(high_fd)
-    os.close(w0)
-
-# 2. 等待循环发生异常时必须先回收本次已启动工作至 ECHILD 再抛出异常。
+# Case A: 等待循环异常 + 第一代异步收到 SIGKILL 后退出并移交第二代后代 -> 统一回收到 ECHILD，不遗留任何任务，保留原异常。
 mod = load_mod(sys.argv[1])
-class FailingPollBackend:
+class SecondWaveExceptionBackend:
     def __init__(self):
         self.calls = []
-        self.reaped = False
         self.now = 0.0
+        self.live = {600: 600}
+        self.pending_kill = set()
+        self.zombies = []
+        self.second_wave_spawned = False
+        self.saw_echild = False
+
     def get_my_pgid(self): return 10
-    def getpgid(self, pid): return pid
-    def kill(self, pid, sig): self.calls.append(("kill", pid, sig))
-    def killpg(self, pgid, sig): self.calls.append(("killpg", pgid, sig))
-    def list_direct_children(self): return [] if self.reaped else [600]
+    def getpgid(self, pid):
+        if pid not in self.live:
+            raise ProcessLookupError(pid)
+        return self.live[pid]
+    def _record_signal(self, pid, sig):
+        if pid in self.live and sig == signal.SIGKILL:
+            # 模拟内核异步退出：发 SIGKILL 当下尚未退出，在下一轮 sleep 推进后才退出并把第二代移交给收割器。
+            self.pending_kill.add(pid)
+    def kill(self, pid, sig):
+        self.calls.append(("kill", pid, sig))
+        self._record_signal(pid, sig)
+    def killpg(self, pgid, sig):
+        self.calls.append(("killpg", pgid, sig))
+        targets = [p for p, pg in list(self.live.items()) if pg == pgid]
+        if not targets:
+            raise ProcessLookupError(pgid)
+        for p in targets:
+            self._record_signal(p, sig)
+    def list_direct_children(self):
+        return list(self.live.keys())
+    def verify_children_enumeration(self):
+        self.list_direct_children()
     def monotonic(self): return self.now
-    def sleep(self, sec): self.now += sec
+    def sleep(self, sec):
+        self.now += sec
+        for pid in list(self.pending_kill):
+            self.pending_kill.discard(pid)
+            if pid not in self.live:
+                continue
+            del self.live[pid]
+            self.zombies.append((pid, signal.SIGKILL))
+            if pid == 600 and not self.second_wave_spawned:
+                self.second_wave_spawned = True
+                self.live[601] = 601
     def make_poller(self, fd): return object()
     def poll(self, poller, timeout_sec):
         raise RuntimeError("injected wait failure")
     def spawn(self, cmd, env, quiet_io): return 600
     def waitpid_nohang(self):
-        if self.reaped:
+        if self.zombies:
+            return self.zombies.pop(0)
+        if not self.live:
+            self.saw_echild = True
             raise ChildProcessError()
-        if any(sig == signal.SIGTERM for _, _, sig in self.calls):
-            self.reaped = True
-            return (600, signal.SIGTERM)
         return (0, 0)
 
-mod.sig_r = 99  # 非负以触发 poller 路径
-fb = FailingPollBackend()
+mod.sig_r = 99
+fb = SecondWaveExceptionBackend()
 try:
-    mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=fb, deeper_check=lambda: False, wakeup_drain=lambda: False)
+    mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=fb, deeper_check=lambda: "none", wakeup_drain=lambda: False)
     raise AssertionError("expected injected RuntimeError")
 except RuntimeError as exc:
-    assert "injected wait failure" in str(exc)
-assert fb.reaped, "started workload must be reaped before propagating wait exception"
-assert ("killpg", 600, signal.SIGTERM) in fb.calls, f"expected TERM cleanup call, got {fb.calls}"
+    assert "injected wait failure" in str(exc), f"wrong exception: {exc}"
 
-# 3. 清理期间新到达取消信号时，finalize_outcome 在清理完成后必须返回 cancel 而非先前成功；存在外发泄漏时仍硬失败 exit 1。
-mod = load_mod(sys.argv[1])
+assert fb.saw_echild is True, "exception reap returned before ECHILD"
+assert fb.live == {}, f"leftover live tasks after exception reap: {fb.live}"
+assert ("killpg", 600, signal.SIGTERM) in fb.calls
+assert ("killpg", 600, signal.SIGKILL) in fb.calls
+assert ("killpg", 601, signal.SIGKILL) in fb.calls, f"second-wave task 601 not killed: {fb.calls}"
+after_600_kill = fb.calls[fb.calls.index(("killpg", 600, signal.SIGKILL)) + 1:]
+for kind, target, sig in after_600_kill:
+    assert target != 600, f"stale leader 600 signaled after reap: {fb.calls}"
+
+# Case B: 子进程枚举能力不可用时，启动前明确失败（绝不调用 spawn），且 PosixProcessBackend 绝不把读取失败静默当作空列表。
+mod2 = load_mod(sys.argv[1])
+class BrokenEnumBackend(SecondWaveExceptionBackend):
+    def __init__(self):
+        super().__init__()
+        self.spawn_called = False
+    def list_direct_children(self):
+        raise OSError(errno.ENOENT, "proc children unavailable")
+    def spawn(self, cmd, env, quiet_io):
+        self.spawn_called = True
+        return 700
+
+bb = BrokenEnumBackend()
+try:
+    mod2.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=bb, deeper_check=lambda: "none", wakeup_drain=lambda: False)
+    raise AssertionError("expected OSError/RuntimeError when children enumeration unavailable")
+except OSError:
+    pass
+assert bb.spawn_called is False, "workload must not be spawned when children enumeration is unavailable"
+
+pb = mod2.PosixProcessBackend()
+real_open = builtins.open
+def failing_children_open(path, *args, **kwargs):
+    if isinstance(path, str) and path.endswith("/children"):
+        raise PermissionError(errno.EACCES, "cannot read children", path)
+    return real_open(path, *args, **kwargs)
+builtins.open = failing_children_open
+try:
+    try:
+        pb.list_direct_children()
+        raise AssertionError("list_direct_children silently swallowed OSError")
+    except PermissionError:
+        pass
+    try:
+        pb.verify_children_enumeration()
+        raise AssertionError("verify_children_enumeration silently swallowed OSError")
+    except RuntimeError as exc:
+        assert "kernel child enumeration unavailable" in str(exc)
+finally:
+    builtins.open = real_open
+
+print("EXCEPTION_REAP_AND_ENUM_OK")
+`
+			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil || !strings.Contains(string(out), "EXCEPTION_REAP_AND_ENUM_OK") {
+				t.Fatalf("exception reap / children enum test failed: err=%v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("cleanup_cancel_outcome_decided_after_cleanup", func(t *testing.T) {
+			// 完全不依赖 RLIMIT_NOFILE：清理期间新到达取消信号时，finalize_outcome 在清理完成后返回 cancel 而非先前成功；泄漏仍返回 exit 1。
+			driver := `
+import importlib.util, signal, sys
+
+spec = importlib.util.spec_from_file_location("ns_run_sup", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
 cleaned = []
 def cancel_during_cleanup():
     cleaned.append("ran")
     mod.cancel_sig = signal.SIGTERM
+
 assert mod.finalize_outcome(0, False, cancel_during_cleanup, wakeup_drain=lambda: False) == ("cancel", 128 + signal.SIGTERM)
 assert cleaned == ["ran"]
 assert mod.finalize_outcome(0, True, lambda: None, wakeup_drain=lambda: False) == ("exit", 1)
-print("SUPERVISOR_SEMANTICS_OK")
+print("CLEANUP_CANCEL_OK")
 `
 			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath)
 			out, runErr := cmd.CombinedOutput()
-			if runErr != nil || !strings.Contains(string(out), "SUPERVISOR_SEMANTICS_OK") {
-				t.Fatalf("poll/exception/cleanup semantics test failed: err=%v\noutput:\n%s", runErr, string(out))
+			if runErr != nil || !strings.Contains(string(out), "CLEANUP_CANCEL_OK") {
+				t.Fatalf("cleanup cancel outcome test failed: err=%v\noutput:\n%s", runErr, string(out))
 			}
 		})
 	})
