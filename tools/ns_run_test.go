@@ -2197,15 +2197,46 @@ exec /usr/bin/env -i -- "NS_RUN_INNER_MODE=exec_child" /bin/bash %q --__ns_run_e
 			}
 		})
 
-		// 4. 嵌套 ns-run.sh 取消（同时覆盖深度 0->1 与已在嵌套中启动的深度 1->2）：
-		//    外层通过会话目录中的可观察完成标记与内核 subreaper 归属等待内层完成 SIGKILL、LEAK-AFTER 与退出，而非依赖毫秒档位差。
+		// 4. 真实嵌套 ns-run.sh 取消与正常完成正对照（真实 2 层 0->1 与真实 3 层 0->1->2，不使用跳过父协调的伪造深度）：
+		//    外层通过会话目录中的可观察完成标记与内核 subreaper 归属等待内层完成 SIGKILL、LEAK-AFTER 与退出。
 		t.Run("nested_ns_run_cancellation_lets_inner_finish_and_kills_inner_workload", func(t *testing.T) {
+			// 正对照：真实 3 层嵌套正常退出 0 与 7 均返回准确退出码且各层均输出 LEAK-AFTER tx_packets=0 delta=0。
+			for _, tc := range []struct {
+				name     string
+				exitCode int
+			}{
+				{name: "three_layer_normal_exit_zero", exitCode: 0},
+				{name: "three_layer_normal_exit_seven", exitCode: 7},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cmd := exec.Command(scriptPath, scriptPath, scriptPath, "bash", "-c", fmt.Sprintf("exit %d", tc.exitCode))
+					cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
+					out, runErr := cmd.CombinedOutput()
+					gotCode := 0
+					if runErr != nil {
+						var exitErr *exec.ExitError
+						if errors.As(runErr, &exitErr) {
+							gotCode = exitErr.ExitCode()
+						} else {
+							t.Fatalf("unexpected error: %v\noutput:\n%s", runErr, string(out))
+						}
+					}
+					if gotCode != tc.exitCode {
+						t.Fatalf("3-layer normal run expected exit %d, got %d\noutput:\n%s", tc.exitCode, gotCode, string(out))
+					}
+					if got := strings.Count(string(out), "LEAK-AFTER tx_packets=0 delta=0"); got != 3 {
+						t.Fatalf("expected all 3 layers to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", got, string(out))
+					}
+				})
+			}
+
 			for _, tc := range []struct {
 				name       string
-				startDepth string
+				layers     int
+				expectLeak int
 			}{
-				{name: "depth_0_to_1", startDepth: ""},
-				{name: "depth_1_to_2", startDepth: "1"},
+				{name: "depth_0_to_1", layers: 2, expectLeak: 2},
+				{name: "depth_0_to_1_to_2", layers: 3, expectLeak: 3},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					tmpDir := t.TempDir()
@@ -2235,12 +2266,13 @@ fi
 					}
 					stderrFile, readStderr := newTestStderrFile(t, tmpDir, "nested-stderr.log")
 
-					cmd := exec.Command(scriptPath, scriptPath, workload)
-					env := filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
-					if tc.startDepth != "" {
-						env = append(env, "NS_RUN_DEPTH="+tc.startDepth)
+					args := make([]string, 0, tc.layers)
+					for i := 1; i < tc.layers; i++ {
+						args = append(args, scriptPath)
 					}
-					cmd.Env = env
+					args = append(args, workload)
+					cmd := exec.Command(scriptPath, args...)
+					cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
 					cmd.Stdin = inR
 					cmd.Stdout = outW
 					cmd.Stderr = stderrFile
@@ -2310,7 +2342,7 @@ fi
 					select {
 					case waitErr = <-waitCh:
 						waited = true
-					case <-time.After(6 * time.Second):
+					case <-time.After(8 * time.Second):
 						stopAndWait()
 						t.Fatalf("nested runner hung after outer SIGTERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 					}
@@ -2326,8 +2358,8 @@ fi
 						t.Fatalf("inner workload unexpectedly processed post-cancel stdin:\n%s", string(rawProc))
 					}
 					drainLinesBounded(linesCh, 2*time.Second)
-					if got := strings.Count(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0"); got != 2 {
-						t.Fatalf("expected both inner and outer runners to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", got, stdoutAll.String())
+					if got := strings.Count(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0"); got != tc.expectLeak {
+						t.Fatalf("expected all %d layers to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", tc.expectLeak, got, stdoutAll.String())
 					}
 				})
 			}
@@ -3032,35 +3064,140 @@ try:
         assert not os.path.exists(seen_handoff["env_dir"]), f"{label}: env_dir leaked"
         assert not os.path.exists(seen_handoff["sess_dir"]), f"{label}: sess_dir leaked"
 
-    # depth=1 携带非法 NS_RUN_SESSION_DIR 时不得静默降级或启动负载。
-    mod_bad_nest = load_mod(sys.argv[1])
-    old_sdir = os.environ.get("NS_RUN_SESSION_DIR")
-    old_anc = os.environ.get("NS_RUN_ANCESTORS")
-    os.environ["NS_RUN_SESSION_DIR"] = os.path.join(scratch_root, "missing-parent-sess")
-    os.environ["NS_RUN_ANCESTORS"] = tok
-    launch_calls = {"n": 0}
-    def bad_nest_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
-        if quiet_io:
+    # depth>0 缺失父会话目录、缺失祖先链、链长与深度不一致或重复祖先令牌时，均不得建立独立会话或启动负载。
+    for bad_depth, bad_sdir_env, bad_anc_env in [
+        ("1", "", ""),                                               # 两项均缺失
+        ("1", os.path.join(scratch_root, "missing-parent-sess"), tok),  # 无效父目录
+        ("1", sess_dir, ""),                                         # 缺祖先链
+        ("2", sess_dir, tok),                                        # 深度 2 仅给 1 个祖先
+        ("2", sess_dir, f"{tok},{tok}"),                             # 重复祖先令牌
+    ]:
+        mod_bad_nest = load_mod(sys.argv[1])
+        old_sdir = os.environ.get("NS_RUN_SESSION_DIR")
+        old_anc = os.environ.get("NS_RUN_ANCESTORS")
+        if bad_sdir_env:
+            os.environ["NS_RUN_SESSION_DIR"] = bad_sdir_env
+        else:
+            os.environ.pop("NS_RUN_SESSION_DIR", None)
+        if bad_anc_env:
+            os.environ["NS_RUN_ANCESTORS"] = bad_anc_env
+        else:
+            os.environ.pop("NS_RUN_ANCESTORS", None)
+        launch_calls = {"n": 0}
+        def bad_nest_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
+            if quiet_io:
+                return 0
+            launch_calls["n"] += 1
             return 0
-        launch_calls["n"] += 1
-        return 0
+        try:
+            res_bad = mod_bad_nest.run_rootns_outer(
+                ["/unused/ns-run.sh", str(uid), str(gid), bad_depth, "--", "true"],
+                supervise_fn=bad_nest_supervise,
+                enable_subreaper_fn=lambda: None,
+                sudo_bin_override="/usr/bin/sudo",
+            )
+            res_bad_u = mod_bad_nest.run_inner_mode(
+                ["userns", str(uid), str(gid), bad_depth, ip_shim, "/usr/bin/unshare", "/usr/bin", scratch_root, "", "", "--", "true"],
+                supervise_fn=bad_nest_supervise,
+            )
+        finally:
+            if old_sdir is None:
+                os.environ.pop("NS_RUN_SESSION_DIR", None)
+            else:
+                os.environ["NS_RUN_SESSION_DIR"] = old_sdir
+            if old_anc is None:
+                os.environ.pop("NS_RUN_ANCESTORS", None)
+            else:
+                os.environ["NS_RUN_ANCESTORS"] = old_anc
+        assert res_bad == ("exit", 2) and res_bad_u == ("exit", 2) and launch_calls["n"] == 0, (
+            f"expected fail-fast exit 2 on bad nested env ({bad_depth}, {bad_sdir_env!r}, {bad_anc_env!r}), "
+            f"got rootns={res_bad} userns={res_bad_u} launches={launch_calls}"
+        )
+
+    # 3b. 相对 TMPDIR=cache 下，子作业切换至含同名 cache/ 的另一工作目录后再嵌套调用仍必须解析到父绝对会话目录并成功。
+    parent_cwd = os.path.join(scratch_root, "rel-parent")
+    child_cwd = os.path.join(scratch_root, "rel-child")
+    os.makedirs(os.path.join(parent_cwd, "cache"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(child_cwd, "cache"), mode=0o700, exist_ok=True)
+    orig_cwd = os.getcwd()
+    old_tmpdir = os.environ.get("TMPDIR")
+    os.chdir(parent_cwd)
+    os.environ["TMPDIR"] = "cache"
+    nested_seen = {"n": 0}
     try:
-        res_bad = mod_bad_nest.run_rootns_outer(
-            ["/unused/ns-run.sh", str(uid), str(gid), "1", "--", "true"],
-            supervise_fn=bad_nest_supervise,
+        mod_rel_outer = load_mod(sys.argv[1])
+        def rel_outer_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
+            if quiet_io:
+                return 0
+            assert os.path.isabs(sdir), f"expected absolute session_dir from relative TMPDIR, got {sdir!r}"
+            assert sdir.startswith(os.path.join(parent_cwd, "cache")), f"unexpected session_dir {sdir!r}"
+            # 模拟子作业切换 cwd 到 child_cwd 后再运行 depth=1 嵌套外层
+            os.chdir(child_cwd)
+            old_ns_sdir = os.environ.get("NS_RUN_SESSION_DIR")
+            old_ns_anc = os.environ.get("NS_RUN_ANCESTORS")
+            os.environ["NS_RUN_SESSION_DIR"] = sdir
+            os.environ["NS_RUN_ANCESTORS"] = owner_tok
+            try:
+                mod_rel_inner = load_mod(sys.argv[1])
+                def rel_inner_supervise(icmd, ienv, igrace, isdir, itok, iuid, quiet_io=False):
+                    if quiet_io:
+                        return 0
+                    assert isdir == sdir
+                    nested_seen["n"] += 1
+                    return 0
+                in_out = mod_rel_inner.run_rootns_outer(
+                    ["/unused/ns-run.sh", str(uid), str(gid), "1", "--", "true"],
+                    supervise_fn=rel_inner_supervise,
+                    enable_subreaper_fn=lambda: None,
+                    sudo_bin_override="/usr/bin/sudo",
+                )
+                assert in_out == ("exit", 0), f"nested call after chdir failed: {in_out}"
+                return 0
+            finally:
+                if old_ns_sdir is None:
+                    os.environ.pop("NS_RUN_SESSION_DIR", None)
+                else:
+                    os.environ["NS_RUN_SESSION_DIR"] = old_ns_sdir
+                if old_ns_anc is None:
+                    os.environ.pop("NS_RUN_ANCESTORS", None)
+                else:
+                    os.environ["NS_RUN_ANCESTORS"] = old_ns_anc
+        out_rel = mod_rel_outer.run_rootns_outer(
+            ["/unused/ns-run.sh", str(uid), str(gid), "0", "--", "true"],
+            supervise_fn=rel_outer_supervise,
             enable_subreaper_fn=lambda: None,
             sudo_bin_override="/usr/bin/sudo",
         )
+        assert out_rel == ("exit", 0) and nested_seen["n"] == 1, f"relative TMPDIR nested test failed: {out_rel}, {nested_seen}"
     finally:
-        if old_sdir is None:
-            os.environ.pop("NS_RUN_SESSION_DIR", None)
+        os.chdir(orig_cwd)
+        if old_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
         else:
-            os.environ["NS_RUN_SESSION_DIR"] = old_sdir
-        if old_anc is None:
-            os.environ.pop("NS_RUN_ANCESTORS", None)
-        else:
-            os.environ["NS_RUN_ANCESTORS"] = old_anc
-    assert res_bad == ("exit", 2) and launch_calls["n"] == 0, f"expected fail-fast on bad inherited session dir, got {res_bad}, launches={launch_calls}"
+            os.environ["TMPDIR"] = old_tmpdir
+
+    # 3c. create_descendant_markers 在 write_all 遭遇合成 ENOSPC 时，必须立刻回滚本次独占创建的当前标记文件，且不误删既有文件。
+    preexisting = os.path.join(anc_dir, "keep-existing.marker")
+    with open(preexisting, "w") as f:
+        f.write("keep\n")
+    os.chmod(preexisting, 0o600)
+    mod_enospc = load_mod(sys.argv[1])
+    orig_write_all = mod_enospc.write_all
+    def fail_enospc(fd, data):
+        import errno as _e
+        raise OSError(_e.ENOSPC, "synthetic no space left")
+    mod_enospc.write_all = fail_enospc
+    try:
+        try:
+            mod_enospc.create_descendant_markers(sess_dir, [tok], uid)
+            raise AssertionError("expected synthetic ENOSPC from create_descendant_markers")
+        except OSError as exc:
+            import errno as _e
+            assert exc.errno == _e.ENOSPC
+    finally:
+        mod_enospc.write_all = orig_write_all
+    assert os.listdir(anc_dir) == ["keep-existing.marker"], f"leftover marker after write_all failure: {os.listdir(anc_dir)}"
+    os.unlink(preexisting)
 
     # 4. 单一已知活跃测试身份（ppid）逐次仅改一个条件，同时直接断言 FD 读函数拒绝结果；
     #    符号链接目标位于自有临时目录内且内容/权限本身均合法，确保仅由符号链接校验拒绝。
@@ -3075,61 +3212,71 @@ try:
 
     afd = os.open(anc_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> FD 读成功且 inspect 返回 active。
+        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> FD 读成功且 inspect 返回 ("active", {ppid})。
         with open(marker_path, "w") as f:
             f.write(tok + "\n")
         os.chmod(marker_path, 0o600)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (tok + "\n").encode()
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "active"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {ppid})
 
         # 仅改权限为 0644（其余与基线完全相同，含同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
         os.chmod(marker_path, 0o644)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
 
         # 仅改权限为 0640 -> FD 读拒绝 None，inspect 返回 none。
         os.chmod(marker_path, 0o640)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
 
         # 仅改大小超上限（恢复 0600、同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
         with open(marker_path, "w") as f:
             f.write(tok + "\n" + "x" * (mod.MAX_MARKER_BYTES + 64))
         os.chmod(marker_path, 0o600)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
         os.unlink(marker_path)
 
         # 仅改类型为 0600 FIFO（同一活跃 ppid）-> 非阻塞拒绝 None，inspect 返回 none。
         os.mkfifo(marker_path, 0o600)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
         os.unlink(marker_path)
 
         # 仅改类型为指向自有合法 0600 目标的符号链接（同一活跃 ppid）-> 拒绝 None，inspect 返回 none。
         os.symlink(symlink_target, marker_path)
         assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == "none"
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
         os.unlink(marker_path)
     finally:
         os.close(afd)
 
-    # 5. 小容量模型验证按祖先直接寻址与枚举超限：
-    #    a) 无关兄弟祖先目录下放 50 个文件，绝不影响本祖先（max_entries=3）的判定；
-    #    b) 本祖先目录超过 max_entries=3 且未扫完时，必须返回 "unknown" 而非 "none"。
+    # 5. 小容量模型验证按祖先直接寻址、枚举超限及运行中暂时无法打开目录返回 unknown（绝不误判为无后代）：
     sibling_tok = f"{os.getpid()}-cafebabe"
     sibling_dir = mod.create_ancestor_dir(sess_dir, sibling_tok, uid)
     for i in range(50):
         with open(os.path.join(sibling_dir, f"unrelated-{i}"), "w") as f:
             f.write("x\n")
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == "none"
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("none", set())
+
+    orig_open_emfile = os.open
+    def transient_emfile_open(path, *args, **kwargs):
+        import errno as _e
+        if str(path).startswith("a."):
+            raise OSError(_e.EMFILE, "transient too many open files")
+        return orig_open_emfile(path, *args, **kwargs)
+    os.open = transient_emfile_open
+    try:
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", set())
+    finally:
+        os.open = orig_open_emfile
 
     for i in range(4):
         p = os.path.join(anc_dir, f"note-{i}")
         with open(p, "w") as f:
             f.write("x\n")
         os.chmod(p, 0o600)
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == "unknown"
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("unknown", set())
 finally:
     shutil.rmtree(env_dir, ignore_errors=True)
     shutil.rmtree(sess_dir, ignore_errors=True)
@@ -3236,7 +3383,8 @@ b.pgids = {501: 501}
 step = {"n": 0}
 def fake_drain():
     step["n"] += 1
-    if step["n"] == 2:
+    # 第 1、2 次在预检前后（spawn 前）均无取消；第 3 次在组长 500 已回收后注入 SIGTERM
+    if step["n"] == 3:
         mod.cancel_sig = signal.SIGTERM
     return False
 b.wait_script = [
@@ -3248,7 +3396,7 @@ b.wait_script = [
 def poll_step(poller, timeout_sec):
     b.now += 2.5 if timeout_sec is not None else 0.05
 b.poll = poll_step
-rc = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=b, deeper_check=lambda: "none", wakeup_drain=fake_drain)
+rc = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=b, deeper_check=lambda: ("none", set()), wakeup_drain=fake_drain)
 assert rc == 128 + signal.SIGTERM, f"case3 rc={rc}"
 for kind, target, sig in b.calls:
     assert target != 500, f"case3 signaled stale reaped leader/pgid 500: {b.calls}"
@@ -3281,6 +3429,79 @@ b.pgids = {502: 501}
 mod.signal_owned_targets(signal.SIGTERM, 500, True, b)
 assert b.calls == [("kill", 502, signal.SIGTERM)], f"case6: {b.calls}"
 assert b.delivered == {502: 1}, f"case6 delivered: {b.delivered}"
+
+# Case 7: 外层组 500 收到 TERM 退出后移交已登记独立子组嵌套 runner 501（同时另有一未登记进程 502）：
+#         外层向新接管且已登记的 501 补发一次协作 TERM（不重复、不波及未登记 502、不向已回收 500 复发），501 协作退出至 ECHILD（零 SIGKILL）。
+mod = load_mod(sys.argv[1])
+mod.sig_r = 99
+class ReparentedNestedBackend:
+    def __init__(self):
+        self.calls = []
+        self.now = 0.0
+        self.live = {500: 500}
+        self.zombies = []
+        self.nested_active = False
+        self.inner_term_ticks = 0
+        self.steps = 0
+    def get_my_pgid(self): return 10
+    def getpgid(self, pid):
+        if pid not in self.live:
+            raise ProcessLookupError(pid)
+        return self.live[pid]
+    def kill(self, pid, sig):
+        self.calls.append(("kill", pid, sig))
+    def killpg(self, pgid, sig):
+        self.calls.append(("killpg", pgid, sig))
+        if pgid == 500 and sig == signal.SIGTERM and 500 in self.live:
+            del self.live[500]
+            self.zombies.append((500, signal.SIGTERM))
+            self.live[501] = 501
+            self.live[502] = 502  # 未登记第三方子进程
+            self.nested_active = True
+        elif pgid == 501 and sig == signal.SIGTERM and 501 in self.live:
+            self.inner_term_ticks = 1
+        elif pgid == 502 and sig == signal.SIGKILL and 502 in self.live:
+            del self.live[502]
+            self.zombies.append((502, signal.SIGKILL))
+    def list_direct_children(self): return list(self.live.keys())
+    def verify_children_enumeration(self): self.list_direct_children()
+    def monotonic(self): return self.now
+    def sleep(self, sec): self.now += sec
+    def make_poller(self, fd): return object()
+    def poll(self, poller, timeout_sec):
+        self.steps += 1
+        assert self.steps < 100, "step budget exceeded"
+        self.now += (0.5 if timeout_sec is not None else 0.05)
+        if self.inner_term_ticks == 1:
+            # 经过 1 轮后，确认 501 不会收到第二次 TERM，随后 501 协作完成并清除标记退出。
+            self.inner_term_ticks = 2
+        elif self.inner_term_ticks == 2 and 501 in self.live:
+            del self.live[501]
+            self.zombies.append((501, signal.SIGTERM))
+            self.nested_active = False
+    def spawn(self, cmd, env, quiet_io): return 500
+    def waitpid_nohang(self):
+        if self.zombies:
+            return self.zombies.pop(0)
+        if not self.live:
+            raise ChildProcessError()
+        return (0, 0)
+
+rb = ReparentedNestedBackend()
+d_step = {"n": 0}
+def drain_case7():
+    d_step["n"] += 1
+    if d_step["n"] == 3:
+        mod.cancel_sig = signal.SIGTERM
+    return False
+def deeper_case7():
+    return ("active", {501}) if rb.nested_active else ("none", set())
+rc7 = mod.supervise_one(["true"], {}, 1.0, "", "", 1000, backend=rb, deeper_check=deeper_case7, wakeup_drain=drain_case7)
+assert rc7 == 128 + signal.SIGTERM, f"case7 rc={rc7}"
+assert rb.calls.count(("killpg", 501, signal.SIGTERM)) == 1, f"expected exactly 1 cooperative TERM to reparented nested runner 501: {rb.calls}"
+assert ("killpg", 501, signal.SIGKILL) not in rb.calls, f"cooperative nested runner 501 must not be SIGKILLed: {rb.calls}"
+assert ("killpg", 502, signal.SIGTERM) not in rb.calls and ("kill", 502, signal.SIGTERM) not in rb.calls, f"unregistered 502 must not get nested-runner TERM: {rb.calls}"
+assert ("killpg", 502, signal.SIGKILL) in rb.calls, f"unregistered 502 should still be reaped after grace: {rb.calls}"
 
 print("SIGNAL_OWNERSHIP_OK")
 `
@@ -3547,6 +3768,54 @@ try:
         assert "kernel child enumeration unavailable" in str(exc)
 finally:
     builtins.open = real_open
+
+# Case C: 启动前预检通过并启动工作后，等待出错进入强制收尾且第一次枚举遭遇可恢复 OSError ->
+#         不替换原 RuntimeError，仍向已知未回收组长 600 发信号，枚举恢复后补齐所有权并回收到 ECHILD（含第二代 601）。
+mod3 = load_mod(sys.argv[1])
+mod3.sig_r = 99
+class TransientRecoveryEnumBackend(SecondWaveExceptionBackend):
+    def __init__(self):
+        super().__init__()
+        self.enum_calls = 0
+        self.recovery_fail_left = 1
+        self.sleep_steps = 0
+    def list_direct_children(self):
+        self.enum_calls += 1
+        # 第 1 次为启动前预检（成功）；第 2 次位于强制收尾首轮（抛出一次可恢复 OSError），后续恢复正常。
+        if self.enum_calls >= 2 and self.recovery_fail_left > 0:
+            self.recovery_fail_left -= 1
+            raise OSError(errno.EMFILE, "transient children enum failure")
+        return super().list_direct_children()
+    def sleep(self, sec):
+        self.sleep_steps += 1
+        assert self.sleep_steps < 200, "step budget exceeded"
+        super().sleep(sec)
+
+tb = TransientRecoveryEnumBackend()
+try:
+    mod3.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=tb, deeper_check=lambda: ("none", set()), wakeup_drain=lambda: False)
+    raise AssertionError("expected original RuntimeError")
+except RuntimeError as exc:
+    assert "injected wait failure" in str(exc), f"original error replaced: {exc}"
+assert tb.saw_echild is True and tb.live == {}, f"recovery with transient enum error left tasks: saw_echild={tb.saw_echild} live={tb.live}"
+assert tb.calls.count(("killpg", 600, signal.SIGTERM)) == 1, f"expected single TERM to unreaped leader 600: {tb.calls}"
+assert ("killpg", 600, signal.SIGKILL) in tb.calls and ("killpg", 601, signal.SIGKILL) in tb.calls, f"expected KILL of both waves: {tb.calls}"
+
+# Case D: 预检返回前收到取消信号 -> 绝不调用 spawn，直接返回 128 + SIGTERM。
+mod4 = load_mod(sys.argv[1])
+class CancelDuringPrecheckBackend(SecondWaveExceptionBackend):
+    def __init__(self):
+        super().__init__()
+        self.spawn_called = False
+    def verify_children_enumeration(self):
+        mod4.cancel_sig = signal.SIGTERM
+    def spawn(self, cmd, env, quiet_io):
+        self.spawn_called = True
+        return 800
+
+cb = CancelDuringPrecheckBackend()
+rc_pre = mod4.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=cb, deeper_check=lambda: ("none", set()), wakeup_drain=lambda: False)
+assert rc_pre == 128 + signal.SIGTERM and cb.spawn_called is False, f"cancel during precheck still spawned: rc={rc_pre}, spawn_called={cb.spawn_called}"
 
 print("EXCEPTION_REAP_AND_ENUM_OK")
 `
