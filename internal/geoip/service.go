@@ -37,6 +37,22 @@ const (
 	DefaultDownloadTimeout = 5 * time.Minute
 	// DefaultMemoryCacheMaxEntries 为内存缓存条目上限（与 neko-master 一致：50000）。
 	DefaultMemoryCacheMaxEntries = 50000
+	// DefaultPersistFlushInterval 为 GeoIP 持久缓存合批落盘的最大定时等待间隔。
+	DefaultPersistFlushInterval = 2 * time.Second
+	// DefaultPersistBatchSize 为单个 SQLite 写事务批量落盘的最大 IP 数。
+	DefaultPersistBatchSize = 256
+	// DefaultPersistMaxPending 为待落盘去重缓冲区的最大 IP 容量（超限时按最旧丢弃以防无界积压）。
+	DefaultPersistMaxPending = 4096
+	// DefaultPersistWriteTimeout 为单批 GeoIP 缓存写库的超时上限。
+	DefaultPersistWriteTimeout = 5 * time.Second
+	// DefaultPersistCloseTimeout 为正常关闭时排空待落盘 GeoIP 缓存的有界等待上限。
+	DefaultPersistCloseTimeout = 5 * time.Second
+	// DefaultDiskCacheMaxAge 为磁盘 geoip_cache 的内部默认最大留存时间（30 天）。
+	DefaultDiskCacheMaxAge = 30 * 24 * time.Hour
+	// DefaultDiskCacheMaxEntries 为磁盘 geoip_cache 的内部默认最大 IP 条目数（100,000）。
+	DefaultDiskCacheMaxEntries = 100000
+	// DefaultPersistPruneEveryWrites 为持续写入流中触发一次有界缓存收敛的累计落盘条目阈值。
+	DefaultPersistPruneEveryWrites = 1000
 	// onlineHTTPTimeout 为单次在线查询请求超时。
 	onlineHTTPTimeout   = 8 * time.Second
 	maxOnlineRespBytes  = 64 * 1024
@@ -46,22 +62,30 @@ const (
 
 // ServiceOptions 配置 GeoIP 服务依赖与调优参数（便于测试缩短间隔与上限）。
 type ServiceOptions struct {
-	Config            Config
-	DefaultMMDBDir    string
-	NetMgr            *netx.Manager
-	Cache             CacheStore
-	Secrets           SecretResolver
-	Logger            *slog.Logger
-	Now               func() time.Time
-	OnlineMinInterval time.Duration
-	FailCooldown      time.Duration
-	UnknownCacheTTL   time.Duration
-	DownloadTimeout   time.Duration
-	MaxQueueSize      int
-	MemoryCacheMax    int
-	MMDBRecheck       time.Duration
-	DownloadInterval  time.Duration
-	MaxMindBaseURL    string // 仅测试覆盖 MaxMind 下载基地址
+	Config                  Config
+	DefaultMMDBDir          string
+	NetMgr                  *netx.Manager
+	Cache                   CacheStore
+	Secrets                 SecretResolver
+	Logger                  *slog.Logger
+	Now                     func() time.Time
+	OnlineMinInterval       time.Duration
+	FailCooldown            time.Duration
+	UnknownCacheTTL         time.Duration
+	DownloadTimeout         time.Duration
+	MaxQueueSize            int
+	MemoryCacheMax          int
+	MMDBRecheck             time.Duration
+	DownloadInterval        time.Duration
+	MaxMindBaseURL          string // 仅测试覆盖 MaxMind 下载基地址
+	PersistFlushInterval    time.Duration
+	PersistBatchSize        int
+	PersistMaxPending       int
+	PersistWriteTimeout     time.Duration
+	PersistCloseTimeout     time.Duration
+	DiskCacheMaxAge         time.Duration
+	DiskCacheMaxEntries     int
+	PersistPruneEveryWrites int
 }
 
 type onlineJob struct {
@@ -92,25 +116,36 @@ type downloadCall struct {
 
 // Service 提供线程安全的 GeoIP 解析服务（支持 local / local_first / online 三种模式）。
 type Service struct {
-	netMgr           *netx.Manager
-	cache            CacheStore
-	secrets          SecretResolver
-	logger           *slog.Logger
-	now              func() time.Time
-	defaultMMDBDir   string
-	onlineMinInt     time.Duration
-	failCooldown     time.Duration
-	unknownCacheTTL  time.Duration
-	downloadTimeout  time.Duration
-	maxQueueSize     int
-	memCacheMax      int
-	downloadInterval time.Duration
-	maxMindBaseURL   string
+	netMgr                  *netx.Manager
+	cache                   CacheStore
+	batchCache              BatchCacheStore
+	prunableCache           PrunableCacheStore
+	secrets                 SecretResolver
+	logger                  *slog.Logger
+	now                     func() time.Time
+	defaultMMDBDir          string
+	onlineMinInt            time.Duration
+	failCooldown            time.Duration
+	unknownCacheTTL         time.Duration
+	downloadTimeout         time.Duration
+	maxQueueSize            int
+	memCacheMax             int
+	downloadInterval        time.Duration
+	maxMindBaseURL          string
+	persistFlushInterval    time.Duration
+	persistBatchSize        int
+	persistMaxPending       int
+	persistWriteTimeout     time.Duration
+	persistCloseTimeout     time.Duration
+	diskCacheMaxAge         time.Duration
+	diskCacheMaxEntries     int
+	persistPruneEveryWrites int
 
-	// testCheckTargetIP、testRootCAs 与 singleflight 同步钩子仅在测试中使用；
-	// 生产路径始终使用 ipclass.CheckPublic 与系统信任根。
+	// testCheckTargetIP、testRootCAs、testClassifyIP 与 singleflight 同步钩子仅在测试中使用；
+	// 生产路径始终使用 ipclass.CheckPublic、ClassifyIP 与系统信任根。
 	testCheckTargetIP  func(netip.Addr) error
 	testRootCAs        *x509.CertPool
+	testClassifyIP     func(string) (IPClass, netip.Addr)
 	testOnDownloadJoin func()
 	testOnOnlineJoin   func()
 
@@ -145,6 +180,18 @@ type Service struct {
 	onlineMu     sync.Mutex
 	onlineCtx    context.Context
 	onlineCancel context.CancelFunc
+
+	persistMu          sync.Mutex
+	persistPending     map[string]CacheEntry
+	persistOrder       []string
+	persistClosed      bool
+	persistDropped     uint64
+	persistLastDropLog time.Time
+	persistWake        chan struct{}
+	persistStopCh      chan struct{}
+	persistCtx         context.Context
+	persistCancel      context.CancelFunc
+	persistWG          sync.WaitGroup
 
 	workerCtx          context.Context
 	workerCancel       context.CancelFunc
@@ -196,39 +243,98 @@ func NewService(opts ServiceOptions) *Service {
 	if dlInterval <= 0 {
 		dlInterval = DefaultDownloadInterval
 	}
+	persistFlushInt := opts.PersistFlushInterval
+	if persistFlushInt <= 0 {
+		persistFlushInt = DefaultPersistFlushInterval
+	}
+	persistBatch := opts.PersistBatchSize
+	if persistBatch <= 0 {
+		persistBatch = DefaultPersistBatchSize
+	}
+	persistMaxPending := opts.PersistMaxPending
+	if persistMaxPending <= 0 {
+		persistMaxPending = DefaultPersistMaxPending
+	}
+	if persistMaxPending < persistBatch {
+		persistMaxPending = persistBatch
+	}
+	persistWriteTimeout := opts.PersistWriteTimeout
+	if persistWriteTimeout <= 0 {
+		persistWriteTimeout = DefaultPersistWriteTimeout
+	}
+	persistCloseTimeout := opts.PersistCloseTimeout
+	if persistCloseTimeout <= 0 {
+		persistCloseTimeout = DefaultPersistCloseTimeout
+	}
+	diskMaxAge := opts.DiskCacheMaxAge
+	if diskMaxAge <= 0 {
+		diskMaxAge = DefaultDiskCacheMaxAge
+	}
+	diskMaxEntries := opts.DiskCacheMaxEntries
+	if diskMaxEntries <= 0 {
+		diskMaxEntries = DefaultDiskCacheMaxEntries
+	}
+	pruneEvery := opts.PersistPruneEveryWrites
+	if pruneEvery <= 0 {
+		pruneEvery = DefaultPersistPruneEveryWrites
+	}
+
+	batchCache, _ := opts.Cache.(BatchCacheStore)
+	prunableCache, _ := opts.Cache.(PrunableCacheStore)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	onlineCtx, onlineCancel := context.WithCancel(ctx)
 	normCfg := NormalizeConfig(opts.Config, opts.DefaultMMDBDir)
 	s := &Service{
-		netMgr:           netMgr,
-		cache:            opts.Cache,
-		secrets:          opts.Secrets,
-		logger:           logger,
-		now:              nowFn,
-		defaultMMDBDir:   opts.DefaultMMDBDir,
-		onlineMinInt:     onlineMinInt,
-		failCooldown:     failCooldown,
-		unknownCacheTTL:  unknownTTL,
-		downloadTimeout:  dlTimeout,
-		maxQueueSize:     maxQueue,
-		memCacheMax:      memMax,
-		downloadInterval: dlInterval,
-		maxMindBaseURL:   opts.MaxMindBaseURL,
-		cfg:              normCfg,
-		cfgGen:           1,
-		mmdb:             newMMDBManager(opts.MMDBRecheck, nowFn, logger),
-		memCache:         make(map[string]*Location),
-		unknownCache:     make(map[string]*unknownCacheEntry),
-		unknownOrder:     list.New(),
-		failedIPs:        make(map[string]time.Time),
-		inflight:         make(map[string]*inflightCall),
-		queueSignal:      make(chan struct{}, 1),
-		onlineDisabled:   normCfg.Mode == ModeLocal,
-		onlineCtx:        onlineCtx,
-		onlineCancel:     onlineCancel,
-		workerCtx:        ctx,
-		workerCancel:     cancel,
+		netMgr:                  netMgr,
+		cache:                   opts.Cache,
+		batchCache:              batchCache,
+		prunableCache:           prunableCache,
+		secrets:                 opts.Secrets,
+		logger:                  logger,
+		now:                     nowFn,
+		defaultMMDBDir:          opts.DefaultMMDBDir,
+		onlineMinInt:            onlineMinInt,
+		failCooldown:            failCooldown,
+		unknownCacheTTL:         unknownTTL,
+		downloadTimeout:         dlTimeout,
+		maxQueueSize:            maxQueue,
+		memCacheMax:             memMax,
+		downloadInterval:        dlInterval,
+		maxMindBaseURL:          opts.MaxMindBaseURL,
+		persistFlushInterval:    persistFlushInt,
+		persistBatchSize:        persistBatch,
+		persistMaxPending:       persistMaxPending,
+		persistWriteTimeout:     persistWriteTimeout,
+		persistCloseTimeout:     persistCloseTimeout,
+		diskCacheMaxAge:         diskMaxAge,
+		diskCacheMaxEntries:     diskMaxEntries,
+		persistPruneEveryWrites: pruneEvery,
+		cfg:                     normCfg,
+		cfgGen:                  1,
+		mmdb:                    newMMDBManager(opts.MMDBRecheck, nowFn, logger),
+		memCache:                make(map[string]*Location),
+		unknownCache:            make(map[string]*unknownCacheEntry),
+		unknownOrder:            list.New(),
+		failedIPs:               make(map[string]time.Time),
+		inflight:                make(map[string]*inflightCall),
+		queueSignal:             make(chan struct{}, 1),
+		onlineDisabled:          normCfg.Mode == ModeLocal,
+		onlineCtx:               onlineCtx,
+		onlineCancel:            onlineCancel,
+		workerCtx:               ctx,
+		workerCancel:            cancel,
+	}
+
+	if batchCache != nil {
+		pCtx, pCancel := context.WithCancel(context.Background())
+		s.persistPending = make(map[string]CacheEntry)
+		s.persistWake = make(chan struct{}, 1)
+		s.persistStopCh = make(chan struct{})
+		s.persistCtx = pCtx
+		s.persistCancel = pCancel
+		s.persistWG.Add(1)
+		go s.runPersistWorker()
 	}
 
 	s.workerWG.Add(1)
@@ -416,7 +522,13 @@ func buildSafeCheckRedirect(origScheme string, httpsOnly bool) func(req *http.Re
 
 // Lookup 同步查询单个 IP 的地理与 ASN 信息（按当前模式路由，并对私有/保留/fake-ip/文档地址拦截）。
 func (s *Service) Lookup(ctx context.Context, rawIP string) *Location {
-	cls, addr := ClassifyIP(rawIP)
+	var cls IPClass
+	var addr netip.Addr
+	if s.testClassifyIP != nil {
+		cls, addr = s.testClassifyIP(rawIP)
+	} else {
+		cls, addr = ClassifyIP(rawIP)
+	}
 	switch cls {
 	case IPClassInvalid:
 		return nil
@@ -492,7 +604,7 @@ func (s *Service) Lookup(ctx context.Context, rawIP string) *Location {
 	return s.lookupOnlineSingleflight(ctx, ip)
 }
 
-// Close 停止在线 worker、自动下载循环并释放本地 MMDB 句柄。
+// Close 停止在线 worker、自动下载循环，有界排空待落盘 GeoIP 缓存并释放本地 MMDB 句柄。
 func (s *Service) Close() {
 	s.workerCancel()
 	s.autoDownloadRunner.Stop()
@@ -516,7 +628,42 @@ func (s *Service) Close() {
 	}
 
 	s.workerWG.Wait()
+
+	// 先等待在线查询协程退出，再关闭并有界排空批量缓存持久化协程，避免遗漏最后一批在线结果；
+	// 若已有写库批次阻塞，persistCloseTimeout 到期后自动取消 persistCtx，确保 Close 有界返回。
+	var closeDeadlineTimer *time.Timer
+	s.persistMu.Lock()
+	if !s.persistClosed {
+		s.persistClosed = true
+		if s.persistStopCh != nil {
+			close(s.persistStopCh)
+		}
+		if s.persistCancel != nil {
+			closeDeadlineTimer = time.AfterFunc(s.persistCloseTimeout, s.persistCancel)
+		}
+	}
+	s.persistMu.Unlock()
+	s.persistWG.Wait()
+	if closeDeadlineTimer != nil {
+		closeDeadlineTimer.Stop()
+	}
+	if s.persistCancel != nil {
+		s.persistCancel()
+	}
+
 	s.mmdb.Close()
+}
+
+// PruneDiskCache 按内部默认的年龄与条目上限对磁盘 geoip_cache 执行有界分批收敛。
+func (s *Service) PruneDiskCache(ctx context.Context) (expiredDeleted, evictedDeleted int64, err error) {
+	if s.prunableCache == nil {
+		return 0, 0, nil
+	}
+	var cutoff time.Time
+	if s.diskCacheMaxAge > 0 {
+		cutoff = s.now().UTC().Add(-s.diskCacheMaxAge)
+	}
+	return s.prunableCache.PruneGeoIPCache(ctx, cutoff, s.diskCacheMaxEntries)
 }
 
 func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Location {
@@ -773,9 +920,232 @@ func (s *Service) saveCaches(ctx context.Context, ip string, loc *Location) {
 		s.deleteUnknownCache(ip)
 	}
 	s.putMemCache(ip, loc)
+	if s.batchCache != nil {
+		s.enqueuePersist(ip, loc)
+		return
+	}
 	if s.cache != nil {
 		if err := s.cache.SaveGeoIPCache(ctx, ip, loc); err != nil {
 			s.logger.Warn("failed to persist geoip cache", "error", err)
+		}
+	}
+}
+
+// enqueuePersist 将可重建的 GeoIP 持久缓存写入按 IP 合并到有界缓冲，绝不阻塞采集热路径。
+// 若底层写库持续失败或慢写导致缓冲满，按 FIFO 丢弃最旧待落盘项并节流记录告警。
+func (s *Service) enqueuePersist(ip string, loc *Location) {
+	if ip == "" || loc == nil {
+		return
+	}
+	ts := s.now().UTC()
+	cp := *loc
+
+	s.persistMu.Lock()
+	if s.persistClosed {
+		s.persistMu.Unlock()
+		return
+	}
+	if existing, ok := s.persistPending[ip]; ok {
+		if !ts.Before(existing.QueriedAt) {
+			s.persistPending[ip] = CacheEntry{IP: ip, Location: &cp, QueriedAt: ts}
+		}
+		s.persistMu.Unlock()
+		return
+	}
+
+	var shouldLogDrop bool
+	var droppedTotal uint64
+	if len(s.persistPending) >= s.persistMaxPending && len(s.persistOrder) > 0 {
+		oldest := s.persistOrder[0]
+		s.persistOrder[0] = ""
+		s.persistOrder = s.persistOrder[1:]
+		delete(s.persistPending, oldest)
+		if cap(s.persistOrder) > 64 && len(s.persistOrder)*2 < cap(s.persistOrder) {
+			compacted := make([]string, len(s.persistOrder))
+			copy(compacted, s.persistOrder)
+			s.persistOrder = compacted
+		}
+		s.persistDropped++
+		droppedTotal = s.persistDropped
+		if s.persistLastDropLog.IsZero() || ts.Sub(s.persistLastDropLog) >= 10*time.Second || droppedTotal == 1 {
+			s.persistLastDropLog = ts
+			shouldLogDrop = true
+		}
+	}
+
+	s.persistOrder = append(s.persistOrder, ip)
+	s.persistPending[ip] = CacheEntry{IP: ip, Location: &cp, QueriedAt: ts}
+	s.persistMu.Unlock()
+
+	if shouldLogDrop {
+		s.logger.Warn("geoip cache persist buffer full; dropping oldest rebuildable cache entry",
+			"max_pending", s.persistMaxPending,
+			"dropped_total", droppedTotal,
+		)
+	}
+
+	select {
+	case s.persistWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) popPersistBatch(max int) (batch []CacheEntry, remaining int) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	if len(s.persistOrder) == 0 {
+		return nil, 0
+	}
+	n := len(s.persistOrder)
+	if n > max {
+		n = max
+	}
+	batch = make([]CacheEntry, 0, n)
+	for i := 0; i < n; i++ {
+		ip := s.persistOrder[i]
+		s.persistOrder[i] = ""
+		if ent, ok := s.persistPending[ip]; ok {
+			delete(s.persistPending, ip)
+			batch = append(batch, ent)
+		}
+	}
+	s.persistOrder = s.persistOrder[n:]
+	if len(s.persistOrder) == 0 {
+		s.persistOrder = nil
+	} else if cap(s.persistOrder) > 64 && len(s.persistOrder)*2 < cap(s.persistOrder) {
+		compacted := make([]string, len(s.persistOrder))
+		copy(compacted, s.persistOrder)
+		s.persistOrder = compacted
+	}
+	return batch, len(s.persistOrder)
+}
+
+func (s *Service) pendingPersistCount() int {
+	s.persistMu.Lock()
+	n := len(s.persistOrder)
+	s.persistMu.Unlock()
+	return n
+}
+
+func (s *Service) flushPersistBatch(ctx context.Context, batch []CacheEntry, persistedSincePrune *int) {
+	if len(batch) == 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, s.persistWriteTimeout)
+	err := s.batchCache.SaveGeoIPCacheBatch(writeCtx, batch)
+	cancel()
+	if err != nil {
+		// geoip_cache 为可重建缓存：单批落盘失败后告警并丢弃该批，不无限重试以免积压阻塞。
+		s.logger.Warn("failed to persist geoip cache batch", "batch_size", len(batch), "error", err)
+		return
+	}
+	*persistedSincePrune += len(batch)
+	if s.prunableCache != nil && s.persistPruneEveryWrites > 0 && *persistedSincePrune >= s.persistPruneEveryWrites {
+		*persistedSincePrune = 0
+		pruneCtx, pruneCancel := context.WithTimeout(ctx, s.persistWriteTimeout)
+		if _, _, pErr := s.PruneDiskCache(pruneCtx); pErr != nil && pruneCtx.Err() == nil {
+			s.logger.Warn("failed to prune geoip disk cache on batch boundary", "error", pErr)
+		}
+		pruneCancel()
+	}
+}
+
+func (s *Service) runPersistWorker() {
+	defer s.persistWG.Done()
+
+	var (
+		timer               *time.Timer
+		timerC              <-chan time.Time
+		persistedSincePrune int
+	)
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	armTimer := func() {
+		if timerC != nil {
+			return
+		}
+		if timer == nil {
+			timer = time.NewTimer(s.persistFlushInterval)
+		} else {
+			timer.Reset(s.persistFlushInterval)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
+
+	drainOnStop := func() {
+		stopTimer()
+		drainCtx, cancel := context.WithTimeout(s.persistCtx, s.persistCloseTimeout)
+		for drainCtx.Err() == nil {
+			batch, _ := s.popPersistBatch(s.persistBatchSize)
+			if len(batch) == 0 {
+				break
+			}
+			s.flushPersistBatch(drainCtx, batch, &persistedSincePrune)
+		}
+		if rem := s.pendingPersistCount(); rem > 0 {
+			s.logger.Warn("geoip cache persist drain timed out on close; dropping remaining rebuildable entries", "remaining", rem)
+		}
+		cancel()
+	}
+
+	for {
+		select {
+		case <-s.persistStopCh:
+			drainOnStop()
+			return
+
+		case <-s.persistWake:
+			for s.pendingPersistCount() >= s.persistBatchSize {
+				select {
+				case <-s.persistStopCh:
+					drainOnStop()
+					return
+				default:
+				}
+				batch, _ := s.popPersistBatch(s.persistBatchSize)
+				if len(batch) == 0 {
+					break
+				}
+				s.flushPersistBatch(s.persistCtx, batch, &persistedSincePrune)
+			}
+			if s.pendingPersistCount() > 0 {
+				armTimer()
+			} else {
+				stopTimer()
+			}
+
+		case <-timerC:
+			timerC = nil
+			toDrain := s.pendingPersistCount()
+			maxChunks := (toDrain + s.persistBatchSize - 1) / s.persistBatchSize
+			for i := 0; i < maxChunks; i++ {
+				select {
+				case <-s.persistStopCh:
+					drainOnStop()
+					return
+				default:
+				}
+				batch, _ := s.popPersistBatch(s.persistBatchSize)
+				if len(batch) == 0 {
+					break
+				}
+				s.flushPersistBatch(s.persistCtx, batch, &persistedSincePrune)
+			}
+			if s.pendingPersistCount() > 0 {
+				armTimer()
+			}
 		}
 	}
 }

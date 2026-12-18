@@ -28,3 +28,8 @@ func (s *Service) OnlineQueueLenForTest() int {
 	defer s.queueMu.Unlock()
 	return len(s.queue)
 }
+
+// SetClassifyIPForTest 仅在单元测试编译期暴露，允许使用 RFC 5737 保留地址批量演练本地 MMDB 与持久缓存路径。
+func (s *Service) SetClassifyIPForTest(fn func(string) (IPClass, netip.Addr)) {
+	s.testClassifyIP = fn
+}
