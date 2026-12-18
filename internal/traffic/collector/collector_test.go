@@ -1219,3 +1219,299 @@ func TestCollectorBoundedGeoWorkerPoolCoalescingAndCleanStop(t *testing.T) {
 		t.Fatalf("Collector.Stop blocked too long on slow GeoIP workers: %v", elapsed)
 	}
 }
+
+func TestCollectorOverflowDegradationNoRepeatedCountingAndPermutationInvariant(t *testing.T) {
+	ctx := context.Background()
+
+	type runOutcome struct {
+		upload            int64
+		download          int64
+		conns             int64
+		tracked           int
+		evictions         int64
+		overflowDegraded  bool
+		overflowBaselined int64
+	}
+
+	run := func(order []int, withStart bool) runOutcome {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-overflow",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		startStr := ""
+		if withStart {
+			startStr = now.Add(time.Second).Format(time.RFC3339Nano)
+		}
+		baseConns := []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 100, Download: 250, Metadata: mihomo.ConnectionMetadata{Host: "ov.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 100, Download: 250, Metadata: mihomo.ConnectionMetadata{Host: "ov.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c3", Start: startStr, Upload: 100, Download: 250, Metadata: mihomo.ConnectionMetadata{Host: "ov.example.com", DestinationIP: "203.0.113.1"}},
+		}
+
+		// 连续 4 帧完全相同的超限快照（cap=1，3 条恒定 100/250 连接）：绝不得重复累计。
+		for frame := 0; frame < 4; frame++ {
+			now = now.Add(time.Second)
+			ordered := make([]mihomo.Connection, len(order))
+			for i, idx := range order {
+				ordered[i] = baseConns[idx]
+			}
+			col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: ordered})
+		}
+
+		// 第 5 帧中已跟踪的 c3（按确定性序留存）产生真实增量 +40/+60，必须正常记账，而 c1/c2 仍不重复累计。
+		now = now.Add(time.Second)
+		baseConns[2].Upload = 140
+		baseConns[2].Download = 310
+		ordered := make([]mihomo.Connection, len(order))
+		for i, idx := range order {
+			ordered[i] = baseConns[idx]
+		}
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: ordered})
+
+		st := col.Status()
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(
+			`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-overflow' AND domain='ov.example.com'`,
+		).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		return runOutcome{
+			upload:            up,
+			download:          down,
+			conns:             conns,
+			tracked:           st.TrackedConnections,
+			evictions:         st.CapacityEvictions,
+			overflowDegraded:  st.OverflowDegraded,
+			overflowBaselined: st.OverflowBaselined,
+		}
+	}
+
+	for _, withStart := range []bool{true, false} {
+		want := run([]int{0, 1, 2}, withStart)
+		if want.upload != 340 || want.download != 810 || want.conns != 3 {
+			t.Fatalf("withStart=%v: expected exact 340/810/3 across 4 constant overflow frames + 1 tracked delta, got %+v", withStart, want)
+		}
+		if want.tracked != 1 || !want.overflowDegraded || want.overflowBaselined == 0 {
+			t.Fatalf("withStart=%v: expected bounded observable overflow degradation, got %+v", withStart, want)
+		}
+		for _, perm := range [][]int{{2, 1, 0}, {1, 2, 0}, {2, 0, 1}} {
+			got := run(perm, withStart)
+			if got != want {
+				t.Fatalf("withStart=%v perm=%v diverged from canonical order: got=%+v want=%+v", withStart, perm, got, want)
+			}
+		}
+	}
+}
+
+func TestCollectorOverflowExitResumesNewConnectionAccounting(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("exit_via_tracked_survivor_then_new_conn_without_start", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-exit-a",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		// 第 1 帧进入超限降级：c1/c2/c3 各 100/200，合计 300/600/3。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "c1", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "c2", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "c3", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			},
+		})
+		if !col.Status().OverflowDegraded {
+			t.Fatal("expected overflow_degraded=true after 3>2*1 frame")
+		}
+
+		// 第 2 帧仅剩被遗忘的 c1 存活（c2/c3 关闭）：c1 不得被重复累计，且本帧结束后退出降级。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "c1", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			},
+		})
+		if col.Status().OverflowDegraded {
+			t.Fatal("expected overflow_degraded=false after live set fit within cap")
+		}
+
+		// 第 3 帧：c1 增长 +50/+60，同时真正新开 c4（即使无 Start 时间戳）带来 80/90 -> 必须完整记账。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "c1", Upload: 150, Download: 260, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "c4", Upload: 80, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "new.example.com", DestinationIP: "203.0.113.4"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var aUp, aDown, aConns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-exit-a' AND domain='a.example.com'`).Scan(&aUp, &aDown, &aConns); err != nil {
+			t.Fatal(err)
+		}
+		if aUp != 350 || aDown != 660 || aConns != 3 {
+			t.Fatalf("a.example.com mismatch: got %d/%d/%d, want 350/660/3", aUp, aDown, aConns)
+		}
+		var nUp, nDown, nConns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-exit-a' AND domain='new.example.com'`).Scan(&nUp, &nDown, &nConns); err != nil {
+			t.Fatal(err)
+		}
+		if nUp != 80 || nDown != 90 || nConns != 1 {
+			t.Fatalf("new.example.com mismatch after overflow exit: got %d/%d/%d, want 80/90/1", nUp, nDown, nConns)
+		}
+	})
+
+	t.Run("strictly_newer_start_counted_even_on_exit_frame", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 18, 2, 10, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-exit-b",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		t1 := now.Add(time.Second).Format(time.RFC3339Nano)
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "c1", Start: t1, Upload: 100, Download: 100, Metadata: mihomo.ConnectionMetadata{Host: "old.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "c2", Start: t1, Upload: 100, Download: 100, Metadata: mihomo.ConnectionMetadata{Host: "old.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "c3", Start: t1, Upload: 100, Download: 100, Metadata: mihomo.ConnectionMetadata{Host: "old.example.com", DestinationIP: "203.0.113.1"}},
+			},
+		})
+		// 第 2 帧 c1/c2/c3 全部关闭，真正新开的 c4 启动时间严格晚于 t1 -> 当帧即可确认并计入，且退出降级。
+		now = now.Add(2 * time.Second)
+		t2 := now.Format(time.RFC3339Nano)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "c4", Start: t2, Upload: 70, Download: 130, Metadata: mihomo.ConnectionMetadata{Host: "fresh.example.com", DestinationIP: "203.0.113.4"}},
+			},
+		})
+		if col.Status().OverflowDegraded {
+			t.Fatal("expected overflow_degraded=false on frame with len<=cap")
+		}
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-exit-b' AND domain='fresh.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		if up != 70 || down != 130 || conns != 1 {
+			t.Fatalf("fresh.example.com mismatch: got %d/%d/%d, want 70/130/1", up, down, conns)
+		}
+	})
+}
+
+func TestCollectorRebaselineDoesNotEvictGrowingConnection(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		idleID string
+		growID string
+	}{
+		{name: "idle_higher_lex_id_than_grow", idleID: "z-idle", growID: "a-grow"},
+		{name: "idle_lower_lex_id_than_grow", idleID: "a-idle", growID: "z-grow"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := storage.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			w := writer.New(db, nil)
+			defer w.Close()
+
+			now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+			col := collector.New(collector.Options{
+				InstanceID:           "inst-compete",
+				Writer:               w,
+				Logger:               quietLogger(),
+				Clock:                func() time.Time { return now },
+				MaxActiveConnections: 1,
+			})
+			defer col.Stop(ctx)
+
+			startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+			// Frame 0: 空闲旧连接先建立并留下固定累计值 100/200。
+			now = now.Add(time.Second)
+			col.ProcessSnapshot(&mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: tc.idleID, Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "203.0.113.10"}},
+				},
+			})
+
+			// Frame 1..5: 空闲旧连接始终 100/200 无新增；活跃连接每帧稳步增长 +100/+50（总计 500/250）。
+			for step := int64(1); step <= 5; step++ {
+				now = now.Add(time.Second)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: tc.idleID, Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "203.0.113.10"}},
+						{ID: tc.growID, Start: startStr, Upload: step * 100, Download: step * 50, Metadata: mihomo.ConnectionMetadata{Host: "grow.example.com", DestinationIP: "203.0.113.20"}},
+					},
+				})
+			}
+
+			col.FlushNow(ctx)
+
+			var gUp, gDown, gConns int64
+			if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-compete' AND domain='grow.example.com'`).Scan(&gUp, &gDown, &gConns); err != nil {
+				t.Fatal(err)
+			}
+			if gUp != 500 || gDown != 250 || gConns != 1 {
+				t.Fatalf("growing connection lost deltas to rebaselined idle connection: got %d/%d/%d, want 500/250/1", gUp, gDown, gConns)
+			}
+
+			var iUp, iDown, iConns int64
+			if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-compete' AND domain='idle.example.com'`).Scan(&iUp, &iDown, &iConns); err != nil {
+				t.Fatal(err)
+			}
+			if iUp != 100 || iDown != 200 || iConns != 1 {
+				t.Fatalf("idle connection double-counted: got %d/%d/%d, want 100/200/1", iUp, iDown, iConns)
+			}
+		})
+	}
+}
+

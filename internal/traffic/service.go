@@ -83,6 +83,8 @@ type InstanceStatusView struct {
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
 	CapacityEvictions    int64     `json:"capacity_evictions"`
+	OverflowDegraded     bool      `json:"overflow_degraded,omitempty"`
+	OverflowBaselined    int64     `json:"overflow_baselined,omitempty"`
 	LastMessageAt        time.Time `json:"last_message_at,omitempty"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
@@ -1026,6 +1028,8 @@ func (s *Service) Status(ctx context.Context) (StatusResponse, error) {
 			v.CounterResets = cs.CounterResets
 			v.BaselinedConnections = cs.BaselinedConnections
 			v.CapacityEvictions = cs.CapacityEvictions
+			v.OverflowDegraded = cs.OverflowDegraded
+			v.OverflowBaselined = cs.OverflowBaselined
 			v.LastSnapshotAt = cs.LastSnapshotAt
 			v.LastFlushAt = cs.LastFlushAt
 			v.LastFlushError = cs.LastFlushError

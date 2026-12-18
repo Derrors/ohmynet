@@ -22,7 +22,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **实时 IP 的 `domains` 占位值** | 实时层当域名为空时会向 IP 的 `domains` 列表加入 `"unknown"` | 实时层忽略空域名，不写入 `"unknown"`（与数据库 `ip_stats` 表保持一致） | 避免未刷盘期间出现与落库后不一致的 `"unknown"` 占位域名 |
 | **分层保留清理与空间回收** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次（覆盖出站时序表、入站分钟/小时表以及 13 张累计计数表 + `rule_proxy_map` 关系表，并独立收敛磁盘 `geoip_cache`）；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），配合保留期时间索引、被动 WAL checkpoint、`PRAGMA auto_vacuum = INCREMENTAL` 增量空间回收与 `PRAGMA optimize`，替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟并稳定回收已删除页面，避免大批量清理阻塞采集刷盘；累计行按 `last_seen` 清理（默认 90 天，`0` 永久），不改变已启用的时序保留期 |
 | **采样间隔与入站维度** | 固定 1000 ms，仅统计经 mihomo 的出站流量 | 受管 mihomo 实例支持 `sample_interval_ms` 两档可选（默认 `1000` ms，可选 `500` ms 以提升短连接捕获率）；另新增独立入站流量统计（`ingress` + 内嵌 `frpc`，`/api/traffic/inbound/*`），绝不持久化访客 IP | 覆盖出站与家庭服务入站两个方向，且口径严格分离 |
-| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；超限时驱逐最旧一条并记录被驱逐 ID（带代数的有界 FIFO），若该连接仍存活再次出现时按基线处理不重复计数；累计驱逐次数通过 `/api/traffic/status` 的 `capacity_evictions` 暴露 | 防止异常洪峰下内存无限增长，同时避免被驱逐长连接重复计入累计流量 |
+| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；每帧先清理正常关闭连接并优先结算已跟踪连接增量，重基线连接无确认增量不占活跃位；合并后仍超限时按 `(lastSeenMS, lastActivityMS, id)` 单次批量裁剪并记录被驱逐 ID（带代数的有界 FIFO，容量与上限一致），仍存活连接再次出现时按基线处理不重复计数；当单帧驱逐量超出有界驱逐记忆容量时进入可观测超限降级（无法确认是新开的连接按基线建档而不重复全量累计，待单帧存活量重新落入跟踪表与驱逐记忆覆盖范围后自动退出）；通过 `/api/traffic/status` 暴露 `capacity_evictions`、`overflow_degraded` 与 `overflow_baselined` | 防止异常洪峰下内存无限增长，消除超限恒定帧重复累计，并避免无界历史表 |
 | **`connection_logs` 废弃表** | schema 仍保留旧表，已停写，`/connections` 返回 `[]` | `traffic.db` 不创建 `connection_logs` 表，亦不保留 `/api/traffic/connections` 空桩接口 | 避免维护已废弃表结构与无用空接口 |
 | **多引擎 / 代理范围** | 支持 ClickHouse、Surge、Agent | 仅 SQLite（`traffic.db` WAL）与 mihomo controller | 聚焦家庭网络 mihomo 场景 |
 | **mihomo 访问权限与密钥作用域** | 可访问任意 controller 路径 | 流量采集与 Gateway 代理仅允许只读 `GET`（方法白名单）、`Authorization: Bearer` 头传 secret，HTTP 与 WS 均禁用重定向；密钥库 `kind` 使用 14 种严格枚举（详见 [docs/development.md](development.md)）并按模块隔离作用域（mihomo 仅限 `mihomo`，GeoIP 仅限 `geoip`/`maxmind`）；若类型不符，在 Hub 状态与 `/api/traffic/status` 返回 `last_error_code: "secret_scope_mismatch"` 及明确指引 | 流量与只读代理路径禁止写操作，防止凭据跨模块或经重定向泄露 |
@@ -394,7 +394,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 ### `GET /api/traffic/status`
 
-返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐计数（`counter_resets`/`baselined_connections`/`capacity_evictions`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。
+返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐与超限降级指标（`counter_resets`/`baselined_connections`/`capacity_evictions`/`overflow_degraded`/`overflow_baselined`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。
 
 ---
 

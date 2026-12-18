@@ -92,6 +92,8 @@ type Status struct {
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
 	CapacityEvictions    int64     `json:"capacity_evictions"`
+	OverflowDegraded     bool      `json:"overflow_degraded,omitempty"`
+	OverflowBaselined    int64     `json:"overflow_baselined,omitempty"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
 	LastFlushError       string    `json:"last_flush_error,omitempty"`
@@ -110,6 +112,8 @@ type trackedConnection struct {
 	totalDownload  int64
 	counted        bool
 	sourceIP       string
+	startMS        int64
+	hasStartMS     bool
 	lastSeenMS     int64
 	lastActivityMS int64
 }
@@ -160,21 +164,28 @@ type Collector struct {
 	evictedSeq       uint64
 	evictedIDs       map[string]uint64
 	evictedOrder     []evictedEntry
-	startedAtMS      int64
-	lastSnapshotAtMS int64
-	lastBroadcastMS  int64
+	// 当单帧容量驱逐量超出有界驱逐记忆容量导致部分仍存活被逐连接 ID 被遗忘时进入超限降级：
+	// 无法确认为新连接的未跟踪观察仅建基线而不再次全量累计；当后续单帧不再遗忘时自动退出。
+	overflowDegraded       bool
+	overflowMaxStartMS     int64
+	overflowAllHaveStartMS bool
+	startedAtMS            int64
+	lastSnapshotAtMS       int64
+	lastBroadcastMS        int64
 
-	flushMu              sync.Mutex
-	flushBackoffInitial  time.Duration
-	flushBackoffMax      time.Duration
-	consecutiveFlushFail int
-	backoffUntilMS       atomic.Int64 // UnixMilli; 退避期内禁止按条目数或周期重复刷盘
-	lastPruneMS          int64
-	lastFlushAt          atomic.Int64 // UnixMilli
-	lastFlushErr         atomic.Value // string
-	counterResets        atomic.Int64
-	baselined            atomic.Int64
-	capacityEvictions    atomic.Int64
+	flushMu                sync.Mutex
+	flushBackoffInitial    time.Duration
+	flushBackoffMax        time.Duration
+	consecutiveFlushFail   int
+	backoffUntilMS         atomic.Int64 // UnixMilli; 退避期内禁止按条目数或周期重复刷盘
+	lastPruneMS            int64
+	lastFlushAt            atomic.Int64 // UnixMilli
+	lastFlushErr           atomic.Value // string
+	counterResets          atomic.Int64
+	baselined              atomic.Int64
+	capacityEvictions      atomic.Int64
+	overflowDegradedActive atomic.Bool
+	overflowBaselined      atomic.Int64
 
 	runMu        sync.Mutex
 	running      bool
@@ -470,9 +481,13 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	hasNewTraffic := false
 	counterResets := 0
 	baselinedCount := 0
+	overflowBaselinedCount := 0
 
 	c.connMu.Lock()
 	c.lastSnapshotAtMS = nowMS
+	inOverflowAtFrameStart := c.overflowDegraded
+	overflowMaxStart := c.overflowMaxStartMS
+	overflowAllHaveStart := c.overflowAllHaveStartMS
 
 	// 1. 线性归类本帧连接：区分已跟踪与新增（同帧重复 ID 仅处理首次），避免遍历期间被后续新连接连锁驱逐。
 	existingIndices := make([]int, 0, len(data.Connections))
@@ -587,16 +602,30 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		}
 		rulePayload := conn.RulePayload
 
+		startMS, hasStartMS := ParseConnectionStartMS(conn.Start)
 		preexisting := IsPreexistingConnection(conn.Start, c.startedAtMS)
 		wasEvicted := c.consumeCapacityEvictedLocked(conn.ID)
-		rebaselined := preexisting || wasEvicted
+		overflowBaseline := false
+		if !preexisting && !wasEvicted && inOverflowAtFrameStart {
+			// 超限降级期间，仅当所有被遗忘连接均具备合法启动时间且本连接启动时间严格更晚时，
+			// 才可确认其为真正新连接；否则按基线建档而不重复全量累计。
+			if !(overflowAllHaveStart && hasStartMS && startMS > overflowMaxStart) {
+				overflowBaseline = true
+			}
+		}
+		rebaselined := preexisting || wasEvicted || overflowBaseline
 		hasInitialTraffic := !rebaselined && (conn.Upload > 0 || conn.Download > 0)
 		if rebaselined {
 			baselinedCount++
 		}
+		if overflowBaseline {
+			overflowBaselinedCount++
+		}
 
+		// 仅当本帧实际观测并计入了确认的新增流量时才标记为本帧活跃；
+		// 重基线连接（启动前存量、容量驱逐重入或超限降级建基线）无确认增量，不得冒充活跃去挤占真正增长的连接。
 		var activityMS int64
-		if conn.Upload > 0 || conn.Download > 0 {
+		if hasInitialTraffic {
 			activityMS = nowMS
 		}
 		c.activeConnections[conn.ID] = &trackedConnection{
@@ -610,10 +639,12 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 			lastDownload:  conn.Download,
 			totalUpload:   conn.Upload,
 			totalDownload: conn.Download,
-			// 启动前已产生流量的连接由旧进程计过连接数；容量驱逐后再次出现的连接同样只建立基线避免重复记账；
-			// 启动前完全空闲(0/0)的连接在首次产生流量时再计 1 次连接。
+			// 启动前已产生流量的连接由旧进程计过连接数；容量驱逐或超限降级重入的连接同样只建立基线避免重复记账；
+			// 完全空闲(0/0)的连接在后续首次产生可确认流量时再计 1 次连接。
 			counted:        hasInitialTraffic || (rebaselined && (conn.Upload > 0 || conn.Download > 0)),
 			sourceIP:       sourceIP,
+			startMS:        startMS,
+			hasStartMS:     hasStartMS,
 			lastSeenMS:     nowMS,
 			lastActivityMS: activityMS,
 		}
@@ -627,8 +658,9 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		}
 	}
 
-	// 5. 若全帧合并后仍超过硬上限，按确定性次序 (lastSeenMS, lastActivityMS, id) 单次批量裁剪至上限。
-	c.pruneActiveConnectionsToCapLocked()
+	// 5. 若全帧合并后仍超过硬上限，按确定性次序 (lastSeenMS, lastActivityMS, id) 单次批量裁剪至上限，
+	//    并依据本帧是否发生驱逐记忆溢出同步维护有界超限降级状态。
+	enteredOverflow, exitedOverflow, forgottenInFrame := c.pruneActiveConnectionsToCapLocked()
 
 	shouldNotify := false
 	if hasNewTraffic && c.onTrafficUpdate != nil && nowMS-c.lastBroadcastMS > c.broadcastThrottle.Milliseconds() {
@@ -637,6 +669,17 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	}
 	c.connMu.Unlock()
 
+	if overflowBaselinedCount > 0 {
+		c.overflowBaselined.Add(int64(overflowBaselinedCount))
+	}
+	if enteredOverflow {
+		c.logger.Warn("collector entered bounded overflow degradation because evicted connections exceeded eviction memory",
+			"instance_id", c.instanceID, "cap", c.maxActiveConnections, "forgotten_in_frame", forgottenInFrame)
+	}
+	if exitedOverflow {
+		c.logger.Info("collector exited bounded overflow degradation after live connections fit within tracking and eviction memory",
+			"instance_id", c.instanceID, "cap", c.maxActiveConnections)
+	}
 	if baselinedCount > 0 {
 		c.baselined.Add(int64(baselinedCount))
 		c.logger.Info("baselined preexisting connections without counting prior cumulative traffic",
@@ -661,15 +704,24 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	}
 }
 
-func (c *Collector) pruneActiveConnectionsToCapLocked() {
+func (c *Collector) pruneActiveConnectionsToCapLocked() (enteredOverflow bool, exitedOverflow bool, forgottenInFrame int) {
 	excess := len(c.activeConnections) - c.maxActiveConnections
 	if excess <= 0 {
-		return
+		if c.overflowDegraded {
+			c.overflowDegraded = false
+			c.overflowMaxStartMS = 0
+			c.overflowAllHaveStartMS = false
+			c.overflowDegradedActive.Store(false)
+			exitedOverflow = true
+		}
+		return false, exitedOverflow, 0
 	}
 	type evictCandidate struct {
 		id             string
 		lastSeenMS     int64
 		lastActivityMS int64
+		startMS        int64
+		hasStartMS     bool
 	}
 	compareCandidate := func(a, b evictCandidate) int {
 		if d := cmp.Compare(a.lastSeenMS, b.lastSeenMS); d != 0 {
@@ -690,6 +742,8 @@ func (c *Collector) pruneActiveConnectionsToCapLocked() {
 				id:             id,
 				lastSeenMS:     conn.lastSeenMS,
 				lastActivityMS: conn.lastActivityMS,
+				startMS:        conn.startMS,
+				hasStartMS:     conn.hasStartMS,
 			}
 			if !hasVictim || compareCandidate(cand, victim) < 0 {
 				victim = cand
@@ -701,7 +755,15 @@ func (c *Collector) pruneActiveConnectionsToCapLocked() {
 			c.recordCapacityEvictedLocked(victim.id)
 			c.capacityEvictions.Add(1)
 		}
-		return
+		// 单条驱逐必能完整写入有界驱逐记忆（cap >= 1），本帧所有存活连接均受跟踪或记忆保护。
+		if c.overflowDegraded {
+			c.overflowDegraded = false
+			c.overflowMaxStartMS = 0
+			c.overflowAllHaveStartMS = false
+			c.overflowDegradedActive.Store(false)
+			exitedOverflow = true
+		}
+		return false, exitedOverflow, 0
 	}
 	candidates := make([]evictCandidate, 0, len(c.activeConnections))
 	for id, conn := range c.activeConnections {
@@ -709,15 +771,56 @@ func (c *Collector) pruneActiveConnectionsToCapLocked() {
 			id:             id,
 			lastSeenMS:     conn.lastSeenMS,
 			lastActivityMS: conn.lastActivityMS,
+			startMS:        conn.startMS,
+			hasStartMS:     conn.hasStartMS,
 		})
 	}
 	slices.SortFunc(candidates, compareCandidate)
-	for i := 0; i < excess; i++ {
+
+	if excess <= c.maxActiveConnections {
+		for i := 0; i < excess; i++ {
+			evictID := candidates[i].id
+			delete(c.activeConnections, evictID)
+			c.recordCapacityEvictedLocked(evictID)
+		}
+		c.capacityEvictions.Add(int64(excess))
+		if c.overflowDegraded {
+			c.overflowDegraded = false
+			c.overflowMaxStartMS = 0
+			c.overflowAllHaveStartMS = false
+			c.overflowDegradedActive.Store(false)
+			exitedOverflow = true
+		}
+		return false, exitedOverflow, 0
+	}
+
+	// 本帧驱逐数量超出有界 FIFO 驱逐记忆容量：前 forgotten 条被逐连接无法留存 ID，进入超限降级；
+	// 仅把能够留存的后 maxActiveConnections 条写入有界 FIFO，保持记忆结构始终严格有界。
+	forgotten := excess - c.maxActiveConnections
+	nextAllHaveStart := true
+	var nextMaxStartMS int64
+	for i := 0; i < forgotten; i++ {
+		cand := candidates[i]
+		delete(c.activeConnections, cand.id)
+		if !cand.hasStartMS {
+			nextAllHaveStart = false
+		} else if nextAllHaveStart && cand.startMS > nextMaxStartMS {
+			nextMaxStartMS = cand.startMS
+		}
+	}
+	for i := forgotten; i < excess; i++ {
 		evictID := candidates[i].id
 		delete(c.activeConnections, evictID)
 		c.recordCapacityEvictedLocked(evictID)
 	}
 	c.capacityEvictions.Add(int64(excess))
+
+	enteredOverflow = !c.overflowDegraded
+	c.overflowDegraded = true
+	c.overflowMaxStartMS = nextMaxStartMS
+	c.overflowAllHaveStartMS = nextAllHaveStart
+	c.overflowDegradedActive.Store(true)
+	return enteredOverflow, false, forgotten
 }
 
 func (c *Collector) recordCapacityEvictedLocked(connID string) {
@@ -1085,6 +1188,8 @@ func (c *Collector) Status() Status {
 		CounterResets:        c.counterResets.Load(),
 		BaselinedConnections: c.baselined.Load(),
 		CapacityEvictions:    c.capacityEvictions.Load(),
+		OverflowDegraded:     c.overflowDegradedActive.Load(),
+		OverflowBaselined:    c.overflowBaselined.Load(),
 	}
 	if lastSnapMS > 0 {
 		st.LastSnapshotAt = time.UnixMilli(lastSnapMS).UTC()
