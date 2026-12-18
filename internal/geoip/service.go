@@ -697,13 +697,14 @@ func (s *Service) lookupOnlineSingleflight(ctx context.Context, ip string) *Loca
 			// 脱离首个调用方的 ctx：首个调用方取消仅退出其自身等待，不得中断同 IP 其他等待者。
 			res := s.enqueueOnline(s.currentOnlineContext(), ip)
 			call.res = res
-			close(call.done)
 
+			// 必须在 close(call.done) 之前移除 inflight 登记，防止被唤醒的调用方紧随其后再次查询时误命中已结束的旧 call。
 			s.inflightMu.Lock()
 			if s.inflight[ip] == call {
 				delete(s.inflight, ip)
 			}
 			s.inflightMu.Unlock()
+			close(call.done)
 		}()
 	} else {
 		joinHook = s.testOnOnlineJoin
