@@ -4165,3 +4165,127 @@ func TestCollectorActiveChangedStartIdentityUpdatesEvictionBaseline(t *testing.T
 		}
 	})
 }
+
+func TestConnectionStartNumericBoundaryAndActiveContinuity(t *testing.T) {
+	t.Run("numeric_rounding_and_overflow_boundaries", func(t *testing.T) {
+		invalidCases := []struct {
+			name string
+			val  any
+		}{
+			{name: "rounded_zero_float_0.0001", val: 0.0001},
+			{name: "rounded_zero_string_0.0001", val: "0.0001"},
+			{name: "rounded_zero_below_half_ms", val: 0.0004999},
+			{name: "rounded_zero_string_below_half_ms", val: "0.0004999"},
+			{name: "rounded_zero_tiny_positive", val: 1e-9},
+			{name: "zero_float", val: 0.0},
+			{name: "negative_float", val: -0.001},
+			{name: "nan_float", val: math.NaN()},
+			{name: "pos_inf_float", val: math.Inf(1)},
+			{name: "neg_inf_float", val: math.Inf(-1)},
+			{name: "nan_string", val: "NaN"},
+			{name: "pos_inf_string", val: "Inf"},
+			{name: "neg_inf_string", val: "-Inf"},
+			{name: "overflow_1e20_float", val: 1e20},
+			{name: "overflow_1e20_string", val: "1e20"},
+			{name: "overflow_1e308_float", val: 1e308},
+			{name: "overflow_2pow63_float", val: math.Ldexp(1, 63)},
+			{name: "overflow_2pow63_string", val: "9223372036854775808"},
+			{name: "overflow_maxint64_float_rounded", val: "9223372036854775807.0"},
+		}
+		startedAt := time.Date(2026, 10, 9, 8, 0, 0, 0, time.UTC).UnixMilli()
+		for _, tc := range invalidCases {
+			if got, ok := collector.ParseConnectionStartMS(tc.val); ok || got != 0 {
+				t.Errorf("%s: ParseConnectionStartMS(%#v) = (%d, %v), want (0, false)", tc.name, tc.val, got, ok)
+			}
+			if collector.IsPreexistingConnection(tc.val, startedAt) {
+				t.Errorf("%s: IsPreexistingConnection(%#v) = true, want false", tc.name, tc.val)
+			}
+		}
+
+		maxSafeFloat := math.Nextafter(math.Ldexp(1, 63), 0)
+		validCases := []struct {
+			name string
+			val  any
+			want int64
+		}{
+			{name: "rounding_half_ms_float", val: 0.0005, want: 1},
+			{name: "rounding_half_ms_string", val: "0.0005", want: 1},
+			{name: "one_ms_float", val: 0.001, want: 1},
+			{name: "valid_seconds_int", val: 1_760_000_000, want: 1_760_000_000_000},
+			{name: "valid_seconds_int64", val: int64(1_760_000_000), want: 1_760_000_000_000},
+			{name: "valid_ms_int64", val: int64(1_760_000_000_500), want: 1_760_000_000_500},
+			{name: "valid_max_int64", val: int64(math.MaxInt64), want: math.MaxInt64},
+			{name: "valid_max_int64_string", val: "9223372036854775807", want: math.MaxInt64},
+			{name: "valid_seconds_float", val: 1_760_000_000.25, want: 1_760_000_000_250},
+			{name: "valid_seconds_string", val: "1760000000.25", want: 1_760_000_000_250},
+			{name: "valid_ms_string", val: "1760000000500", want: 1_760_000_000_500},
+			{name: "valid_max_representable_float", val: maxSafeFloat, want: int64(maxSafeFloat)},
+		}
+		for _, tc := range validCases {
+			got, ok := collector.ParseConnectionStartMS(tc.val)
+			if !ok || got != tc.want {
+				t.Errorf("%s: ParseConnectionStartMS(%#v) = (%d, %v), want (%d, true)", tc.name, tc.val, got, ok, tc.want)
+			}
+		}
+	})
+
+	t.Run("abnormal_numeric_start_does_not_split_active_connection", func(t *testing.T) {
+		ctx := context.Background()
+		for _, badStart := range []string{"0.0001", "0.0004999", "1e20", "9223372036854775808"} {
+			t.Run("bad_start_"+badStart, func(t *testing.T) {
+				baseNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+				instID := "inst-start-boundary"
+				rtStore := realtime.NewStore(60, quietLogger())
+				col := collector.New(collector.Options{
+					InstanceID: instID,
+					Writer:     &hookCommitWriter{},
+					Realtime:   rtStore,
+					Logger:     quietLogger(),
+					Clock:      func() time.Time { return baseNow },
+				})
+				defer col.Stop(ctx)
+
+				validStart := baseNow.Add(1 * time.Second).Format(time.RFC3339Nano)
+				// Frame 1: 正常新连接建基线 100/0，计数 1。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-stable", Start: validStart, Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "stable.example.com", DestinationIP: "192.0.2.10"}},
+					},
+				})
+				if su, sd, sc := rtStore.SummaryDelta(instID); su != 100 || sd != 0 || sc != 1 {
+					t.Fatalf("frame 1 SummaryDelta = %d/%d/%d, want 100/0/1", su, sd, sc)
+				}
+
+				// Frame 2: 同一活跃连接偶发上报舍入为 0 或越界的数值 Start：不可信，必须沿用原连接基线仅计增量 +50。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-stable", Start: badStart, Upload: 150, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "stable.example.com", DestinationIP: "192.0.2.10"}},
+					},
+				})
+				if su, sd, sc := rtStore.SummaryDelta(instID); su != 150 || sd != 0 || sc != 1 {
+					t.Fatalf("frame 2 (badStart=%s) SummaryDelta = %d/%d/%d, want 150/0/1", badStart, su, sd, sc)
+				}
+
+				// Frame 3: 恢复原合法 Start 上报累计 160：仅计增量 +10，总计 160/0/1（绝不得拆成 260/0/2）。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-stable", Start: validStart, Upload: 160, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "stable.example.com", DestinationIP: "192.0.2.10"}},
+					},
+				})
+				if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 0 || sc != 1 {
+					t.Fatalf("frame 3 (restored validStart after badStart=%s) SummaryDelta = %d/%d/%d, want 160/0/1", badStart, su, sd, sc)
+				}
+
+				// Frame 4: 同 ID 后续确实换为另一合法新 Start（+20s）且累计 30：仍按已确认新连接全计 -> 190/0/2。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-stable", Start: baseNow.Add(20 * time.Second).Format(time.RFC3339Nano), Upload: 30, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "stable.example.com", DestinationIP: "192.0.2.10"}},
+					},
+				})
+				if su, sd, sc := rtStore.SummaryDelta(instID); su != 190 || sd != 0 || sc != 2 {
+					t.Fatalf("frame 4 (genuinely different valid Start) SummaryDelta = %d/%d/%d, want 190/0/2", su, sd, sc)
+				}
+			})
+		}
+	})
+}
