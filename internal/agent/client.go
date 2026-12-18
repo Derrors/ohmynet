@@ -60,7 +60,8 @@ func targetFamilyFromContext(ctx context.Context) int {
 	return netx.FamilyAny
 }
 
-// agentTransportKey 仅以安全身份与网络绑定作用域区分复用槽位，绝不包含任何 token、配对码或可变请求字段。
+// agentTransportKey 仅以安全身份与实际生效的网络绑定/解析作用域区分复用槽位，
+// 绝不包含任何 token、配对码、可变请求字段或共享探测缓存的瞬时失效代次。
 type agentTransportKey struct {
 	agentID           string
 	endpoint          string // 规范化目的端（https://host:port，域名小写、IPv6 规范化）
@@ -69,7 +70,6 @@ type agentTransportKey struct {
 	sourceV4          netip.Addr
 	sourceV6          netip.Addr
 	dnsUpstreamsKey   string
-	egressGen         uint64
 	netMgr            *netx.Manager
 	hasCustomResolver bool
 	resolverGen       uint64
@@ -92,16 +92,18 @@ type agentPoolState struct {
 type Client struct {
 	netMgr *netx.Manager
 
-	poolMu             sync.Mutex
-	closed             bool
-	resolveHostFn      func(ctx context.Context, host string) ([]netip.Addr, error)
-	resolverGen        uint64
-	maxPoolEntries     int
-	pool               map[agentTransportKey]*pooledAgentClient
-	lruSeq             uint64
-	agentStates        map[string]*agentPoolState
-	deletedAgents      map[string]struct{}
-	deletedAgentsOrder []string
+	poolMu              sync.Mutex
+	closed              bool
+	resolveHostFn       func(ctx context.Context, host string) ([]netip.Addr, error)
+	resolverGen         uint64
+	maxPoolEntries      int
+	pool                map[agentTransportKey]*pooledAgentClient
+	lruSeq              uint64
+	agentStates         map[string]*agentPoolState
+	disabledAgents      map[string]struct{}
+	disabledAgentsOrder []string
+	deletedAgents       map[string]struct{}
+	deletedAgentsOrder  []string
 }
 
 // NewClient 创建 agent HTTP 客户端包装器。
@@ -111,6 +113,7 @@ func NewClient(netMgr *netx.Manager) *Client {
 		maxPoolEntries: maxAgentPooledClients,
 		pool:           make(map[agentTransportKey]*pooledAgentClient),
 		agentStates:    make(map[string]*agentPoolState),
+		disabledAgents: make(map[string]struct{}),
 		deletedAgents:  make(map[string]struct{}),
 	}
 }
@@ -124,6 +127,9 @@ func (c *Client) ensurePoolInitLocked() {
 	}
 	if c.agentStates == nil {
 		c.agentStates = make(map[string]*agentPoolState)
+	}
+	if c.disabledAgents == nil {
+		c.disabledAgents = make(map[string]struct{})
 	}
 	if c.deletedAgents == nil {
 		c.deletedAgents = make(map[string]struct{})
@@ -157,7 +163,7 @@ func (c *Client) SetResolveHostFunc(fn func(ctx context.Context, host string) ([
 	}
 }
 
-// AllowAgent 在新配对 agent 成功落库后解除同名 ID 的历史删除标记（不影响已有其他 agent）。
+// AllowAgent 在新配对 agent 成功落库后解除同名 ID 的历史删除与禁用标记（不影响已有其他 agent）。
 func (c *Client) AllowAgent(agentID string) {
 	clean := strings.TrimSpace(agentID)
 	if c == nil || clean == "" {
@@ -167,22 +173,37 @@ func (c *Client) AllowAgent(agentID string) {
 	if c.deletedAgents != nil {
 		delete(c.deletedAgents, clean)
 	}
+	if c.disabledAgents != nil {
+		delete(c.disabledAgents, clean)
+	}
 	c.poolMu.Unlock()
 }
 
-// EvictAgent 回收并关闭指定 agent 的全部复用连接（用于禁用 agent 等可再启用场景），
-// 同时递增该 agent 的代次，确保锁外进行中的旧请求不会重新登记旧客户端。
-func (c *Client) EvictAgent(agentID string) {
+// DisableAgent 在禁用 agent 时回收并关闭其全部复用连接，递增代次并阻止禁用期间任何请求重新登记常驻池项。
+func (c *Client) DisableAgent(agentID string) {
 	clean := strings.TrimSpace(agentID)
 	if c == nil || clean == "" {
 		return
 	}
 	c.poolMu.Lock()
-	toClose := c.evictAgentLocked(clean, false)
+	toClose := c.evictAgentLocked(clean, false, true)
 	c.poolMu.Unlock()
 	for _, hc := range toClose {
 		hc.CloseIdleConnections()
 	}
+}
+
+// EnableAgent 在重新启用 agent 后解除禁用标记，恢复常驻连接池复用。
+func (c *Client) EnableAgent(agentID string) {
+	clean := strings.TrimSpace(agentID)
+	if c == nil || clean == "" {
+		return
+	}
+	c.poolMu.Lock()
+	if c.disabledAgents != nil {
+		delete(c.disabledAgents, clean)
+	}
+	c.poolMu.Unlock()
 }
 
 // DeleteAgent 在 agent 成功删除后回收并关闭其全部复用连接，并登记有界删除标记，
@@ -193,7 +214,7 @@ func (c *Client) DeleteAgent(agentID string) {
 		return
 	}
 	c.poolMu.Lock()
-	toClose := c.evictAgentLocked(clean, true)
+	toClose := c.evictAgentLocked(clean, true, false)
 	c.poolMu.Unlock()
 	for _, hc := range toClose {
 		hc.CloseIdleConnections()
@@ -226,7 +247,7 @@ func (c *Client) Close() {
 	}
 }
 
-func (c *Client) evictAgentLocked(agentID string, markDeleted bool) []*http.Client {
+func (c *Client) evictAgentLocked(agentID string, markDeleted, markDisabled bool) []*http.Client {
 	c.ensurePoolInitLocked()
 	var toClose []*http.Client
 	for k, entry := range c.pool {
@@ -242,7 +263,19 @@ func (c *Client) evictAgentLocked(agentID string, markDeleted bool) []*http.Clie
 			delete(c.agentStates, agentID)
 		}
 	}
+	if markDisabled {
+		if _, exists := c.disabledAgents[agentID]; !exists {
+			if len(c.disabledAgentsOrder) >= maxDeletedAgentTombstones {
+				oldest := c.disabledAgentsOrder[0]
+				c.disabledAgentsOrder = c.disabledAgentsOrder[1:]
+				delete(c.disabledAgents, oldest)
+			}
+			c.disabledAgents[agentID] = struct{}{}
+			c.disabledAgentsOrder = append(c.disabledAgentsOrder, agentID)
+		}
+	}
 	if markDeleted {
+		delete(c.disabledAgents, agentID)
 		if _, exists := c.deletedAgents[agentID]; !exists {
 			if len(c.deletedAgentsOrder) >= maxDeletedAgentTombstones {
 				oldest := c.deletedAgentsOrder[0]
@@ -469,7 +502,9 @@ func (c *Client) acquireClientForRequest(
 	resolverGen := c.resolverGen
 
 	if allowPool && !c.closed {
-		if _, deleted := c.deletedAgents[agentID]; !deleted {
+		_, deleted := c.deletedAgents[agentID]
+		_, disabled := c.disabledAgents[agentID]
+		if !deleted && !disabled {
 			key = agentTransportKey{
 				agentID:           agentID,
 				endpoint:          canonicalEndpoint,
@@ -478,7 +513,6 @@ func (c *Client) acquireClientForRequest(
 				sourceV4:          scope.SourceV4,
 				sourceV6:          scope.SourceV6,
 				dnsUpstreamsKey:   scope.DNSUpstreamsKey,
-				egressGen:         scope.EgressGen,
 				netMgr:            c.netMgr,
 				hasCustomResolver: resolveFn != nil,
 				resolverGen:       resolverGen,
@@ -537,7 +571,8 @@ func (c *Client) finishClientForRequest(
 	c.poolMu.Lock()
 	c.ensurePoolInitLocked()
 	_, deleted := c.deletedAgents[key.agentID]
-	stale := c.closed || deleted || st.epoch != startEpoch
+	_, disabled := c.disabledAgents[key.agentID]
+	stale := c.closed || deleted || disabled || st.epoch != startEpoch
 
 	if hc != nil {
 		if fromCache {

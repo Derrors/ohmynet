@@ -211,12 +211,12 @@ func (m *Manager) InvalidateDirectLANCache() {
 }
 
 // BindingScope 描述 Manager 当前生效的物理绑定源与自建解析器作用域快照，
-// 供上层专用连接池隔离不同物理绑定或 DNS 上游配置，避免配置变更后命中旧闲置连接。
+// 供上层专用连接池隔离不同物理绑定或 DNS 上游配置，避免配置变更后命中旧闲置连接；
+// 仅编码实际生效的身份而不绑定共享探测缓存的瞬时失效代次，避免其他模块或双栈回退引发无效池失效。
 type BindingScope struct {
 	SourceV4        netip.Addr
 	SourceV6        netip.Addr
 	DNSUpstreamsKey string
-	EgressGen       uint64
 }
 
 // BindingScope 返回当前生效的物理绑定源与 DNS 上游快照（只读）。
@@ -228,14 +228,10 @@ func (m *Manager) BindingScope() BindingScope {
 	m.mu.RLock()
 	dnsKey := strings.Join(m.dnsUpstreams, "\x00")
 	m.mu.RUnlock()
-	m.egressMu.RLock()
-	egressGen := m.egressGen
-	m.egressMu.RUnlock()
 	return BindingScope{
 		SourceV4:        srcV4.Unmap(),
 		SourceV6:        srcV6.Unmap(),
 		DNSUpstreamsKey: dnsKey,
-		EgressGen:       egressGen,
 	}
 }
 

@@ -769,7 +769,8 @@ func TestAgentTransportPoolNonLoopbackBindingFamilyAndScopeIsolation(t *testing.
 		t.Fatalf("unexpected dual-stack family dials: %+v", gotDials)
 	}
 
-	// 5. DNS 上游变更、InvalidateEgressCache 与替换 resolver 均必须使旧池化连接失效并触发新拨号。
+	// 5. DNS 上游变更与替换 resolver 必须使旧池化连接失效并触发新拨号；
+	//    而仅刷共享 egress 探测缓存（实际生效绑定源未变）不得打断已有连接复用。
 	resetDials()
 	netMgr.SetDNSUpstreams([]string{"198.51.100.53:53"})
 	if _, err := client.GetInfo(agV4Ctx, "https://198.51.100.20:8443", spki, "tok-v4"); err != nil {
@@ -784,8 +785,8 @@ func TestAgentTransportPoolNonLoopbackBindingFamilyAndScopeIsolation(t *testing.
 	if _, err := client.GetInfo(agV4Ctx, "https://198.51.100.20:8443", spki, "tok-v4"); err != nil {
 		t.Fatalf("GetInfo after InvalidateEgressCache: %v", err)
 	}
-	if got := snapDials(); len(got) != 1 {
-		t.Fatalf("expected InvalidateEgressCache to invalidate pooled transport (1 dial), got %d", len(got))
+	if got := snapDials(); len(got) != 0 {
+		t.Fatalf("InvalidateEgressCache with unchanged effective source must reuse pooled transport (0 dials), got %d", len(got))
 	}
 
 	resetDials()
@@ -882,7 +883,8 @@ func TestAgentTransportPoolPreservesPerOperationDeadlines(t *testing.T) {
 
 	// 4. 不同标准方法（GetInfo 8s / PutFRPSConfig 15s / Probe 20s）复用同一池化传输且仅新建 1 条连接。
 	delayMS.Store(0)
-	client.EvictAgent("ag-deadline")
+	client.DisableAgent("ag-deadline")
+	client.EnableAgent("ag-deadline")
 	srv.resetCounters()
 	if _, err := client.GetInfo(agCtx, srv.srv.URL, srv.spki, tok); err != nil {
 		t.Fatalf("GetInfo: %v", err)
@@ -1002,3 +1004,223 @@ func TestAgentTransportPoolConcurrencyEvictionDeleteAndBounds(t *testing.T) {
 		t.Fatalf("expected 0 entries after request post-Close, got %d", sz)
 	}
 }
+
+// TestAgentPoolReusesTLSOnDualStackFallbackAndEgressCacheInvalidation 验证：
+//  1. 双栈域名返回 [AAAA, A] 且无 IPv6 源时，首轮回退 IPv4 会触发共享 egress 缓存失效，
+//     但后续同 Agent 请求仍复用那条成功的 TLS 连接（总 IPv4 拨号 1 次、总 TLS 连接 1 条，而非 3 次）；
+//  2. 双栈域名返回 [AAAA, A] 且 IPv6 有源但拨号失败回退 IPv4 时，后续同 Agent 请求同样复用那条 TLS 连接
+//     （允许首轮 1 次失败的 tcp6 候选拨号 + 1 次成功 tcp4 拨号，绝不出现 6 次拨号）；
+//  3. 其他模块触发 InvalidateEgressCache 且实际绑定源未变时，已有池化 TLS 连接仍被复用。
+func TestAgentPoolReusesTLSOnDualStackFallbackAndEgressCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+
+	runScenario := func(t *testing.T, name string, withV6Source bool, wantV6Fails int) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			srv := newFakeLoopbackAgentServer(t, "pair-ds", "tok-ds")
+			srvAddr := srv.srv.Listener.Addr().String()
+
+			var (
+				dialMu    sync.Mutex
+				v4Dials   int
+				v6Dials   int
+				rawDialer net.Dialer
+			)
+			cfg := netx.Config{
+				OverrideSourceV4: netip.MustParseAddr("192.0.2.20"),
+				DialFunc: func(dCtx context.Context, network, _ string, _ net.Addr) (net.Conn, error) {
+					dialMu.Lock()
+					if network == "tcp6" {
+						v6Dials++
+						dialMu.Unlock()
+						return nil, errors.New("simulated ipv6 unreachable")
+					}
+					v4Dials++
+					dialMu.Unlock()
+					return rawDialer.DialContext(dCtx, "tcp4", srvAddr)
+				},
+			}
+			if withV6Source {
+				cfg.OverrideSourceV6 = netip.MustParseAddr("2001:db8::20")
+			}
+
+			netMgr := netx.NewManager(cfg)
+			client := NewClient(netMgr)
+			defer client.Close()
+			client.SetResolveHostFunc(func(_ context.Context, _ string) ([]netip.Addr, error) {
+				// 刻意将 AAAA 排在 A 前面，强制首轮触发 IPv6 不可用/不可达 -> InvalidateEgressCache -> 回退 IPv4。
+				return []netip.Addr{
+					netip.MustParseAddr("2001:db8::99"),
+					netip.MustParseAddr("198.51.100.99"),
+				}, nil
+			})
+
+			agCtx := WithAgentID(ctx, "ag-dual-fallback")
+			if _, err := client.GetInfo(agCtx, "https://agent-ds.example.com:8443", srv.spki, "tok-ds"); err != nil {
+				t.Fatalf("req 1 GetInfo: %v", err)
+			}
+			if _, err := client.GetFRPSStatus(agCtx, "https://agent-ds.example.com:8443", srv.spki, "tok-ds"); err != nil {
+				t.Fatalf("req 2 GetFRPSStatus: %v", err)
+			}
+			// 模拟其他模块瞬时拨号错误失效共享 egress 探测缓存（实际源 IP 未变）
+			netMgr.InvalidateEgressCache()
+			if _, err := client.GetInfo(agCtx, "https://agent-ds.example.com:8443", srv.spki, "tok-ds"); err != nil {
+				t.Fatalf("req 3 GetInfo after unrelated InvalidateEgressCache: %v", err)
+			}
+
+			dialMu.Lock()
+			gotV4, gotV6 := v4Dials, v6Dials
+			dialMu.Unlock()
+			newConns, reqs := srv.snapshot()
+
+			if gotV4 != 1 || gotV6 != wantV6Fails {
+				t.Fatalf("unexpected dial counts: v4=%d (want 1), v6=%d (want %d)", gotV4, gotV6, wantV6Fails)
+			}
+			if newConns != 1 || len(reqs) != 3 {
+				t.Fatalf("expected 1 reused TLS conn across 3 requests, got newConns=%d reqs=%d", newConns, len(reqs))
+			}
+		})
+	}
+
+	runScenario(t, "no_v6_source_fallback_to_v4", false, 0)
+	runScenario(t, "v6_source_dial_error_fallback_to_v4", true, 1)
+}
+
+// TestAgentPoolDisableRaceManualEphemeralAndReenableLifecycle 验证：
+//  1. 定时巡检 PollAllAgents 读到 enabled=true 后在等待 agent 锁期间被并发禁用，
+//     拿锁复查 enabled=false 后必须直接跳过，既不发请求也不重建常驻池项；
+//  2. 允许对已禁用 agent 发起临时手动请求（PollAgent / GetFRPSConfig），但必须走一次性客户端，
+//     不得为已禁用 agent 重新登记常驻池项；
+//  3. 重新启用后恢复池化复用；删除与停机均清空池项且阻止再登记。
+func TestAgentPoolDisableRaceManualEphemeralAndReenableLifecycle(t *testing.T) {
+	ctx := context.Background()
+	const (
+		pairCode = "pair-disable-race-001"
+		tok      = "tok-disable-race-0123456789"
+	)
+	srv := newFakeLoopbackAgentServer(t, pairCode, tok)
+	netMgr := netx.NewManager(netx.Config{
+		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+		DNSUpstreams:     []string{"127.0.0.1:1"},
+	})
+	svc := newWhiteboxAgentService(t, netMgr, nil)
+
+	ag, err := svc.PairAgent(ctx, "admin1", "192.0.2.1", PairInput{
+		Name:       "ag-disable-race",
+		URL:        srv.srv.URL,
+		SPKISHA256: srv.spki,
+		PairCode:   pairCode,
+	})
+	if err != nil {
+		t.Fatalf("PairAgent: %v", err)
+	}
+	srv.resetCounters()
+
+	// 1. 启用态预热 2 次轮询：共享 1 条 TLS 连接且池中存在 1 项。
+	if _, err := svc.PollAgent(ctx, ag.ID); err != nil {
+		t.Fatalf("warm poll 1: %v", err)
+	}
+	if _, err := svc.PollAgent(ctx, ag.ID); err != nil {
+		t.Fatalf("warm poll 2: %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 1 {
+		t.Fatalf("expected 1 pooled entry while enabled, got %d", got)
+	}
+	if newConns, reqs := srv.snapshot(); newConns != 1 || len(reqs) != 4 {
+		t.Fatalf("expected 1 TLS conn for 4 requests while enabled, got conns=%d reqs=%d", newConns, len(reqs))
+	}
+
+	// 2. 构造定时巡检与并发禁用的精确竞态屏障：
+	//    PollAllAgents 列表阶段看到 enabled=true，停在 lockAgent 之前；期间 UpdateAgent(enabled=false) 完成禁用并清空池。
+	srv.resetCounters()
+	pollEntered := make(chan struct{})
+	releasePoll := make(chan struct{})
+	var once sync.Once
+	svc.beforeScheduledPollLockHook = func(id string) {
+		if id == ag.ID {
+			once.Do(func() { close(pollEntered) })
+			<-releasePoll
+		}
+	}
+
+	pollAllDone := make(chan struct{})
+	go func() {
+		svc.PollAllAgents(ctx)
+		close(pollAllDone)
+	}()
+	<-pollEntered
+
+	disabled := false
+	if _, err := svc.UpdateAgent(ctx, "admin1", "192.0.2.1", ag.ID, UpdateAgentInput{Enabled: &disabled}); err != nil {
+		close(releasePoll)
+		t.Fatalf("UpdateAgent(enabled=false): %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 0 {
+		close(releasePoll)
+		t.Fatalf("expected 0 pooled entries immediately after disable, got %d", got)
+	}
+
+	// 放行定时巡检：拿到 agent 锁后复查 enabled=false 必须直接跳过，0 请求、0 池项。
+	close(releasePoll)
+	<-pollAllDone
+	svc.beforeScheduledPollLockHook = nil
+
+	if newConns, reqs := srv.snapshot(); newConns != 0 || len(reqs) != 0 {
+		t.Fatalf("scheduled PollAllAgents must not issue requests to agent disabled while waiting for lock: conns=%d reqs=%d", newConns, len(reqs))
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 0 {
+		t.Fatalf("scheduled PollAllAgents re-registered pool entry for disabled agent: %d", got)
+	}
+
+	// 3. 允许的手动请求访问已禁用 agent：请求可完成，但必须走一次性客户端，绝不重建常驻池项。
+	srv.resetCounters()
+	if _, err := svc.PollAgent(ctx, ag.ID); err != nil {
+		t.Fatalf("manual PollAgent on disabled agent: %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 0 {
+		t.Fatalf("manual PollAgent on disabled agent must not create pooled client, got %d", got)
+	}
+	if _, err := svc.ProbeTargets(ctx, ag.ID, nil); err != nil {
+		t.Fatalf("manual ProbeTargets on disabled agent: %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 0 {
+		t.Fatalf("manual ProbeTargets on disabled agent must not create pooled client, got %d", got)
+	}
+	// 3 次 HTTP 请求（GetInfo + GetFRPSStatus + Probe）均一次性建连（不留常驻连接）。
+	if newConns, reqs := srv.snapshot(); newConns != 3 || len(reqs) != 3 {
+		t.Fatalf("expected ephemeral one-shot conns (3 conns for 3 reqs) on disabled agent, got conns=%d reqs=%d", newConns, len(reqs))
+	}
+
+	// 4. 重新启用后恢复池化复用。
+	enabled := true
+	if _, err := svc.UpdateAgent(ctx, "admin1", "192.0.2.1", ag.ID, UpdateAgentInput{Enabled: &enabled}); err != nil {
+		t.Fatalf("UpdateAgent(enabled=true): %v", err)
+	}
+	srv.resetCounters()
+	if _, err := svc.PollAgent(ctx, ag.ID); err != nil {
+		t.Fatalf("poll 1 after re-enable: %v", err)
+	}
+	if _, err := svc.PollAgent(ctx, ag.ID); err != nil {
+		t.Fatalf("poll 2 after re-enable: %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 1 {
+		t.Fatalf("expected 1 pooled entry after re-enable, got %d", got)
+	}
+	if newConns, reqs := srv.snapshot(); newConns != 1 || len(reqs) != 4 {
+		t.Fatalf("expected 1 reused TLS conn across 4 reqs after re-enable, got conns=%d reqs=%d", newConns, len(reqs))
+	}
+
+	// 5. 删除与停机彻底清理池并阻止再登记。
+	svc.SetFRPServerRefChecker(func(context.Context, string) ([]string, error) { return nil, nil })
+	if err := svc.DeleteAgent(ctx, "admin1", "192.0.2.1", ag.ID, true); err != nil {
+		t.Fatalf("DeleteAgent: %v", err)
+	}
+	if got := svc.client.poolSizeFor(ag.ID); got != 0 {
+		t.Fatalf("expected 0 pooled entries after DeleteAgent, got %d", got)
+	}
+	svc.Stop()
+	if got := svc.client.poolSize(); got != 0 {
+		t.Fatalf("expected 0 pooled entries after Stop, got %d", got)
+	}
+}
+

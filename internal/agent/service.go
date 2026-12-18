@@ -100,6 +100,8 @@ type Service struct {
 	linkLocksMu    sync.Mutex
 	agentLinkLocks map[string]*agentRefMutex // 仅用于序列化 DeleteAgent 与 tunnel 关联操作（锁序：agentLock -> serverLock -> linkLock）
 
+	beforeScheduledPollLockHook func(agentID string) // 仅同包并发测试用于固定屏障；生产路径为 nil
+
 	plans *planstore.Store[*cachedFRPSPlan]
 
 	hooksMu             sync.RWMutex
