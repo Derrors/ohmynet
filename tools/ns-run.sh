@@ -216,12 +216,12 @@ def open_validated_subdir_fd(parent_dfd, name, expected_uid):
     return dfd
 
 
-def read_validated_regular_in_dir(dfd, name, expected_uid, max_bytes):
+def _read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(name, flags, dir_fd=dfd)
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, (exc.errno in TRANSIENT_OPEN_ERRNOS)
     try:
         st = os.fstat(fd)
         if (
@@ -230,30 +230,30 @@ def read_validated_regular_in_dir(dfd, name, expected_uid, max_bytes):
             or (st.st_mode & 0o077) != 0
             or st.st_size > max_bytes
         ):
-            return None
+            return None, False
         chunks = []
         total = 0
         while True:
-            try:
-                buf = os.read(fd, max_bytes - total + 1)
-            except InterruptedError:
-                continue
-            except BlockingIOError:
-                return None
+            buf = os.read(fd, max_bytes - total + 1)
             if not buf:
                 break
             total += len(buf)
             if total > max_bytes:
-                return None
+                return None, False
             chunks.append(buf)
-        return b"".join(chunks)
-    except OSError:
-        return None
+        return b"".join(chunks), False
+    except OSError as exc:
+        return None, (exc.errno in TRANSIENT_OPEN_ERRNOS)
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
+
+
+def read_validated_regular_in_dir(dfd, name, expected_uid, max_bytes):
+    raw, _ = _read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes)
+    return raw
 
 
 def write_all(fd, data):
@@ -357,16 +357,16 @@ def remove_file_quiet(path):
         pass
 
 
-def is_pid_active_in_proc(pid):
+def _check_pid_active_in_proc(pid):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(f"/proc/{pid}/stat", flags)
-    except OSError:
-        return False
+    except OSError as exc:
+        return "transient" if exc.errno in TRANSIENT_OPEN_ERRNOS else "inactive"
     try:
         raw = os.read(fd, 512).decode("ascii", errors="ignore")
-    except OSError:
-        return False
+    except OSError as exc:
+        return "transient" if exc.errno in TRANSIENT_OPEN_ERRNOS else "inactive"
     finally:
         try:
             os.close(fd)
@@ -374,8 +374,12 @@ def is_pid_active_in_proc(pid):
             pass
     idx = raw.rfind(") ")
     if idx < 0 or idx + 2 >= len(raw):
-        return False
-    return raw[idx + 2] not in ("Z", "X")
+        return "inactive"
+    return "active" if raw[idx + 2] not in ("Z", "X") else "inactive"
+
+
+def is_pid_active_in_proc(pid):
+    return _check_pid_active_in_proc(pid) == "active"
 
 
 def inspect_descendant_runners(
@@ -399,10 +403,8 @@ def inspect_descendant_runners(
     if afd < 0:
         return ("unknown" if a_status == "transient" else "invalid"), set()
 
-    if pid_active_fn is None:
-        pid_active_fn = is_pid_active_in_proc
-
     active_pids = set()
+    saw_transient = False
     try:
         seen = 0
         with os.scandir(afd) as it:
@@ -419,13 +421,36 @@ def inspect_descendant_runners(
                 pid = int(parts[1])
                 if pid <= 1 or pid == os.getpid():
                     continue
-                raw = read_validated_regular_in_dir(afd, entry.name, expected_uid, MAX_MARKER_BYTES)
+                raw, transient = _read_validated_regular_in_dir_checked(
+                    afd, entry.name, expected_uid, MAX_MARKER_BYTES
+                )
+                if transient:
+                    saw_transient = True
+                    continue
                 if raw is None:
                     continue
                 if raw.decode("ascii", errors="ignore").strip() != owner_token:
                     continue
-                if pid_active_fn(pid):
+                if pid_active_fn is None:
+                    pid_state = _check_pid_active_in_proc(pid)
+                else:
+                    try:
+                        res = pid_active_fn(pid)
+                    except OSError as exc:
+                        pid_state = "transient" if exc.errno in TRANSIENT_OPEN_ERRNOS else "inactive"
+                    else:
+                        if res is True or res == "active":
+                            pid_state = "active"
+                        elif res in ("transient", "unknown"):
+                            pid_state = "transient"
+                        else:
+                            pid_state = "inactive"
+                if pid_state == "active":
                     active_pids.add(pid)
+                elif pid_state == "transient":
+                    saw_transient = True
+        if saw_transient:
+            return "unknown", active_pids
         return ("active" if active_pids else "none"), active_pids
     except OSError:
         return "unknown", active_pids
@@ -577,7 +602,7 @@ def signal_owned_targets(
     allow_enum_retry=False,
     skip_pgids=None,
     skip_pids=None,
-    only_pids=None,
+    record_covered_pids=None,
 ):
     my_pgid = backend.get_my_pgid()
     enum_failed = False
@@ -588,9 +613,6 @@ def signal_owned_targets(
             raise
         enum_failed = True
         children = []
-
-    if only_pids is not None:
-        children = [cpid for cpid in children if cpid in only_pids]
 
     child_pgids = {}
     for cpid in children:
@@ -610,15 +632,15 @@ def signal_owned_targets(
             owned_pgid_set.add(pg)
             owned_pgids.append(pg)
 
-    include_leader = (not leader_reaped) and (only_pids is None or leader_pid in only_pids)
-    if include_leader:
+    if not leader_reaped:
         add_owned_pgid(leader_pid)
     for cpid, pg in child_pgids.items():
         if pg == leader_pid or pg == cpid:
             add_owned_pgid(pg)
 
-    # Pass 2: 每个尚未通知的归属进程组只发一次组信号，记录成功覆盖的组与 ESRCH/EPERM 组。
+    # Pass 2: 每个尚未通知的归属进程组只发一次组信号，区分本轮实际送达的组与历史已跳过的组。
     covered_pgids = set()
+    fresh_covered_pgids = set()
     esrch_pgids = set()
     perm_err_pgids = set()
     for pg in owned_pgids:
@@ -628,6 +650,7 @@ def signal_owned_targets(
         try:
             backend.killpg(pg, sig)
             covered_pgids.add(pg)
+            fresh_covered_pgids.add(pg)
             if skip_pgids is not None:
                 skip_pgids.add(pg)
         except ProcessLookupError:
@@ -635,31 +658,42 @@ def signal_owned_targets(
         except PermissionError:
             perm_err_pgids.add(pg)
 
-    # Pass 3: 仅向未被已成功覆盖的进程组涵盖的自有 PID 单发，保证同组普通成员无论枚举顺序均只收到一次。
+    # Pass 3: 仅向未被进程组覆盖的自有 PID 单发，并仅把本轮实际触达的活跃 PID 登记到 record_covered_pids。
     signaled_pids = set()
-    if include_leader:
+    if not leader_reaped:
         leader_pg = child_pgids.get(leader_pid, leader_pid)
-        already_notified = (
+        if leader_pg in fresh_covered_pgids:
+            if record_covered_pids is not None:
+                record_covered_pids.add(leader_pid)
+            signaled_pids.add(leader_pid)
+        elif (
             leader_pg in covered_pgids
             or leader_pid in perm_err_pgids
             or (skip_pgids is not None and leader_pg in skip_pgids)
             or (skip_pids is not None and leader_pid in skip_pids)
-        )
-        if already_notified:
+        ):
             signaled_pids.add(leader_pid)
         elif leader_pid in esrch_pgids:
             try:
                 backend.kill(leader_pid, sig)
                 if skip_pids is not None:
                     skip_pids.add(leader_pid)
+                if record_covered_pids is not None:
+                    record_covered_pids.add(leader_pid)
             except (ProcessLookupError, PermissionError):
                 pass
             signaled_pids.add(leader_pid)
 
     for cpid, pg in child_pgids.items():
+        if cpid in signaled_pids:
+            continue
+        if pg in fresh_covered_pgids:
+            if record_covered_pids is not None:
+                record_covered_pids.add(cpid)
+            signaled_pids.add(cpid)
+            continue
         if (
-            cpid in signaled_pids
-            or pg in covered_pgids
+            pg in covered_pgids
             or (skip_pgids is not None and pg in skip_pgids)
             or (skip_pids is not None and cpid in skip_pids)
         ):
@@ -668,11 +702,30 @@ def signal_owned_targets(
             backend.kill(cpid, sig)
             if skip_pids is not None:
                 skip_pids.add(cpid)
+            if record_covered_pids is not None:
+                record_covered_pids.add(cpid)
         except (ProcessLookupError, PermissionError):
             pass
         signaled_pids.add(cpid)
 
     return not enum_failed
+
+
+def notify_registered_nested_runners(sig, candidate_pids, notified_pids, backend):
+    if not candidate_pids:
+        return
+    live_children = set(backend.list_direct_children())
+    for cpid in sorted(candidate_pids):
+        if cpid in notified_pids or cpid not in live_children:
+            continue
+        try:
+            backend.kill(cpid, sig)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            notified_pids.add(cpid)
+            continue
+        notified_pids.add(cpid)
 
 
 def _normalize_deeper_result(res):
@@ -703,7 +756,7 @@ def reap_subreaper_tree(
             "cancel_first_seen": None,
             "grace_start": None,
             "kill_sent": False,
-            "notified_pgids": set(),
+            "broadcast_pgids": set(),
             "notified_pids": set(),
         }
 
@@ -740,8 +793,9 @@ def reap_subreaper_tree(
                     state["leader_reaped"],
                     backend,
                     allow_enum_retry=allow_retry,
-                    skip_pgids=state["notified_pgids"],
+                    skip_pgids=state["broadcast_pgids"],
                     skip_pids=state["notified_pids"],
+                    record_covered_pids=state["notified_pids"],
                 )
                 if enum_ok:
                     state["cancel_forwarded"] = True
@@ -753,17 +807,14 @@ def reap_subreaper_tree(
                     deeper_state in ("active", "unknown")
                     and (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
                 )
-                # 若外层收到取消后接管了已正常登记但此前位于独立进程组的嵌套 runner，则补发一次协作取消信号。
-                if active_nested_pids and not state["kill_sent"]:
-                    signal_owned_targets(
+                # 在剩余嵌套兜底期限内，按已验证归属的直接子进程实例定向补发一次协作取消信号，
+                # 不受旧外层组此前是否已升级 SIGKILL 或历史组号广播记录影响，且不波及同组未登记成员。
+                if deeper_active and active_nested_pids:
+                    notify_registered_nested_runners(
                         eff_sig,
-                        pid,
-                        state["leader_reaped"],
+                        active_nested_pids,
+                        state["notified_pids"],
                         backend,
-                        allow_enum_retry=False,
-                        skip_pgids=state["notified_pgids"],
-                        skip_pids=state["notified_pids"],
-                        only_pids=active_nested_pids,
                     )
             else:
                 deeper_active = False
@@ -838,7 +889,7 @@ def supervise_one(
         "cancel_first_seen": None,
         "grace_start": None,
         "kill_sent": False,
-        "notified_pgids": set(),
+        "broadcast_pgids": set(),
         "notified_pids": set(),
     }
 
@@ -1079,17 +1130,17 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
             )
             return finalize_outcome(1, False, cleanup)
 
-        tmp_base = os.path.abspath(os.environ.get("TMPDIR") or "/tmp")
         prev_anc_list = []
         try:
-            # 直接使用 tempfile.mkdtemp（O_CREAT|O_EXCL，0700）并固定绝对路径，避免子作业切换 cwd 后路径失效。
-            env_dir = os.path.abspath(mkdtemp_fn(prefix="ohmynet-ns-run.", dir=tmp_base))
-
-            drain_wakeup()
-            if cancel_sig != 0:
-                return finalize_outcome(128 + cancel_sig, False, cleanup)
-
             if cur_depth == 0:
+                tmp_base = os.path.abspath(os.environ.get("TMPDIR") or "/tmp")
+                # 直接使用 tempfile.mkdtemp（O_CREAT|O_EXCL，0700）并固定绝对路径，避免子作业切换 cwd 后路径失效。
+                env_dir = os.path.abspath(mkdtemp_fn(prefix="ohmynet-ns-run.", dir=tmp_base))
+
+                drain_wakeup()
+                if cancel_sig != 0:
+                    return finalize_outcome(128 + cancel_sig, False, cleanup)
+
                 session_dir = os.path.abspath(mkdtemp_fn(prefix="ohmynet-ns-run-sess.", dir=tmp_base))
                 own_session_dir = True
             else:
@@ -1099,6 +1150,13 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
                     raise ValueError(f"missing or invalid inherited NS_RUN_SESSION_DIR {cand!r} at depth {cur_depth}")
                 prev_anc_list = parse_ancestors(raw_anc, cur_depth)
                 session_dir = cand
+                # 嵌套调用复用顶层已验证可写的会话父目录作为运行器临时基目录，不依赖子作业当前 cwd 下的相对 TMPDIR。
+                tmp_base = os.path.dirname(session_dir.rstrip("/") or "/")
+                env_dir = os.path.abspath(mkdtemp_fn(prefix="ohmynet-ns-run.", dir=tmp_base))
+
+                drain_wakeup()
+                if cancel_sig != 0:
+                    return finalize_outcome(128 + cancel_sig, False, cleanup)
 
             my_anc_dir = create_ancestor_dir(session_dir, MY_TOKEN, uid)
             marker_paths = create_descendant_markers(session_dir, prev_anc_list, uid)
