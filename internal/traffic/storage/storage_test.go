@@ -365,13 +365,13 @@ func TestTrafficDBIncrementalAutoVacuumAndOptimizedIndexes(t *testing.T) {
 }
 
 // TestSchemaV2ToV3UpgradeASNRetirementGraceAndGeoIPBatchPrune 验证：
-// 1. 完整 v2 数据库升级到 v3 后：asn_cache 退役删除，仅对已有 geoip_cache 缺字段行回填非空 ASN/as_name，
-//    不覆盖既有有效值、不刷新 queried_at、不为纯 ASN 行虚构 geoip_cache；
-// 2. rule_proxy_map 新增 last_seen 并获得一次性迁移宽限；13 张累计表与 geoip_cache 保留旧合法时间语义
-//    （兼容 SQLite 空格格式、RFC3339Nano、带时区偏移），NULL/空/损坏时间获得一次性宽限且重复打开不延长；
-// 3. 迁移不顺便按年龄删行，全部累计与时序数值不变；
-// 4. SaveGeoIPCacheBatch 单事务合并去重且不让旧批覆写较新有效值；PruneGeoIPCache 先清严格早于截止点的过期行，
-//    再按 (queried_at ASC, ip ASC) 确定性淘汰超限条目；所有清理谓词均走对应索引而非全表 SCAN。
+//  1. 完整 v2 数据库升级到 v3 后：asn_cache 退役删除，仅对已有 geoip_cache 缺字段行回填非空 ASN/as_name，
+//     不覆盖既有有效值、不刷新 queried_at、不为纯 ASN 行虚构 geoip_cache；
+//  2. rule_proxy_map 新增 last_seen 并获得一次性迁移宽限；13 张累计表与 geoip_cache 保留旧合法时间语义
+//     （兼容 SQLite 空格格式、RFC3339Nano、带时区偏移），NULL/空/损坏时间获得一次性宽限且重复打开不延长；
+//  3. 迁移不顺便按年龄删行，全部累计与时序数值不变；
+//  4. SaveGeoIPCacheBatch 单事务合并去重且不让旧批覆写较新有效值；PruneGeoIPCache 先清严格早于截止点的过期行，
+//     再按 (queried_at ASC, ip ASC) 确定性淘汰超限条目；所有清理谓词均走对应索引而非全表 SCAN。
 func TestSchemaV2ToV3UpgradeASNRetirementGraceAndGeoIPBatchPrune(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "traffic-v2-full.db")

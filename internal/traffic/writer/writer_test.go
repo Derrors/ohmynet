@@ -321,7 +321,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 		wantT1 := normalize.FormatCanonicalUTC(t1)
 		for _, tbl := range storage.CumulativeRetentionTables {
 			var gotTS string
-			if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM ` + tbl + ` WHERE instance_id=? LIMIT 1`, testInst).Scan(&gotTS); err != nil {
+			if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM `+tbl+` WHERE instance_id=? LIMIT 1`, testInst).Scan(&gotTS); err != nil {
 				t.Fatalf("query %s.last_seen: %v", tbl, err)
 			}
 			if gotTS != wantT1 || !normalize.IsCanonicalUTC(gotTS) {

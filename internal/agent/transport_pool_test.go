@@ -259,6 +259,10 @@ func (f *fakeLoopbackAgentServer) snapshot() (newConns int, reqs []recordedAgent
 	return f.newConns, append([]recordedAgentHTTPReq(nil), f.requests...)
 }
 
+func withTargetFamily(ctx context.Context, family int) context.Context {
+	return context.WithValue(ctx, targetFamilyContextKey{}, family)
+}
+
 func (c *Client) poolSize() int {
 	c.poolMu.Lock()
 	defer c.poolMu.Unlock()
@@ -750,10 +754,10 @@ func TestAgentTransportPoolNonLoopbackBindingFamilyAndScopeIsolation(t *testing.
 	// 4. 目标地址族隔离：同一 agent + 双栈域名在 FamilyV4 与 FamilyV6 之间不串用连接。
 	resetDials()
 	agDualBase := WithAgentID(ctx, "ag-dual-family")
-	if _, err := client.GetInfo(WithTargetFamily(agDualBase, netx.FamilyV4), "https://vps-dual.example.com:8443", spki, "tok-dual"); err != nil {
+	if _, err := client.GetInfo(withTargetFamily(agDualBase, netx.FamilyV4), "https://vps-dual.example.com:8443", spki, "tok-dual"); err != nil {
 		t.Fatalf("GetInfo(dual FamilyV4): %v", err)
 	}
-	if _, err := client.GetInfo(WithTargetFamily(agDualBase, netx.FamilyV6), "https://vps-dual.example.com:8443", spki, "tok-dual"); err != nil {
+	if _, err := client.GetInfo(withTargetFamily(agDualBase, netx.FamilyV6), "https://vps-dual.example.com:8443", spki, "tok-dual"); err != nil {
 		t.Fatalf("GetInfo(dual FamilyV6): %v", err)
 	}
 	gotDials = snapDials()

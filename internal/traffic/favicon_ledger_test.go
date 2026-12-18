@@ -82,9 +82,9 @@ func assertLedgerMatchesDisk(t *testing.T, p *faviconProxy) (diskFiles int, disk
 }
 
 // TestFaviconLedgerNoFullDirScanOnSteadyStateWrites 验证：
-// 1. 连续 N=30 次写入（含超限淘汰、过期淘汰、重复覆盖）仅在首次建账扫描 1 次目录，
-//    稳态写入绝不触发 N 次 ReadDir 或全量 .meta 读取；
-// 2. 账本字节数与磁盘实际文件严格一致，容量上限与 TTL 优先清理规则精确保持。
+//  1. 连续 N=30 次写入（含超限淘汰、过期淘汰、重复覆盖）仅在首次建账扫描 1 次目录，
+//     稳态写入绝不触发 N 次 ReadDir 或全量 .meta 读取；
+//  2. 账本字节数与磁盘实际文件严格一致，容量上限与 TTL 优先清理规则精确保持。
 func TestFaviconLedgerNoFullDirScanOnSteadyStateWrites(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")

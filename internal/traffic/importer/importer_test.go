@@ -438,11 +438,11 @@ func TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging(t *testing
 }
 
 // TestImportNekoASNBackfillWithoutASNTableAndTimestampGrace 验证：
-// 1. 源库含旧 asn_cache 时：仅补齐新导入 geoip_cache 行的缺失 ASN/as_name，不覆盖源库已有值或目标已有缓存，
-//    不为纯 ASN 行制造 geoip_cache 记录，也不计入导入行数；
-// 2. 源库无 asn_cache 时也能正常导入；
-// 3. 源库含旧版无 last_seen 的 rule_proxy_map 与混合格式/NULL/损坏时间：合法时间保留原语义规整为规范 UTC，
-//    缺失/NULL/损坏时间赋予导入时刻宽限，且全部累计/时序流量计数与源库完全一致。
+//  1. 源库含旧 asn_cache 时：仅补齐新导入 geoip_cache 行的缺失 ASN/as_name，不覆盖源库已有值或目标已有缓存，
+//     不为纯 ASN 行制造 geoip_cache 记录，也不计入导入行数；
+//  2. 源库无 asn_cache 时也能正常导入；
+//  3. 源库含旧版无 last_seen 的 rule_proxy_map 与混合格式/NULL/损坏时间：合法时间保留原语义规整为规范 UTC，
+//     缺失/NULL/损坏时间赋予导入时刻宽限，且全部累计/时序流量计数与源库完全一致。
 func TestImportNekoASNBackfillWithoutASNTableAndTimestampGrace(t *testing.T) {
 	ctx := context.Background()
 	importNow := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)

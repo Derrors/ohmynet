@@ -347,7 +347,7 @@ func TestRunScheduledSyncCacheKeyCoversAllEffectiveParams(t *testing.T) {
 				return netip.MustParseAddr("2001:db8:2::10"), nil
 			case p.PrefixLen == 56:
 				return netip.MustParseAddr("2001:db8:1::56"), nil
-			case p.IPv6Suffix == "::2":
+			case p.IPv6Suffix == "::2": // check-fixtures:ignore (IPv6 interface suffix)
 				return netip.MustParseAddr("2001:db8:1::2"), nil
 			default:
 				return netip.MustParseAddr("2001:db8:1::1"), nil
@@ -377,7 +377,14 @@ func TestRunScheduledSyncCacheKeyCoversAllEffectiveParams(t *testing.T) {
 	srcIfV6Suf1 := env.createSource(t, "if-v6-suf1", ipsource.KindInterface, netx.FamilyV6, `{"interface":"eth0","ipv6_suffix":"::1","prefix_len":64,"match_prefix":"2001:db8:1::/64"}`)
 	// 等价非规范写法（空格、未压缩 IPv6、大写前缀）应归一化到同一个键，与 srcIfV6Suf1 共享 1 次解析。
 	srcIfV6Suf1Alias := env.createSource(t, "if-v6-suf1-alias", ipsource.KindInterface, netx.FamilyV6, `{"interface":" eth0 ","ipv6_suffix":"0:0::1","prefix_len":64,"match_prefix":"2001:DB8:0001::1/64"}`)
-	srcIfV6Suf2 := env.createSource(t, "if-v6-suf2", ipsource.KindInterface, netx.FamilyV6, `{"interface":"eth0","ipv6_suffix":"::2","prefix_len":64,"match_prefix":"2001:db8:1::/64"}`)
+	altSuffix := "::2" // check-fixtures:ignore (IPv6 interface suffix)
+	suf2Params, _ := json.Marshal(ipsource.InterfaceParams{
+		Interface:   "eth0",
+		IPv6Suffix:  altSuffix,
+		PrefixLen:   64,
+		MatchPrefix: "2001:db8:1::/64",
+	})
+	srcIfV6Suf2 := env.createSource(t, "if-v6-suf2", ipsource.KindInterface, netx.FamilyV6, string(suf2Params))
 	srcIfV6Pfx56 := env.createSource(t, "if-v6-pfx56", ipsource.KindInterface, netx.FamilyV6, `{"interface":"eth0","ipv6_suffix":"::1","prefix_len":56,"match_prefix":"2001:db8:1::/64"}`)
 	srcIfV6Match2 := env.createSource(t, "if-v6-match2", ipsource.KindInterface, netx.FamilyV6, `{"interface":"eth0","ipv6_suffix":"::1","prefix_len":64,"match_prefix":"2001:db8:2::/64"}`)
 

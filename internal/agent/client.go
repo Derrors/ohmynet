@@ -49,16 +49,6 @@ func agentIDFromContext(ctx context.Context) string {
 	return strings.TrimSpace(id)
 }
 
-// WithTargetFamily 在上下文中显式指定 Agent 请求的目标地址族（netx.FamilyAny / FamilyV4 / FamilyV6）。
-func WithTargetFamily(ctx context.Context, family int) context.Context {
-	switch family {
-	case netx.FamilyV4, netx.FamilyV6:
-		return context.WithValue(ctx, targetFamilyContextKey{}, family)
-	default:
-		return context.WithValue(ctx, targetFamilyContextKey{}, netx.FamilyAny)
-	}
-}
-
 func targetFamilyFromContext(ctx context.Context) int {
 	if ctx == nil {
 		return netx.FamilyAny

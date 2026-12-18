@@ -419,7 +419,7 @@ func migrateV2(ctx context.Context, tx *sql.Tx) error {
 //  3. 将 13 张累计计数表 + rule_proxy_map 的 last_seen 与 geoip_cache.queried_at 规整为统一 30 字节规范 UTC，
 //     保留已有合法时间语义，对缺失/NULL/损坏及旧映射边赋予一次性迁移宽限时间，并建立前导时间索引。
 func migrateV3(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	graceTS := normalize.FormatCanonicalUTC(now.UTC())
+	grace := now.UTC()
 
 	// 1. 回填缺失的 ASN 信息并退役 asn_cache。
 	hasGeoIP, err := txTableExists(ctx, tx, "geoip_cache")
@@ -488,7 +488,7 @@ func migrateV3(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		if !exists {
 			continue
 		}
-		if err := normalizeTableTimestampsTx(ctx, tx, table, "last_seen", graceTS); err != nil {
+		if err := normalizeTableTimestampsTx(ctx, tx, table, "last_seen", grace); err != nil {
 			return err
 		}
 		idxStmt := fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_last_seen ON %s(last_seen);`, table, table)
@@ -498,7 +498,7 @@ func migrateV3(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	}
 
 	if hasGeoIP {
-		if err := normalizeTableTimestampsTx(ctx, tx, "geoip_cache", "queried_at", graceTS); err != nil {
+		if err := normalizeTableTimestampsTx(ctx, tx, "geoip_cache", "queried_at", grace); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_geoip_cache_queried_at ON geoip_cache(queried_at, ip);`); err != nil {
@@ -543,7 +543,7 @@ func txTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bo
 	return false, rows.Err()
 }
 
-func normalizeTableTimestampsTx(ctx context.Context, tx *sql.Tx, table, column, graceTS string) error {
+func normalizeTableTimestampsTx(ctx context.Context, tx *sql.Tx, table, column string, grace time.Time) error {
 	hasCol, err := txTableHasColumn(ctx, tx, table, column)
 	if err != nil || !hasCol {
 		return err
@@ -568,16 +568,11 @@ func normalizeTableTimestampsTx(ctx context.Context, tx *sql.Tx, table, column, 
 		if raw.Valid && normalize.IsCanonicalUTC(raw.String) {
 			continue
 		}
-		var canon string
+		rawStr := ""
 		if raw.Valid {
-			if parsed, ok := normalize.ParseTimestampUTC(raw.String); ok {
-				canon = normalize.FormatCanonicalUTC(parsed)
-			} else {
-				canon = graceTS
-			}
-		} else {
-			canon = graceTS
+			rawStr = raw.String
 		}
+		canon, _ := normalize.NormalizeTimestampOrGrace(rawStr, grace)
 		updates = append(updates, tsFix{rowid: rowid, val: canon})
 	}
 	if err := rows.Close(); err != nil {

@@ -45,10 +45,10 @@ func (c *countingSQLiteGeoStore) PruneGeoIPCache(ctx context.Context, cutoff tim
 }
 
 // TestGeoIPSQLiteBatchPersistPruneSharedIPAndStatsIntegrity 在真实临时 SQLite traffic.db 上验证：
-// 1. N 次本地 MMDB 命中合并为少数 SQLite 写事务（非 1 IP = 1 事务）；
-// 2. 过期优先 + 最旧容量淘汰在批次边界与显式维护下收敛，且不会覆盖同 IP 较新有效值；
-// 3. 两个实例共用同一 IP 时共享 geoip_cache；清理缓存导致缺失后，两实例的流量统计行完整保留，
-//    且 local 模式不会因缓存缺失触发未经允许的在线查询。
+//  1. N 次本地 MMDB 命中合并为少数 SQLite 写事务（非 1 IP = 1 事务）；
+//  2. 过期优先 + 最旧容量淘汰在批次边界与显式维护下收敛，且不会覆盖同 IP 较新有效值；
+//  3. 两个实例共用同一 IP 时共享 geoip_cache；清理缓存导致缺失后，两实例的流量统计行完整保留，
+//     且 local 模式不会因缓存缺失触发未经允许的在线查询。
 func TestGeoIPSQLiteBatchPersistPruneSharedIPAndStatsIntegrity(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
