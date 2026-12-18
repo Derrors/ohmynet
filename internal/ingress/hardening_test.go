@@ -2015,9 +2015,10 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 			}
 		}()
 
-		// 1. 首位等待者驱逐 c1 并停在首次等待屏障处（队列：[first(s1)]，s1.evictorCount=1，s1.evictorElem=first）。
+		// 1. 首位等待者驱逐 c1 并停在首次等待屏障处（队列：[first(s1)]，s1.evictorCount=1，s1.evictorElem=first）；
+		//    顺序测试不设置业务准入期限（由测试侧超时与 defer lim.close() 兜底），避免短期限早于状态等待触发。
 		go func() {
-			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Time{})
 			w1Done <- res{slot: slot, ok: ok, err: err}
 		}()
 		select {
@@ -2033,7 +2034,7 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		lim.onConnState(c1, http.StateIdle)
 		w2Started = true
 		go func() {
-			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(2*time.Second))
+			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Time{})
 			w2Done <- res{slot: slot, ok: ok, err: err}
 		}()
 		waitForConnLimiterState(t, lim, "both waiters queued on shared slot s1", func(l *connLimiter) bool {
