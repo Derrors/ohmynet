@@ -184,26 +184,41 @@ func (v *InstanceView) SummaryDelta() (int64, int64, int64) {
 	return v.inst.summary.upload, v.inst.summary.download, v.inst.summary.connections
 }
 
-// TodayDelta 返回指定实例在 UTC 今日 [00:00, now 所在分钟] 窗口内尚未刷盘的上传与下载字节增量，
-// 与持久化查询共享同一精确分钟上界，不提前计入同日未来分钟。
-func (v *InstanceView) TodayDelta(now time.Time) (int64, int64) {
+// RangeDelta 返回指定实例在闭区间 [startKey, endKey] 内尚未刷盘的上传与下载字节增量。
+// 当 hourly=true 时按分钟桶对应的小时键（YYYY-MM-DDTHH:00:00）过滤，与 SQLite hourly_stats 路由口径一致；
+// 当 hourly=false 时按分钟键（YYYY-MM-DDTHH:MM:00）过滤，与 minute_stats 及默认今日窗口口径一致。
+func (v *InstanceView) RangeDelta(startKey, endKey string, hourly bool) (int64, int64) {
 	if v == nil || v.inst == nil || len(v.inst.minutes) == 0 {
 		return 0, 0
 	}
+	var up, down int64
+	for mKey, b := range v.inst.minutes {
+		cmpKey := mKey
+		if hourly {
+			if len(mKey) < 13 {
+				continue
+			}
+			cmpKey = mKey[:13] + ":00:00"
+		}
+		if (startKey != "" && cmpKey < startKey) || (endKey != "" && cmpKey > endKey) {
+			continue
+		}
+		up += b.upload
+		down += b.download
+	}
+	return up, down
+}
+
+// TodayDelta 返回指定实例在 UTC 今日 [00:00, now 所在分钟] 窗口内尚未刷盘的上传与下载字节增量，
+// 与持久化查询共享同一精确分钟上界，不提前计入同日未来分钟。
+func (v *InstanceView) TodayDelta(now time.Time) (int64, int64) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	nowUTC := now.UTC()
 	dayStart := normalize.ToMinuteKey(time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC))
 	endMin := normalize.ToMinuteKey(nowUTC)
-	var up, down int64
-	for mKey, b := range v.inst.minutes {
-		if mKey >= dayStart && mKey <= endMin {
-			up += b.upload
-			down += b.download
-		}
-	}
-	return up, down
+	return v.RangeDelta(dayStart, endMin, false)
 }
 
 // RuleChainDeltas 返回指定实例未刷盘的 rule × chain 增量快照（供规则流向图合并）。
@@ -224,11 +239,16 @@ func (v *InstanceView) RuleChainDeltas() []RuleChainRow {
 	return out
 }
 
-// MergeTrend 将未刷盘的分钟增量按分桶规则合并进趋势点列表（支持本地时区日桶对齐）。
-func (v *InstanceView) MergeTrend(base []TrafficTrendPoint, windowMinutes, bucketMinutes int, nowMS int64, tzOffsetMinutes int) []TrafficTrendPoint {
-	if nowMS <= 0 {
-		nowMS = time.Now().UTC().UnixMilli()
-	}
+// MergeTrendInWindow 将未刷盘的分钟增量按与 SQLite 完全一致的闭区间 [startKey, endKey] 及桶口径合并进趋势点列表。
+// 当 hourly=true 时按分钟对应小时键（YYYY-MM-DDTHH:00:00）过滤与分桶，使跨 6 小时或超分钟保留期的趋势与 hourly_stats 逐字节对齐；
+// 当 hourly=false 时按分钟键（YYYY-MM-DDTHH:MM:00）过滤与分桶，与 minute_stats 对齐。
+func (v *InstanceView) MergeTrendInWindow(
+	base []TrafficTrendPoint,
+	startKey, endKey string,
+	hourly bool,
+	bucketMinutes int,
+	tzOffsetMinutes int,
+) []TrafficTrendPoint {
 	if bucketMinutes <= 0 {
 		bucketMinutes = 1
 	}
@@ -238,16 +258,22 @@ func (v *InstanceView) MergeTrend(base []TrafficTrendPoint, windowMinutes, bucke
 		return out
 	}
 
-	cutoffKey := normalize.ToMinuteKey(time.UnixMilli(nowMS - int64(windowMinutes)*60*1000).UTC())
 	merged := make(map[string]TrafficTrendPoint, len(base)+len(v.inst.minutes))
 	for _, pt := range base {
 		merged[pt.Time] = pt
 	}
 	for mKey, b := range v.inst.minutes {
-		if windowMinutes > 0 && mKey < cutoffKey {
+		cmpKey := mKey
+		if hourly {
+			if len(mKey) < 13 {
+				continue
+			}
+			cmpKey = mKey[:13] + ":00:00"
+		}
+		if (startKey != "" && cmpKey < startKey) || (endKey != "" && cmpKey > endKey) {
 			continue
 		}
-		bKey := BucketMinuteKey(mKey, bucketMinutes, tzOffsetMinutes)
+		bKey := BucketMinuteKey(cmpKey, bucketMinutes, tzOffsetMinutes)
 		pt := merged[bKey]
 		pt.Time = bKey
 		pt.Upload += b.upload
@@ -261,6 +287,19 @@ func (v *InstanceView) MergeTrend(base []TrafficTrendPoint, windowMinutes, bucke
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time < out[j].Time })
 	return out
+}
+
+// MergeTrend 将未刷盘的分钟增量按默认闭区间 [now-windowMinutes, now] 与分桶规则合并进趋势点列表（支持本地时区日桶对齐）。
+func (v *InstanceView) MergeTrend(base []TrafficTrendPoint, windowMinutes, bucketMinutes int, nowMS int64, tzOffsetMinutes int) []TrafficTrendPoint {
+	if nowMS <= 0 {
+		nowMS = time.Now().UTC().UnixMilli()
+	}
+	startKey := ""
+	if windowMinutes > 0 {
+		startKey = normalize.ToMinuteKey(time.UnixMilli(nowMS - int64(windowMinutes)*60*1000).UTC())
+	}
+	endKey := normalize.ToMinuteKey(time.UnixMilli(nowMS).UTC())
+	return v.MergeTrendInWindow(base, startKey, endKey, false, bucketMinutes, tzOffsetMinutes)
 }
 
 // MergeHourly 将未刷盘的分钟增量按小时合并进小时统计列表。

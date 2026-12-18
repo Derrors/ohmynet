@@ -46,7 +46,11 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 - **事实表自动路由**：
   - 跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）：读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`。
   - 跨度 `> 6h` 或 `start` 早于分钟表保留窗口：自动切换至 `hourly_dim_stats` / `hourly_country_stats` / `hourly_stats`。
-- **实时增量合并**：当未指定时间范围，或 `end >= now - 120s` 时，自动叠加 `RealtimeStore` 中尚未刷盘的内存增量。
+- **实时增量合并与统一时间窗口径**：
+  - 每次 REST（`summary`、`trend`、`trend/aggregated`）与 WebSocket `stats` 查询均只采样一次参考时钟 `refNow`（UTC），据此统一判定是否合并未刷盘实时增量（未指定时间范围或 `end >= refNow - 120s`）并驱动 SQLite 与 `RealtimeStore` 使用完全一致的闭区间与桶口径，避免刷盘前后或跨分钟边界出现跳变。
+  - **默认今日（未传 `start`/`end`）**：`todayUpload`/`todayDownload` 统一按 UTC 闭区间 `[00:00, refNow_minute]` 计算（SQLite 通过主键范围 `hourly_stats [00:00, currentHour)` + `minute_stats [currentHour, currentMin]` 拼接，实时增量匹配同一 `[00:00, currentMin]` 区间，排除同小时或跨日未来行）。在正常配置（`retention_minute_days >= 1`）下当前小时分钟明细始终留存；若极端历史/裁剪状态下仅存 `hourly_stats` 而对应小时的分钟行物理不存在，则无法从小时汇总逆向重构小时内分钟子区间，接口仅按现有落库表事实如实返回，不将缺失伪称确认无流量。
+  - **显式时间范围（传入 `start`、`end`）**：当路由至 `minute_stats` 时，SQLite 与实时侧共享分钟闭区间 `[startMin, endMin]`；当路由至 `hourly_stats`（跨度 `> 6h`、趋势分桶 `>= 60m` 或起点早于分钟保留期）时，SQLite 与实时侧共享小时闭区间 `[startHour, endHour]` 与小时桶键口径。
+  - **趋势查询（REST 与 WebSocket `includeTrend`）**：未传 `start`/`end` 时按单次采样 `refNow` 的闭区间 `[refNow - minutes, refNow]` 合并；传入 `start`/`end` 时按上述显式闭区间与有效分桶粒度对齐合并。
 
 ### 2.3 鉴权要求
 

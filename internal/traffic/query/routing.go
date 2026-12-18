@@ -214,6 +214,11 @@ func (r *Router) ResolveCountryFactTable(startTime, endTime time.Time) FactTable
 
 // ShouldIncludeRealtime 判断给定时间范围是否接近当前时间（默认 120s 宽限），决定是否合并内存实时增量。
 func (r *Router) ShouldIncludeRealtime(tr TimeRange) bool {
+	return r.ShouldIncludeRealtimeAt(tr, r.clock())
+}
+
+// ShouldIncludeRealtimeAt 以调用方单次采样的统一参考时刻 refNow 判断是否应合并内存实时增量。
+func (r *Router) ShouldIncludeRealtimeAt(tr TimeRange, refNow time.Time) bool {
 	if !tr.Active {
 		return true
 	}
@@ -224,5 +229,8 @@ func (r *Router) ShouldIncludeRealtime(tr TimeRange) bool {
 	if err != nil {
 		return false
 	}
-	return et.UnixMilli() >= r.clock().UTC().UnixMilli()-120_000
+	if refNow.IsZero() {
+		refNow = r.clock()
+	}
+	return et.UnixMilli() >= refNow.UTC().UnixMilli()-120_000
 }

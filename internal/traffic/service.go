@@ -1182,7 +1182,8 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
 
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var (
 		sum         query.SummaryTotals
 		topDomains  []realtime.DomainStats
@@ -1220,8 +1221,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 		if err != nil {
 			return err
 		}
-		refNow := s.clock().UTC()
-		dbTodayUp, dbTodayDown, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow)
+		dbTodayUp, dbTodayDown, todayWin, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow)
 		if err != nil {
 			return err
 		}
@@ -1236,7 +1236,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 				dbTopIPs = v.MergeIPs(dbTopIPs, 10)
 				dbProxyStats = mergeProxyStatsFirstHop(v.MergeProxies(dbProxyStats))
 				dbRuleStats = v.MergeRules(dbRuleStats)
-				dUp, dDown := v.TodayDelta(refNow)
+				dUp, dDown := v.RangeDelta(todayWin.StartKey, todayWin.EndKey, todayWin.Hourly)
 				dbTodayUp += dUp
 				dbTodayDown += dDown
 			})
@@ -1732,19 +1732,19 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 	return s.ws.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
 }
 
-// GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。
+// GetTrafficTrend 查询原始粒度流量趋势并合并实时增量（统一参考时刻、闭区间及分钟/小时桶口径）。
 func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var out []realtime.TrafficTrendPoint
 	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
-		base, err := txRepo.GetTrafficTrend(txCtx, instanceID, minutes, tr.Start, tr.End)
+		base, effBucket, win, err := txRepo.GetTrafficTrendAt(txCtx, instanceID, minutes, tr.Start, tr.End, refNow)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			nowMS := s.clock().UTC().UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
-				out = v.MergeTrend(base, minutes, 1, nowMS, 0)
+				out = v.MergeTrendInWindow(base, win.StartKey, win.EndKey, win.Hourly, effBucket, 0)
 			})
 			return nil
 		}
@@ -1757,7 +1757,7 @@ func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr que
 }
 
 // GetTrafficTrendAggregated 查询分桶聚合流量趋势；当实际分桶与请求分桶不同（如超过分钟保留期自动升档至 60m）
-// 时在每个点上标注 bucketMinutes（对照 stats.service.test.ts）。
+// 时在每个点上标注 bucketMinutes（对照 stats.service.test.ts），并以统一参考时刻对齐 SQLite 与实时窗口。
 func (s *Service) GetTrafficTrendAggregated(
 	ctx context.Context,
 	instanceID string,
@@ -1766,20 +1766,20 @@ func (s *Service) GetTrafficTrendAggregated(
 	bucketMinutes int,
 	tzOffsetMinutes int,
 ) ([]realtime.TrafficTrendPoint, error) {
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var (
 		points          []realtime.TrafficTrendPoint
 		effectiveBucket int
 	)
 	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
-		base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
+		base, effBucket, win, err := txRepo.GetTrafficTrendAggregatedAt(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes, refNow)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			nowMS := s.clock().UTC().UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
-				base = v.MergeTrend(base, minutes, effBucket, nowMS, tzOffsetMinutes)
+				base = v.MergeTrendInWindow(base, win.StartKey, win.EndKey, win.Hourly, effBucket, tzOffsetMinutes)
 			})
 		}
 		points = base
