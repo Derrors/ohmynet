@@ -1240,7 +1240,6 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = os.Chmod(cacheDir, 0o700)
 			_ = app.ClearBootstrap()
 		})
 
@@ -1260,6 +1259,9 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// 用确定性 I/O 故障注入替代 chmod 0500，避免在具备 DAC 覆盖能力的容器环境中权限位被跳过而导致断言失真；
+		// 错误携带真实文件路径以同时检验 503 响应不会泄露本地缓存目录。
+		var dirReadOnly atomic.Bool
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 		newSvcAndMux := func() (*Service, http.Handler) {
 			svc, err := NewService(ServiceConfig{
@@ -1274,6 +1276,20 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 					MaxCacheBytes:   10 * 1024,
 					MaxReqPerMinute: 200,
 					FaviconIMBase:   srv.URL,
+					clearRetryBase:  time.Hour,
+					clearRetryMax:   time.Hour,
+					atomicWriteFn: func(path string, data []byte) error {
+						if dirReadOnly.Load() {
+							return &os.PathError{Op: "open", Path: path, Err: syscall.EROFS}
+						}
+						return atomicWriteFile(path, data)
+					},
+					removeFileFn: func(path string) error {
+						if dirReadOnly.Load() {
+							return &os.PathError{Op: "remove", Path: path, Err: syscall.EROFS}
+						}
+						return os.Remove(path)
+					},
 				},
 			})
 			if err != nil {
@@ -1322,11 +1338,8 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 			t.Fatalf("expected enabled && !clearPending, got %+v", cfg)
 		}
 
-		// 2. 使缓存目录变为只读（0500：不可写 .clear-pending 且不可删除文件，但旧文件仍可读）。
-		if err := os.Chmod(cacheDir, 0o500); err != nil {
-			svc1.Stop()
-			t.Fatalf("chmod 0500 cacheDir: %v", err)
-		}
+		// 2. 注入只读文件系统故障（不可写 .clear-pending 且不可删除文件，但旧文件仍可读）。
+		dirReadOnly.Store(true)
 
 		// 关闭代理：返回 200 且显式报告 favicon_cache_clear_pending=true（状态 3：已禁用但清理待完成）。
 		recOff := doReq(mux1, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"off"}`)
@@ -1372,7 +1385,7 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 		}
 		svc1.Stop()
 
-		// 3. 实例 2（重启时目录仍只读 0500）：持久待清理状态跨重启生效，仍拒绝启用与旧命中。
+		// 3. 实例 2（重启时目录仍只读）：持久待清理状态跨重启生效，仍拒绝启用与旧命中。
 		svc2, mux2 := newSvcAndMux()
 		if cfg := svc2.GetFaviconConfig(); cfg.Enabled || cfg.Provider != FaviconProviderOff || !cfg.CacheClearPending {
 			svc2.Stop()
@@ -1383,11 +1396,8 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 			t.Fatalf("expected 503 on restarted service while dir still readonly, got %d %s", recRe.Code, recRe.Body.String())
 		}
 
-		// 4. 恢复目录可写（0700）并重新启用：旧缓存先被物理清除，重新请求必须重新打上游（hits=2）。
-		if err := os.Chmod(cacheDir, 0o700); err != nil {
-			svc2.Stop()
-			t.Fatalf("restore cacheDir 0700: %v", err)
-		}
+		// 4. 解除只读故障并重新启用：旧缓存先被物理清除，重新请求必须重新打上游（hits=2）。
+		dirReadOnly.Store(false)
 		recRecovered := doReq(mux2, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`)
 		if recRecovered.Code != http.StatusOK {
 			svc2.Stop()
@@ -1821,6 +1831,488 @@ func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSamePro
 		}
 		if hitsA.Load() != 1 {
 			t.Fatalf("expected no second upstream hit on cached domain, got %d", hitsA.Load())
+		}
+	})
+}
+
+func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *testing.T) {
+	newPBAppAndAdmin := func(t *testing.T, pbDir string) (core.App, string) {
+		t.Helper()
+		app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
+		if err := app.Bootstrap(); err != nil {
+			t.Fatalf("Bootstrap: %v", err)
+		}
+		if err := app.RunAllMigrations(); err != nil {
+			t.Fatalf("RunAllMigrations: %v", err)
+		}
+		t.Cleanup(func() { _ = app.ClearBootstrap() })
+
+		usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
+		if err != nil {
+			t.Fatalf("find users col: %v", err)
+		}
+		adminRec := core.NewRecord(usersCol)
+		adminRec.SetEmail("fav-recovery-admin@example.com")
+		adminRec.SetPassword("StrongPass123!")
+		adminRec.Set("role", "admin")
+		if err := app.Save(adminRec); err != nil {
+			t.Fatalf("save admin: %v", err)
+		}
+		tok, err := adminRec.NewAuthToken()
+		if err != nil {
+			t.Fatalf("admin token: %v", err)
+		}
+		return app, tok
+	}
+
+	buildMux := func(t *testing.T, app core.App, svc *Service) http.Handler {
+		t.Helper()
+		router, err := apis.NewRouter(app)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		svc.RegisterRoutes(&core.ServeEvent{App: app, Router: router})
+		mux, err := router.BuildMux()
+		if err != nil {
+			t.Fatalf("BuildMux: %v", err)
+		}
+		return mux
+	}
+
+	doJSON := func(mux http.Handler, tok, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("staying_off_converges_to_physical_clear_when_filesystem_recovers", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		rootDir := t.TempDir()
+		cacheDir := filepath.Join(rootDir, "favicons")
+		dbPath := filepath.Join(rootDir, "traffic.db")
+		app, tok := newPBAppAndAdmin(t, filepath.Join(rootDir, "pb_data"))
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+		fixedNow := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+
+		var fsFaulted atomic.Bool
+		svc, err := NewService(ServiceConfig{
+			App:         app,
+			DataRootDir: rootDir,
+			DBPath:      dbPath,
+			NetMgr:      netMgr,
+			Clock:       func() time.Time { return fixedNow },
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				CacheDir:       cacheDir,
+				FaviconIMBase:  srv.URL,
+				Now:            func() time.Time { return fixedNow },
+				clearRetryBase: 10 * time.Millisecond,
+				clearRetryMax:  30 * time.Millisecond,
+				atomicWriteFn: func(path string, data []byte) error {
+					if fsFaulted.Load() {
+						return &os.PathError{Op: "open", Path: path, Err: syscall.EROFS}
+					}
+					return atomicWriteFile(path, data)
+				},
+				removeFileFn: func(path string) error {
+					if fsFaulted.Load() {
+						return &os.PathError{Op: "remove", Path: path, Err: syscall.EROFS}
+					}
+					return os.Remove(path)
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Stop()
+		mux := buildMux(t, app, svc)
+
+		if rec := doJSON(mux, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+			t.Fatalf("enable faviconim: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doJSON(mux, tok, http.MethodGet, "/api/traffic/favicon?domain=stay-off.example.com", ""); rec.Code != http.StatusOK {
+			t.Fatalf("warm cache fetch: %d %s", rec.Code, rec.Body.String())
+		}
+		if upstreamHits.Load() != 1 {
+			t.Fatalf("expected 1 upstream hit, got %d", upstreamHits.Load())
+		}
+
+		// 注入只读故障后关闭代理：返回 200 且显式报告 pending=true，traffic_meta 同步持久化。
+		fsFaulted.Store(true)
+		recOff := doJSON(mux, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"off"}`)
+		if recOff.Code != http.StatusOK {
+			t.Fatalf("disable on EROFS: %d %s", recOff.Code, recOff.Body.String())
+		}
+		var offResp SettingsResponse
+		if err := json.Unmarshal(recOff.Body.Bytes(), &offResp); err != nil {
+			t.Fatal(err)
+		}
+		if offResp.FaviconProvider != FaviconProviderOff || !offResp.FaviconCacheClearPending {
+			t.Fatalf("expected off + pending=true, got %+v", offResp)
+		}
+		if dbPending, err := svc.DB().GetFaviconClearPending(context.Background()); err != nil || !dbPending {
+			t.Fatalf("expected traffic_meta favicon_clear_pending=true, got %v err=%v", dbPending, err)
+		}
+
+		// 解除文件系统故障并保持 off（零外发、零设置写）：后台单实例退避协程必须自动物理清空并收敛。
+		fsFaulted.Store(false)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !svc.favicon.ClearPending() {
+				if dbPending, err := svc.DB().GetFaviconClearPending(context.Background()); err == nil && !dbPending {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if svc.favicon.ClearPending() {
+			t.Fatal("staying off never converged from ClearPending=true to physically cleared after filesystem recovery")
+		}
+		if dbPending, err := svc.DB().GetFaviconClearPending(context.Background()); err != nil || dbPending {
+			t.Fatalf("expected traffic_meta cleared to false after background recovery, got %v err=%v", dbPending, err)
+		}
+		recGet := doJSON(mux, tok, http.MethodGet, "/api/traffic/settings", "")
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET settings after recovery: %d %s", recGet.Code, recGet.Body.String())
+		}
+		var getResp SettingsResponse
+		if err := json.Unmarshal(recGet.Body.Bytes(), &getResp); err != nil {
+			t.Fatal(err)
+		}
+		if getResp.FaviconProvider != FaviconProviderOff || getResp.FaviconCacheClearPending {
+			t.Fatalf("expected off + pending=false via GET settings after recovery, got %+v", getResp)
+		}
+		if cfg := svc.GetFaviconConfig(); cfg.Enabled || cfg.Provider != FaviconProviderOff || cfg.CacheClearPending {
+			t.Fatalf("expected FaviconConfigView off + pending=false after recovery, got %+v", cfg)
+		}
+		ents, err := os.ReadDir(cacheDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadDir after recovery: %v", err)
+		}
+		if len(ents) != 0 {
+			t.Fatalf("expected cache dir physically empty after background recovery, got %d files", len(ents))
+		}
+		if upstreamHits.Load() != 1 {
+			t.Fatalf("expected zero additional outbound requests while staying off, got hits=%d", upstreamHits.Load())
+		}
+	})
+
+	t.Run("failed_settings_save_leaves_zero_clear_side_effect_across_restart", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		rootDir := t.TempDir()
+		cacheDir := filepath.Join(rootDir, "favicons")
+		dbPath := filepath.Join(rootDir, "traffic.db")
+		app, tok := newPBAppAndAdmin(t, filepath.Join(rootDir, "pb_data"))
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+
+		newSvc := func() (*Service, http.Handler) {
+			svc, err := NewService(ServiceConfig{
+				App:         app,
+				DataRootDir: rootDir,
+				DBPath:      dbPath,
+				NetMgr:      netMgr,
+				UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+				FaviconOptions: &FaviconProxyOptions{
+					CacheDir:      cacheDir,
+					FaviconIMBase: srv.URL,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			return svc, buildMux(t, app, svc)
+		}
+
+		svc1, mux1 := newSvc()
+		if rec := doJSON(mux1, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("enable faviconim: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doJSON(mux1, tok, http.MethodGet, "/api/traffic/favicon?domain=keep-on-fail.example.com", ""); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("initial fetch: %d %s", rec.Code, rec.Body.String())
+		}
+		if upstreamHits.Load() != 1 {
+			svc1.Stop()
+			t.Fatalf("expected 1 hit, got %d", upstreamHits.Load())
+		}
+
+		// 注入正式设置持久化失败（返回 500）：不得提前写入 traffic_meta，不得修改运行态，重启后也不得误清有效缓存。
+		svc1.saveSettingsFn = func(Settings) error {
+			return errors.New("simulated pocketbase _params write error")
+		}
+		recFail := doJSON(mux1, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"off"}`)
+		if recFail.Code != http.StatusInternalServerError {
+			svc1.Stop()
+			t.Fatalf("expected 500 on failed settings save, got %d %s", recFail.Code, recFail.Body.String())
+		}
+		if cfg := svc1.GetFaviconConfig(); !cfg.Enabled || cfg.Provider != FaviconProviderFaviconIM || cfg.CacheClearPending {
+			svc1.Stop()
+			t.Fatalf("failed save mutated active favicon config: %+v", cfg)
+		}
+		if dbPending, err := svc1.DB().GetFaviconClearPending(context.Background()); err != nil || dbPending {
+			svc1.Stop()
+			t.Fatalf("failed save leaked uncommitted favicon_clear_pending=true into traffic_meta: %v err=%v", dbPending, err)
+		}
+		svc1.Stop()
+
+		// 重启实例 2：正式设置仍为 faviconim 且无未提交清理意图，应保持启用并直接命中既有磁盘缓存（hits 仍为 1）。
+		svc2, mux2 := newSvc()
+		defer svc2.Stop()
+		if cfg := svc2.GetFaviconConfig(); !cfg.Enabled || cfg.Provider != FaviconProviderFaviconIM || cfg.CacheClearPending {
+			t.Fatalf("restarted service unexpectedly degraded or cleared after failed save: %+v", cfg)
+		}
+		if rec := doJSON(mux2, tok, http.MethodGet, "/api/traffic/favicon?domain=keep-on-fail.example.com", ""); rec.Code != http.StatusOK {
+			t.Fatalf("cached fetch after restart: %d %s", rec.Code, rec.Body.String())
+		}
+		if upstreamHits.Load() != 1 {
+			t.Fatalf("restarted service wiped valid cache after failed disable save: hits=%d want=1", upstreamHits.Load())
+		}
+	})
+
+	t.Run("startup_marker_io_error_reports_pending_and_recovers_without_wiping_clean_cache", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		rootDir := t.TempDir()
+		cacheDir := filepath.Join(rootDir, "favicons")
+		dbPath := filepath.Join(rootDir, "traffic.db")
+		app, tok := newPBAppAndAdmin(t, filepath.Join(rootDir, "pb_data"))
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+
+		// 实例 1：正常启用并缓存文件，无 .clear-pending 标记。
+		svc1, err := NewService(ServiceConfig{
+			App:         app,
+			DataRootDir: rootDir,
+			DBPath:      dbPath,
+			NetMgr:      netMgr,
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				CacheDir:      cacheDir,
+				FaviconIMBase: srv.URL,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService 1: %v", err)
+		}
+		mux1 := buildMux(t, app, svc1)
+		if rec := doJSON(mux1, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("enable: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doJSON(mux1, tok, http.MethodGet, "/api/traffic/favicon?domain=marker-clean.example.com", ""); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("fetch: %d %s", rec.Code, rec.Body.String())
+		}
+		svc1.Stop()
+
+		// 实例 2：启动时核验 .clear-pending 遇到瞬时 EIO：必须禁用并诚实报告 pending=true，不得谎报清空完成，也不得伪造 traffic_meta 清理意图。
+		var markerIOFault atomic.Bool
+		markerIOFault.Store(true)
+		svc2, err := NewService(ServiceConfig{
+			App:         app,
+			DataRootDir: rootDir,
+			DBPath:      dbPath,
+			NetMgr:      netMgr,
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				CacheDir:       cacheDir,
+				FaviconIMBase:  srv.URL,
+				clearRetryBase: 10 * time.Millisecond,
+				clearRetryMax:  30 * time.Millisecond,
+				readFileFn: func(path string) ([]byte, error) {
+					if markerIOFault.Load() && strings.HasSuffix(path, faviconClearMarkerName) {
+						return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
+					}
+					return os.ReadFile(path)
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService 2: %v", err)
+		}
+		defer svc2.Stop()
+		mux2 := buildMux(t, app, svc2)
+
+		if cfg := svc2.GetFaviconConfig(); cfg.Enabled || cfg.Provider != FaviconProviderOff || !cfg.CacheClearPending {
+			t.Fatalf("expected off + cache_clear_pending=true on startup marker EIO, got %+v", cfg)
+		}
+		if st := svc2.GetSettings(); st.FaviconProvider != FaviconProviderOff || !st.FaviconCacheClearPending {
+			t.Fatalf("expected settings off + favicon_cache_clear_pending=true on marker EIO, got %+v", st)
+		}
+		if dbPending, err := svc2.DB().GetFaviconClearPending(context.Background()); err != nil || dbPending {
+			t.Fatalf("marker inspection EIO must not fabricate committed traffic_meta clear intent: %v err=%v", dbPending, err)
+		}
+		if rec := doJSON(mux2, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 while marker remains unverified, got %d %s", rec.Code, rec.Body.String())
+		}
+
+		// 解除 EIO（无 .clear-pending 存在）：后台恢复核验通过后自动退警，且保留合法磁盘缓存。
+		markerIOFault.Store(false)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && svc2.favicon.ClearPending() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if svc2.favicon.ClearPending() {
+			t.Fatal("background recovery failed to clear unverified state after marker EIO resolved")
+		}
+		if rec := doJSON(mux2, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+			t.Fatalf("re-enable after marker verification recovered: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doJSON(mux2, tok, http.MethodGet, "/api/traffic/favicon?domain=marker-clean.example.com", ""); rec.Code != http.StatusOK {
+			t.Fatalf("fetch cached domain after marker verification recovered: %d %s", rec.Code, rec.Body.String())
+		}
+		if upstreamHits.Load() != 1 {
+			t.Fatalf("clean cache should remain intact when no .clear-pending existed: hits=%d want=1", upstreamHits.Load())
+		}
+	})
+
+	t.Run("startup_marker_io_error_with_existing_marker_physically_clears_upon_recovery", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		rootDir := t.TempDir()
+		cacheDir := filepath.Join(rootDir, "favicons")
+		dbPath := filepath.Join(rootDir, "traffic.db")
+		app, tok := newPBAppAndAdmin(t, filepath.Join(rootDir, "pb_data"))
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+
+		svc1, err := NewService(ServiceConfig{
+			App:         app,
+			DataRootDir: rootDir,
+			DBPath:      dbPath,
+			NetMgr:      netMgr,
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				CacheDir:      cacheDir,
+				FaviconIMBase: srv.URL,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService 1: %v", err)
+		}
+		mux1 := buildMux(t, app, svc1)
+		if rec := doJSON(mux1, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("enable: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := doJSON(mux1, tok, http.MethodGet, "/api/traffic/favicon?domain=marker-stale.example.com", ""); rec.Code != http.StatusOK {
+			svc1.Stop()
+			t.Fatalf("fetch: %d %s", rec.Code, rec.Body.String())
+		}
+		svc1.Stop()
+
+		// 磁盘上实际存在遗留 .clear-pending 标记，但启动核验时遭遇瞬时 EIO。
+		if err := os.WriteFile(filepath.Join(cacheDir, faviconClearMarkerName), []byte("pending\n"), 0o600); err != nil {
+			t.Fatalf("seed .clear-pending: %v", err)
+		}
+		var markerIOFault atomic.Bool
+		markerIOFault.Store(true)
+		svc2, err := NewService(ServiceConfig{
+			App:         app,
+			DataRootDir: rootDir,
+			DBPath:      dbPath,
+			NetMgr:      netMgr,
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				CacheDir:       cacheDir,
+				FaviconIMBase:  srv.URL,
+				clearRetryBase: 10 * time.Millisecond,
+				clearRetryMax:  30 * time.Millisecond,
+				readFileFn: func(path string) ([]byte, error) {
+					if markerIOFault.Load() && strings.HasSuffix(path, faviconClearMarkerName) {
+						return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
+					}
+					return os.ReadFile(path)
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService 2: %v", err)
+		}
+		defer svc2.Stop()
+
+		if !svc2.favicon.ClearPending() {
+			t.Fatal("expected ClearPending()==true while marker EIO active")
+		}
+
+		// 解除 EIO 后保持 off（零请求、零设置写）：后台恢复发现 .clear-pending 后必须物理清空目录并退出 pending。
+		markerIOFault.Store(false)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && svc2.favicon.ClearPending() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if svc2.favicon.ClearPending() {
+			t.Fatal("background recovery failed to complete physical clear after marker EIO resolved")
+		}
+		ents, err := os.ReadDir(cacheDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(ents) != 0 {
+			t.Fatalf("expected stale cache and marker physically removed, got %d entries", len(ents))
+		}
+	})
+
+	t.Run("stop_cancels_active_clear_recovery_worker_promptly", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:       cacheDir,
+			NetMgr:         netMgr,
+			clearRetryBase: 30 * time.Second,
+			clearRetryMax:  60 * time.Second,
+			atomicWriteFn:  func(string, []byte) error { return syscall.EROFS },
+			readDirFn:      func(string) ([]os.DirEntry, error) { return nil, syscall.EROFS },
+			removeFileFn:   func(string) error { return syscall.EROFS },
+		})
+
+		if err := p.ClearCache(); err == nil {
+			p.Stop()
+			t.Fatal("expected ClearCache error on EROFS")
+		}
+		p.diskMu.RLock()
+		running := p.clearWorkerRunning
+		p.diskMu.RUnlock()
+		if !running {
+			p.Stop()
+			t.Fatal("expected background recovery worker running after failed ClearCache")
+		}
+
+		start := time.Now()
+		p.Stop()
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Stop() blocked waiting for recovery backoff instead of canceling promptly: %v", elapsed)
 		}
 	})
 }

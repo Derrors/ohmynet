@@ -80,6 +80,8 @@ export function TrafficSettingsPage() {
     queryKey: ["traffic", "settings"],
     queryFn: () => trafficApi.getTrafficSettings(),
     enabled: isAdmin,
+    refetchInterval: (query) =>
+      query.state.data?.favicon_cache_clear_pending ? 5_000 : false,
   });
 
   const statusQuery = useQuery({
@@ -181,13 +183,18 @@ export function TrafficSettingsPage() {
         favicon_provider: updated.favicon_provider || "off",
       });
       setCumulativeDaysInput(String(cumulativeDays));
+      queryClient.setQueryData(["traffic", "settings"], updated);
       clearFaviconMemoryCache();
       void queryClient.invalidateQueries({ queryKey: ["traffic", "settings"] });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       void queryClient.invalidateQueries({
         queryKey: FAVICON_CONFIG_QUERY_KEY,
       });
-      toast.success(t("settings.traffic.savedToast"));
+      if (updated.favicon_cache_clear_pending) {
+        toast.warning(t("settings.traffic.savedFaviconClearPendingToast"));
+      } else {
+        toast.success(t("settings.traffic.savedToast"));
+      }
     },
     onError: (err) => {
       const msg = err instanceof APIError ? err.message : String(err);
@@ -245,6 +252,9 @@ export function TrafficSettingsPage() {
   }
 
   const geoStatus = settingsQuery.data?.geoip_status ?? statusQuery.data?.geoip;
+  const faviconClearPending = Boolean(
+    settingsQuery.data?.favicon_cache_clear_pending,
+  );
   const writer = statusQuery.data?.writer;
   const collectors = statusQuery.data?.instances ?? [];
   const isOnlineGeoMode =
@@ -824,6 +834,22 @@ export function TrafficSettingsPage() {
                   </label>
                 </RadioGroup>
               </div>
+
+              {faviconClearPending && (
+                <div
+                  role="alert"
+                  data-testid="favicon-clear-pending-alert"
+                  className="flex items-start gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium">
+                      {t("settings.traffic.faviconClearPendingTitle")}
+                    </div>
+                    <div>{t("settings.traffic.faviconClearPendingDesc")}</div>
+                  </div>
+                </div>
+              )}
 
               {form.favicon_provider !== "off" && (
                 <div className="flex items-start gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
