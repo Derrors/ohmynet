@@ -1083,3 +1083,126 @@ func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing
 		}
 	})
 }
+
+func TestSecretValueRevisionAtomicAndOpaque(t *testing.T) {
+	ctx := context.Background()
+	app := pbtest.NewApp(t)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("load master key: %v", err)
+	}
+	auditSvc := audit.NewService(app, nil)
+	svc, err := secret.NewService(app, mk, auditSvc)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	created, err := svc.Create(ctx, "admin1", "192.0.2.1", secret.CreateInput{
+		Name:  "proxy-sub-url",
+		Kind:  secret.KindProxy,
+		Value: "https://example.com/sub-v1",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	plain1, rev1, err := svc.ResolveWithRevision(secret.WithCaller(ctx, "proxy"), created.ID)
+	if err != nil {
+		t.Fatalf("ResolveWithRevision: %v", err)
+	}
+	if plain1 != "https://example.com/sub-v1" {
+		t.Fatalf("unexpected plaintext: %q", plain1)
+	}
+	if rev1.IsZero() {
+		t.Fatal("expected non-zero ValueRevision")
+	}
+	if got := fmt.Sprint(rev1); got != "[redacted-secret-revision]" {
+		t.Fatalf("expected redacted String(), got %q", got)
+	}
+
+	// 事务读视图下不写审计日志即可得到一致的修订标记。
+	var auditBefore int
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionAuditLogs).Row(&auditBefore); err != nil {
+		t.Fatalf("count audit logs: %v", err)
+	}
+	var txRev secret.ValueRevision
+	if err := app.RunInTransaction(func(txApp core.App) error {
+		var rErr error
+		txRev, rErr = svc.ValueRevisionInApp(txApp, created.ID)
+		return rErr
+	}); err != nil {
+		t.Fatalf("ValueRevisionInApp in tx: %v", err)
+	}
+	if !txRev.Equal(rev1) {
+		t.Fatal("expected tx ValueRevisionInApp to match ResolveWithRevision")
+	}
+	var auditAfter int
+	if err := app.DB().Select("COUNT(*)").From(collections.CollectionAuditLogs).Row(&auditAfter); err != nil {
+		t.Fatalf("count audit logs after: %v", err)
+	}
+	if auditAfter != auditBefore {
+		t.Fatalf("ValueRevisionInApp must not write audit logs: before=%d after=%d", auditBefore, auditAfter)
+	}
+
+	// 仅改描述不改密文或类型时，修订标记保持不变。
+	desc := "metadata only"
+	if _, err := svc.Update(ctx, "admin1", "192.0.2.1", created.ID, secret.UpdateInput{Description: &desc}); err != nil {
+		t.Fatalf("Update description: %v", err)
+	}
+	revAfterMeta, err := svc.ValueRevisionInApp(app, created.ID)
+	if err != nil {
+		t.Fatalf("ValueRevisionInApp after meta update: %v", err)
+	}
+	if !revAfterMeta.Equal(rev1) {
+		t.Fatal("expected description-only update to preserve ValueRevision")
+	}
+
+	// 记录原 updated 时间戳，原地更新密文后将 updated 钉回同一毫秒，修订标记仍必须变化。
+	var origUpdated string
+	if err := app.DB().Select("updated").From(collections.CollectionSecrets).Where(dbx.HashExp{"id": created.ID}).Row(&origUpdated); err != nil {
+		t.Fatalf("read original updated: %v", err)
+	}
+	newVal := "https://example.com/sub-v2"
+	if _, err := svc.Update(ctx, "admin1", "192.0.2.1", created.ID, secret.UpdateInput{Value: &newVal}); err != nil {
+		t.Fatalf("Update value: %v", err)
+	}
+	if _, err := app.DB().NewQuery("UPDATE secrets SET updated = {:u} WHERE id = {:id}").
+		Bind(dbx.Params{"u": origUpdated, "id": created.ID}).Execute(); err != nil {
+		t.Fatalf("pin updated timestamp: %v", err)
+	}
+	rev2, err := svc.ValueRevisionInApp(app, created.ID)
+	if err != nil {
+		t.Fatalf("ValueRevisionInApp after value update: %v", err)
+	}
+	if rev2.Equal(rev1) {
+		t.Fatal("expected in-place value update with identical updated timestamp to change ValueRevision")
+	}
+
+	// 作用域不匹配时 ResolveWithRevision 仍返回当前记录修订标记，便于调用方感知后续修复。
+	_, scopeRev, err := svc.ResolveWithRevision(secret.WithCaller(ctx, "ddns"), created.ID)
+	if !errors.Is(err, secret.ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch, got %v", err)
+	}
+	if !scopeRev.Equal(rev2) {
+		t.Fatal("expected scope-mismatch ResolveWithRevision to still report current ValueRevision")
+	}
+
+	// 缺失 ID 返回 ErrNotFound；表读取故障不得被误判为 ErrNotFound。
+	if _, err := svc.ValueRevisionInApp(app, "nonexistent-id"); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing secret, got %v", err)
+	}
+	if _, err := svc.ValueRevisionInApp(app, "   "); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for empty secret id, got %v", err)
+	}
+
+	brokenApp := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
+	if err := brokenApp.Bootstrap(); err != nil {
+		t.Fatalf("bootstrap bare app: %v", err)
+	}
+	t.Cleanup(func() { _ = brokenApp.ResetBootstrapState() })
+	_, dbErr := svc.ValueRevisionInApp(brokenApp, created.ID)
+	if dbErr == nil || errors.Is(dbErr, secret.ErrNotFound) {
+		t.Fatalf("expected non-ErrNotFound DB error when secrets table is unavailable, got %v", dbErr)
+	}
+}
+

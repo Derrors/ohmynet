@@ -47,6 +47,8 @@ type SecretStore interface {
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
 	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
+	ResolveWithRevision(ctx context.Context, id string) (string, secret.ValueRevision, error)
+	ValueRevisionInApp(app core.App, id string) (secret.ValueRevision, error)
 }
 
 // ConfigSnapshotSummary 描述 mihomo_config 加密快照元数据（不含正文）。
@@ -1118,6 +1120,17 @@ func (s *Service) resolveProxySecret(ctx context.Context, secretID string) (stri
 		return "", errors.New("secret store unavailable")
 	}
 	return s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), sid)
+}
+
+func (s *Service) resolveProxySecretWithRevision(ctx context.Context, secretID string) (string, secret.ValueRevision, error) {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return "", secret.ValueRevision{}, nil
+	}
+	if s.secrets == nil {
+		return "", secret.ValueRevision{}, errors.New("secret store unavailable")
+	}
+	return s.secrets.ResolveWithRevision(secret.WithCaller(ctx, ModuleName), sid)
 }
 
 func (s *Service) validateProxySecretRef(ctx context.Context, secretID string) error {

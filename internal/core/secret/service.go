@@ -2,8 +2,10 @@ package secret
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -277,6 +279,58 @@ type UpdateInput struct {
 	Kind        *string `json:"kind"`
 	Description *string `json:"description"`
 	Value       *string `json:"value"`
+}
+
+// ValueRevision 是密钥密文快照的不透明内部修订标记（仅用于并发提交前检测同 ID 密钥值原地变更；
+// 绝不对外暴露到 API、错误信息或日志中）。
+type ValueRevision struct {
+	sum [32]byte
+}
+
+// String 固定返回脱敏占位，避免意外格式化泄漏内部摘要材料。
+func (r ValueRevision) String() string {
+	return "[redacted-secret-revision]"
+}
+
+// IsZero 判断修订标记是否为空值。
+func (r ValueRevision) IsZero() bool {
+	return r.sum == ([32]byte{})
+}
+
+// Equal 判断两份修订标记是否指向同一份密文快照。
+func (r ValueRevision) Equal(other ValueRevision) bool {
+	return subtle.ConstantTimeCompare(r.sum[:], other.sum[:]) == 1
+}
+
+func writeHashString(h interface{ Write([]byte) (int, error) }, s string) {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(len(s)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(s))
+}
+
+func computeValueRevisionFields(id, kind string, keyVersion int, nonce, ciphertext string) ValueRevision {
+	h := sha256.New()
+	writeHashString(h, id)
+	writeHashString(h, kind)
+	var kv [8]byte
+	binary.BigEndian.PutUint64(kv[:], uint64(keyVersion))
+	_, _ = h.Write(kv[:])
+	writeHashString(h, nonce)
+	writeHashString(h, ciphertext)
+	var rev ValueRevision
+	copy(rev.sum[:], h.Sum(nil))
+	return rev
+}
+
+func computeValueRevision(rec *core.Record) ValueRevision {
+	return computeValueRevisionFields(
+		rec.Id,
+		rec.GetString("kind"),
+		rec.GetInt("key_version"),
+		rec.GetString("nonce"),
+		rec.GetString("ciphertext"),
+	)
 }
 
 // Resolver 定义供后续业务模块依赖的内部只读解密接口。
@@ -760,11 +814,23 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 // Resolve 解密返回指定 ID 密钥的明文，供内部模块调用；每次调用均写入审计日志且绝不记录明文。
 // 若主密钥不匹配或密文/AAD 校验失败，返回 ErrDecryptFailed 且绝不修改或删除原记录。
 func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
+	plaintext, _, err := s.ResolveWithRevision(ctx, id)
+	return plaintext, err
+}
+
+// ResolveWithRevision 解密返回指定 ID 密钥的明文，并从同一条记录读取中同步计算内部值修订标记。
+// 审计日志仅在事务外记录且绝不含明文或修订摘要材料；记录存在但作用域不匹配或解密失败时仍返回对应修订标记，
+// 以便调用方在提交前检测该密钥是否已被原地修复或替换。
+func (s *Service) ResolveWithRevision(ctx context.Context, id string) (string, ValueRevision, error) {
 	caller := CallerFromContext(ctx)
 	actor := audit.SystemActor(caller)
 
 	rec, err := s.findByID(id)
 	if err != nil {
+		reason := "read_failed"
+		if errors.Is(err, ErrNotFound) {
+			reason = "not_found"
+		}
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: audit.ActionSecretResolve,
@@ -772,12 +838,13 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 			Result: audit.ResultError,
 			Detail: map[string]any{
 				"module": caller,
-				"reason": "not_found",
+				"reason": reason,
 			},
 		})
-		return "", err
+		return "", ValueRevision{}, err
 	}
 
+	rev := computeValueRevision(rec)
 	if !IsKindAllowedForModule(caller, rec.GetString("kind")) {
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
@@ -790,7 +857,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 				"reason": "scope_mismatch",
 			},
 		})
-		return "", ScopeMismatchError(caller, rec.Id, rec.GetString("kind"))
+		return "", rev, ScopeMismatchError(caller, rec.Id, rec.GetString("kind"))
 	}
 
 	plaintext, err := decryptValue(
@@ -812,7 +879,7 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 				"reason":      "decrypt_failed",
 			},
 		})
-		return "", fmt.Errorf("%w: secret %q (id=%s)", ErrDecryptFailed, rec.GetString("name"), rec.Id)
+		return "", rev, fmt.Errorf("%w: secret %q (id=%s)", ErrDecryptFailed, rec.GetString("name"), rec.Id)
 	}
 
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -826,7 +893,38 @@ func (s *Service) Resolve(ctx context.Context, id string) (string, error) {
 			"key_version": rec.GetInt("key_version"),
 		},
 	})
-	return plaintext, nil
+	return plaintext, rev, nil
+}
+
+// ValueRevisionInApp 在给定的 PocketBase App（含事务视图 txApp）上只读计算指定 ID 密钥的当前值修订标记。
+// 不写审计日志、不解密明文；直接查询 secrets 窄列以严格区分记录缺失（ErrNotFound）与底层数据库/表读取失败。
+func (s *Service) ValueRevisionInApp(app core.App, id string) (ValueRevision, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ValueRevision{}, ErrNotFound
+	}
+	if app == nil {
+		app = s.app
+	}
+	var row struct {
+		ID         string `db:"id"`
+		Kind       string `db:"kind"`
+		KeyVersion int    `db:"key_version"`
+		Nonce      string `db:"nonce"`
+		Ciphertext string `db:"ciphertext"`
+	}
+	err := app.DB().
+		Select("id", "kind", "key_version", "nonce", "ciphertext").
+		From(collections.CollectionSecrets).
+		Where(dbx.HashExp{"id": id}).
+		One(&row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ValueRevision{}, ErrNotFound
+		}
+		return ValueRevision{}, fmt.Errorf("read secret revision %q: %w", id, err)
+	}
+	return computeValueRevisionFields(row.ID, row.Kind, row.KeyVersion, row.Nonce, row.Ciphertext), nil
 }
 
 func (s *Service) findByID(id string) (*core.Record, error) {

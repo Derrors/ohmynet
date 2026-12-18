@@ -3,7 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,39 +56,30 @@ func sha256Sum(b []byte) [32]byte {
 	return sha256.Sum256(b)
 }
 
+type refreshSecretCheck struct {
+	id      string
+	missing bool
+	rev     secret.ValueRevision
+}
+
 type refreshInputSnapshot struct {
 	instanceID      string
 	kind            string
 	enabled         bool
 	urlSecretID     string
 	headersSecretID string
+	urlSecret       refreshSecretCheck
+	headersSecret   refreshSecretCheck
 	userAgent       string
 	allowPrivate    bool
 	filter          string
 	excludeFilter   string
 	renameRules     []RenameRule
 	namePrefix      string
-	digest          [32]byte
-}
-
-func hashWriteString(h interface{ Write([]byte) (int, error) }, s string) {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(len(s)))
-	_, _ = h.Write(buf[:])
-	_, _ = h.Write([]byte(s))
-}
-
-func hashWriteBool(h interface{ Write([]byte) (int, error) }, b bool) {
-	if b {
-		_, _ = h.Write([]byte{1})
-	} else {
-		_, _ = h.Write([]byte{0})
-	}
 }
 
 func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record) (refreshInputSnapshot, string, map[string]string, error) {
 	renameRules := nonNilRenameRules(decodeJSONField[[]RenameRule](srcRec, "rename_rules"))
-	renameJSON, _ := json.Marshal(renameRules)
 
 	snap := refreshInputSnapshot{
 		instanceID:      srcRec.GetString("instance"),
@@ -105,74 +96,57 @@ func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record)
 	}
 
 	var firstErr error
-	rawURL, urlErr := s.resolveProxySecret(ctx, snap.urlSecretID)
-	urlResolved := urlErr == nil
-	var urlHash [32]byte
-	if urlResolved {
-		urlHash = sha256.Sum256([]byte(rawURL))
-	} else {
+	rawURL, urlRev, urlErr := s.resolveProxySecretWithRevision(ctx, snap.urlSecretID)
+	snap.urlSecret = refreshSecretCheck{
+		id:      snap.urlSecretID,
+		missing: errors.Is(urlErr, secret.ErrNotFound),
+		rev:     urlRev,
+	}
+	if urlErr != nil {
 		firstErr = fmt.Errorf("resolve url secret: %w", urlErr)
 	}
 
 	headers := map[string]string{}
-	headersResolved := true
-	var headersHash [32]byte
 	if snap.headersSecretID != "" {
-		hdrJSON, hErr := s.resolveProxySecret(ctx, snap.headersSecretID)
+		hdrJSON, hdrRev, hErr := s.resolveProxySecretWithRevision(ctx, snap.headersSecretID)
+		snap.headersSecret = refreshSecretCheck{
+			id:      snap.headersSecretID,
+			missing: errors.Is(hErr, secret.ErrNotFound),
+			rev:     hdrRev,
+		}
 		if hErr != nil {
-			headersResolved = false
 			if firstErr == nil {
 				firstErr = fmt.Errorf("resolve headers secret: %w", hErr)
 			}
 		} else {
-			headersHash = sha256.Sum256([]byte(hdrJSON))
 			headers = decodeHeadersForFetch(hdrJSON)
 		}
-	} else {
-		headersHash = sha256.Sum256(nil)
 	}
-
-	h := sha256.New()
-	hashWriteString(h, snap.instanceID)
-	hashWriteString(h, snap.kind)
-	hashWriteBool(h, snap.enabled)
-	hashWriteString(h, snap.urlSecretID)
-	hashWriteBool(h, urlResolved)
-	_, _ = h.Write(urlHash[:])
-	hashWriteString(h, snap.headersSecretID)
-	hashWriteBool(h, headersResolved)
-	_, _ = h.Write(headersHash[:])
-	hashWriteString(h, snap.userAgent)
-	hashWriteBool(h, snap.allowPrivate)
-	hashWriteString(h, snap.filter)
-	hashWriteString(h, snap.excludeFilter)
-	hashWriteString(h, string(renameJSON))
-	hashWriteString(h, snap.namePrefix)
-	copy(snap.digest[:], h.Sum(nil))
 
 	return snap, rawURL, headers, firstErr
 }
 
-type secretMetaVersion struct {
-	exists      bool
-	updatedNano int64
-	keyVersion  int
-}
-
-func (s *Service) snapshotSecretMeta(ctx context.Context, secretID string) secretMetaVersion {
-	sid := strings.TrimSpace(secretID)
-	if sid == "" || s.secrets == nil {
-		return secretMetaVersion{}
+func (s *Service) verifyRefreshSecretInTx(txApp core.App, chk refreshSecretCheck) error {
+	if chk.id == "" {
+		return nil
 	}
-	meta, err := s.secrets.Get(ctx, sid)
-	if err != nil || meta == nil {
-		return secretMetaVersion{}
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
 	}
-	return secretMetaVersion{
-		exists:      true,
-		updatedNano: meta.Updated.UTC().UnixNano(),
-		keyVersion:  meta.KeyVersion,
+	curRev, err := s.secrets.ValueRevisionInApp(txApp, chk.id)
+	if err != nil {
+		if errors.Is(err, secret.ErrNotFound) {
+			if chk.missing {
+				return nil
+			}
+			return fmt.Errorf("%w: proxy source secret changed during refresh", ErrConflict)
+		}
+		return fmt.Errorf("verify proxy source secret revision: %w", err)
 	}
+	if chk.missing || chk.rev.IsZero() || !curRev.Equal(chk.rev) {
+		return fmt.Errorf("%w: proxy source secret changed during refresh", ErrConflict)
+	}
+	return nil
 }
 
 func sourceRecordMatchesRefreshInputs(srcRec *core.Record, want refreshInputSnapshot) bool {
@@ -275,28 +249,10 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 		return nil, ctx.Err()
 	}
 
-	// 阶段 3：获取实例锁，先在事务外完成密钥重解析与输入摘要比对（避免 secret.Resolve 审计写入与事务写连接互斥），
-	// 再在单次短事务内复核来源记录与密钥元数据并原子提交快照与来源状态。
+	// 阶段 3：获取实例锁，在单次短事务读视图下原子复核实例、来源记录与密钥值修订标记，再提交快照与来源状态。
 	lock := s.instanceLock(instID)
 	lock.Lock()
 	defer lock.Unlock()
-
-	if _, err := s.getInstance(ctx, instID); err != nil {
-		return nil, err
-	}
-	preTxSrc, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID)
-	if err != nil {
-		return nil, ErrNotFound
-	}
-	if preTxSrc.GetString("instance") != instID || preTxSrc.GetString("kind") != SourceKindSubscription {
-		return nil, fmt.Errorf("%w: proxy source changed during refresh", ErrConflict)
-	}
-	preTxInputs, _, _, _ := s.captureRefreshInputs(ctx, preTxSrc)
-	if preTxInputs.digest != startInputs.digest {
-		return nil, fmt.Errorf("%w: proxy source inputs changed during refresh", ErrConflict)
-	}
-	urlMetaBeforeTx := s.snapshotSecretMeta(ctx, startInputs.urlSecretID)
-	hdrMetaBeforeTx := s.snapshotSecretMeta(ctx, startInputs.headersSecretID)
 
 	var (
 		commitNow      time.Time
@@ -316,16 +272,25 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 	}
 
 	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		if _, instErr := s.getInstanceInTx(ctx, txApp, instID); instErr != nil {
+			return instErr
+		}
 		txSrc, findErr := txApp.FindRecordById(collections.CollectionProxySources, sourceID)
 		if findErr != nil {
-			return ErrNotFound
+			if errors.Is(findErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("reload proxy source %q: %w", sourceID, findErr)
 		}
-		if !sourceRecordMatchesRefreshInputs(txSrc, startInputs) {
+		if txSrc.GetString("instance") != instID || txSrc.GetString("kind") != SourceKindSubscription ||
+			!sourceRecordMatchesRefreshInputs(txSrc, startInputs) {
 			return fmt.Errorf("%w: proxy source inputs changed during refresh", ErrConflict)
 		}
-		if s.snapshotSecretMeta(ctx, startInputs.urlSecretID) != urlMetaBeforeTx ||
-			s.snapshotSecretMeta(ctx, startInputs.headersSecretID) != hdrMetaBeforeTx {
-			return fmt.Errorf("%w: proxy source secret changed during refresh", ErrConflict)
+		if err := s.verifyRefreshSecretInTx(txApp, startInputs.urlSecret); err != nil {
+			return err
+		}
+		if err := s.verifyRefreshSecretInTx(txApp, startInputs.headersSecret); err != nil {
+			return err
 		}
 
 		commitNow = s.now().UTC()

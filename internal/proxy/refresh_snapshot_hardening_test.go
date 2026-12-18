@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -843,7 +844,7 @@ func TestProxySnapshotMetadataQueriesOmitEncryptedBodyAndEnforceRetention(t *tes
 		t.Fatalf("expected PocketBase delete hooks to execute for pruned/deleted snapshots, got %d", delHookCount.Load())
 	}
 
-	// 停止 SQL 记录，校验此前所有元数据/列表/刷新/清理/删除查询绝未选中 content/nonce/key_version 或通配符 *。
+	// 停止 SQL 记录，校验此前所有元数据/列表/刷新/清理/删除查询绝未选中 content/nonce/key_version、裸 * 或限定通配符 table.*。
 	restoreC()
 	restoreNC()
 
@@ -853,19 +854,12 @@ func TestProxySnapshotMetadataQueriesOmitEncryptedBodyAndEnforceRetention(t *tes
 
 	selectCount := 0
 	for _, q := range captured {
-		low := strings.ToLower(q)
-		if !strings.HasPrefix(strings.TrimSpace(low), "select") {
-			continue
+		isSnapSelect, checkErr := inspectProxySnapshotSelectSQL(q)
+		if checkErr != nil {
+			t.Fatalf("metadata/list/retention/delete path violated narrow column guard: %v (SQL: %s)", checkErr, q)
 		}
-		// 跳过测试辅助函数自己发的 SELECT COUNT(*)。
-		if strings.Contains(low, "select count(*)") {
-			continue
-		}
-		selectCount++
-		for _, forbidden := range []string{"content", "nonce", "key_version", "select *"} {
-			if strings.Contains(low, forbidden) {
-				t.Fatalf("metadata/list/retention/delete path selected forbidden column %q in SQL: %s", forbidden, q)
-			}
+		if isSnapSelect {
+			selectCount++
 		}
 	}
 	if selectCount == 0 {
@@ -881,3 +875,339 @@ func TestProxySnapshotMetadataQueriesOmitEncryptedBodyAndEnforceRetention(t *tes
 		t.Fatalf("expected 6 decrypted nodes from ListSourceNodes, got %d", len(nodes))
 	}
 }
+
+var (
+	reProxySnapshotsTableRef = regexp.MustCompile(`\b(?:from|join)\s+[\x60"\[\{]*proxy_snapshots[\x60"\]\}]*\b`)
+	reSelectCountStar        = regexp.MustCompile(`\bcount\s*\(\s*\*\s*\)`)
+	reForbiddenBodyColumn    = regexp.MustCompile(`\b(?:content|nonce|key_version)\b`)
+	reFromBoundary           = regexp.MustCompile(`\s+from\s+`)
+)
+
+// inspectProxySnapshotSelectSQL 检查针对 proxy_snapshots 的 SELECT 语句是否携带正文列或任何通配符（含 table.* / alias.*）。
+// 仅命中真实以 proxy_snapshots 为查询表的语句，不会误报针对 _collections 的元数据查询。
+func inspectProxySnapshotSelectSQL(q string) (bool, error) {
+	low := strings.ToLower(strings.TrimSpace(q))
+	if !strings.HasPrefix(low, "select ") && !strings.HasPrefix(low, "select\t") && !strings.HasPrefix(low, "select\n") {
+		return false, nil
+	}
+	loc := reFromBoundary.FindStringIndex(low)
+	if loc == nil {
+		return false, nil
+	}
+	proj := strings.TrimSpace(low[len("select"):loc[0]])
+	fromClause := low[loc[0]:]
+	if !reProxySnapshotsTableRef.MatchString(fromClause) {
+		return false, nil
+	}
+	// 跳过测试辅助函数发出的单纯 SELECT COUNT(*)。
+	if strings.TrimSpace(reSelectCountStar.ReplaceAllString(proj, "")) == "" {
+		return false, nil
+	}
+	if m := reForbiddenBodyColumn.FindString(proj); m != "" {
+		return true, fmt.Errorf("selected forbidden body column %q", m)
+	}
+	projNoCount := reSelectCountStar.ReplaceAllString(proj, "")
+	if strings.Contains(projNoCount, "*") {
+		return true, fmt.Errorf("selected wildcard projection in %q", proj)
+	}
+	return true, nil
+}
+
+func TestProxySnapshotSelectSQLGuardDetectsQualifiedWildcards(t *testing.T) {
+	t.Parallel()
+
+	rejected := []string{
+		"SELECT * FROM proxy_snapshots WHERE source = 's1'",
+		"SELECT proxy_snapshots.* FROM proxy_snapshots WHERE source = 's1'",
+		"SELECT `proxy_snapshots`.* FROM `proxy_snapshots` WHERE source = 's1'",
+		`SELECT "proxy_snapshots".* FROM "proxy_snapshots" WHERE source = 's1'`,
+		"SELECT {{proxy_snapshots}}.* FROM {{proxy_snapshots}} WHERE source = 's1'",
+		"SELECT ps.* FROM proxy_snapshots ps WHERE ps.source = 's1'",
+		"SELECT id, ps.* FROM proxy_snapshots AS ps",
+		"SELECT id, content FROM proxy_snapshots WHERE id = 'x'",
+		"SELECT id, nonce FROM proxy_snapshots WHERE id = 'x'",
+		"SELECT id, key_version FROM proxy_snapshots WHERE id = 'x'",
+	}
+	for _, q := range rejected {
+		isSnap, err := inspectProxySnapshotSelectSQL(q)
+		if !isSnap || err == nil {
+			t.Fatalf("expected SQL guard to reject %q, got isSnap=%v err=%v", q, isSnap, err)
+		}
+	}
+
+	allowed := []struct {
+		sql    string
+		isSnap bool
+	}{
+		{"SELECT `_collections`.* FROM `_collections` WHERE name = 'proxy_snapshots'", false},
+		{"SELECT COUNT(*) FROM `proxy_snapshots` WHERE `source` = 's1'", false},
+		{"SELECT `id`, `source`, `fetched_at`, `status`, `sha256`, `node_count`, `parse_warnings`, `error`, `created` FROM `proxy_snapshots` WHERE `source` = 's1'", true},
+	}
+	for _, tc := range allowed {
+		isSnap, err := inspectProxySnapshotSelectSQL(tc.sql)
+		if err != nil || isSnap != tc.isSnap {
+			t.Fatalf("unexpected guard result for %q: isSnap=%v (want %v) err=%v", tc.sql, isSnap, tc.isSnap, err)
+		}
+	}
+}
+
+type hookSecretStore struct {
+	proxy.SecretStore
+	resolveWithRevCalls  atomic.Int32
+	getCalls             atomic.Int32
+	onValueRevisionInApp func(app core.App, id string) (secret.ValueRevision, error, bool)
+}
+
+func (h *hookSecretStore) Get(ctx context.Context, id string) (*secret.Metadata, error) {
+	h.getCalls.Add(1)
+	return h.SecretStore.Get(ctx, id)
+}
+
+func (h *hookSecretStore) ResolveWithRevision(ctx context.Context, id string) (string, secret.ValueRevision, error) {
+	h.resolveWithRevCalls.Add(1)
+	return h.SecretStore.ResolveWithRevision(ctx, id)
+}
+
+func (h *hookSecretStore) ValueRevisionInApp(app core.App, id string) (secret.ValueRevision, error) {
+	if h.onValueRevisionInApp != nil {
+		if rev, err, handled := h.onValueRevisionInApp(app, id); handled {
+			return rev, err
+		}
+	}
+	return h.SecretStore.ValueRevisionInApp(app, id)
+}
+
+// TestRefreshSourceRejectsInPlaceSecretUpdateAtCommitWithSameTimestamp 验证：
+//   - 即使同一 secret ID 在提交复核屏障内原地改值、且 updated 时间戳保持同一毫秒、key_version 不变，
+//     成功分支（含开启 auto_apply_subscriptions）与失败分支（含已累积 2 次失败）都必须返回 ErrConflict 且无任何副作用；
+//   - 事务内读取密钥修订标记遇到真实 DB 读错误时，直接返回该错误而非误判为缺失或静默通过；
+//   - 错误信息与审计日志中绝不暴露密钥明文或内部修订摘要字节。
+func TestRefreshSourceRejectsInPlaceSecretUpdateAtCommitWithSameTimestamp(t *testing.T) {
+	t.Parallel()
+
+	for _, failUpstream := range []bool{false, true} {
+		failUpstream := failUpstream
+		name := "success_fetch_same_ms_secret_update"
+		if failUpstream {
+			name = "failed_fetch_same_ms_secret_update"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			var blockNext atomic.Bool
+			fetchEntered := make(chan struct{})
+			releaseFetch := make(chan struct{})
+			var enterOnce sync.Once
+			var statusCode atomic.Int32
+			statusCode.Store(http.StatusOK)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if blockNext.Load() {
+					enterOnce.Do(func() { close(fetchEntered) })
+					<-releaseFetch
+				}
+				if code := int(statusCode.Load()); code != http.StatusOK {
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte("upstream down"))
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/v2") {
+					_, _ = w.Write([]byte(buildFixtureNodesYAML(5, "-v2")))
+					return
+				}
+				_, _ = w.Write([]byte(buildFixtureNodesYAML(4, "-v1")))
+			}))
+			defer srv.Close()
+
+			h := newTestProxyHarness(t, autoApplyBaseCfg)
+			ids := setupFullAutoApplyHarness(t, h, map[string]string{
+				"subRev": srv.URL + "/v1",
+			})
+			srcID := ids["subRev"]
+
+			// 开启自动应用，确保如果成功分支误提交会立即触发 Plan/Apply 副作用，从而被本测试捕获。
+			autoOn := true
+			if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
+				AutoApplySubscriptions: &autoOn,
+			}); err != nil {
+				t.Fatalf("enable auto_apply_subscriptions: %v", err)
+			}
+
+			srcRecBefore, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			urlSecretID := strings.TrimSpace(srcRecBefore.GetString("url_secret"))
+			if urlSecretID == "" {
+				t.Fatal("expected url_secret to be populated")
+			}
+			if failUpstream {
+				srcRecBefore.Set("consecutive_failures", 2)
+				if err := h.app.Save(srcRecBefore); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var origUpdated string
+			var origKeyVer int
+			if err := h.app.DB().Select("updated", "key_version").
+				From(collections.CollectionSecrets).
+				Where(dbx.HashExp{"id": urlSecretID}).
+				Row(&origUpdated, &origKeyVer); err != nil {
+				t.Fatalf("read secret metadata: %v", err)
+			}
+
+			snapBefore := countSourceSnapshots(t, h.app, srcID)
+			auditBefore := countProxyAuditActions(t, h.app, srcID, "proxy.source.refresh", "proxy.source.fetch_recovered")
+			notifyBefore := h.notifier.Count()
+			applyBefore := h.bridge.applyCount
+			lastSnapBefore := srcRecBefore.GetString("last_success_snapshot")
+			failStreakBefore := srcRecBefore.GetInt("consecutive_failures")
+
+			if failUpstream {
+				statusCode.Store(http.StatusServiceUnavailable)
+			}
+			blockNext.Store(true)
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, rErr := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", srcID)
+				errCh <- rErr
+			}()
+
+			select {
+			case <-fetchEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for fetch barrier")
+			}
+
+			// 直接经密钥服务原地更新同一 secret ID 的密文，并将 updated 钉回与更新前逐字节相同的毫秒值。
+			rotatedURL := srv.URL + "/v2?secret_sentinel=rotated-token-xyz"
+			if _, err := h.secretSvc.Update(ctx, "admin1", "192.0.2.1", urlSecretID, secret.UpdateInput{
+				Value: &rotatedURL,
+			}); err != nil {
+				t.Fatalf("in-place secret update: %v", err)
+			}
+			if _, err := h.app.DB().NewQuery("UPDATE secrets SET updated = {:u}, key_version = {:kv} WHERE id = {:id}").
+				Bind(dbx.Params{"u": origUpdated, "kv": origKeyVer, "id": urlSecretID}).Execute(); err != nil {
+				t.Fatalf("pin secret updated timestamp: %v", err)
+			}
+
+			close(releaseFetch)
+
+			var gotErr error
+			select {
+			case gotErr = <-errCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for RefreshSource")
+			}
+			if !errors.Is(gotErr, proxy.ErrConflict) {
+				t.Fatalf("expected ErrConflict on same-ms in-place secret value update, got %v", gotErr)
+			}
+			if strings.Contains(gotErr.Error(), "rotated-token-xyz") || strings.Contains(gotErr.Error(), srv.URL) {
+				t.Fatalf("error message leaked secret plaintext: %v", gotErr)
+			}
+			if strings.Contains(h.logBuf.String(), "rotated-token-xyz") {
+				t.Fatalf("log output leaked secret plaintext: %s", h.logBuf.String())
+			}
+
+			if got := countSourceSnapshots(t, h.app, srcID); got != snapBefore {
+				t.Fatalf("stale refresh wrote snapshot: before=%d after=%d", snapBefore, got)
+			}
+			srcRecAfter, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if srcRecAfter.GetString("last_success_snapshot") != lastSnapBefore || srcRecAfter.GetInt("consecutive_failures") != failStreakBefore {
+				t.Fatalf("source record mutated on conflict: snap=%q (want %q) failures=%d (want %d)",
+					srcRecAfter.GetString("last_success_snapshot"), lastSnapBefore,
+					srcRecAfter.GetInt("consecutive_failures"), failStreakBefore)
+			}
+			if got := countProxyAuditActions(t, h.app, srcID, "proxy.source.refresh", "proxy.source.fetch_recovered"); got != auditBefore {
+				t.Fatalf("conflict refresh emitted audit: before=%d after=%d", auditBefore, got)
+			}
+			if h.notifier.Count() != notifyBefore {
+				t.Fatalf("conflict refresh emitted notification: before=%d after=%d", notifyBefore, h.notifier.Count())
+			}
+			if h.bridge.applyCount != applyBefore {
+				t.Fatalf("conflict refresh triggered auto-apply: before=%d after=%d", applyBefore, h.bridge.applyCount)
+			}
+		})
+	}
+}
+
+func TestRefreshSourceSurfacesSecretRevisionReadErrorInTx(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(buildFixtureNodesYAML(3, "-dberr")))
+	}))
+	defer srv.Close()
+
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("master key: %v", err)
+	}
+	sentinelErr := errors.New("injected secrets table io error")
+	var failNext atomic.Bool
+	wrappedSecrets := &hookSecretStore{
+		SecretStore: h.secretSvc,
+		onValueRevisionInApp: func(_ core.App, _ string) (secret.ValueRevision, error, bool) {
+			if failNext.CompareAndSwap(true, false) {
+				return secret.ValueRevision{}, sentinelErr, true
+			}
+			return secret.ValueRevision{}, nil, false
+		},
+	}
+	svc, err := proxy.NewService(proxy.ServiceConfig{
+		App:             h.app,
+		MasterKey:       mk,
+		NetMgr:          newFakeProxyTestNetMgr(),
+		Secrets:         wrappedSecrets,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
+		MihomoConfig:    h.bridge,
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		Notifier:        h.notifier,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	src, err := svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "rev-dberr",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(srv.URL + "/sub"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSource: %v", err)
+	}
+
+	failNext.Store(true)
+	_, rErr := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if !errors.Is(rErr, sentinelErr) || errors.Is(rErr, proxy.ErrConflict) || errors.Is(rErr, proxy.ErrNotFound) {
+		t.Fatalf("expected raw DB read error to surface without being misclassified, got %v", rErr)
+	}
+	if got := countSourceSnapshots(t, h.app, src.ID); got != 0 {
+		t.Fatalf("expected 0 snapshots committed when revision read fails, got %d", got)
+	}
+
+	// 正常刷新只调用一次 ResolveWithRevision（解析与修订绑定到同一条读取），且提交复核不再调用 Get。
+	wrappedSecrets.resolveWithRevCalls.Store(0)
+	wrappedSecrets.getCalls.Store(0)
+	okRes, err := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+	if err != nil || okRes.Status != proxy.SnapshotStatusOK {
+		t.Fatalf("expected clean refresh after transient error, got res=%+v err=%v", okRes, err)
+	}
+	if got := wrappedSecrets.resolveWithRevCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 ResolveWithRevision call per url_secret refresh, got %d", got)
+	}
+	if got := wrappedSecrets.getCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 secret Get calls during RefreshSource commit verification, got %d", got)
+	}
+}
+
