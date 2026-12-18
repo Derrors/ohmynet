@@ -1,3 +1,5 @@
+//go:build linux
+
 package tools_test
 
 import (
@@ -13,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -296,34 +297,26 @@ wait
 	case res = <-resCh:
 	case <-time.After(4 * time.Second):
 		_ = cmd.Process.Kill()
-		if grandchildPID > 0 {
-			killPID(grandchildPID)
-			_, _, _ = waitSpecificPID(grandchildPID)
-		}
 		<-resCh
-		fmt.Fprintf(os.Stderr, "runner hung waiting on unreaped zombie grandchild pid=%d\nstdout:\n%s\n", grandchildPID, stdoutAll.String())
+		fmt.Fprintf(os.Stderr, "runner hung waiting on grandchild pid=%d\nstdout:\n%s\n", grandchildPID, stdoutAll.String())
 		return 51
 	}
 
-	// 验证 runner 返回瞬间 grandchild 仍作为未回收僵尸存在于 /proc 中。
-	statRaw, statErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", grandchildPID))
-	isZombie := false
-	if statErr == nil {
-		if idx := strings.LastIndex(string(statRaw), ") "); idx >= 0 && idx+2 < len(statRaw) {
-			isZombie = statRaw[idx+2] == 'Z'
-		}
-	}
-	// 现在由本 subreaper 回收僵尸后代，确保零僵尸残留。
-	_, _, _ = waitSpecificPID(grandchildPID)
+	// 内核 PR_SET_CHILD_SUBREAPER 应令 runner 自身在退出前完成对后代的回收，不向外部收割器泄漏僵尸。
+	_, _, grandchildWaitErr := waitSpecificPID(grandchildPID)
 	drainLinesBounded(linesCh, 2*time.Second)
 
 	if res.err != nil || !res.bySIGTERM {
 		fmt.Fprintf(os.Stderr, "expected ns-run.sh exit by SIGTERM, got err=%v desc=%s\n", res.err, res.desc)
 		return 52
 	}
-	if !isZombie {
-		fmt.Fprintf(os.Stderr, "expected grandchild pid %d to still be unreaped zombie when runner returned (statErr=%v stat=%q)\n", grandchildPID, statErr, string(statRaw))
+	if !isNoChildError(grandchildWaitErr) {
+		fmt.Fprintf(os.Stderr, "expected runner subreaper to reap grandchild pid %d before exit (ECHILD), got wait err=%v\n", grandchildPID, grandchildWaitErr)
 		return 53
+	}
+	if isPIDActive(grandchildPID) {
+		fmt.Fprintf(os.Stderr, "expected grandchild pid %d inactive after runner exit\n", grandchildPID)
+		return 55
 	}
 	if !strings.Contains(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0") {
 		fmt.Fprintf(os.Stderr, "expected LEAK-AFTER tx_packets=0 delta=0, got:\n%s\n", stdoutAll.String())
@@ -397,10 +390,6 @@ func TestNSRunTopLevelSentinel(t *testing.T) {
 }
 
 func TestNSRunScript(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("ns-run.sh requires Linux network namespaces")
-	}
-
 	t.Run("non_root_loopback_zero_leak_succeeds", func(t *testing.T) {
 		out, code := runNSRunWithHelper(t, "loopback_ok")
 		if code != 0 {
@@ -434,6 +423,159 @@ func TestNSRunScript(t *testing.T) {
 		}
 		if !strings.Contains(out, "LEAK-AFTER tx_packets=") || !strings.Contains(out, "delta=0") {
 			t.Fatalf("expected LEAK-AFTER delta=0 on clean child failure, got:\n%s", out)
+		}
+	})
+
+	// 确定性「工作先完成、再观察」回归：暂停 runner 使普通子作业先退出并进入 Z 态，再恢复 runner，
+	// 验证无论退出码为 0 或 7 都能立即收取真实状态并完成最终 TX 校验，绝不因已完成作业丢失通知或挂死。
+	t.Run("child_exits_before_parent_waits_preserves_exit_code_and_tx_check", func(t *testing.T) {
+		scriptPath, err := filepath.Abs("ns-run.sh")
+		if err != nil {
+			t.Fatalf("resolve ns-run.sh path: %v", err)
+		}
+		for _, tc := range []struct {
+			name     string
+			exitCode int
+		}{
+			{name: "exit_zero", exitCode: 0},
+			{name: "exit_seven", exitCode: 7},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpDir := t.TempDir()
+				workload := filepath.Join(tmpDir, "short-exit.sh")
+				if err := os.WriteFile(workload, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf 'CHILD_PID=%%d\n' "$$"
+IFS= read -r _ || true
+exit %d
+`, tc.exitCode)), 0o755); err != nil {
+					t.Fatalf("write short-exit script: %v", err)
+				}
+
+				inR, inW, err := os.Pipe()
+				if err != nil {
+					t.Fatalf("os.Pipe stdin: %v", err)
+				}
+				outR, outW, err := os.Pipe()
+				if err != nil {
+					_ = inR.Close()
+					_ = inW.Close()
+					t.Fatalf("os.Pipe stdout: %v", err)
+				}
+				stderrFile, readStderr := newTestStderrFile(t, tmpDir, "preexit-stderr.log")
+
+				cmd := exec.Command(scriptPath, workload)
+				cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
+				cmd.Stdin = inR
+				cmd.Stdout = outW
+				cmd.Stderr = stderrFile
+				if err := cmd.Start(); err != nil {
+					_ = inR.Close()
+					_ = inW.Close()
+					_ = outR.Close()
+					_ = outW.Close()
+					_ = stderrFile.Close()
+					t.Fatalf("start ns-run.sh: %v", err)
+				}
+				_ = inR.Close()
+				_ = outW.Close()
+				_ = stderrFile.Close()
+
+				waitCh := make(chan error, 1)
+				go func() { waitCh <- cmd.Wait() }()
+				waited := false
+				stopAndWait := func() {
+					if waited {
+						return
+					}
+					waited = true
+					_ = inW.Close()
+					if cmd.Process != nil {
+						_ = signalSIGCONT(cmd.Process)
+						_ = cmd.Process.Kill()
+					}
+					waitBounded(waitCh, 2*time.Second)
+				}
+				t.Cleanup(stopAndWait)
+
+				linesCh := make(chan string, 16)
+				var stdoutAll syncBuffer
+				go func() {
+					defer outR.Close()
+					sc := bufio.NewScanner(outR)
+					for sc.Scan() {
+						line := sc.Text()
+						_, _ = stdoutAll.Write([]byte(line + "\n"))
+						linesCh <- line
+					}
+					close(linesCh)
+				}()
+
+				var childPID int
+				readyDeadline := time.After(5 * time.Second)
+				for childPID == 0 {
+					select {
+					case line, ok := <-linesCh:
+						if !ok {
+							stopAndWait()
+							t.Fatalf("runner exited before CHILD_PID; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+						}
+						if strings.HasPrefix(line, "CHILD_PID=") {
+							childPID, _ = strconv.Atoi(strings.TrimPrefix(line, "CHILD_PID="))
+						}
+					case <-readyDeadline:
+						stopAndWait()
+						t.Fatalf("timed out waiting for CHILD_PID; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+					}
+				}
+
+				// 暂停 runner，放行子作业退出并等待内核确认子作业进入未回收 Z 态（先完成、再观察）。
+				if err := signalSIGSTOP(cmd.Process); err != nil {
+					t.Fatalf("SIGSTOP runner: %v", err)
+				}
+				_ = inW.Close()
+				zombieDeadline := time.Now().Add(2 * time.Second)
+				for !isPIDZombie(childPID) {
+					if time.Now().After(zombieDeadline) {
+						stopAndWait()
+						t.Fatalf("child pid %d did not reach exited zombie state while runner was stopped", childPID)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				// 留出超过旧版 200ms 心跳的窗口再恢复 runner，确保恢复时作业早已结束。
+				time.Sleep(250 * time.Millisecond)
+				if err := signalSIGCONT(cmd.Process); err != nil {
+					t.Fatalf("SIGCONT runner: %v", err)
+				}
+
+				var waitErr error
+				select {
+				case waitErr = <-waitCh:
+					waited = true
+				case <-time.After(3 * time.Second):
+					stopAndWait()
+					t.Fatalf("runner hung instead of reaping already-exited child (exit %d); stdout:\n%s\nstderr:\n%s",
+						tc.exitCode, stdoutAll.String(), readStderr())
+				}
+
+				gotCode := 0
+				if waitErr != nil {
+					var exitErr *exec.ExitError
+					if errors.As(waitErr, &exitErr) {
+						gotCode = exitErr.ExitCode()
+					} else {
+						t.Fatalf("unexpected wait error: %v\nstderr:\n%s", waitErr, readStderr())
+					}
+				}
+				if gotCode != tc.exitCode {
+					t.Fatalf("expected exit code %d, got %d\nstdout:\n%s\nstderr:\n%s",
+						tc.exitCode, gotCode, stdoutAll.String(), readStderr())
+				}
+				drainLinesBounded(linesCh, 2*time.Second)
+				if !strings.Contains(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0") {
+					t.Fatalf("expected LEAK-AFTER tx_packets=0 delta=0, got:\n%s", stdoutAll.String())
+				}
+			})
 		}
 	})
 
@@ -962,8 +1104,8 @@ fi`, proxySentinel, processedLog))
 				if !isBrokenPipe(postWriteErr) {
 					t.Fatalf("expected EPIPE writing to open test-owned pipe after runner exit (proving all readers exited), got err=%v", postWriteErr)
 				}
-				if killErr := pidExists(workloadPID); !isPIDGone(killErr) {
-					t.Fatalf("workload pid %d must already be gone when outer ns-run.sh returns, got kill err=%v", workloadPID, killErr)
+				if isPIDActive(workloadPID) {
+					t.Fatalf("workload pid %d must already be inactive when outer ns-run.sh returns", workloadPID)
 				}
 
 				if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
@@ -992,24 +1134,20 @@ fi`, proxySentinel, processedLog))
 		}
 	})
 
-	// 退出观测对照测试：使用真实文件描述符（*os.File）接 stdout/stderr 时，即使测试自有的后台进程仍持有输出 FD，
-	// cmd.Wait() 也能在直接子进程退出后立刻返回，从而证明收尾屏障测试观测的是 runner 自身退出而非输出管道 EOF。
+	// 退出观测对照测试：使用真实文件描述符（*os.File）接 stdout/stderr 时，即使测试自有的另一个直接子进程仍持有输出 FD，
+	// parentCmd.Wait() 也能在直接子进程退出后立刻返回；两个测试进程均由测试直接拥有并 Wait 回收，不依赖外部 PID 1 回收。
 	t.Run("direct_child_exit_observable_while_descendant_holds_output_fds", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		holderScript := filepath.Join(tmpDir, "holder.sh")
 		parentScript := filepath.Join(tmpDir, "parent.sh")
 		if err := os.WriteFile(holderScript, []byte(`#!/usr/bin/env bash
 set -euo pipefail
-printf 'HOLDER_PID=%d\n' "$$"
+echo "HOLDER_READY"
 IFS= read -r _ || true
 `), 0o755); err != nil {
 			t.Fatalf("write holder script: %v", err)
 		}
-		if err := os.WriteFile(parentScript, []byte(fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-%q <&0 &
-exit 0
-`, holderScript)), 0o755); err != nil {
+		if err := os.WriteFile(parentScript, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatalf("write parent script: %v", err)
 		}
 
@@ -1025,77 +1163,108 @@ exit 0
 		}
 		stderrFile, readStderr := newTestStderrFile(t, tmpDir, "holder-stderr.log")
 
-		cmd := exec.Command(parentScript)
-		cmd.Stdin = holdR
-		cmd.Stdout = outW
-		cmd.Stderr = stderrFile
-		if err := cmd.Start(); err != nil {
+		// 1. 启动由测试直接拥有与回收的 holder 进程，共享同一组 stdout/stderr 真实文件描述符。
+		holderCmd := exec.Command(holderScript)
+		holderCmd.Stdin = holdR
+		holderCmd.Stdout = outW
+		holderCmd.Stderr = stderrFile
+		if err := holderCmd.Start(); err != nil {
 			_ = holdR.Close()
 			_ = holdW.Close()
 			_ = outR.Close()
 			_ = outW.Close()
 			_ = stderrFile.Close()
-			t.Fatalf("start parent script: %v", err)
+			t.Fatalf("start holder script: %v", err)
 		}
 		_ = holdR.Close()
-		_ = outW.Close()
-		_ = stderrFile.Close()
 
-		waitCh := make(chan error, 1)
-		go func() { waitCh <- cmd.Wait() }()
+		holderWaitCh := make(chan error, 1)
+		go func() { holderWaitCh <- holderCmd.Wait() }()
+		holderReaped := false
+		t.Cleanup(func() {
+			_ = holdW.Close()
+			if !holderReaped {
+				select {
+				case <-holderWaitCh:
+				case <-time.After(2 * time.Second):
+					if holderCmd.Process != nil {
+						_ = holderCmd.Process.Kill()
+						waitBounded(holderWaitCh, 2*time.Second)
+					}
+				}
+			}
+		})
 
-		holderPIDCh := make(chan int, 1)
+		readyCh := make(chan bool, 1)
 		go func() {
 			defer outR.Close()
 			sc := bufio.NewScanner(outR)
 			for sc.Scan() {
-				if strings.HasPrefix(sc.Text(), "HOLDER_PID=") {
-					pid, _ := strconv.Atoi(strings.TrimPrefix(sc.Text(), "HOLDER_PID="))
-					holderPIDCh <- pid
+				if sc.Text() == "HOLDER_READY" {
+					readyCh <- true
 					return
 				}
 			}
-			holderPIDCh <- 0
+			readyCh <- false
 		}()
 
-		var holderPID int
-		t.Cleanup(func() {
-			_ = holdW.Close()
-			if holderPID > 0 && !isPIDGone(pidExists(holderPID)) {
-				killPID(holderPID)
-			}
-		})
-
 		select {
-		case holderPID = <-holderPIDCh:
-			if holderPID <= 0 {
-				t.Fatalf("failed to observe holder PID; stderr:\n%s", readStderr())
+		case ok := <-readyCh:
+			if !ok {
+				_ = outW.Close()
+				_ = stderrFile.Close()
+				t.Fatalf("failed to observe HOLDER_READY; stderr:\n%s", readStderr())
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for holder PID; stderr:\n%s", readStderr())
+			_ = outW.Close()
+			_ = stderrFile.Close()
+			t.Fatalf("timed out waiting for HOLDER_READY; stderr:\n%s", readStderr())
 		}
+
+		// 2. 启动同样接这组真实文件描述符的直接子进程，父进程随后关闭自身写端副本。
+		parentCmd := exec.Command(parentScript)
+		parentCmd.Stdout = outW
+		parentCmd.Stderr = stderrFile
+		if err := parentCmd.Start(); err != nil {
+			_ = outW.Close()
+			_ = stderrFile.Close()
+			t.Fatalf("start parent script: %v", err)
+		}
+		_ = outW.Close()
+		_ = stderrFile.Close()
+
+		parentWaitCh := make(chan error, 1)
+		go func() { parentWaitCh <- parentCmd.Wait() }()
 
 		// 直接子进程必须立刻返回，此时 holder 仍存活且持有 stdout/stderr FD。
 		select {
-		case waitErr := <-waitCh:
+		case waitErr := <-parentWaitCh:
 			if waitErr != nil {
 				t.Fatalf("expected direct parent exit 0, got %v\nstderr:\n%s", waitErr, readStderr())
 			}
 		case <-time.After(2 * time.Second):
+			_ = parentCmd.Process.Kill()
+			waitBounded(parentWaitCh, 2*time.Second)
 			t.Fatalf("cmd.Wait() blocked on output EOF while direct parent already exited; stderr:\n%s", readStderr())
 		}
 
-		if isPIDGone(pidExists(holderPID)) {
-			t.Fatalf("expected holder pid %d to still be alive holding output FDs when direct parent exited", holderPID)
+		select {
+		case earlyErr := <-holderWaitCh:
+			holderReaped = true
+			t.Fatalf("expected holder to still be running holding output FDs when direct parent exited, got err=%v", earlyErr)
+		default:
 		}
-		// 释放测试自有 holder 并确认彻底退出。
+
+		// 放行并由本测试直接 Wait 回收 holder。
 		_ = holdW.Close()
-		deadline := time.Now().Add(2 * time.Second)
-		for !isPIDGone(pidExists(holderPID)) {
-			if time.Now().After(deadline) {
-				t.Fatalf("holder pid %d did not exit after closing control pipe", holderPID)
+		select {
+		case holdErr := <-holderWaitCh:
+			holderReaped = true
+			if holdErr != nil {
+				t.Fatalf("expected holder exit 0 after closing control pipe, got %v", holdErr)
 			}
-			time.Sleep(10 * time.Millisecond)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("holder did not exit after closing control pipe")
 		}
 	})
 
@@ -1197,9 +1366,6 @@ wait
 			_, _ = io.WriteString(gateFD, "ABORT\n")
 			_ = gateFD.Close()
 			_ = postW.Close()
-			if descPID > 0 {
-				killPID(descPID)
-			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
@@ -1264,9 +1430,9 @@ wait
 			}
 		}
 
-		// 确认组长已先于后代退出，但 runner 自身（独立于输出 EOF）仍持续等待后代完成收尾而不会提前返回。
+		// 确认组长已先于后代停止工作，但 runner 自身（独立于输出 EOF）仍持续等待后代完成收尾而不会提前返回。
 		leaderExitDeadline := time.Now().Add(2 * time.Second)
-		for !isPIDGone(pidExists(leaderPID)) {
+		for isPIDActive(leaderPID) {
 			if time.Now().After(leaderExitDeadline) {
 				stopAndWait()
 				t.Fatalf("expected leader pid %d to exit promptly on SIGTERM", leaderPID)
@@ -1296,9 +1462,8 @@ wait
 		}
 		assertExitedBySIGTERM(t, waitErr, readStderr())
 
-		if killErr := pidExists(descPID); !isPIDGone(killErr) {
-			killPID(descPID)
-			t.Fatalf("descendant pid %d must already be gone when runner returns, got kill err=%v", descPID, killErr)
+		if isPIDActive(descPID) {
+			t.Fatalf("descendant pid %d must already be inactive when runner returns", descPID)
 		}
 		if _, wErr := io.WriteString(postW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
 			t.Fatalf("expected EPIPE writing to open post-cancel pipe after runner exit, got err=%v", wErr)
@@ -1451,9 +1616,6 @@ wait
 					}
 					waited = true
 					_ = inW.Close()
-					if targetPID > 0 {
-						killPID(targetPID)
-					}
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
@@ -1500,9 +1662,9 @@ wait
 				}
 
 				if tc.twoLevel {
-					// 验证组长在 SIGTERM 后先退出，而不响应 TERM 的后代继续阻塞直至宽限期满被 SIGKILL 收回。
+					// 验证组长在 SIGTERM 后先停止工作，而不响应 TERM 的后代继续阻塞直至宽限期满被 SIGKILL 收回。
 					leaderExitDeadline := time.Now().Add(1 * time.Second)
-					for !isPIDGone(pidExists(leaderPID)) {
+					for isPIDActive(leaderPID) {
 						if time.Now().After(leaderExitDeadline) {
 							stopAndWait()
 							t.Fatalf("expected leader pid %d to exit promptly on SIGTERM", leaderPID)
@@ -1523,9 +1685,8 @@ wait
 				assertExitedBySIGTERM(t, waitErr, readStderr())
 
 				// 紧接 runner 返回后检查：不响应 TERM 的工作必须已被强杀收回，测试自有管道写端返回 EPIPE，无后续处理标记。
-				if killErr := pidExists(targetPID); !isPIDGone(killErr) {
-					killPID(targetPID)
-					t.Fatalf("unresponsive target pid %d still alive after runner returned (kill err=%v, elapsed=%v)", targetPID, killErr, elapsed)
+				if isPIDActive(targetPID) {
+					t.Fatalf("unresponsive target pid %d still active after runner returned (elapsed=%v)", targetPID, elapsed)
 				}
 				if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
 					t.Fatalf("expected EPIPE writing to open test-owned pipe after runner exit, got err=%v", wErr)
@@ -1872,12 +2033,21 @@ printf '%%s\n' "${created}"`, realMktemp, mktempReady, mktempGateFIFO))
 			}
 		})
 
-		// 4. 嵌套双层 ns-run.sh 取消：外层宽限期严格大于内层，确保内层有机会先 SIGKILL 自身不响应工作、打印 delta=0 并退出。
+		// 4. 嵌套 ns-run.sh 取消（同时覆盖深度 0->1 与已在嵌套中启动的深度 1->2）：
+		//    外层通过会话目录中的可观察完成标记与内核 subreaper 归属等待内层完成 SIGKILL、LEAK-AFTER 与退出，而非依赖毫秒档位差。
 		t.Run("nested_ns_run_cancellation_lets_inner_finish_and_kills_inner_workload", func(t *testing.T) {
-			tmpDir := t.TempDir()
-			processedLog := filepath.Join(tmpDir, "nested-processed.log")
-			workload := filepath.Join(tmpDir, "nested-workload.sh")
-			if err := os.WriteFile(workload, []byte(fmt.Sprintf(`#!/usr/bin/env bash
+			for _, tc := range []struct {
+				name       string
+				startDepth string
+			}{
+				{name: "depth_0_to_1", startDepth: ""},
+				{name: "depth_1_to_2", startDepth: "1"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tmpDir := t.TempDir()
+					processedLog := filepath.Join(tmpDir, "nested-processed.log")
+					workload := filepath.Join(tmpDir, "nested-workload.sh")
+					if err := os.WriteFile(workload, []byte(fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 trap '' TERM
 printf 'TARGET_PID=%%d\n' "$$"
@@ -1885,115 +2055,153 @@ if IFS= read -r line; then
   printf 'PROCESSED:%%s\n' "${line}" > %q
 fi
 `, processedLog)), 0o755); err != nil {
-				t.Fatalf("write nested workload: %v", err)
-			}
+						t.Fatalf("write nested workload: %v", err)
+					}
 
-			inR, inW, err := os.Pipe()
-			if err != nil {
-				t.Fatalf("os.Pipe: %v", err)
-			}
-			t.Cleanup(func() { _ = inW.Close() })
+					inR, inW, err := os.Pipe()
+					if err != nil {
+						t.Fatalf("os.Pipe: %v", err)
+					}
+					t.Cleanup(func() { _ = inW.Close() })
 
-			outR, outW, err := os.Pipe()
-			if err != nil {
-				_ = inR.Close()
-				t.Fatalf("stdout os.Pipe: %v", err)
-			}
-			stderrFile, readStderr := newTestStderrFile(t, tmpDir, "nested-stderr.log")
+					outR, outW, err := os.Pipe()
+					if err != nil {
+						_ = inR.Close()
+						t.Fatalf("stdout os.Pipe: %v", err)
+					}
+					stderrFile, readStderr := newTestStderrFile(t, tmpDir, "nested-stderr.log")
 
-			cmd := exec.Command(scriptPath, scriptPath, workload)
-			cmd.Env = filterEnv(os.Environ(), "NS_RUN_DEPTH")
-			cmd.Stdin = inR
-			cmd.Stdout = outW
-			cmd.Stderr = stderrFile
+					cmd := exec.Command(scriptPath, scriptPath, workload)
+					env := filterEnv(os.Environ(), "NS_RUN_DEPTH", "NS_RUN_SESSION_DIR", "NS_RUN_ANCESTORS")
+					if tc.startDepth != "" {
+						env = append(env, "NS_RUN_DEPTH="+tc.startDepth)
+					}
+					cmd.Env = env
+					cmd.Stdin = inR
+					cmd.Stdout = outW
+					cmd.Stderr = stderrFile
 
-			if err := cmd.Start(); err != nil {
-				_ = inR.Close()
-				_ = outR.Close()
-				_ = outW.Close()
-				_ = stderrFile.Close()
-				t.Fatalf("start nested ns-run.sh: %v", err)
-			}
-			_ = inR.Close()
-			_ = outW.Close()
-			_ = stderrFile.Close()
+					if err := cmd.Start(); err != nil {
+						_ = inR.Close()
+						_ = outR.Close()
+						_ = outW.Close()
+						_ = stderrFile.Close()
+						t.Fatalf("start nested ns-run.sh: %v", err)
+					}
+					_ = inR.Close()
+					_ = outW.Close()
+					_ = stderrFile.Close()
 
-			waitCh := make(chan error, 1)
-			go func() { waitCh <- cmd.Wait() }()
-			waited := false
-			var targetPID int
-			stopAndWait := func() {
-				if waited {
-					return
-				}
-				waited = true
-				_ = inW.Close()
-				if targetPID > 0 {
-					killPID(targetPID)
-				}
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-				waitBounded(waitCh, 2*time.Second)
-			}
-			t.Cleanup(stopAndWait)
+					waitCh := make(chan error, 1)
+					go func() { waitCh <- cmd.Wait() }()
+					waited := false
+					stopAndWait := func() {
+						if waited {
+							return
+						}
+						waited = true
+						_ = inW.Close()
+						if cmd.Process != nil {
+							_ = cmd.Process.Kill()
+						}
+						waitBounded(waitCh, 2*time.Second)
+					}
+					t.Cleanup(stopAndWait)
 
-			linesCh := make(chan string, 32)
-			var stdoutAll syncBuffer
-			go func() {
-				defer outR.Close()
-				sc := bufio.NewScanner(outR)
-				for sc.Scan() {
-					line := sc.Text()
-					_, _ = stdoutAll.Write([]byte(line + "\n"))
-					linesCh <- line
-				}
-				close(linesCh)
-			}()
+					linesCh := make(chan string, 32)
+					var stdoutAll syncBuffer
+					go func() {
+						defer outR.Close()
+						sc := bufio.NewScanner(outR)
+						for sc.Scan() {
+							line := sc.Text()
+							_, _ = stdoutAll.Write([]byte(line + "\n"))
+							linesCh <- line
+						}
+						close(linesCh)
+					}()
 
-			readyDeadline := time.After(5 * time.Second)
-			for targetPID == 0 {
-				select {
-				case line, ok := <-linesCh:
-					if !ok {
+					var targetPID int
+					readyDeadline := time.After(5 * time.Second)
+					for targetPID == 0 {
+						select {
+						case line, ok := <-linesCh:
+							if !ok {
+								stopAndWait()
+								t.Fatalf("nested runner exited before target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+							}
+							if strings.HasPrefix(line, "TARGET_PID=") {
+								targetPID, _ = strconv.Atoi(strings.TrimPrefix(line, "TARGET_PID="))
+							}
+						case <-readyDeadline:
+							stopAndWait()
+							t.Fatalf("timed out waiting for nested TARGET_PID; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+						}
+					}
+
+					if err := signalSIGTERM(cmd.Process); err != nil {
+						t.Fatalf("signal outer nested runner: %v", err)
+					}
+					var waitErr error
+					select {
+					case waitErr = <-waitCh:
+						waited = true
+					case <-time.After(6 * time.Second):
 						stopAndWait()
-						t.Fatalf("nested runner exited before target ready; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+						t.Fatalf("nested runner hung after outer SIGTERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
 					}
-					if strings.HasPrefix(line, "TARGET_PID=") {
-						targetPID, _ = strconv.Atoi(strings.TrimPrefix(line, "TARGET_PID="))
+					assertExitedBySIGTERM(t, waitErr, readStderr())
+
+					if isPIDActive(targetPID) {
+						t.Fatalf("inner unresponsive target pid %d still active after nested outer cancellation", targetPID)
 					}
-				case <-readyDeadline:
-					stopAndWait()
-					t.Fatalf("timed out waiting for nested TARGET_PID; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
-				}
+					if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
+						t.Fatalf("expected EPIPE on open test-owned pipe after nested runner exit, got %v", wErr)
+					}
+					if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
+						t.Fatalf("inner workload unexpectedly processed post-cancel stdin:\n%s", string(rawProc))
+					}
+					drainLinesBounded(linesCh, 2*time.Second)
+					if got := strings.Count(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0"); got != 2 {
+						t.Fatalf("expected both inner and outer runners to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", got, stdoutAll.String())
+					}
+				})
+			}
+		})
+
+		// 4b. 超出受支持嵌套深度（>2）时必须在创建命名空间或启动任何负载前显式拒绝，绝不调用 sudo 或执行负载。
+		t.Run("refuses_unsupported_nesting_depth_before_launching_workload", func(t *testing.T) {
+			stubDir := t.TempDir()
+			startedLog := filepath.Join(stubDir, "started.log")
+			sudoMarker := filepath.Join(stubDir, "sudo-called")
+			workload := filepath.Join(stubDir, "never-run.sh")
+			if err := os.WriteFile(workload, []byte(fmt.Sprintf("#!/usr/bin/env bash\necho RAN > %q\n", startedLog)), 0o755); err != nil {
+				t.Fatalf("write workload: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(stubDir, "sudo"), []byte(fmt.Sprintf("#!/usr/bin/env bash\ntouch %q\nexit 99\n", sudoMarker)), 0o755); err != nil {
+				t.Fatalf("write sudo stub: %v", err)
 			}
 
-			if err := signalSIGTERM(cmd.Process); err != nil {
-				t.Fatalf("signal outer nested runner: %v", err)
+			cmd := exec.Command(scriptPath, workload)
+			cmd.Env = append(
+				filterEnv(os.Environ(), "NS_RUN_DEPTH", "OHMYNET_NS_RUN_ALLOW_SUDO", "PATH"),
+				"PATH="+stubDir+":"+os.Getenv("PATH"),
+				"NS_RUN_DEPTH=3",
+				"OHMYNET_NS_RUN_ALLOW_SUDO=1",
+			)
+			out, runErr := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("expected exit code 2 for unsupported nesting depth 3, got err=%v\noutput:\n%s", runErr, string(out))
 			}
-			var waitErr error
-			select {
-			case waitErr = <-waitCh:
-				waited = true
-			case <-time.After(5 * time.Second):
-				stopAndWait()
-				t.Fatalf("nested runner hung after outer SIGTERM; stdout:\n%s\nstderr:\n%s", stdoutAll.String(), readStderr())
+			if !strings.Contains(string(out), "exceeds maximum supported depth (2)") {
+				t.Fatalf("expected explicit nesting depth limit message, got:\n%s", string(out))
 			}
-			assertExitedBySIGTERM(t, waitErr, readStderr())
-
-			if killErr := pidExists(targetPID); !isPIDGone(killErr) {
-				killPID(targetPID)
-				t.Fatalf("inner unresponsive target pid %d survived nested outer cancellation (kill err=%v)", targetPID, killErr)
+			if _, err := os.Stat(startedLog); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("workload must not launch when nesting depth exceeds limit (stat err=%v)", err)
 			}
-			if _, wErr := io.WriteString(inW, "AFTER_CANCEL\n"); !isBrokenPipe(wErr) {
-				t.Fatalf("expected EPIPE on open test-owned pipe after nested runner exit, got %v", wErr)
-			}
-			if rawProc, readErr := os.ReadFile(processedLog); readErr == nil {
-				t.Fatalf("inner workload unexpectedly processed post-cancel stdin:\n%s", string(rawProc))
-			}
-			drainLinesBounded(linesCh, 2*time.Second)
-			if got := strings.Count(stdoutAll.String(), "LEAK-AFTER tx_packets=0 delta=0"); got != 2 {
-				t.Fatalf("expected both inner and outer runners to emit LEAK-AFTER tx_packets=0 delta=0 (got %d):\n%s", got, stdoutAll.String())
+			if _, err := os.Stat(sudoMarker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("sudo must not be invoked when nesting depth exceeds limit (stat err=%v)", err)
 			}
 		})
 

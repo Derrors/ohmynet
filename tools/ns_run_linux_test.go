@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -17,16 +18,44 @@ func signalSIGTERM(p *os.Process) error {
 	return p.Signal(syscall.SIGTERM)
 }
 
-func pidExists(pid int) error {
-	return syscall.Kill(pid, 0)
+func signalSIGSTOP(p *os.Process) error {
+	return p.Signal(syscall.SIGSTOP)
 }
 
-func isPIDGone(err error) bool {
-	return errors.Is(err, syscall.ESRCH)
+func signalSIGCONT(p *os.Process) error {
+	return p.Signal(syscall.SIGCONT)
 }
 
-func killPID(pid int) {
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+// readPIDState 读取 /proc/<pid>/stat 的单字节状态码；进程已不存在时返回 (0, false)。
+func readPIDState(pid int) (byte, bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	s := string(raw)
+	idx := strings.LastIndex(s, ") ")
+	if idx < 0 || idx+2 >= len(s) {
+		return 0, false
+	}
+	return s[idx+2], true
+}
+
+// isPIDActive 判断进程是否仍在执行工作（排除已回收不存在以及已停止的 Z/X 僵尸态）。
+func isPIDActive(pid int) bool {
+	state, ok := readPIDState(pid)
+	if !ok {
+		return false
+	}
+	return state != 'Z' && state != 'X'
+}
+
+func isPIDZombie(pid int) bool {
+	state, ok := readPIDState(pid)
+	return ok && state == 'Z'
+}
+
+func isNoChildError(err error) bool {
+	return errors.Is(err, unix.ECHILD)
 }
 
 func isBrokenPipe(err error) bool {
