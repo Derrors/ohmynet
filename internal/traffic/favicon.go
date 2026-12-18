@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/netx"
@@ -115,6 +116,12 @@ type faviconInflight struct {
 	err  error
 }
 
+type faviconLedgerEntry struct {
+	stem     string
+	size     int64
+	cachedAt time.Time
+}
+
 type faviconProxy struct {
 	cacheDir      string
 	netMgr        *netx.Manager
@@ -135,12 +142,20 @@ type faviconProxy struct {
 	failed   map[string]time.Time
 	rateHits []time.Time
 	inflight map[string]*faviconInflight
-	diskMu   sync.Mutex
 
-	// beforeFinishHook 仅供同包测试在关闭 call.done 与 wg.Done 之前阻塞抓取协程，确定性验证 Stop 等待逻辑。
-	beforeFinishHook func()
-	// onInflightJoinHook 仅供同包测试在第二个调用方挂入已有单飞请求后发出确定性同步信号，替代固定 sleep。
-	onInflightJoinHook func()
+	clearGen     atomic.Uint64
+	diskMu       sync.RWMutex
+	ledgerLoaded bool
+	ledger       map[string]*faviconLedgerEntry
+	ledgerBytes  int64
+
+	// 以下钩子仅在同包测试中用于确定性并发屏障与 I/O 计数；生产路径均保持默认实现或 nil。
+	beforeFinishHook       func()
+	onInflightJoinHook     func()
+	beforeExpireDeleteHook func()
+	readDirFn              func(string) ([]os.DirEntry, error)
+	readFileFn             func(string) ([]byte, error)
+	atomicWriteFn          func(string, []byte) error
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -191,6 +206,10 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 		cancel:        pCancel,
 		failed:        make(map[string]time.Time),
 		inflight:      make(map[string]*faviconInflight),
+		ledger:        make(map[string]*faviconLedgerEntry),
+		readDirFn:     os.ReadDir,
+		readFileFn:    os.ReadFile,
+		atomicWriteFn: atomicWriteFile,
 	}
 }
 
@@ -262,18 +281,24 @@ func normalizeFaviconDomain(raw string) (string, error) {
 	return d, nil
 }
 
-// ClearCache 清空磁盘缓存目录与内存失败冷却表（关闭 favicon 代理时调用）。
+// ClearCache 清空磁盘缓存目录、内存账本与失败冷却表（关闭 favicon 代理时调用）。
+// 递增 clearGen 代次，阻止清空前已在途的旧上游抓取回写已清空的旧缓存。
 func (p *faviconProxy) ClearCache() {
 	p.mu.Lock()
 	clear(p.failed)
 	p.mu.Unlock()
 
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
+	p.clearGen.Add(1)
+	p.ledger = make(map[string]*faviconLedgerEntry)
+	p.ledgerBytes = 0
+	p.ledgerLoaded = true
+
 	if p.cacheDir == "" {
 		return
 	}
-	p.diskMu.Lock()
-	defer p.diskMu.Unlock()
-	entries, err := os.ReadDir(p.cacheDir)
+	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
 		return
 	}
@@ -343,6 +368,7 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 		return nil, &FaviconRateLimitError{RetryAfterSeconds: retryAfterSec}
 	}
 
+	startGen := p.clearGen.Load()
 	call := &faviconInflight{done: make(chan struct{})}
 	p.inflight[cacheKey] = call
 	p.wg.Add(1)
@@ -361,13 +387,13 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 		p.mu.Lock()
 		delete(p.inflight, cacheKey)
-		if fetchErr != nil && !errors.Is(fetchErr, context.Canceled) {
+		if fetchErr != nil && !errors.Is(fetchErr, context.Canceled) && p.clearGen.Load() == startGen && !p.closed {
 			p.failed[cacheKey] = p.now().Add(p.failCooldown)
 		}
 		p.mu.Unlock()
 
 		if fetchErr == nil && res != nil {
-			p.writeDiskCache(prov, domain, res.Data, res.ContentType)
+			p.writeDiskCache(prov, domain, res.Data, res.ContentType, startGen)
 		}
 
 		call.res = res
@@ -494,66 +520,127 @@ func (p *faviconProxy) readDiskCache(provider, domain string) (*FaviconResult, b
 	binPath := filepath.Join(p.cacheDir, stem+".bin")
 	metaPath := filepath.Join(p.cacheDir, stem+".meta")
 
+	// 1. 读命中路径仅持读锁，允许并发读取同一或不同域名图标。
+	p.diskMu.RLock()
+	res, expired, ok := p.readDiskFilesLocked(binPath, metaPath)
+	p.diskMu.RUnlock()
+	if ok {
+		return res, true
+	}
+	if !expired {
+		return nil, false
+	}
+
+	if hook := p.beforeExpireDeleteHook; hook != nil {
+		hook()
+	}
+
+	// 2. 从读切换到删除必须重新核验：若并发写路径刚替换为新鲜缓存，则不得误删。
 	p.diskMu.Lock()
 	defer p.diskMu.Unlock()
-
-	rawMeta, err := os.ReadFile(metaPath)
-	if err != nil {
+	freshRes, stillExpired, freshOK := p.readDiskFilesLocked(binPath, metaPath)
+	if freshOK {
+		return freshRes, true
+	}
+	if !stillExpired {
 		return nil, false
+	}
+	_ = os.Remove(binPath)
+	_ = os.Remove(metaPath)
+	if p.ledgerLoaded {
+		p.removeLedgerEntryLocked(stem)
+	}
+	return nil, false
+}
+
+func (p *faviconProxy) readDiskFilesLocked(binPath, metaPath string) (res *FaviconResult, expired bool, ok bool) {
+	rawMeta, err := p.readFileFn(metaPath)
+	if err != nil {
+		return nil, false, false
 	}
 	var meta faviconCacheMeta
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	cachedAt := time.Unix(meta.CachedAt, 0)
 	if p.now().Sub(cachedAt) > p.cacheTTL {
-		_ = os.Remove(binPath)
-		_ = os.Remove(metaPath)
-		return nil, false
+		return nil, true, false
 	}
 	if !isAllowedFaviconContentType(meta.ContentType) {
-		return nil, false
+		return nil, false, false
 	}
-	data, err := os.ReadFile(binPath)
+	data, err := p.readFileFn(binPath)
 	if err != nil || len(data) == 0 || len(data) > faviconMaxBodyBytes {
-		return nil, false
+		return nil, false, false
 	}
 	return &FaviconResult{
 		Data:        data,
 		ContentType: meta.ContentType,
 		FromCache:   true,
-	}, true
+	}, false, true
 }
 
-func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, contentType string) {
+func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, contentType string, expectedGen uint64) {
 	if p.cacheDir == "" || len(data) == 0 || len(data) > faviconMaxBodyBytes {
 		return
 	}
 	p.diskMu.Lock()
 	defer p.diskMu.Unlock()
 
+	// 若清空缓存发生在本次上游抓取启动之后，拒绝把旧结果重新发布到磁盘缓存。
+	if p.clearGen.Load() != expectedGen {
+		return
+	}
 	if err := os.MkdirAll(p.cacheDir, 0o700); err != nil {
 		return
 	}
+	p.ensureLedgerLoadedLocked()
+
 	stem := faviconCacheStem(provider, domain)
 	binPath := filepath.Join(p.cacheDir, stem+".bin")
 	metaPath := filepath.Join(p.cacheDir, stem+".meta")
+	nowSec := p.now().Unix()
 
 	metaBytes, err := json.Marshal(faviconCacheMeta{
 		ContentType: contentType,
-		CachedAt:    p.now().Unix(),
+		CachedAt:    nowSec,
 	})
 	if err != nil {
 		return
 	}
-	if err := atomicWriteFile(binPath, data); err != nil {
+	if err := p.atomicWriteFn(binPath, data); err != nil {
 		return
 	}
-	if err := atomicWriteFile(metaPath, metaBytes); err != nil {
+	if err := p.atomicWriteFn(metaPath, metaBytes); err != nil {
+		// 两文件写入中途失败：清理已写入的 .bin 与可能残留的旧 .meta，并同步移除账本项以保账实一致。
 		_ = os.Remove(binPath)
+		_ = os.Remove(metaPath)
+		p.removeLedgerEntryLocked(stem)
 		return
 	}
-	p.pruneDiskCacheLocked()
+
+	// 稳态仅对该项做 O(1) 增量账本更新，绝不触发全目录 ReadDir 或全量 .meta 读取。
+	newSize := int64(len(data)) + int64(len(metaBytes))
+	if prev, exists := p.ledger[stem]; exists {
+		p.ledgerBytes -= prev.size
+	}
+	p.ledger[stem] = &faviconLedgerEntry{
+		stem:     stem,
+		size:     newSize,
+		cachedAt: time.Unix(nowSec, 0),
+	}
+	p.ledgerBytes += newSize
+	p.pruneLedgerLocked()
+}
+
+func (p *faviconProxy) removeLedgerEntryLocked(stem string) {
+	if prev, exists := p.ledger[stem]; exists {
+		p.ledgerBytes -= prev.size
+		if p.ledgerBytes < 0 {
+			p.ledgerBytes = 0
+		}
+		delete(p.ledger, stem)
+	}
 }
 
 func atomicWriteFile(path string, data []byte) error {
@@ -582,68 +669,117 @@ func atomicWriteFile(path string, data []byte) error {
 	return nil
 }
 
-func (p *faviconProxy) pruneDiskCacheLocked() {
-	entries, err := os.ReadDir(p.cacheDir)
+// ensureLedgerLoadedLocked 仅在首次写盘或重启恢复时扫描一次目录，清理上次异常中断遗留的临时文件
+// 与单边孤儿文件（仅 .bin 或仅 .meta），重建有界磁盘账本并按 TTL/容量收敛。
+func (p *faviconProxy) ensureLedgerLoadedLocked() {
+	if p.ledgerLoaded {
+		return
+	}
+	p.ledger = make(map[string]*faviconLedgerEntry)
+	p.ledgerBytes = 0
+	p.ledgerLoaded = true
+
+	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
 		return
 	}
-	type cacheItem struct {
-		stem     string
-		size     int64
-		cachedAt time.Time
-	}
-	byStem := make(map[string]*cacheItem)
-	var totalBytes int64
-	now := p.now()
 
+	type scannedPair struct {
+		hasBin   bool
+		hasMeta  bool
+		binSize  int64
+		metaSize int64
+		cachedAt time.Time
+		valid    bool
+	}
+	byStem := make(map[string]*scannedPair)
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
 		}
 		name := ent.Name()
+		if strings.HasPrefix(name, ".fav-") {
+			_ = os.Remove(filepath.Join(p.cacheDir, name))
+			continue
+		}
 		var stem string
+		var isBin, isMeta bool
 		switch {
 		case strings.HasSuffix(name, ".bin"):
 			stem = strings.TrimSuffix(name, ".bin")
+			isBin = true
 		case strings.HasSuffix(name, ".meta"):
 			stem = strings.TrimSuffix(name, ".meta")
+			isMeta = true
 		default:
 			continue
 		}
-		info, err := ent.Info()
-		if err != nil {
+		info, infoErr := ent.Info()
+		if infoErr != nil {
 			continue
 		}
-		it, ok := byStem[stem]
-		if !ok {
-			it = &cacheItem{stem: stem, cachedAt: info.ModTime()}
-			byStem[stem] = it
+		sp := byStem[stem]
+		if sp == nil {
+			sp = &scannedPair{cachedAt: info.ModTime()}
+			byStem[stem] = sp
 		}
-		it.size += info.Size()
-		totalBytes += info.Size()
-		if strings.HasSuffix(name, ".meta") {
-			if raw, rErr := os.ReadFile(filepath.Join(p.cacheDir, name)); rErr == nil {
+		if isBin {
+			sp.hasBin = true
+			sp.binSize = info.Size()
+		}
+		if isMeta {
+			sp.hasMeta = true
+			sp.metaSize = info.Size()
+			if raw, rErr := p.readFileFn(filepath.Join(p.cacheDir, name)); rErr == nil {
 				var m faviconCacheMeta
-				if json.Unmarshal(raw, &m) == nil && m.CachedAt > 0 {
-					it.cachedAt = time.Unix(m.CachedAt, 0)
+				if json.Unmarshal(raw, &m) == nil && m.CachedAt > 0 && isAllowedFaviconContentType(m.ContentType) {
+					sp.cachedAt = time.Unix(m.CachedAt, 0)
+					sp.valid = true
 				}
 			}
 		}
 	}
 
-	// 先清理过期项，再按最旧时间淘汰直到总大小 <= maxCacheBytes
-	active := make([]*cacheItem, 0, len(byStem))
-	for _, it := range byStem {
-		if now.Sub(it.cachedAt) > p.cacheTTL {
-			_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".bin"))
-			_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".meta"))
-			totalBytes -= it.size
+	for stem, sp := range byStem {
+		if !sp.hasBin || !sp.hasMeta || !sp.valid || sp.binSize <= 0 || sp.binSize > faviconMaxBodyBytes {
+			// 清理上次中断遗留的单边孤儿文件或损坏元数据，确保账实一致。
+			_ = os.Remove(filepath.Join(p.cacheDir, stem+".bin"))
+			_ = os.Remove(filepath.Join(p.cacheDir, stem+".meta"))
 			continue
 		}
-		active = append(active, it)
+		sz := sp.binSize + sp.metaSize
+		p.ledger[stem] = &faviconLedgerEntry{
+			stem:     stem,
+			size:     sz,
+			cachedAt: sp.cachedAt,
+		}
+		p.ledgerBytes += sz
 	}
-	if totalBytes <= p.maxCacheBytes {
+
+	p.pruneLedgerLocked()
+}
+
+// pruneLedgerLocked 基于内存账本执行「先清过期、超限再按最旧时间确定性淘汰」，不触发目录遍历。
+func (p *faviconProxy) pruneLedgerLocked() {
+	now := p.now()
+	for stem, it := range p.ledger {
+		if now.Sub(it.cachedAt) > p.cacheTTL {
+			_ = os.Remove(filepath.Join(p.cacheDir, stem+".bin"))
+			_ = os.Remove(filepath.Join(p.cacheDir, stem+".meta"))
+			p.ledgerBytes -= it.size
+			delete(p.ledger, stem)
+		}
+	}
+	if p.ledgerBytes < 0 {
+		p.ledgerBytes = 0
+	}
+	if p.ledgerBytes <= p.maxCacheBytes {
 		return
+	}
+
+	active := make([]*faviconLedgerEntry, 0, len(p.ledger))
+	for _, it := range p.ledger {
+		active = append(active, it)
 	}
 	sort.Slice(active, func(i, j int) bool {
 		if !active[i].cachedAt.Equal(active[j].cachedAt) {
@@ -652,11 +788,15 @@ func (p *faviconProxy) pruneDiskCacheLocked() {
 		return active[i].stem < active[j].stem
 	})
 	for _, it := range active {
-		if totalBytes <= p.maxCacheBytes {
+		if p.ledgerBytes <= p.maxCacheBytes {
 			break
 		}
 		_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".bin"))
 		_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".meta"))
-		totalBytes -= it.size
+		p.ledgerBytes -= it.size
+		delete(p.ledger, it.stem)
+	}
+	if p.ledgerBytes < 0 {
+		p.ledgerBytes = 0
 	}
 }
