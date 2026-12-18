@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,11 +17,35 @@ import (
 )
 
 func ScanContent(path, content string) []Violation {
-	return scanContentWithPolicy(path, content, 1, policyStrictFixture, nil)
+	var rep ScanReport
+	emitScanContentWithPolicy(path, content, 1, policyStrictFixture, nil, rep.record)
+	return rep.Samples
 }
 
 func ScanGeneralText(path, content string) []Violation {
-	return scanContentWithPolicy(path, content, 1, policyGeneralText, nil)
+	var rep ScanReport
+	emitScanContentWithPolicy(path, content, 1, policyGeneralText, nil, rep.record)
+	return rep.Samples
+}
+
+func ScanGoTestFile(path string, src []byte) ([]Violation, error) {
+	var rep ScanReport
+	if err := emitGoTestFile(path, src, rep.record); err != nil {
+		return nil, err
+	}
+	return rep.Samples, nil
+}
+
+func ScanTSTestFile(path string, src []byte) []Violation {
+	var rep ScanReport
+	emitTSTestFile(path, src, rep.record)
+	return rep.Samples
+}
+
+func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
+	var rep ScanReport
+	emitPrivateKeys(path, raw, isGoTestFile, rep.record)
+	return rep.Samples
 }
 
 func TestScanContentDetectsNonReservedIPsAndRealMACs(t *testing.T) {
@@ -597,7 +622,147 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		}
 	})
 
-	// 5. 诊断值独立拷贝且限制长度，短样本不钉住大窗口底层字节数组。
+	// 5. Go 测试、TS 测试与私钥头三条整文件分支均直接流式写入同一个有界 sink（不预建整文件诊断切片、超限只计数不复制）。
+	t.Run("bounded_sink_streams_go_ts_and_private_keys_without_intermediate_buffering", func(t *testing.T) {
+		const (
+			wantTotal = 12
+			sampleCap = 3
+		)
+
+		var goLines []string
+		goLines = append(goLines, "package sample_test", "func TestMany() {")
+		for i := 1; i <= wantTotal; i++ {
+			goLines = append(goLines, fmt.Sprintf("\t_ = `10.0.0.%d`", i))
+		}
+		goLines = append(goLines, "}")
+		goSrc := []byte(strings.Join(goLines, "\n") + "\n")
+
+		var tsLines []string
+		tsLines = append(tsLines, "export const items = [")
+		for i := 1; i <= wantTotal; i++ {
+			tsLines = append(tsLines, fmt.Sprintf("  { ip: \"10.0.1.%d\" },", i))
+		}
+		tsLines = append(tsLines, "];")
+		tsSrc := []byte(strings.Join(tsLines, "\n") + "\n")
+
+		var keyTSLines []string
+		for i := 1; i <= wantTotal; i++ {
+			keyTSLines = append(keyTSLines, fmt.Sprintf("export const k%d = \"-----BEGIN PRIVATE KEY-----\";", i))
+		}
+		keyTSSrc := []byte(strings.Join(keyTSLines, "\n") + "\n")
+
+		var keyGoLines []string
+		keyGoLines = append(keyGoLines, "package keysample_test", "func TestKeys() {")
+		for i := 1; i <= wantTotal; i++ {
+			keyGoLines = append(keyGoLines, "\t_ = \"-----BEGIN OPENSSH PRIVATE KEY-----\"")
+		}
+		keyGoLines = append(keyGoLines, "}")
+		keyGoSrc := []byte(strings.Join(keyGoLines, "\n") + "\n")
+
+		verifyBoundedPath := func(t *testing.T, filename string, src []byte, wantKind string, directEmit func(emit func(Violation)) error) {
+			t.Helper()
+
+			// 1) 直接流式回调验证：每条匹配立即落入有界 sink，样本数全程不超过 sampleCap，达到上限后底层切片不再扩容。
+			rep := ScanReport{SampleLimit: sampleCap}
+			seenCallbacks := 0
+			var capAtLimit int
+			var dataPtrAtLimit *Violation
+			sink := func(v Violation) {
+				seenCallbacks++
+				rep.record(v)
+				if len(rep.Samples) > sampleCap {
+					t.Fatalf("retained samples exceeded cap %d at callback #%d: len=%d", sampleCap, seenCallbacks, len(rep.Samples))
+				}
+				if seenCallbacks == sampleCap {
+					capAtLimit = cap(rep.Samples)
+					dataPtrAtLimit = unsafe.SliceData(rep.Samples)
+				} else if seenCallbacks > sampleCap {
+					if cap(rep.Samples) != capAtLimit || unsafe.SliceData(rep.Samples) != dataPtrAtLimit {
+						t.Fatalf("Samples backing storage grew after reaching sample limit at callback #%d", seenCallbacks)
+					}
+				}
+			}
+			if err := directEmit(sink); err != nil {
+				t.Fatalf("direct emit %s: %v", filename, err)
+			}
+			if seenCallbacks != wantTotal || rep.TotalViolations != wantTotal || len(rep.Samples) != sampleCap || !rep.Truncated {
+				t.Fatalf("direct emit %s: expected callbacks=%d total=%d samples=%d truncated=true, got callbacks=%d rep=%+v",
+					filename, wantTotal, wantTotal, sampleCap, seenCallbacks, rep)
+			}
+			srcBase := uintptr(unsafe.Pointer(unsafe.SliceData(src)))
+			srcEnd := srcBase + uintptr(len(src))
+			for _, item := range rep.Samples {
+				if item.Kind != wantKind {
+					t.Fatalf("expected kind %q, got %+v", wantKind, item)
+				}
+				if len(item.Value) > defaultMaxDiagnosticValueBytes+3 {
+					t.Fatalf("retained value exceeded bound: %q", item.Value)
+				}
+				valPtr := uintptr(unsafe.Pointer(unsafe.StringData(item.Value)))
+				if valPtr >= srcBase && valPtr < srcEnd {
+					t.Fatalf("retained diagnostic value %q still aliases input buffer", item.Value)
+				}
+			}
+
+			// 2) 端到端目录扫描与 CLI 输出验证：精确总数、限量样本、截断提示与非零退出码。
+			tmp := t.TempDir()
+			if err := os.WriteFile(filepath.Join(tmp, filename), src, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lim := scanLimits{
+				streamChunkBytes:     256,
+				streamTailMargin:     64,
+				maxStreamFileBytes:   64 * 1024,
+				maxASTFileBytes:      64 * 1024,
+				maxDiagnosticSamples: sampleCap,
+			}
+			rootRep, err := scanRootsWithLimits([]string{tmp}, lim)
+			if err != nil {
+				t.Fatalf("scanRootsWithLimits(%s): %v", filename, err)
+			}
+			if rootRep.FilesChecked != 1 || rootRep.TotalViolations != wantTotal || len(rootRep.Samples) != sampleCap || !rootRep.Truncated {
+				t.Fatalf("scanRootsWithLimits(%s): expected files=1 total=%d samples=%d truncated=true, got %+v",
+					filename, wantTotal, sampleCap, rootRep)
+			}
+			var outBuf, errBuf bytes.Buffer
+			if code := writeScanResult(&outBuf, &errBuf, rootRep); code != 1 {
+				t.Fatalf("expected non-zero exit 1 for %s, got %d", filename, code)
+			}
+			errText := errBuf.String()
+			if !strings.Contains(errText, "truncated: showing 3 of 12 total privacy violation(s) (sample limit=3)") {
+				t.Fatalf("missing truncation notice for %s:\n%s", filename, errText)
+			}
+			if !strings.Contains(errText, "FAIL: 12 privacy violation(s) found across 1 file(s)") {
+				t.Fatalf("missing exact total count for %s:\n%s", filename, errText)
+			}
+		}
+
+		t.Run("go_test_file_12_matches_cap_3", func(t *testing.T) {
+			verifyBoundedPath(t, "many_test.go", goSrc, "ipv4", func(emit func(Violation)) error {
+				return emitGoTestFile("many_test.go", goSrc, emit)
+			})
+		})
+		t.Run("ts_test_file_12_matches_cap_3", func(t *testing.T) {
+			verifyBoundedPath(t, "many.test.tsx", tsSrc, "ipv4", func(emit func(Violation)) error {
+				emitTSTestFile("many.test.tsx", tsSrc, emit)
+				return nil
+			})
+		})
+		t.Run("private_keys_payloadless_12_matches_cap_3", func(t *testing.T) {
+			verifyBoundedPath(t, "keys.test.tsx", keyTSSrc, "private-key", func(emit func(Violation)) error {
+				emitPrivateKeys("keys.test.tsx", keyTSSrc, false, emit)
+				return nil
+			})
+		})
+		t.Run("private_keys_go_test_typed_12_matches_cap_3", func(t *testing.T) {
+			verifyBoundedPath(t, "keys_test.go", keyGoSrc, "private-key", func(emit func(Violation)) error {
+				emitPrivateKeys("keys_test.go", keyGoSrc, true, emit)
+				return nil
+			})
+		})
+	})
+
+	// 6. 诊断值独立拷贝且限制长度，短样本不钉住大窗口底层字节数组。
 	t.Run("diagnostic_value_cloned_and_bounded", func(t *testing.T) {
 		bigWindow := strings.Repeat("x", 64*1024) + "10.20.30.40" + strings.Repeat("y", 1024)
 		sub := bigWindow[64*1024 : 64*1024+len("10.20.30.40")]
@@ -615,7 +780,7 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		}
 	})
 
-	// 6. UUID 前缀 O(1) 定长校验：同一行大量 UUID 不触发误报，紧随其后的裸 MAC 精确命中。
+	// 7. UUID 前缀 O(1) 定长校验：同一行大量 UUID 不触发误报，紧随其后的裸 MAC 精确命中。
 	t.Run("uuid_prefix_o1_window_handles_many_uuids_and_bare_mac", func(t *testing.T) {
 		if !isUUIDPrefix24("11111111-2222-3333-4444-") {
 			t.Fatal("expected valid 24-byte UUID prefix accepted")
