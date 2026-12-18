@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 )
 
 const defaultMaxDiagnosticValueBytes = 128
@@ -520,19 +522,25 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		return absEnd > minEmitEnd && absEnd <= maxEmitEnd
 	}
 
-	// 1. 逐个前向扫描窗口内所有 MAC 形态（不预建 FindAll 索引切片），收集供 IPv6 去重的 macAllInWindow，
-	// 仅对落入发射区间的结果去重上报（macEmitted）。
-	macAllInWindow := make(map[string]bool)
-	macEmitted := make(map[string]bool)
-	checkMAC := func(val string, end int) {
-		macAllInWindow[val] = true
+	// 1. 逐个前向扫描窗口内所有 MAC 形态（不预建 FindAll 索引切片），按窗口内逻辑起止位置去重：
+	//    - macSpansInWindow 供后续 IPv6 扫描排除同一位置的冒号 MAC；
+	//    - macEmittedSpans 按逻辑位置防止同一位置被重复上报，不同位置出现相同 MAC 则均按位置精确计数（不受分块边界影响）。
+	type matchSpan struct {
+		start int
+		end   int
+	}
+	macSpansInWindow := make(map[matchSpan]bool)
+	macEmittedSpans := make(map[matchSpan]bool)
+	checkMAC := func(val string, start, end int) {
+		span := matchSpan{start: start, end: end}
+		macSpansInWindow[span] = true
 		if !inEmitWindow(end) {
 			return
 		}
-		if macEmitted[val] {
+		if macEmittedSpans[span] {
 			return
 		}
-		macEmitted[val] = true
+		macEmittedSpans[span] = true
 		ok := IsAllowedFixtureMAC(val)
 		if !ok && policy == policyTestVector {
 			ok = isAllowedTestNonFixtureMAC(val)
@@ -565,7 +573,7 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		if end < len(line) && isASCIIHex(line[end]) {
 			continue
 		}
-		checkMAC(line[start:end], end)
+		checkMAC(line[start:end], start, end)
 	}
 	for pos := 0; pos < len(line); {
 		idx := macNoSepPattern.FindStringSubmatchIndex(line[pos:])
@@ -592,7 +600,7 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 		if start >= 24 && isUUIDPrefix24(line[start-24:start]) {
 			continue
 		}
-		checkMAC(val, end)
+		checkMAC(val, start, end)
 	}
 
 	// 2. IPv4 逐个前向匹配：前边界排除数字或点号，尾边界排除紧跟数字或「点后面跟数字」。
@@ -664,7 +672,7 @@ func emitScanLineWindowWithPolicy(path string, lineNo int, line string, baseOff,
 			continue
 		}
 		val := line[start:end]
-		if macAllInWindow[val] || clockTimePattern.MatchString(val) {
+		if macSpansInWindow[matchSpan{start: start, end: end}] || clockTimePattern.MatchString(val) {
 			continue
 		}
 		if !strings.Contains(val, "::") && strings.Count(val, ":") < 3 {
@@ -1225,19 +1233,27 @@ func indexEndMarkerFold(s string) int {
 	return -1
 }
 
-func isPayloadSepAt(s string, i int) bool {
-	switch s[i] {
-	case ' ', '\t', '\r', '\n', '\v', '\f':
-		return true
-	case '\\':
-		if i+1 < len(s) {
-			switch s[i+1] {
-			case 'n', 'r', 't':
-				return true
+func payloadSepLenAt(s string, i int) int {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		switch b {
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			return 1
+		case '\\':
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case 'n', 'r', 't':
+					return 2
+				}
 			}
 		}
+		return 0
 	}
-	return false
+	r, size := utf8.DecodeRuneInString(s[i:])
+	if unicode.IsSpace(r) {
+		return size
+	}
+	return 0
 }
 
 func hasRealKeyPayloadInSegment(seg string, stats *privateKeyScanStats) bool {
@@ -1250,17 +1266,21 @@ func hasRealKeyPayloadInSegment(seg string, stats *privateKeyScanStats) bool {
 		stats.payloadBytesScanned += len(seg)
 	}
 	for i := 0; i < len(seg); {
-		if isPayloadSepAt(seg, i) {
-			if seg[i] == '\\' && i+1 < len(seg) {
-				i += 2
-			} else {
-				i++
-			}
+		if sepLen := payloadSepLenAt(seg, i); sepLen > 0 {
+			i += sepLen
 			continue
 		}
 		start := i
-		for i < len(seg) && !isPayloadSepAt(seg, i) {
-			i++
+		for i < len(seg) {
+			if payloadSepLenAt(seg, i) > 0 {
+				break
+			}
+			if seg[i] < utf8.RuneSelf {
+				i++
+			} else {
+				_, size := utf8.DecodeRuneInString(seg[i:])
+				i += size
+			}
 		}
 		tok := strings.Trim(seg[start:i], "\"'`\\,;)}]")
 		if !base64KeyPayloadPattern.MatchString(tok) {

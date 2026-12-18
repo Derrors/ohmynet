@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -1045,6 +1046,110 @@ func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
 		v := ScanContent("uuids.txt", b.String())
 		if len(v) != 1 || v[0].Kind != "mac" || v[0].Value != "A4B1C2D3E4F5" {
 			t.Fatalf("expected exactly 1 bare MAC violation after 200 UUIDs, got %+v", v)
+		}
+	})
+
+	// 8. 同一行重复 MAC 按逻辑位置计数：无论落在同一窗口还是跨窗口，总数恒定为 2，且跨重叠边界的单次出现绝不重复计数。
+	t.Run("duplicate_mac_count_is_position_based_and_chunk_invariant", func(t *testing.T) {
+		smallLim := scanLimits{
+			streamChunkBytes:     128,
+			streamTailMargin:     32,
+			maxStreamFileBytes:   64 * 1024,
+			maxASTFileBytes:      64 * 1024,
+			maxDiagnosticSamples: 10,
+		}
+		const dupMAC = "aa:bb:cc:dd:ee:ff"
+
+		for _, spacing := range []int{4, 200} {
+			line := dupMAC + strings.Repeat(" ", spacing) + dupMAC
+			cases := []struct {
+				name     string
+				filename string
+				body     string
+			}{
+				{
+					name:     fmt.Sprintf("go_test_spacing_%d", spacing),
+					filename: "dup_mac_test.go",
+					body:     "package dup_test\nfunc TestDup() {\n\t_ = `" + line + "`\n}\n",
+				},
+				{
+					name:     fmt.Sprintf("ts_test_spacing_%d", spacing),
+					filename: "dup_mac.test.tsx",
+					body:     "export const fixture = { raw: \"" + line + "\" };\n",
+				},
+				{
+					name:     fmt.Sprintf("general_text_spacing_%d", spacing),
+					filename: "dup_mac.md",
+					body:     line + "\n",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tmp := t.TempDir()
+					if err := os.WriteFile(filepath.Join(tmp, tc.filename), []byte(tc.body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					rep, err := scanRootsWithLimits([]string{tmp}, smallLim)
+					if err != nil {
+						t.Fatalf("scanRootsWithLimits(%s): %v", tc.filename, err)
+					}
+					if rep.TotalViolations != 2 || len(rep.Samples) != 2 {
+						t.Fatalf("%s (spacing=%d): expected exactly 2 position-based MAC violations, got %+v",
+							tc.filename, spacing, rep)
+					}
+					for _, s := range rep.Samples {
+						if s.Kind != "mac" || s.Value != dupMAC {
+							t.Fatalf("%s: unexpected violation %+v", tc.filename, s)
+						}
+					}
+				})
+			}
+		}
+
+		// 单个 MAC 跨窗口重叠边界（96 字节发射边界）时只计 1 次，不被两个窗口或 IPv6 规则重复计数。
+		straddle := strings.Repeat(" ", 88) + dupMAC + strings.Repeat(" ", 80)
+		tmp := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmp, "straddle.md"), []byte(straddle+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := scanRootsWithLimits([]string{tmp}, smallLim)
+		if err != nil {
+			t.Fatalf("scanRootsWithLimits(straddle.md): %v", err)
+		}
+		if rep.TotalViolations != 1 || len(rep.Samples) != 1 || rep.Samples[0].Kind != "mac" {
+			t.Fatalf("expected exactly 1 MAC violation on straddling token, got %+v", rep)
+		}
+	})
+
+	// 9. 前向载荷分词保持与 strings.Fields 等价的 Unicode 空白语义（含 ASCII 快路径与 \u00a0/\u2003/\u3000），仅用无敏感合成串。
+	t.Run("payload_tokenization_preserves_unicode_whitespace_semantics", func(t *testing.T) {
+		// 24 字节全合成 Base64（重复 'x'，解码后 18 字节 >= 16，且自身长度 < 32，专门验证分词后解码分支）。
+		synthetic24 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'x'}, 18))
+		// 20 字节全合成重复 'a'（解码后 15 字节 < 16 且长度 < 32，不应触发，但若未按 Unicode 空白拆分则会拼成 >=32 字节误报）。
+		short20 := strings.Repeat("a", 20)
+
+		cases := []struct {
+			name string
+			seg  string
+			want bool
+		}{
+			{name: "ideographic_space_splits_valid_synthetic_token", seg: "x\u3000" + synthetic24, want: true},
+			{name: "nbsp_and_em_space_split_valid_synthetic_token", seg: "x\u00a0" + synthetic24 + "\u2003y", want: true},
+			{name: "ideographic_space_prevents_merging_short_tokens_over_32", seg: "tag\u3000" + short20 + "\u3000tag", want: false},
+			{name: "unicode_spaces_only_placeholders", seg: "TEST\u3000PLACEHOLDER\u00a0ONLY", want: false},
+			{name: "escaped_newlines_and_tabs", seg: "\\n" + synthetic24 + "\\t", want: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var stats privateKeyScanStats
+				got := hasRealKeyPayloadInSegment(tc.seg, &stats)
+				if got != tc.want {
+					t.Fatalf("hasRealKeyPayloadInSegment(%q) = %v, want %v", tc.seg, got, tc.want)
+				}
+				if stats.payloadBytesScanned != len(tc.seg) {
+					t.Fatalf("expected single forward pass of %d bytes, got %d", len(tc.seg), stats.payloadBytesScanned)
+				}
+			})
 		}
 	})
 }
