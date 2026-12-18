@@ -666,6 +666,118 @@ func TestRealtimeMinuteBucketCachingAndPruneBoundaries(t *testing.T) {
 	})
 }
 
+// TestRealtimeStoreClockCorrectionEvictsFutureBucketsAtCapacity 验证：
+//  1. 生产默认 180 分钟 / 240 桶上限下，先积累 181 个未来一天偏斜桶再校时并写入 70 个当前分钟，
+//     未来桶被一次性淘汰而不挤占容量池，TodayDelta 精确为 770/1610，趋势仅含有效当前窗口且摘要不变；
+//  2. 小于窗口宽度的未来偏斜（+2h 积累 120 个未来桶）在后续触及 240 桶上限时同样优先淘汰未来桶，
+//     保留全部当前有效分钟；
+//  3. 校时后真正早于窗口下界的乱序旧样本仍被拒绝。
+func TestRealtimeStoreClockCorrectionEvictsFutureBucketsAtCapacity(t *testing.T) {
+	t.Run("large_forward_skew_beyond_window_cleared_on_correction", func(t *testing.T) {
+		const instID = "inst-clock-cap"
+		store := NewStore(180, newQuietLogger()) // 生产默认 180 分钟窗口，硬上限 240 桶
+
+		baseNow := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+		curClock := baseNow.Add(24 * time.Hour)
+		store.SetClock(func() time.Time { return curClock })
+
+		// 1. 时钟超前 1 天，写入 181 个未来分钟桶（每分 1/2）。
+		futureStart := curClock.Add(-180 * time.Minute)
+		for i := 0; i < 181; i++ {
+			ts := futureStart.Add(time.Duration(i) * time.Minute)
+			store.RecordTraffic(instID, TrafficMeta{Domain: "future.example.com", Upload: 1, Download: 2}, 1, ts.UnixMilli())
+		}
+
+		// 2. 时钟校正回真实当前时间，持续写入 70 个当前分钟（每分 11/23）。
+		curClock = baseNow
+		for i := 0; i < 70; i++ {
+			ts := baseNow.Add(time.Duration(i) * time.Minute)
+			curClock = ts
+			store.RecordTraffic(instID, TrafficMeta{Domain: "real.example.com", Upload: 11, Download: 23}, 1, ts.UnixMilli())
+		}
+
+		// 3. 喂入一个早于当前窗口下界（>180m 前）的乱序旧样本，必须被拒绝入桶。
+		stale := curClock.Add(-200 * time.Minute)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "stale.example.com", Upload: 99, Download: 88}, 1, stale.UnixMilli())
+
+		up, down := store.TodayDelta(instID, curClock)
+		if up != 770 || down != 1610 {
+			t.Fatalf("TodayDelta after clock correction at capacity = (%d,%d), want (770,1610)", up, down)
+		}
+
+		trend := store.MergeTrend(instID, nil, 180, 1, curClock.UnixMilli(), 0)
+		var trendUp, trendDown int64
+		nonZeroPoints := 0
+		for _, pt := range trend {
+			if pt.Upload > 0 || pt.Download > 0 {
+				nonZeroPoints++
+				trendUp += pt.Upload
+				trendDown += pt.Download
+			}
+		}
+		if nonZeroPoints != 70 || trendUp != 770 || trendDown != 1610 {
+			t.Fatalf("MergeTrend mismatch after clock correction: points=%d up=%d down=%d, want 70/770/1610", nonZeroPoints, trendUp, trendDown)
+		}
+
+		// 确认实例内部分钟桶数仅为 70，未残留未来偏斜桶。
+		store.mu.RLock()
+		bucketCount := len(store.byInstance[instID].minutes)
+		store.mu.RUnlock()
+		if bucketCount != 70 {
+			t.Fatalf("expected 70 live minute buckets with all future-skew buckets cleared, got %d", bucketCount)
+		}
+
+		// 确认累计未刷盘摘要完全未被分钟桶清理篡改。
+		su, sd, sc := store.SummaryDelta(instID)
+		wantSumUp := int64(181*1 + 70*11 + 99)
+		wantSumDown := int64(181*2 + 70*23 + 88)
+		wantSumConns := int64(181 + 70 + 1)
+		if su != wantSumUp || sd != wantSumDown || sc != wantSumConns {
+			t.Fatalf("SummaryDelta altered unexpectedly: got (%d,%d,%d), want (%d,%d,%d)", su, sd, sc, wantSumUp, wantSumDown, wantSumConns)
+		}
+	})
+
+	t.Run("sub_window_forward_skew_evicted_before_current_minutes_at_cap", func(t *testing.T) {
+		const instID = "inst-subwindow-skew"
+		store := NewStore(180, newQuietLogger()) // 180 分钟窗口，硬上限 240 桶
+
+		baseNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		curClock := baseNow.Add(2 * time.Hour)
+		store.SetClock(func() time.Time { return curClock })
+
+		// 1. 时钟仅超前 2 小时（小于 180m 窗口），积累 120 个未来桶 [10:01 .. 12:00]。
+		for i := 1; i <= 120; i++ {
+			ts := baseNow.Add(time.Duration(i) * time.Minute)
+			store.RecordTraffic(instID, TrafficMeta{Domain: "future.example.com", Upload: 1, Download: 1}, 1, ts.UnixMilli())
+		}
+
+		// 2. 时钟校回 08:00 并写入 140 个当前有效分钟 [08:00 .. 10:19]，中途越过 240 桶上限。
+		//    未来偏斜桶应被优先淘汰，不得裁剪前 60 个有效当前分钟。
+		curStart := baseNow.Add(-2 * time.Hour)
+		for i := 0; i < 140; i++ {
+			ts := curStart.Add(time.Duration(i) * time.Minute)
+			curClock = ts
+			store.RecordTraffic(instID, TrafficMeta{Domain: "real.example.com", Upload: 10, Download: 20}, 1, ts.UnixMilli())
+		}
+
+		// 10:01..10:19 共 19 个分钟同时叠加了阶段 1（1/1）与阶段 2（10/20），
+		// 其余 121 个分钟为阶段 2（10/20）；所有严格晚于 10:19 的未来桶必须已淘汰。
+		up, down := store.TodayDelta(instID, curClock)
+		if up < 1400 || down < 2800 {
+			t.Fatalf("expected all 140 current minutes preserved (>=1400/2800), got (%d,%d)", up, down)
+		}
+		store.mu.RLock()
+		highKey := curClock.UTC().Format("2006-01-02T15:04:00")
+		for k := range store.byInstance[instID].minutes {
+			if k > highKey {
+				store.mu.RUnlock()
+				t.Fatalf("found leftover future minute bucket %q > %q after cap eviction", k, highKey)
+			}
+		}
+		store.mu.RUnlock()
+	})
+}
+
 func BenchmarkRecordTrafficSameMinuteHotPath(b *testing.B) {
 	for _, numBuckets := range []int{60, 1440} {
 		b.Run(fmt.Sprintf("buckets_%d", numBuckets), func(b *testing.B) {

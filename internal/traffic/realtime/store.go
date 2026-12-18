@@ -303,12 +303,14 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		inst.lastMinuteUnix = minuteSec
 		inst.lastMinuteKey = minuteKey
 	}
+	clockCorrected := false
 	if inst.hasHighWaterMinute {
 		cutoffSec := inst.highWaterMinute - int64(s.maxMinutes)*60
 		if minuteSec < cutoffSec {
 			// 仅当样本即将被历史高水位窗口拒绝时检查当前墙钟：
 			// 若高水位严格超前于当前墙钟，说明宿主机时钟从过快向回校正，将高水位回调至当前墙钟，
-			// 允许校正后的真实采样进入对应分钟桶；若高水位未超前于墙钟，则按乱序过期事件拒绝。
+			// 允许校正后的真实采样进入对应分钟桶并一次性淘汰范围外（含未来偏斜）分钟桶；
+			// 若高水位未超前于墙钟，则按乱序过期事件拒绝。
 			nowMin := s.nowLocked().UTC().Truncate(time.Minute).Unix()
 			if inst.highWaterMinute > nowMin {
 				if minuteSec > nowMin {
@@ -317,6 +319,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 					inst.highWaterMinute = nowMin
 				}
 				inst.hasPrunedWaterMin = false
+				clockCorrected = true
 			}
 		}
 	}
@@ -336,9 +339,12 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		mb.upload += meta.Upload
 		mb.download += meta.Download
 		mb.lastUpdated = tsMS
-		if (windowAdvanced && len(inst.minutes) > 1) || (isNewBucket && len(inst.minutes) > lim.maxMinuteBuckets) {
+		if clockCorrected || (windowAdvanced && len(inst.minutes) > 1) || (isNewBucket && len(inst.minutes) > lim.maxMinuteBuckets) {
 			s.pruneOldBucketsLocked(inst.trafficEpoch, inst.highWaterMinute)
 		}
+	} else if clockCorrected {
+		// 即使本样本仍早于回调后的新窗口下界，也立即淘汰超前未来桶，避免后续新样本触发容量上限时误删当前有效分钟。
+		s.pruneOldBucketsLocked(inst.trafficEpoch, inst.highWaterMinute)
 	}
 
 	// Domain
