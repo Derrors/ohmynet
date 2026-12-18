@@ -147,14 +147,18 @@ func (s *Store) pruneAllLocked(inst *instanceDeltas) {
 	inst.totalDeviceIPs = evictGlobalNestedMap(inst.deviceIPs, lim.maxTotalDeviceDetails, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 }
 
-func (s *Store) pruneOldBucketsLocked(minutes map[string]*minuteBucket, nowMS int64) {
-	cutoff := normalize.ToMinuteKey(time.UnixMilli(nowMS - int64(s.maxMinutes)*60*1000).UTC())
-	for k := range minutes {
-		if k < cutoff {
-			delete(minutes, k)
+func (s *Store) pruneOldBucketsLocked(epoch *trafficEpoch, highWaterSec int64) {
+	if !epoch.hasPrunedWaterMin || highWaterSec > epoch.lastPrunedWaterMin {
+		cutoff := normalize.ToMinuteKey(time.Unix(highWaterSec-int64(s.maxMinutes)*60, 0).UTC())
+		for k := range epoch.minutes {
+			if k < cutoff {
+				delete(epoch.minutes, k)
+			}
 		}
+		epoch.lastPrunedWaterMin = highWaterSec
+		epoch.hasPrunedWaterMin = true
 	}
-	evictOldestMinuteBuckets(minutes, s.limits.maxMinuteBuckets)
+	evictOldestMinuteBuckets(epoch.minutes, s.limits.maxMinuteBuckets)
 }
 
 func evictOldestMinuteBuckets(minutes map[string]*minuteBucket, maxEntries int) {

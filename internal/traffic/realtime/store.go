@@ -91,8 +91,17 @@ type ipDelta struct {
 }
 
 type trafficEpoch struct {
-	summary            summaryDelta
-	minutes            map[string]*minuteBucket
+	summary summaryDelta
+	minutes map[string]*minuteBucket
+	// 热路径分钟键缓存与保留窗口水位，随 trafficEpoch 整体替换（ClearTraffic）自动复位；
+	// 仅缓存 UTC 分钟键字符串而不缓存 *minuteBucket 指针，避免向已被减量删除或淘汰的桶写入。
+	lastMinuteUnix     int64
+	lastMinuteKey      string
+	highWaterMinute    int64
+	hasHighWaterMinute bool
+	lastPrunedWaterMin int64
+	hasPrunedWaterMin  bool
+
 	domains            map[string]*domainDelta
 	ips                map[string]*ipDelta
 	proxies            map[string]*proxyDelta
@@ -232,7 +241,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 	}
 	t := time.UnixMilli(tsMS).UTC()
 	iso := t.Format(time.RFC3339Nano)
-	minuteKey := normalize.ToMinuteKey(t)
+	minuteSec := t.Truncate(time.Minute).Unix()
 
 	chains := normalize.NormalizeChains(meta.Chains)
 	fullChain := normalize.FullChain(chains, "DIRECT")
@@ -255,16 +264,35 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 	inst.summary.connections += connections
 	inst.summary.lastUpdated = tsMS
 
-	// Minute bucket
-	mb := inst.minutes[minuteKey]
-	if mb == nil {
-		mb = &minuteBucket{}
-		inst.minutes[minuteKey] = mb
+	// Minute bucket：同一分钟复用已格式化的 UTC 键，仅在保留窗口前移或新建桶触发容量上限时执行清理。
+	var minuteKey string
+	if inst.lastMinuteKey != "" && inst.lastMinuteUnix == minuteSec {
+		minuteKey = inst.lastMinuteKey
+	} else {
+		minuteKey = normalize.ToMinuteKey(time.Unix(minuteSec, 0).UTC())
+		inst.lastMinuteUnix = minuteSec
+		inst.lastMinuteKey = minuteKey
 	}
-	mb.upload += meta.Upload
-	mb.download += meta.Download
-	mb.lastUpdated = tsMS
-	s.pruneOldBucketsLocked(inst.minutes, tsMS)
+	windowAdvanced := !inst.hasHighWaterMinute || minuteSec > inst.highWaterMinute
+	if windowAdvanced {
+		inst.highWaterMinute = minuteSec
+		inst.hasHighWaterMinute = true
+	}
+	cutoffSec := inst.highWaterMinute - int64(s.maxMinutes)*60
+	if minuteSec >= cutoffSec {
+		mb := inst.minutes[minuteKey]
+		isNewBucket := mb == nil
+		if isNewBucket {
+			mb = &minuteBucket{}
+			inst.minutes[minuteKey] = mb
+		}
+		mb.upload += meta.Upload
+		mb.download += meta.Download
+		mb.lastUpdated = tsMS
+		if (windowAdvanced && len(inst.minutes) > 1) || (isNewBucket && len(inst.minutes) > lim.maxMinuteBuckets) {
+			s.pruneOldBucketsLocked(inst.trafficEpoch, inst.highWaterMinute)
+		}
+	}
 
 	// Domain
 	weight := meta.Upload + meta.Download

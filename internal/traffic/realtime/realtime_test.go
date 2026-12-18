@@ -468,3 +468,164 @@ func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *tes
 		}
 	}
 }
+
+func TestRealtimeMinuteBucketCachingAndPruneBoundaries(t *testing.T) {
+	const instID = "inst-min-cache"
+	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("same_minute_cross_minute_and_out_of_order_samples", func(t *testing.T) {
+		store := NewStore(60, newQuietLogger())
+
+		// 同分钟多次写入（含不同秒偏移）应聚合至同一分钟桶并精确更新摘要。
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 10, Download: 20}, 1, base.Add(5*time.Second).UnixMilli())
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 15, Download: 25}, 1, base.Add(45*time.Second).UnixMilli())
+
+		// 跨分钟推进至 +65m，应精确淘汰 12:00 桶（早于 12:05 截止线）。
+		tLater := base.Add(65 * time.Minute)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 30, Download: 40}, 1, tLater.UnixMilli())
+
+		// 窗口内乱序旧样本（+30m >= cutoff 12:05）应被正常合并。
+		tInWindow := base.Add(30 * time.Minute)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 5, Download: 7}, 1, tInWindow.UnixMilli())
+
+		// 窗口外乱序旧样本（-10m < cutoff 12:05）不应复活已过期分钟桶，但摘要计数仍保持准确。
+		tOutOfWindow := base.Add(-10 * time.Minute)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 2, Download: 3}, 1, tOutOfWindow.UnixMilli())
+
+		u, d, c := store.SummaryDelta(instID)
+		if u != 62 || d != 95 || c != 5 {
+			t.Fatalf("unexpected SummaryDelta: got (%d,%d,%d), want (62,95,5)", u, d, c)
+		}
+
+		// 检查实际驻留分钟桶仅包含 12:30 与 13:05。
+		store.mu.RLock()
+		gotKeys := make([]string, 0, len(store.byInstance[instID].minutes))
+		for k := range store.byInstance[instID].minutes {
+			gotKeys = append(gotKeys, k)
+		}
+		store.mu.RUnlock()
+		if len(gotKeys) != 2 {
+			t.Fatalf("expected exactly 2 retained minute buckets, got %v", gotKeys)
+		}
+
+		gotTrend := store.MergeTrend(instID, nil, 60, 1, tLater.UnixMilli(), 0)
+		wantTrend := []TrafficTrendPoint{
+			{Time: "2026-12-16T12:30:00", Upload: 5, Download: 7},
+			{Time: "2026-12-16T13:05:00", Upload: 30, Download: 40},
+		}
+		if !reflect.DeepEqual(gotTrend, wantTrend) {
+			t.Fatalf("MergeTrend mismatch:\ngot:  %+v\nwant: %+v", gotTrend, wantTrend)
+		}
+	})
+
+	t.Run("subtract_to_zero_then_rewrite_same_minute_creates_fresh_bucket", func(t *testing.T) {
+		store := NewStore(60, newQuietLogger())
+		ts := base.Add(10 * time.Second).UnixMilli()
+		meta := TrafficMeta{Domain: "sub.example.com", IP: "203.0.113.7", Upload: 100, Download: 200}
+
+		store.RecordTraffic(instID, meta, 1, ts)
+		store.SubtractTrafficBatch(instID, []TrafficDelta{{Meta: meta, Connections: 1, TimestampMS: ts}})
+
+		if got := store.MergeTrend(instID, nil, 60, 1, base.UnixMilli(), 0); len(got) != 0 {
+			t.Fatalf("expected minute bucket removed after zero subtraction, got %+v", got)
+		}
+
+		// 再次写入同一分钟：不得命中已被删除的旧桶指针，必须重新建桶并被 MergeTrend 观测到。
+		store.RecordTraffic(instID, TrafficMeta{Domain: "sub.example.com", IP: "203.0.113.7", Upload: 11, Download: 22}, 1, base.Add(20*time.Second).UnixMilli())
+
+		u, d, c := store.SummaryDelta(instID)
+		if u != 11 || d != 22 || c != 1 {
+			t.Fatalf("unexpected SummaryDelta after rewrite: got (%d,%d,%d), want (11,22,1)", u, d, c)
+		}
+		got := store.MergeTrend(instID, nil, 60, 1, base.UnixMilli(), 0)
+		want := []TrafficTrendPoint{{Time: "2026-12-16T12:00:00", Upload: 11, Download: 22}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("MergeTrend after same-minute rewrite mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("clear_traffic_and_clear_instance_reset_high_water_and_cache", func(t *testing.T) {
+		store := NewStore(60, newQuietLogger())
+		tHigh := base.Add(120 * time.Minute)
+		tEarlier := base.Add(10 * time.Minute)
+
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 50, Download: 60}, 1, tHigh.UnixMilli())
+		store.ClearTraffic(instID)
+
+		// ClearTraffic 之后写入较早时间戳，不得被旧 epoch 的高水位拒绝。
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 7, Download: 9}, 1, tEarlier.UnixMilli())
+		got := store.MergeTrend(instID, nil, 60, 1, tEarlier.UnixMilli(), 0)
+		want := []TrafficTrendPoint{{Time: "2026-12-16T12:10:00", Upload: 7, Download: 9}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("MergeTrend after ClearTraffic mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+
+		store.ClearInstance(instID)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "a.example.com", Upload: 3, Download: 4}, 1, base.UnixMilli())
+		got = store.MergeTrend(instID, nil, 60, 1, base.UnixMilli(), 0)
+		want = []TrafficTrendPoint{{Time: "2026-12-16T12:00:00", Upload: 3, Download: 4}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("MergeTrend after ClearInstance mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("local_timezone_daily_and_utc_minute_keys_remain_consistent", func(t *testing.T) {
+		store := NewStore(24*60, newQuietLogger())
+		// 2026-12-16T15:59:10Z 与 15:59:50Z（同分钟缓存命中）属于 UTC+8 的 12-16；
+		// 2026-12-16T16:00:10Z 属于 UTC+8 的 12-17。
+		m1 := time.Date(2026, 12, 16, 15, 59, 10, 0, time.UTC)
+		m1b := time.Date(2026, 12, 16, 15, 59, 50, 0, time.UTC)
+		m2 := time.Date(2026, 12, 16, 16, 0, 10, 0, time.UTC)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "tz.example.com", Upload: 4, Download: 6}, 1, m1.UnixMilli())
+		store.RecordTraffic(instID, TrafficMeta{Domain: "tz.example.com", Upload: 6, Download: 14}, 1, m1b.UnixMilli())
+		store.RecordTraffic(instID, TrafficMeta{Domain: "tz.example.com", Upload: 20, Download: 30}, 1, m2.UnixMilli())
+
+		gotUTC := store.MergeTrend(instID, nil, 60, 1, m2.UnixMilli(), 0)
+		wantUTC := []TrafficTrendPoint{
+			{Time: "2026-12-16T15:59:00", Upload: 10, Download: 20},
+			{Time: "2026-12-16T16:00:00", Upload: 20, Download: 30},
+		}
+		if !reflect.DeepEqual(gotUTC, wantUTC) {
+			t.Fatalf("UTC minute trend mismatch:\ngot:  %+v\nwant: %+v", gotUTC, wantUTC)
+		}
+
+		gotLocal := store.MergeTrend(instID, nil, 1440, 1440, m2.UnixMilli(), 480)
+		wantLocal := []TrafficTrendPoint{
+			{Time: "2026-12-15T16:00:00", Upload: 10, Download: 20},
+			{Time: "2026-12-16T16:00:00", Upload: 20, Download: 30},
+		}
+		if !reflect.DeepEqual(gotLocal, wantLocal) {
+			t.Fatalf("local daily trend mismatch:\ngot:  %+v\nwant: %+v", gotLocal, wantLocal)
+		}
+	})
+}
+
+func BenchmarkRecordTrafficSameMinuteHotPath(b *testing.B) {
+	for _, numBuckets := range []int{60, 1440} {
+		b.Run(fmt.Sprintf("buckets_%d", numBuckets), func(b *testing.B) {
+			store := NewStore(1440, newQuietLogger())
+			base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+			meta := TrafficMeta{
+				Domain:      "hot.example.com",
+				IP:          "203.0.113.9",
+				SourceIP:    "192.168.1.9",
+				Chains:      []string{"NodeA", "Proxy"},
+				Rule:        "DOMAIN",
+				RulePayload: "hot.example.com",
+				Upload:      128,
+				Download:    512,
+			}
+			for i := 0; i < numBuckets; i++ {
+				ts := base.Add(time.Duration(i) * time.Minute).UnixMilli()
+				store.RecordTraffic("inst-bench", meta, 1, ts)
+			}
+			hotTS := base.Add(time.Duration(numBuckets-1)*time.Minute + 30*time.Second).UnixMilli()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for n := 0; n < b.N; n++ {
+				store.RecordTraffic("inst-bench", meta, 0, hotTS)
+			}
+		})
+	}
+}
