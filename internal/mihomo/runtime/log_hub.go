@@ -143,6 +143,8 @@ type logInstanceRunner struct {
 	mu          sync.Mutex
 	subs        map[uint64]*LogSubscription
 	ring        []LogEntry
+	ringHead    int
+	ringCount   int
 	nextSeq     uint64
 	upstreamLv  string
 	idleTimer   LogHubTimer
@@ -266,17 +268,14 @@ func (h *LogHub) Subscribe(instanceID, level string) (*LogSubscription, []LogEnt
 	}
 	runner.subs[sub.id] = sub
 	history := runner.filteredHistoryLocked(sub.minRank)
-	// 若新订阅者请求了更详细的日志级别（如 debug < info），触发上游重连升级级别，保持每实例仅一条上游 WS。
-	if logLevelRank(cleanLv) < logLevelRank(runner.upstreamLv) {
-		runner.upstreamLv = cleanLv
-		runner.signalReloadLocked()
-	}
+	// 按当前仍在场订阅者的最详细级别收敛上游 WS 订阅级别；实际级别变化才触发重连，等价级别不抖动。
+	runner.reconcileUpstreamLevelLocked()
 	runner.mu.Unlock()
 
 	return sub, history, nil
 }
 
-// BufferedEntries 返回当前实例环形缓冲中保留的脱敏日志副本（供测试与诊断）。
+// BufferedEntries 返回当前实例环形缓冲中保留的脱敏日志独立副本（按从旧到新顺序，供测试与诊断）。
 func (h *LogHub) BufferedEntries(instanceID string) []LogEntry {
 	h.mu.Lock()
 	runner := h.runners[instanceID]
@@ -286,8 +285,14 @@ func (h *LogHub) BufferedEntries(instanceID string) []LogEntry {
 	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
-	out := make([]LogEntry, len(runner.ring))
-	copy(out, runner.ring)
+	if runner.ringCount == 0 {
+		return nil
+	}
+	out := make([]LogEntry, 0, runner.ringCount)
+	capN := len(runner.ring)
+	for i := 0; i < runner.ringCount; i++ {
+		out = append(out, runner.ring[(runner.ringHead+i)%capN])
+	}
 	return out
 }
 
@@ -308,15 +313,20 @@ func (h *LogHub) unsubscribe(instanceID string, subID uint64) {
 
 	runner.mu.Lock()
 	delete(runner.subs, subID)
-	if len(runner.subs) == 0 && !runner.stopped {
-		if runner.idleTimer != nil {
-			runner.idleTimer.Stop()
+	if len(runner.subs) == 0 {
+		if !runner.stopped {
+			if runner.idleTimer != nil {
+				runner.idleTimer.Stop()
+			}
+			runner.idleGen++
+			gen := runner.idleGen
+			runner.idleTimer = h.afterFunc(h.idleDisconnect, func() {
+				h.stopRunnerIfIdle(instanceID, runner, gen)
+			})
 		}
-		runner.idleGen++
-		gen := runner.idleGen
-		runner.idleTimer = h.afterFunc(h.idleDisconnect, func() {
-			h.stopRunnerIfIdle(instanceID, runner, gen)
-		})
+	} else if !runner.stopped {
+		// 仍有在场订阅者时，如剩余订阅者只需更低详细度级别，则降级重连上游 WS；等价级别不触发重连。
+		runner.reconcileUpstreamLevelLocked()
 	}
 	runner.mu.Unlock()
 }
@@ -426,12 +436,52 @@ func (r *logInstanceRunner) signalReloadLocked() {
 	}
 }
 
+func (r *logInstanceRunner) reconcileUpstreamLevelLocked() {
+	if len(r.subs) == 0 || r.stopped {
+		return
+	}
+	bestRank := logLevelRank("silent") + 1
+	for _, s := range r.subs {
+		if s.minRank < bestRank {
+			bestRank = s.minRank
+		}
+	}
+	desired := rankToLogLevel(bestRank)
+	if logLevelRank(desired) == logLevelRank(r.upstreamLv) {
+		return
+	}
+	r.upstreamLv = desired
+	r.signalReloadLocked()
+}
+
+func (r *logInstanceRunner) appendRingLocked(entry LogEntry) {
+	capN := r.hub.maxBufferLines
+	if capN <= 0 {
+		return
+	}
+	if len(r.ring) != capN {
+		r.ring = make([]LogEntry, capN)
+		r.ringHead = 0
+		r.ringCount = 0
+	}
+	if r.ringCount < capN {
+		r.ring[(r.ringHead+r.ringCount)%capN] = entry
+		r.ringCount++
+		return
+	}
+	// 满时直接覆盖最旧槽位并推进头指针，O(1) 无整体搬移。
+	r.ring[r.ringHead] = entry
+	r.ringHead = (r.ringHead + 1) % capN
+}
+
 func (r *logInstanceRunner) filteredHistoryLocked(minRank int) []LogEntry {
-	if len(r.ring) == 0 {
+	if r.ringCount == 0 {
 		return nil
 	}
-	out := make([]LogEntry, 0, len(r.ring))
-	for _, ent := range r.ring {
+	capN := len(r.ring)
+	out := make([]LogEntry, 0, r.ringCount)
+	for i := 0; i < r.ringCount; i++ {
+		ent := r.ring[(r.ringHead+i)%capN]
 		if logLevelRank(ent.Type) >= minRank {
 			out = append(out, ent)
 		}
@@ -455,12 +505,7 @@ func (r *logInstanceRunner) appendAndBroadcast(logType, rawPayload string) {
 		Type:    cleanType,
 		Payload: cleanPayload,
 	}
-	if len(r.ring) >= r.hub.maxBufferLines {
-		copy(r.ring, r.ring[1:])
-		r.ring[len(r.ring)-1] = entry
-	} else {
-		r.ring = append(r.ring, entry)
-	}
+	r.appendRingLocked(entry)
 	subs := make([]*LogSubscription, 0, len(r.subs))
 	for _, s := range r.subs {
 		subs = append(subs, s)
@@ -608,5 +653,22 @@ func logLevelRank(level string) int {
 		return 4
 	default:
 		return 1
+	}
+}
+
+func rankToLogLevel(rank int) string {
+	switch rank {
+	case 0:
+		return "debug"
+	case 1:
+		return "info"
+	case 2:
+		return "warning"
+	case 3:
+		return "error"
+	case 4:
+		return "silent"
+	default:
+		return "info"
 	}
 }
