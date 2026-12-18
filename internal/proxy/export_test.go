@@ -54,3 +54,8 @@ func (s *Service) SetBeforeSaveFullApplyStateHookForTest(fn func(instanceID stri
 func (s *Service) SetBeforeImportRoundTripSaveHookForTest(fn func(instanceID string)) {
 	s.beforeImportRoundTripSaveHook = fn
 }
+
+// SetBeforeRefreshCommitTxForTest 仅供并发测试在 RefreshSource 提交短事务入口前注入同步点。
+func (s *Service) SetBeforeRefreshCommitTxForTest(fn func()) {
+	s.beforeRefreshCommitTx = fn
+}

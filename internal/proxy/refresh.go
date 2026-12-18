@@ -78,7 +78,11 @@ type refreshInputSnapshot struct {
 	namePrefix      string
 }
 
-func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record) (refreshInputSnapshot, string, map[string]string, error) {
+func isTransientSecretReadError(rev secret.ValueRevision, err error) bool {
+	return err != nil && rev.IsZero() && !errors.Is(err, secret.ErrNotFound)
+}
+
+func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record) (refreshInputSnapshot, string, map[string]string, error, error) {
 	renameRules := nonNilRenameRules(decodeJSONField[[]RenameRule](srcRec, "rename_rules"))
 
 	snap := refreshInputSnapshot{
@@ -97,6 +101,9 @@ func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record)
 
 	var firstErr error
 	rawURL, urlRev, urlErr := s.resolveProxySecretWithRevision(ctx, snap.urlSecretID)
+	if isTransientSecretReadError(urlRev, urlErr) {
+		return snap, "", nil, nil, fmt.Errorf("read url secret: %w", urlErr)
+	}
 	snap.urlSecret = refreshSecretCheck{
 		id:      snap.urlSecretID,
 		missing: errors.Is(urlErr, secret.ErrNotFound),
@@ -109,6 +116,9 @@ func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record)
 	headers := map[string]string{}
 	if snap.headersSecretID != "" {
 		hdrJSON, hdrRev, hErr := s.resolveProxySecretWithRevision(ctx, snap.headersSecretID)
+		if isTransientSecretReadError(hdrRev, hErr) {
+			return snap, "", nil, nil, fmt.Errorf("read headers secret: %w", hErr)
+		}
 		snap.headersSecret = refreshSecretCheck{
 			id:      snap.headersSecretID,
 			missing: errors.Is(hErr, secret.ErrNotFound),
@@ -123,7 +133,7 @@ func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record)
 		}
 	}
 
-	return snap, rawURL, headers, firstErr
+	return snap, rawURL, headers, firstErr, nil
 }
 
 func (s *Service) verifyRefreshSecretInTx(txApp core.App, chk refreshSecretCheck) error {
@@ -200,7 +210,10 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 		return nil, err
 	}
 
-	startInputs, rawURL, headers, opErr := s.captureRefreshInputs(ctx, srcRec)
+	startInputs, rawURL, headers, opErr, readErr := s.captureRefreshInputs(ctx, srcRec)
+	if readErr != nil {
+		return nil, readErr
+	}
 
 	// 阶段 2：锁外执行网络下载、订阅解析、节点处理与快照加密。
 	var (
@@ -269,6 +282,10 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 	)
 	if opErr != nil {
 		errMsg = truncateRunes(redact.TextWithKey(s.redactKey, opErr.Error()), 512)
+	}
+
+	if s.beforeRefreshCommitTx != nil {
+		s.beforeRefreshCommitTx()
 	}
 
 	if txErr := s.app.RunInTransaction(func(txApp core.App) error {

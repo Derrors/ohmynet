@@ -142,22 +142,23 @@ type ServiceConfig struct {
 
 // Service 管理代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
 type Service struct {
-	app                 core.App
-	masterKey           *secret.MasterKey
-	netMgr              *netx.Manager
-	redactKey           []byte
-	secrets             SecretStore
-	audit               audit.Recorder
-	instances           MihomoInstanceReader
-	mihomoConfig        MihomoConfigBridge
-	runtimeConsole      RuntimeConsoleBridge
-	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	notifier            notify.Notifier
-	fetcher             *SubscriptionFetcher
-	placeholderKeywords []string
-	logger              *slog.Logger
-	planTTL             time.Duration
-	now                 func() time.Time
+	app                   core.App
+	masterKey             *secret.MasterKey
+	netMgr                *netx.Manager
+	redactKey             []byte
+	secrets               SecretStore
+	audit                 audit.Recorder
+	instances             MihomoInstanceReader
+	mihomoConfig          MihomoConfigBridge
+	runtimeConsole        RuntimeConsoleBridge
+	deviceLookup          func(ctx context.Context, deviceID string) (name string, exists bool, err error)
+	notifier              notify.Notifier
+	fetcher               *SubscriptionFetcher
+	placeholderKeywords   []string
+	logger                *slog.Logger
+	planTTL               time.Duration
+	beforeRefreshCommitTx func() // 仅单测使用的提交事务前屏障钩子，生产恒为 nil
+	now                   func() time.Time
 
 	console                         *consoleState
 	subLimit                        *subFailRateLimiter

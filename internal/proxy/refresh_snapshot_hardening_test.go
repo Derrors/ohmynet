@@ -953,9 +953,10 @@ func TestProxySnapshotSelectSQLGuardDetectsQualifiedWildcards(t *testing.T) {
 
 type hookSecretStore struct {
 	proxy.SecretStore
-	resolveWithRevCalls  atomic.Int32
-	getCalls             atomic.Int32
-	onValueRevisionInApp func(app core.App, id string) (secret.ValueRevision, error, bool)
+	resolveWithRevCalls   atomic.Int32
+	getCalls              atomic.Int32
+	onResolveWithRevision func(ctx context.Context, id string) (string, secret.ValueRevision, error, bool)
+	onValueRevisionInApp  func(app core.App, id string) (secret.ValueRevision, error, bool)
 }
 
 func (h *hookSecretStore) Get(ctx context.Context, id string) (*secret.Metadata, error) {
@@ -965,6 +966,11 @@ func (h *hookSecretStore) Get(ctx context.Context, id string) (*secret.Metadata,
 
 func (h *hookSecretStore) ResolveWithRevision(ctx context.Context, id string) (string, secret.ValueRevision, error) {
 	h.resolveWithRevCalls.Add(1)
+	if h.onResolveWithRevision != nil {
+		if val, rev, err, handled := h.onResolveWithRevision(ctx, id); handled {
+			return val, rev, err
+		}
+	}
 	return h.SecretStore.ResolveWithRevision(ctx, id)
 }
 
@@ -1209,4 +1215,335 @@ func TestRefreshSourceSurfacesSecretRevisionReadErrorInTx(t *testing.T) {
 	if got := wrappedSecrets.getCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 secret Get calls during RefreshSource commit verification, got %d", got)
 	}
+}
+
+// TestRefreshSourceCommitBoundaryAtomicSecretCheckAndErrorSemantics 完整覆盖：
+//  1. 首次读取密钥（url_secret 与 headers_secret）发生暂时 DB 读取故障（非 ErrNotFound、空修订）时，
+//     直接返回原始读错误而非 ErrConflict，且不写快照、不增加 consecutive_failures、不触发自动部署或通知；
+//  2. 记录存在但作用域/解密失败（带非空修订）时，未变更则按普通失败落库，变更则返回 ErrConflict；
+//  3. 真实缺失（secret.ErrNotFound）时，仍缺失则按普通失败落库，提交前若被重建则返回 ErrConflict；
+//  4. 在阶段 2 抓取完成之后、阶段 3 RunInTransaction 入口的真实提交复核边界上原地更新同毫秒密文
+//     （涵盖成功分支含 auto_apply 与失败分支），事务内原子修订校验必须全部拦截为 ErrConflict 且零副作用、无明文泄漏、审计不在写事务内。
+func TestRefreshSourceCommitBoundaryAtomicSecretCheckAndErrorSemantics(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("initial_transient_read_error_not_misclassified_as_conflict", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(buildFixtureNodesYAML(2, "-initerr")))
+		}))
+		defer srv.Close()
+
+		h := newTestProxyHarness(t, autoApplyBaseCfg)
+		mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		transientURL := errors.New("transient secrets table busy on url read")
+		transientHdr := errors.New("transient secrets table busy on headers read")
+		var injectErrForID atomic.Value
+		injectErrForID.Store("")
+		var injectErr atomic.Value
+
+		wrapped := &hookSecretStore{
+			SecretStore: h.secretSvc,
+			onResolveWithRevision: func(_ context.Context, id string) (string, secret.ValueRevision, error, bool) {
+				if target, _ := injectErrForID.Load().(string); target != "" && id == target {
+					injectErrForID.Store("")
+					e, _ := injectErr.Load().(error)
+					return "", secret.ValueRevision{}, e, true
+				}
+				return "", secret.ValueRevision{}, nil, false
+			},
+		}
+		svc, err := proxy.NewService(proxy.ServiceConfig{
+			App:             h.app,
+			MasterKey:       mk,
+			NetMgr:          newFakeProxyTestNetMgr(),
+			Secrets:         wrapped,
+			Audit:           h.auditSvc,
+			MihomoInstances: newTestMihomoService(t, h.app),
+			MihomoConfig:    h.bridge,
+			UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+			Notifier:        h.notifier,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+			Name:         "transient-init",
+			Kind:         proxy.SourceKindSubscription,
+			URL:          strPtr(srv.URL + "/sub"),
+			Headers:      map[string]any{"X-Test": "v1"},
+			AllowPrivate: boolPtr(true),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcRec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		urlSecretID := srcRec.GetString("url_secret")
+		hdrSecretID := srcRec.GetString("headers_secret")
+
+		for _, tc := range []struct {
+			name string
+			sid  string
+			want error
+		}{
+			{name: "url_secret_transient_read_error", sid: urlSecretID, want: transientURL},
+			{name: "headers_secret_transient_read_error", sid: hdrSecretID, want: transientHdr},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				snapBefore := countSourceSnapshots(t, h.app, src.ID)
+				applyBefore := h.bridge.applyCount
+				notifyBefore := h.notifier.Count()
+				beforeRec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				injectErr.Store(tc.want)
+				injectErrForID.Store(tc.sid)
+
+				_, rErr := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+				if !errors.Is(rErr, tc.want) {
+					t.Fatalf("expected original transient read error %v, got %v", tc.want, rErr)
+				}
+				if errors.Is(rErr, proxy.ErrConflict) || errors.Is(rErr, proxy.ErrNotFound) {
+					t.Fatalf("transient read error must not be misclassified as conflict/not-found: %v", rErr)
+				}
+				if got := countSourceSnapshots(t, h.app, src.ID); got != snapBefore {
+					t.Fatalf("transient read error must not write snapshot: before=%d after=%d", snapBefore, got)
+				}
+				afterRec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if afterRec.GetInt("consecutive_failures") != beforeRec.GetInt("consecutive_failures") ||
+					afterRec.GetString("last_error") != beforeRec.GetString("last_error") ||
+					afterRec.GetString("last_success_snapshot") != beforeRec.GetString("last_success_snapshot") {
+					t.Fatalf("transient read error mutated source state: before=(fail=%d err=%q snap=%q) after=(fail=%d err=%q snap=%q)",
+						beforeRec.GetInt("consecutive_failures"), beforeRec.GetString("last_error"), beforeRec.GetString("last_success_snapshot"),
+						afterRec.GetInt("consecutive_failures"), afterRec.GetString("last_error"), afterRec.GetString("last_success_snapshot"))
+				}
+				if h.bridge.applyCount != applyBefore || h.notifier.Count() != notifyBefore {
+					t.Fatalf("transient read error triggered deploy/notify side effects")
+				}
+			})
+		}
+	})
+
+	t.Run("existing_decrypt_error_and_true_missing_semantics", func(t *testing.T) {
+		h := newTestProxyHarness(t, autoApplyBaseCfg)
+		mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mode atomic.Value
+		mode.Store("normal")
+
+		wrapped := &hookSecretStore{
+			SecretStore: h.secretSvc,
+			onResolveWithRevision: func(rCtx context.Context, id string) (string, secret.ValueRevision, error, bool) {
+				m, _ := mode.Load().(string)
+				switch m {
+				case "decrypt_with_rev":
+					_, rev, _ := h.secretSvc.ResolveWithRevision(rCtx, id)
+					return "", rev, secret.ErrDecryptFailed, true
+				case "missing":
+					return "", secret.ValueRevision{}, secret.ErrNotFound, true
+				default:
+					return "", secret.ValueRevision{}, nil, false
+				}
+			},
+			onValueRevisionInApp: func(app core.App, id string) (secret.ValueRevision, error, bool) {
+				if m, _ := mode.Load().(string); m == "missing" {
+					return secret.ValueRevision{}, secret.ErrNotFound, true
+				}
+				return secret.ValueRevision{}, nil, false
+			},
+		}
+		svc, err := proxy.NewService(proxy.ServiceConfig{
+			App:             h.app,
+			MasterKey:       mk,
+			NetMgr:          newFakeProxyTestNetMgr(),
+			Secrets:         wrapped,
+			Audit:           h.auditSvc,
+			MihomoInstances: newTestMihomoService(t, h.app),
+			MihomoConfig:    h.bridge,
+			UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+			Notifier:        h.notifier,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+			Name:         "decrypt-missing",
+			Kind:         proxy.SourceKindSubscription,
+			URL:          strPtr("https://198.51.100.10/sub"),
+			AllowPrivate: boolPtr(true),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcRec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		urlSecretID := srcRec.GetString("url_secret")
+
+		// (a) 存在记录且解密失败（带非空修订）且提交前未修改 -> 按普通失败落库（consecutive_failures == 1）。
+		mode.Store("decrypt_with_rev")
+		resFail, err := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		if err != nil || resFail.Status != proxy.SnapshotStatusFailed {
+			t.Fatalf("expected normal failed snapshot on unchanged decrypt error, res=%+v err=%v", resFail, err)
+		}
+		rec1, _ := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if rec1.GetInt("consecutive_failures") != 1 {
+			t.Fatalf("expected consecutive_failures=1, got %d", rec1.GetInt("consecutive_failures"))
+		}
+
+		// (b) 存在记录且解密失败，但提交事务前原地更新修复了密钥 -> 返回 ErrConflict，不增加失败计数。
+		svc.SetBeforeRefreshCommitTxForTest(func() {
+			svc.SetBeforeRefreshCommitTxForTest(nil)
+			newURL := "https://198.51.100.20/repaired"
+			if _, uErr := h.secretSvc.Update(ctx, "admin1", "192.0.2.1", urlSecretID, secret.UpdateInput{Value: &newURL}); uErr != nil {
+				t.Errorf("update secret at commit boundary: %v", uErr)
+			}
+		})
+		_, conflictErr := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		if !errors.Is(conflictErr, proxy.ErrConflict) {
+			t.Fatalf("expected ErrConflict when decrypt-failed secret updated before commit, got %v", conflictErr)
+		}
+		rec2, _ := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if rec2.GetInt("consecutive_failures") != 1 {
+			t.Fatalf("conflict must not increment consecutive_failures, got %d", rec2.GetInt("consecutive_failures"))
+		}
+
+		// (c) 真实缺失（ErrNotFound）且提交事务内仍缺失 -> 按普通失败落库（consecutive_failures == 2）。
+		mode.Store("missing")
+		resMiss, err := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		if err != nil || resMiss.Status != proxy.SnapshotStatusFailed {
+			t.Fatalf("expected normal failed snapshot when secret remains missing, res=%+v err=%v", resMiss, err)
+		}
+		rec3, _ := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if rec3.GetInt("consecutive_failures") != 2 {
+			t.Fatalf("expected consecutive_failures=2 after missing secret failure, got %d", rec3.GetInt("consecutive_failures"))
+		}
+
+		// (d) 初读缺失，但提交事务内密钥已重新存在 -> 返回 ErrConflict，不增加失败计数。
+		svc.SetBeforeRefreshCommitTxForTest(func() {
+			svc.SetBeforeRefreshCommitTxForTest(nil)
+			mode.Store("normal") // 模拟事务内重新可见真实存在的密钥修订
+		})
+		_, recreateConflict := svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		if !errors.Is(recreateConflict, proxy.ErrConflict) {
+			t.Fatalf("expected ErrConflict when missing secret reappears before commit, got %v", recreateConflict)
+		}
+		rec4, _ := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+		if rec4.GetInt("consecutive_failures") != 2 {
+			t.Fatalf("reappear conflict must not increment consecutive_failures, got %d", rec4.GetInt("consecutive_failures"))
+		}
+	})
+
+	t.Run("commit_tx_boundary_same_ms_secret_update_rejected_for_success_and_failure", func(t *testing.T) {
+		for _, failUpstream := range []bool{false, true} {
+			failUpstream := failUpstream
+			subName := "success_branch"
+			if failUpstream {
+				subName = "failure_branch"
+			}
+			t.Run(subName, func(t *testing.T) {
+				var statusCode atomic.Int32
+				statusCode.Store(http.StatusOK)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if code := int(statusCode.Load()); code != http.StatusOK {
+						w.WriteHeader(code)
+						_, _ = w.Write([]byte("upstream down"))
+						return
+					}
+					_, _ = w.Write([]byte(buildFixtureNodesYAML(2, "-boundary")))
+				}))
+				defer srv.Close()
+
+				h := newTestProxyHarness(t, autoApplyBaseCfg)
+				ids := setupFullAutoApplyHarness(t, h, map[string]string{
+					"commitBoundary": srv.URL + "/v1?token=boundary-v1",
+				})
+				srcID := ids["commitBoundary"]
+				autoOn := true
+				if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
+					AutoApplySubscriptions: &autoOn,
+				}); err != nil {
+					t.Fatalf("enable auto_apply: %v", err)
+				}
+				srcBefore, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				urlSecretID := srcBefore.GetString("url_secret")
+				var origUpdated string
+				var origKeyVer int
+				if err := h.app.DB().Select("updated", "key_version").
+					From(collections.CollectionSecrets).
+					Where(dbx.HashExp{"id": urlSecretID}).
+					Row(&origUpdated, &origKeyVer); err != nil {
+					t.Fatal(err)
+				}
+
+				snapBefore := countSourceSnapshots(t, h.app, srcID)
+				applyBefore := h.bridge.applyCount
+				notifyBefore := h.notifier.Count()
+				resolveAuditsBefore := countProxyAuditActions(t, h.app, urlSecretID, "secret.resolve")
+				if failUpstream {
+					statusCode.Store(http.StatusServiceUnavailable)
+				}
+
+				// 在阶段 2 抓取完成之后、阶段 3 RunInTransaction 入口正前方执行同毫秒原地密文更新：
+				// 若实现依赖事务外预解析/元数据对比，此边界会漏检并提交过期快照；事务内原子修订校验必返 ErrConflict。
+				h.svc.SetBeforeRefreshCommitTxForTest(func() {
+					h.svc.SetBeforeRefreshCommitTxForTest(nil)
+					rotated := srv.URL + "/v2?token=boundary-rotated-secret-val"
+					if _, uErr := h.secretSvc.Update(ctx, "admin1", "192.0.2.1", urlSecretID, secret.UpdateInput{
+						Value: &rotated,
+					}); uErr != nil {
+						t.Errorf("in-place secret update at commit boundary: %v", uErr)
+						return
+					}
+					if _, pErr := h.app.DB().NewQuery("UPDATE secrets SET updated = {:u}, key_version = {:kv} WHERE id = {:id}").
+						Bind(dbx.Params{"u": origUpdated, "kv": origKeyVer, "id": urlSecretID}).Execute(); pErr != nil {
+						t.Errorf("pin secret updated timestamp: %v", pErr)
+					}
+				})
+
+				_, rErr := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", srcID)
+				if !errors.Is(rErr, proxy.ErrConflict) {
+					t.Fatalf("expected ErrConflict at commit tx boundary, got %v", rErr)
+				}
+				if strings.Contains(rErr.Error(), "boundary-rotated-secret-val") || strings.Contains(h.logBuf.String(), "boundary-rotated-secret-val") {
+					t.Fatalf("secret plaintext leaked in error or logs")
+				}
+				if got := countSourceSnapshots(t, h.app, srcID); got != snapBefore {
+					t.Fatalf("stale refresh wrote snapshot across commit boundary: before=%d after=%d", snapBefore, got)
+				}
+				srcAfter, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if srcAfter.GetString("last_success_snapshot") != srcBefore.GetString("last_success_snapshot") ||
+					srcAfter.GetInt("consecutive_failures") != srcBefore.GetInt("consecutive_failures") {
+					t.Fatalf("source record mutated across commit boundary")
+				}
+				if h.bridge.applyCount != applyBefore || h.notifier.Count() != notifyBefore {
+					t.Fatalf("commit-boundary conflict triggered deploy/notify side effects")
+				}
+				// 整个刷新过程仅发生 1 次事务外 secret.resolve 审计（提交事务内纯只读校验不写审计）。
+				if got := countProxyAuditActions(t, h.app, urlSecretID, "secret.resolve") - resolveAuditsBefore; got != 1 {
+					t.Fatalf("expected exactly 1 out-of-tx secret.resolve audit per refresh, got %d", got)
+				}
+			})
+		}
+	})
 }
