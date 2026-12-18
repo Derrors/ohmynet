@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"net/http"
@@ -15,7 +17,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,11 +121,48 @@ type faviconLedgerEntry struct {
 	stem     string
 	size     int64
 	cachedAt time.Time
+	heapIdx  int // 在 faviconLedgerHeap 中的实时下标，支持 O(log N) 原地更新与删除，不产生陈旧条目
+}
+
+// faviconLedgerHeap 按 (cachedAt ASC, stem ASC) 维护有界最小堆，
+// 使常态未到期、未超额写入只需 O(1) 窥视堆顶，过期与淘汰仅对实际移除的 k 项付出 O(k log N)。
+type faviconLedgerHeap []*faviconLedgerEntry
+
+func (h faviconLedgerHeap) Len() int { return len(h) }
+
+func (h faviconLedgerHeap) Less(i, j int) bool {
+	if !h[i].cachedAt.Equal(h[j].cachedAt) {
+		return h[i].cachedAt.Before(h[j].cachedAt)
+	}
+	return h[i].stem < h[j].stem
+}
+
+func (h faviconLedgerHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+
+func (h *faviconLedgerHeap) Push(x any) {
+	ent := x.(*faviconLedgerEntry)
+	ent.heapIdx = len(*h)
+	*h = append(*h, ent)
+}
+
+func (h *faviconLedgerHeap) Pop() any {
+	old := *h
+	n := len(old)
+	ent := old[n-1]
+	old[n-1] = nil
+	ent.heapIdx = -1
+	*h = old[:n-1]
+	return ent
 }
 
 type faviconProxy struct {
 	cacheDir      string
 	netMgr        *netx.Manager
+	logger        *slog.Logger
 	now           func() time.Time
 	cacheTTL      time.Duration
 	maxCacheBytes int64
@@ -143,19 +181,24 @@ type faviconProxy struct {
 	rateHits []time.Time
 	inflight map[string]*faviconInflight
 
-	clearGen     atomic.Uint64
-	diskMu       sync.RWMutex
-	ledgerLoaded bool
-	ledger       map[string]*faviconLedgerEntry
-	ledgerBytes  int64
+	clearGen               atomic.Uint64
+	diskMu                 sync.RWMutex
+	ledgerLoaded           bool
+	ledger                 map[string]*faviconLedgerEntry
+	ledgerHeap             faviconLedgerHeap
+	ledgerBytes            int64
+	ledgerRecoveryFailures atomic.Int64
+	ledgerRemoveFailures   atomic.Int64
 
 	// 以下钩子仅在同包测试中用于确定性并发屏障与 I/O 计数；生产路径均保持默认实现或 nil。
 	beforeFinishHook       func()
 	onInflightJoinHook     func()
 	beforeExpireDeleteHook func()
+	afterClearFailedHook   func()
 	readDirFn              func(string) ([]os.DirEntry, error)
 	readFileFn             func(string) ([]byte, error)
 	atomicWriteFn          func(string, []byte) error
+	removeFileFn           func(string) error
 }
 
 func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
@@ -195,6 +238,7 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 	return &faviconProxy{
 		cacheDir:      strings.TrimSpace(opts.CacheDir),
 		netMgr:        netMgr,
+		logger:        slog.Default(),
 		now:           nowFn,
 		cacheTTL:      ttl,
 		maxCacheBytes: maxCache,
@@ -210,6 +254,7 @@ func newFaviconProxy(opts FaviconProxyOptions) *faviconProxy {
 		readDirFn:     os.ReadDir,
 		readFileFn:    os.ReadFile,
 		atomicWriteFn: atomicWriteFile,
+		removeFileFn:  os.Remove,
 	}
 }
 
@@ -282,32 +327,52 @@ func normalizeFaviconDomain(raw string) (string, error) {
 }
 
 // ClearCache 清空磁盘缓存目录、内存账本与失败冷却表（关闭 favicon 代理时调用）。
-// 递增 clearGen 代次，阻止清空前已在途的旧上游抓取回写已清空的旧缓存。
+// 在 p.mu 内先推进 clearGen 再清空 failed，确保清空前已在途的旧上游抓取既无法回写旧成功文件、
+// 也无法在 ClearCache 之后重新发布旧失败冷却；仅当目录读取与文件清理全部成功时才将账本视为空目录已加载。
 func (p *faviconProxy) ClearCache() {
 	p.mu.Lock()
+	p.clearGen.Add(1)
 	clear(p.failed)
+	hook := p.afterClearFailedHook
 	p.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
 
 	p.diskMu.Lock()
 	defer p.diskMu.Unlock()
-	p.clearGen.Add(1)
-	p.ledger = make(map[string]*faviconLedgerEntry)
-	p.ledgerBytes = 0
-	p.ledgerLoaded = true
+	p.resetLedgerLocked()
 
 	if p.cacheDir == "" {
+		p.ledgerLoaded = true
 		return
 	}
 	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			p.ledgerLoaded = true
+			return
+		}
+		p.ledgerLoaded = false
+		p.ledgerRecoveryFailures.Add(1)
+		p.logger.Warn("failed to enumerate favicon cache directory during clear; will rebuild ledger on next write",
+			"error", err)
 		return
 	}
+	allRemoved := true
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
 		}
-		_ = os.Remove(filepath.Join(p.cacheDir, ent.Name()))
+		if rErr := p.removeFileFn(filepath.Join(p.cacheDir, ent.Name())); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			allRemoved = false
+			p.ledgerRemoveFailures.Add(1)
+			p.logger.Warn("failed to remove favicon cache file during clear; will rebuild ledger on next write",
+				"file", ent.Name(), "error", rErr)
+		}
 	}
+	p.ledgerLoaded = allRemoved
 }
 
 func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*FaviconResult, error) {
@@ -545,10 +610,12 @@ func (p *faviconProxy) readDiskCache(provider, domain string) (*FaviconResult, b
 	if !stillExpired {
 		return nil, false
 	}
-	_ = os.Remove(binPath)
-	_ = os.Remove(metaPath)
-	if p.ledgerLoaded {
-		p.removeLedgerEntryLocked(stem)
+	if p.removeCachePairLocked(stem) {
+		if p.ledgerLoaded {
+			p.removeLedgerEntryLocked(stem)
+		}
+	} else {
+		p.ledgerLoaded = false
 	}
 	return nil, false
 }
@@ -594,7 +661,10 @@ func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, cont
 	if err := os.MkdirAll(p.cacheDir, 0o700); err != nil {
 		return
 	}
-	p.ensureLedgerLoadedLocked()
+	// 仅在账本成功重建后才允许落盘写入，避免在目录枚举失败、账本低估的状态下继续扩张磁盘缓存。
+	if !p.ensureLedgerLoadedLocked() {
+		return
+	}
 
 	stem := faviconCacheStem(provider, domain)
 	binPath := filepath.Join(p.cacheDir, stem+".bin")
@@ -612,35 +682,75 @@ func (p *faviconProxy) writeDiskCache(provider, domain string, data []byte, cont
 		return
 	}
 	if err := p.atomicWriteFn(metaPath, metaBytes); err != nil {
-		// 两文件写入中途失败：清理已写入的 .bin 与可能残留的旧 .meta，并同步移除账本项以保账实一致。
-		_ = os.Remove(binPath)
-		_ = os.Remove(metaPath)
-		p.removeLedgerEntryLocked(stem)
+		// 两文件写入中途失败：尝试清理已写入的 .bin 与可能残留的旧 .meta；
+		// 仅当删除成功时才从账本移除，若删除失败则标脏待下次重建，绝不扣掉仍留在磁盘的字节。
+		if p.removeCachePairLocked(stem) {
+			p.removeLedgerEntryLocked(stem)
+		} else {
+			p.ledgerLoaded = false
+		}
 		return
 	}
 
-	// 稳态仅对该项做 O(1) 增量账本更新，绝不触发全目录 ReadDir 或全量 .meta 读取。
+	// 稳态仅对该项做 O(log N) 增量账本与最小堆更新，未到期且未超额时 O(1) 窥视堆顶即返回，
+	// 绝不触发全目录 ReadDir、全量 .meta 读取或全账本扫描排序。
 	newSize := int64(len(data)) + int64(len(metaBytes))
-	if prev, exists := p.ledger[stem]; exists {
-		p.ledgerBytes -= prev.size
-	}
-	p.ledger[stem] = &faviconLedgerEntry{
-		stem:     stem,
-		size:     newSize,
-		cachedAt: time.Unix(nowSec, 0),
-	}
-	p.ledgerBytes += newSize
+	p.upsertLedgerEntryLocked(stem, newSize, time.Unix(nowSec, 0))
 	p.pruneLedgerLocked()
+}
+
+func (p *faviconProxy) resetLedgerLocked() {
+	p.ledger = make(map[string]*faviconLedgerEntry)
+	p.ledgerHeap = nil
+	p.ledgerBytes = 0
+}
+
+func (p *faviconProxy) upsertLedgerEntryLocked(stem string, size int64, cachedAt time.Time) {
+	if prev, exists := p.ledger[stem]; exists {
+		p.ledgerBytes += size - prev.size
+		if p.ledgerBytes < 0 {
+			p.ledgerBytes = 0
+		}
+		prev.size = size
+		prev.cachedAt = cachedAt
+		heap.Fix(&p.ledgerHeap, prev.heapIdx)
+		return
+	}
+	ent := &faviconLedgerEntry{
+		stem:     stem,
+		size:     size,
+		cachedAt: cachedAt,
+	}
+	p.ledger[stem] = ent
+	p.ledgerBytes += size
+	heap.Push(&p.ledgerHeap, ent)
 }
 
 func (p *faviconProxy) removeLedgerEntryLocked(stem string) {
 	if prev, exists := p.ledger[stem]; exists {
+		if prev.heapIdx >= 0 && prev.heapIdx < len(p.ledgerHeap) {
+			heap.Remove(&p.ledgerHeap, prev.heapIdx)
+		}
 		p.ledgerBytes -= prev.size
 		if p.ledgerBytes < 0 {
 			p.ledgerBytes = 0
 		}
 		delete(p.ledger, stem)
 	}
+}
+
+func (p *faviconProxy) removeCachePairLocked(stem string) bool {
+	binErr := p.removeFileFn(filepath.Join(p.cacheDir, stem+".bin"))
+	metaErr := p.removeFileFn(filepath.Join(p.cacheDir, stem+".meta"))
+	binGone := binErr == nil || errors.Is(binErr, os.ErrNotExist)
+	metaGone := metaErr == nil || errors.Is(metaErr, os.ErrNotExist)
+	if binGone && metaGone {
+		return true
+	}
+	p.ledgerRemoveFailures.Add(1)
+	p.logger.Warn("failed to remove favicon cache entry; marking ledger for rebuild",
+		"stem", stem, "bin_err", binErr, "meta_err", metaErr)
+	return false
 }
 
 func atomicWriteFile(path string, data []byte) error {
@@ -669,19 +779,25 @@ func atomicWriteFile(path string, data []byte) error {
 	return nil
 }
 
-// ensureLedgerLoadedLocked 仅在首次写盘或重启恢复时扫描一次目录，清理上次异常中断遗留的临时文件
-// 与单边孤儿文件（仅 .bin 或仅 .meta），重建有界磁盘账本并按 TTL/容量收敛。
-func (p *faviconProxy) ensureLedgerLoadedLocked() {
+// ensureLedgerLoadedLocked 仅在首次写盘或重启/故障恢复时扫描一次目录，清理上次异常中断遗留的临时文件
+// 与单边孤儿文件（仅 .bin 或仅 .meta），重建有界磁盘账本与最小堆并按 TTL/容量收敛。
+// 仅当目录枚举与基础清理全部成功时才将 ledgerLoaded 置真；失败时保持未加载以便后续自动重试恢复。
+func (p *faviconProxy) ensureLedgerLoadedLocked() bool {
 	if p.ledgerLoaded {
-		return
+		return true
 	}
-	p.ledger = make(map[string]*faviconLedgerEntry)
-	p.ledgerBytes = 0
-	p.ledgerLoaded = true
+	p.resetLedgerLocked()
 
 	entries, err := p.readDirFn(p.cacheDir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			p.ledgerLoaded = true
+			return true
+		}
+		p.ledgerRecoveryFailures.Add(1)
+		p.logger.Warn("failed to scan favicon cache directory; deferring disk cache writes until recovery",
+			"error", err)
+		return false
 	}
 
 	type scannedPair struct {
@@ -699,7 +815,12 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() {
 		}
 		name := ent.Name()
 		if strings.HasPrefix(name, ".fav-") {
-			_ = os.Remove(filepath.Join(p.cacheDir, name))
+			if rErr := p.removeFileFn(filepath.Join(p.cacheDir, name)); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+				p.ledgerRemoveFailures.Add(1)
+				p.logger.Warn("failed to remove leftover favicon temp file; deferring ledger load",
+					"file", name, "error", rErr)
+				return false
+			}
 			continue
 		}
 		var stem string
@@ -716,7 +837,13 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() {
 		}
 		info, infoErr := ent.Info()
 		if infoErr != nil {
-			continue
+			if errors.Is(infoErr, os.ErrNotExist) {
+				continue
+			}
+			p.ledgerRecoveryFailures.Add(1)
+			p.logger.Warn("failed to stat favicon cache file during ledger rebuild",
+				"file", name, "error", infoErr)
+			return false
 		}
 		sp := byStem[stem]
 		if sp == nil {
@@ -740,63 +867,54 @@ func (p *faviconProxy) ensureLedgerLoadedLocked() {
 		}
 	}
 
+	p.ledgerHeap = make(faviconLedgerHeap, 0, len(byStem))
 	for stem, sp := range byStem {
 		if !sp.hasBin || !sp.hasMeta || !sp.valid || sp.binSize <= 0 || sp.binSize > faviconMaxBodyBytes {
-			// 清理上次中断遗留的单边孤儿文件或损坏元数据，确保账实一致。
-			_ = os.Remove(filepath.Join(p.cacheDir, stem+".bin"))
-			_ = os.Remove(filepath.Join(p.cacheDir, stem+".meta"))
+			// 清理上次中断遗留的单边孤儿文件或损坏元数据；若删除失败则不宣称已加载，防止低估实际磁盘占用。
+			if !p.removeCachePairLocked(stem) {
+				p.resetLedgerLocked()
+				return false
+			}
 			continue
 		}
 		sz := sp.binSize + sp.metaSize
-		p.ledger[stem] = &faviconLedgerEntry{
+		ent := &faviconLedgerEntry{
 			stem:     stem,
 			size:     sz,
 			cachedAt: sp.cachedAt,
+			heapIdx:  len(p.ledgerHeap),
 		}
+		p.ledger[stem] = ent
+		p.ledgerHeap = append(p.ledgerHeap, ent)
 		p.ledgerBytes += sz
 	}
-
+	heap.Init(&p.ledgerHeap)
+	p.ledgerLoaded = true
 	p.pruneLedgerLocked()
+	return p.ledgerLoaded
 }
 
-// pruneLedgerLocked 基于内存账本执行「先清过期、超限再按最旧时间确定性淘汰」，不触发目录遍历。
+// pruneLedgerLocked 基于最小堆执行「先清过期、超限再按 (cachedAt ASC, stem ASC) 确定性淘汰」：
+// 常态未到期且未超额时 O(1) 窥视堆顶即返回，不逐项遍历账本；删除文件失败时保留账本字节并标脏触发重建。
 func (p *faviconProxy) pruneLedgerLocked() {
 	now := p.now()
-	for stem, it := range p.ledger {
-		if now.Sub(it.cachedAt) > p.cacheTTL {
-			_ = os.Remove(filepath.Join(p.cacheDir, stem+".bin"))
-			_ = os.Remove(filepath.Join(p.cacheDir, stem+".meta"))
-			p.ledgerBytes -= it.size
-			delete(p.ledger, stem)
-		}
-	}
-	if p.ledgerBytes < 0 {
-		p.ledgerBytes = 0
-	}
-	if p.ledgerBytes <= p.maxCacheBytes {
-		return
-	}
-
-	active := make([]*faviconLedgerEntry, 0, len(p.ledger))
-	for _, it := range p.ledger {
-		active = append(active, it)
-	}
-	sort.Slice(active, func(i, j int) bool {
-		if !active[i].cachedAt.Equal(active[j].cachedAt) {
-			return active[i].cachedAt.Before(active[j].cachedAt)
-		}
-		return active[i].stem < active[j].stem
-	})
-	for _, it := range active {
-		if p.ledgerBytes <= p.maxCacheBytes {
+	for len(p.ledgerHeap) > 0 {
+		oldest := p.ledgerHeap[0]
+		if now.Sub(oldest.cachedAt) <= p.cacheTTL {
 			break
 		}
-		_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".bin"))
-		_ = os.Remove(filepath.Join(p.cacheDir, it.stem+".meta"))
-		p.ledgerBytes -= it.size
-		delete(p.ledger, it.stem)
+		if !p.removeCachePairLocked(oldest.stem) {
+			p.ledgerLoaded = false
+			return
+		}
+		p.removeLedgerEntryLocked(oldest.stem)
 	}
-	if p.ledgerBytes < 0 {
-		p.ledgerBytes = 0
+	for p.ledgerBytes > p.maxCacheBytes && len(p.ledgerHeap) > 0 {
+		oldest := p.ledgerHeap[0]
+		if !p.removeCachePairLocked(oldest.stem) {
+			p.ledgerLoaded = false
+			return
+		}
+		p.removeLedgerEntryLocked(oldest.stem)
 	}
 }
