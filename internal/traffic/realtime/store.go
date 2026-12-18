@@ -156,6 +156,7 @@ type Store struct {
 	maxMinutes int
 	limits     storeLimits
 	logger     *slog.Logger
+	clock      func() time.Time
 	byInstance map[string]*instanceDeltas
 
 	listenerMu   sync.Mutex
@@ -175,9 +176,38 @@ func NewStore(maxMinutes int, logger *slog.Logger) *Store {
 		maxMinutes: maxMinutes,
 		limits:     defaultStoreLimits(maxMinutes),
 		logger:     logger,
+		clock:      time.Now,
 		byInstance: make(map[string]*instanceDeltas),
 		listeners:  make(map[uint64]func(string)),
 	}
+}
+
+// SetClock 注入自定义时钟（默认 time.Now），用于与上层采集时钟保持一致并在时钟回拨校正时准确识别当前分钟窗口。
+func (s *Store) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	if fn == nil {
+		s.clock = time.Now
+	} else {
+		s.clock = fn
+	}
+	s.mu.Unlock()
+}
+
+func (s *Store) now() time.Time {
+	s.mu.RLock()
+	fn := s.clock
+	s.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+func (s *Store) nowLocked() time.Time {
+	if s.clock == nil {
+		return time.Now()
+	}
+	return s.clock()
 }
 
 // OnCleared 注册内存增量清空回调（供 WS 缓存失效使用），返回取消订阅函数。
@@ -237,7 +267,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		connections = 0
 	}
 	if tsMS <= 0 {
-		tsMS = time.Now().UTC().UnixMilli()
+		tsMS = s.now().UTC().UnixMilli()
 	}
 	t := time.UnixMilli(tsMS).UTC()
 	iso := normalize.FormatCanonicalUTC(t)
@@ -272,6 +302,23 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		minuteKey = normalize.ToMinuteKey(time.Unix(minuteSec, 0).UTC())
 		inst.lastMinuteUnix = minuteSec
 		inst.lastMinuteKey = minuteKey
+	}
+	if inst.hasHighWaterMinute {
+		cutoffSec := inst.highWaterMinute - int64(s.maxMinutes)*60
+		if minuteSec < cutoffSec {
+			// 仅当样本即将被历史高水位窗口拒绝时检查当前墙钟：
+			// 若高水位严格超前于当前墙钟，说明宿主机时钟从过快向回校正，将高水位回调至当前墙钟，
+			// 允许校正后的真实采样进入对应分钟桶；若高水位未超前于墙钟，则按乱序过期事件拒绝。
+			nowMin := s.nowLocked().UTC().Truncate(time.Minute).Unix()
+			if inst.highWaterMinute > nowMin {
+				if minuteSec > nowMin {
+					inst.highWaterMinute = minuteSec
+				} else {
+					inst.highWaterMinute = nowMin
+				}
+				inst.hasPrunedWaterMin = false
+			}
+		}
 	}
 	windowAdvanced := !inst.hasHighWaterMinute || minuteSec > inst.highWaterMinute
 	if windowAdvanced {
@@ -492,7 +539,7 @@ func (s *Store) RecordCountryTraffic(instanceID string, loc *geoip.Location, upl
 		connections = 0
 	}
 	if tsMS <= 0 {
-		tsMS = time.Now().UTC().UnixMilli()
+		tsMS = s.now().UTC().UnixMilli()
 	}
 	country := loc.Country
 	if country == "" {

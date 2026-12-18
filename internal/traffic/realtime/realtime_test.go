@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -596,6 +597,71 @@ func TestRealtimeMinuteBucketCachingAndPruneBoundaries(t *testing.T) {
 		}
 		if !reflect.DeepEqual(gotLocal, wantLocal) {
 			t.Fatalf("local daily trend mismatch:\ngot:  %+v\nwant: %+v", gotLocal, wantLocal)
+		}
+	})
+
+	t.Run("clock_backwards_correction_accepts_current_samples_while_rejecting_stale_events", func(t *testing.T) {
+		store := NewStore(60, newQuietLogger())
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
+		store.SetClock(func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		})
+
+		// 1. 时钟偏快（次日 02:00 UTC）写入样本，把历史高水位推至 2026-12-19T02:00。
+		store.RecordTraffic(instID, TrafficMeta{Domain: "skew.example.com", Upload: 100, Download: 200}, 1, now.UnixMilli())
+
+		// 2. 宿主机校时回退至真实当前时间 2026-12-18T12:00 UTC（未发生刷盘/ClearTraffic）。
+		corrected := time.Date(2026, 12, 18, 12, 0, 15, 0, time.UTC)
+		clockMu.Lock()
+		now = corrected
+		clockMu.Unlock()
+
+		// 3. 校时后的当前采样（11/23）必须立即进入当前分钟桶，无需等待刷盘重置 epoch。
+		store.RecordTraffic(instID, TrafficMeta{Domain: "real.example.com", Upload: 11, Download: 23}, 1, corrected.UnixMilli())
+
+		up, down := store.TodayDelta(instID, corrected)
+		if up != 11 || down != 23 {
+			t.Fatalf("TodayDelta after clock backwards correction = (%d,%d), want (11,23)", up, down)
+		}
+		trend := store.MergeTrend(instID, nil, 60, 1, corrected.UnixMilli(), 0)
+		foundReal := false
+		for _, pt := range trend {
+			if pt.Time == "2026-12-18T12:00:00" && pt.Upload == 11 && pt.Download == 23 {
+				foundReal = true
+			}
+		}
+		if !foundReal {
+			t.Fatalf("expected corrected current minute in MergeTrend, got %+v", trend)
+		}
+
+		// 4. 校时后真正过时的乱序事件（早于当前窗口 60m，如 09:00）仍必须被拒绝入桶。
+		stale := corrected.Add(-3 * time.Hour)
+		store.RecordTraffic(instID, TrafficMeta{Domain: "stale.example.com", Upload: 7, Download: 9}, 1, stale.UnixMilli())
+		upAfterStale, downAfterStale := store.TodayDelta(instID, corrected)
+		if upAfterStale != 11 || downAfterStale != 23 {
+			t.Fatalf("stale out-of-order sample after clock correction polluted minute buckets: got (%d,%d), want (11,23)", upAfterStale, downAfterStale)
+		}
+		// Summary 仍完整计入全部样本字节。
+		su, sd, sc := store.SummaryDelta(instID)
+		if su != 118 || sd != 232 || sc != 3 {
+			t.Fatalf("SummaryDelta mismatch: got (%d,%d,%d), want (118,232,3)", su, sd, sc)
+		}
+	})
+
+	t.Run("default_wall_clock_recovers_after_future_skew_sample", func(t *testing.T) {
+		store := NewStore(60, newQuietLogger())
+		realNow := time.Now().UTC().Truncate(time.Minute).Add(10 * time.Second)
+		futureSkew := realNow.Add(24 * time.Hour)
+
+		store.RecordTraffic(instID, TrafficMeta{Domain: "skew.example.com", Upload: 50, Download: 60}, 1, futureSkew.UnixMilli())
+		store.RecordTraffic(instID, TrafficMeta{Domain: "real.example.com", Upload: 11, Download: 23}, 1, realNow.UnixMilli())
+
+		up, down := store.TodayDelta(instID, realNow)
+		if up != 11 || down != 23 {
+			t.Fatalf("TodayDelta with default wall clock after future-skew sample = (%d,%d), want (11,23)", up, down)
 		}
 	})
 }

@@ -475,6 +475,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 
 	initialSettings := loadSettingsFromApp(cfg.App, cfg.DataRootDir, logger)
 	rtStore := realtime.NewStore(180, logger)
+	rtStore.SetClock(clock)
 	w := writer.New(db, clock)
 	repo := query.NewRepository(db, clock)
 	geoSvc := geoip.NewService(geoip.ServiceOptions{
