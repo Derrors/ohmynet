@@ -870,8 +870,9 @@ func TestBasicAuthVerifyEpochRetryPerSecretIsolationAndReloadNoRetry(t *testing.
 //  4. 满载且有等待者排队时，某条活跃连接进入 http.StateIdle 必须唤醒等待者、驱逐该空闲连接并让等待者拿到名额。
 func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 	type acqRes struct {
-		ok  bool
-		err error
+		slot *connSlot
+		ok   bool
+		err  error
 	}
 	waitForWaiters := func(t *testing.T, limiter *connLimiter, want int64) {
 		t.Helper()
@@ -895,42 +896,46 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		kD := connSourceKeys{primary: "198.51.100.4"}
 
 		// 先占满 2 个全局名额（来源 A 与来源 B 各 1 个）。
-		if ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{}); err != nil || !ok {
+		sA, ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{})
+		if err != nil || !ok {
 			t.Fatalf("acquire kA: ok=%v err=%v", ok, err)
 		}
-		if ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Time{}); err != nil || !ok {
+		sB, ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Time{})
+		if err != nil || !ok {
 			t.Fatalf("acquire kB: ok=%v err=%v", ok, err)
 		}
 
 		// 按顺序排入 3 个等待者：C1、C2（同属来源 C，maxPerSource=1）、D1（来源 D）。
 		c1Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
-			c1Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
+			c1Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 1)
 
 		c2Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
-			c2Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
+			c2Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 2)
 
 		d1Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kD, nil, time.Now().Add(3*time.Second))
-			d1Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kD, nil, time.Now().Add(3*time.Second))
+			d1Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 3)
 
 		// 1. 释放 kA：仅唤醒队头 C1 并获得名额；C2 与 D1 保持阻塞。
-		limiter.releaseGlobal(kA)
+		limiter.releaseGlobal(sA, kA)
+		var sC *connSlot
 		select {
 		case r := <-c1Res:
 			if r.err != nil || !r.ok {
 				t.Fatalf("expected C1 to acquire slot, got %+v", r)
 			}
+			sC = r.slot
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for C1")
 		}
@@ -940,7 +945,7 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 
 		// 2. 释放 kB：唤醒队头 C2，但此时来源 C 已达上限 (perSource[C]==1>=1) 被拒绝，
 		//    C2 必须接力唤醒队尾 D1，使 D1 拿到刚释放的全局名额而不饿死。
-		limiter.releaseGlobal(kB)
+		limiter.releaseGlobal(sB, kB)
 		select {
 		case r := <-c2Res:
 			if r.err != nil || r.ok {
@@ -949,19 +954,21 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for C2 rejection")
 		}
+		var sD *connSlot
 		select {
 		case r := <-d1Res:
 			if r.err != nil || !r.ok {
 				t.Fatalf("expected D1 to receive relayed wakeup and acquire slot, got %+v", r)
 			}
+			sD = r.slot
 		case <-time.After(2 * time.Second):
 			t.Fatal("D1 starved: C2 rejection failed to relay wakeup to next waiter")
 		}
 		if got := limiter.waiters.Load(); got != 0 {
 			t.Fatalf("expected 0 remaining waiters, got %d", got)
 		}
-		limiter.releaseGlobal(kC)
-		limiter.releaseGlobal(kD)
+		limiter.releaseGlobal(sC, kC)
+		limiter.releaseGlobal(sD, kD)
 	})
 
 	t.Run("woken_head_waiter_canceled_relays_wakeup_to_next_waiter", func(t *testing.T) {
@@ -972,7 +979,8 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		kB := connSourceKeys{primary: "198.51.100.12"}
 		kC := connSourceKeys{primary: "198.51.100.13"}
 
-		if ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{}); err != nil || !ok {
+		sA, ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{})
+		if err != nil || !ok {
 			t.Fatalf("acquire kA: ok=%v err=%v", ok, err)
 		}
 
@@ -990,8 +998,8 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		w1Cancel := make(chan struct{})
 		w1Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kB, w1Cancel, time.Now().Add(3*time.Second))
-			w1Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kB, w1Cancel, time.Now().Add(3*time.Second))
+			w1Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		select {
 		case <-w1Paused:
@@ -1002,14 +1010,14 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		// 2. 启动第二个等待者 nextWaiter（排队在 headWaiter 之后）。
 		w2Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
-			w2Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(3*time.Second))
+			w2Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 2)
 
-		// 3. 释放 kA：signalOneLocked 将 headWaiter 出队（dequeued=true）并关闭其唤醒通道，nextWaiter 留在队列中。
+		// 3. 释放 kA：signalSlotLocked 将 headWaiter 出队（dequeued=true）并关闭其唤醒通道，nextWaiter 留在队列中。
 		//    随即关闭 w1Cancel 并放行 headWaiter，确定性命中「已出队等待者因取消退出 -> 接力唤醒下一等待者」分支。
-		limiter.releaseGlobal(kA)
+		limiter.releaseGlobal(sA, kA)
 		close(w1Cancel)
 		close(resumeW1)
 
@@ -1021,11 +1029,13 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for canceled head waiter")
 		}
+		var sC *connSlot
 		select {
 		case r := <-w2Res:
 			if r.err != nil || !r.ok {
 				t.Fatalf("expected next waiter to acquire slot via cancel-relay wakeup, got %+v", r)
 			}
+			sC = r.slot
 		case <-time.After(2 * time.Second):
 			t.Fatal("next waiter starved: woken head waiter failed to relay wakeup on cancel")
 		}
@@ -1036,7 +1046,7 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		if qLen != 0 || limiter.waiters.Load() != 0 {
 			t.Fatalf("expected empty waitQueue and 0 waiters, got queue=%d waiters=%d", qLen, limiter.waiters.Load())
 		}
-		limiter.releaseGlobal(kC)
+		limiter.releaseGlobal(sC, kC)
 	})
 
 	t.Run("timed_out_waiter_is_removed_from_wait_queue", func(t *testing.T) {
@@ -1047,12 +1057,13 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		kB := connSourceKeys{primary: "198.51.100.22"}
 		kC := connSourceKeys{primary: "198.51.100.23"}
 
-		if ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{}); err != nil || !ok {
+		sA, ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{})
+		if err != nil || !ok {
 			t.Fatalf("acquire kA: ok=%v err=%v", ok, err)
 		}
 
 		// 等待者 firstWaiter 在短截止时间后超时返回，必须将自身从 waitQueue 移除。
-		ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Now().Add(20*time.Millisecond))
+		_, ok, err = limiter.acquireGlobalWithSource(kB, nil, time.Now().Add(20*time.Millisecond))
 		if ok || err != os.ErrDeadlineExceeded {
 			t.Fatalf("expected timeout (false, os.ErrDeadlineExceeded), got ok=%v err=%v", ok, err)
 		}
@@ -1070,20 +1081,22 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		// 随后排入 nextWaiter 并释放 kA：若 waitQueue 未移除超时节点，队头唤醒会被僵尸节点吞掉导致 nextWaiter 饥饿。
 		w2Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(2*time.Second))
-			w2Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kC, nil, time.Now().Add(2*time.Second))
+			w2Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 1)
-		limiter.releaseGlobal(kA)
+		limiter.releaseGlobal(sA, kA)
+		var sC *connSlot
 		select {
 		case r := <-w2Res:
 			if r.err != nil || !r.ok {
 				t.Fatalf("expected next waiter to acquire slot after timeout cleanup, got %+v", r)
 			}
+			sC = r.slot
 		case <-time.After(2 * time.Second):
 			t.Fatal("next waiter starved: stale timed-out waiter remained at head of waitQueue")
 		}
-		limiter.releaseGlobal(kC)
+		limiter.releaseGlobal(sC, kC)
 	})
 
 	t.Run("idle_conn_wakes_queued_waiter_and_gets_evicted", func(t *testing.T) {
@@ -1093,7 +1106,8 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		kA := connSourceKeys{primary: "198.51.100.31"}
 		kB := connSourceKeys{primary: "198.51.100.32"}
 
-		if ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{}); err != nil || !ok {
+		sA, ok, err := limiter.acquireGlobalWithSource(kA, nil, time.Time{})
+		if err != nil || !ok {
 			t.Fatalf("acquire kA: ok=%v err=%v", ok, err)
 		}
 		clientPipe, serverPipe := net.Pipe()
@@ -1102,25 +1116,28 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 			Conn:       serverPipe,
 			limiter:    limiter,
 			sourceKeys: kA,
+			slot:       sA,
 		}
 		defer activeConn.Close()
 
 		// 名额已满且尚无空闲连接：等待者入队等待。
 		w1Res := make(chan acqRes, 1)
 		go func() {
-			ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Now().Add(300*time.Millisecond))
-			w1Res <- acqRes{ok: ok, err: err}
+			slot, ok, err := limiter.acquireGlobalWithSource(kB, nil, time.Now().Add(300*time.Millisecond))
+			w1Res <- acqRes{slot: slot, ok: ok, err: err}
 		}()
 		waitForWaiters(t, limiter, 1)
 
 		// 活跃连接进入 StateIdle：onConnState 必须唤醒队头等待者，由其驱逐该空闲连接（触发 activeConn.Close -> releaseGlobal）并获得名额。
 		limiter.onConnState(activeConn, http.StateIdle)
 
+		var sB *connSlot
 		select {
 		case r := <-w1Res:
 			if r.err != nil || !r.ok {
 				t.Fatalf("expected queued waiter to be woken by StateIdle and acquire slot, got %+v", r)
 			}
+			sB = r.slot
 		case <-time.After(2 * time.Second):
 			t.Fatal("queued waiter was not woken when active connection transitioned to StateIdle")
 		}
@@ -1139,6 +1156,6 @@ func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
 		if idleLen != 0 || qLen != 0 || active != 1 {
 			t.Fatalf("unexpected limiter state after idle eviction: idle=%d queue=%d active=%d", idleLen, qLen, active)
 		}
-		limiter.releaseGlobal(kB)
+		limiter.releaseGlobal(sB, kB)
 	})
 }

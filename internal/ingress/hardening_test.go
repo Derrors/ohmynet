@@ -1259,19 +1259,22 @@ func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
 
 type controllableIdleConn struct {
 	net.Conn
+	slot       *connSlot
 	closeCalls atomic.Int32
 	closedCh   chan struct{}
 	closeOnce  sync.Once
-	released   atomic.Bool
 	closeErr   error
 }
 
-func newControllableIdleConn(closeErr error) *controllableIdleConn {
+func newControllableIdleConn(slot *connSlot, closeErr error) *controllableIdleConn {
 	return &controllableIdleConn{
+		slot:     slot,
 		closedCh: make(chan struct{}),
 		closeErr: closeErr,
 	}
 }
+
+func (c *controllableIdleConn) connSlot() *connSlot { return c.slot }
 
 func (c *controllableIdleConn) SetDeadline(time.Time) error { return nil }
 
@@ -1279,14 +1282,6 @@ func (c *controllableIdleConn) Close() error {
 	c.closeCalls.Add(1)
 	c.closeOnce.Do(func() { close(c.closedCh) })
 	return c.closeErr
-}
-
-type reportingIdleConn struct {
-	*controllableIdleConn
-}
-
-func (c *reportingIdleConn) slotReleased() bool {
-	return c.released.Load()
 }
 
 type fakeTLSWrapperConn struct {
@@ -1303,20 +1298,23 @@ func (w *fakeTLSWrapperConn) Close() error { return w.Conn.Close() }
 func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *testing.T) {
 	t.Run("delayed_release_evicts_only_c1_and_preserves_c2", func(t *testing.T) {
 		lim := newConnLimiter(2, 10)
+		defer lim.close()
 		k1 := connSourceKeys{primary: "192.0.2.1"}
 		k2 := connSourceKeys{primary: "192.0.2.2"}
 		k3 := connSourceKeys{primary: "192.0.2.3"}
 
-		if ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{}); !ok || err != nil {
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
 			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
 		}
-		if ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{}); !ok || err != nil {
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
 			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
 		}
 
 		// 模拟并发 tls.Conn.Close() 返回 net.ErrClosed 时，c1.Close() 立即返回但底层名额尚未归还。
-		c1 := newControllableIdleConn(net.ErrClosed)
-		c2 := newControllableIdleConn(nil)
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		c2 := newControllableIdleConn(s2, nil)
 		lim.onConnState(c1, http.StateIdle)
 		lim.onConnState(c2, http.StateIdle)
 
@@ -1329,22 +1327,27 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		lim.mu.Unlock()
 
 		type res struct {
-			ok  bool
-			err error
+			slot *connSlot
+			ok   bool
+			err  error
 		}
 		doneCh := make(chan res, 1)
 		go func() {
-			ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
-			doneCh <- res{ok: ok, err: err}
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			doneCh <- res{slot: slot, ok: ok, err: err}
 		}()
 
 		select {
 		case <-c1.closedCh:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before c1 close: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected c1 to be closed during eviction")
 		}
 		select {
 		case <-enteredWait:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before entering wait: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected c3 to wait for c1 slot release rather than evicting c2")
 		}
@@ -1363,31 +1366,150 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		}
 
 		// 延迟归还 c1 名额后，c3 应立即准入且 c2 始终保持存活。
-		lim.releaseGlobal(k1)
+		lim.releaseGlobal(s1, k1)
 		select {
 		case r := <-doneCh:
-			if !r.ok || r.err != nil {
-				t.Fatalf("expected c3 to acquire slot after c1 release, got ok=%v err=%v", r.ok, r.err)
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected c3 to acquire slot after c1 release, got %+v", r)
 			}
+			lim.releaseGlobal(r.slot, k3)
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for c3 admission after c1 release")
 		}
 		if got := c2.closeCalls.Load(); got != 0 {
 			t.Fatalf("newer idle conn c2 must remain alive after c3 admission (closeCalls=%d)", got)
 		}
+		lim.releaseGlobal(s2, k2)
+	})
+
+	t.Run("unrelated_release_and_reacquire_does_not_allow_evicting_c2", func(t *testing.T) {
+		lim := newConnLimiter(3, 10)
+		defer lim.close()
+		k1 := connSourceKeys{primary: "192.0.2.31"}
+		k2 := connSourceKeys{primary: "192.0.2.32"}
+		kX := connSourceKeys{primary: "192.0.2.33"}
+		k3 := connSourceKeys{primary: "192.0.2.34"}
+		k4 := connSourceKeys{primary: "192.0.2.35"}
+
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
+		}
+		sX, ok, err := lim.acquireGlobalWithSource(kX, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire cX: ok=%v err=%v", ok, err)
+		}
+
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		c2 := newControllableIdleConn(s2, nil)
+		lim.onConnState(c1, http.StateIdle)
+		lim.onConnState(c2, http.StateIdle)
+
+		firstWait := make(chan struct{})
+		resumeFirstWait := make(chan struct{})
+		secondWait := make(chan struct{})
+		var waitCalls atomic.Int32
+		lim.mu.Lock()
+		lim.beforeWaitSelect = func() {
+			switch waitCalls.Add(1) {
+			case 1:
+				close(firstWait)
+				<-resumeFirstWait
+			case 2:
+				close(secondWait)
+			}
+		}
+		lim.mu.Unlock()
+
+		type res struct {
+			slot *connSlot
+			ok   bool
+			err  error
+		}
+		doneCh := make(chan res, 1)
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			doneCh <- res{slot: slot, ok: ok, err: err}
+		}()
+
+		select {
+		case <-firstWait:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before first wait: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for c3 to enter first wait")
+		}
+
+		// c1 名额仍未归还；一条无关连接 cX 归还并立刻被 c4 占用，同时唤醒了等待中的 c3。
+		// 放行 c3 后，c3 必须确认自己驱逐的 s1 仍未归还，不得因为其他连接归还而再次驱逐 c2。
+		lim.releaseGlobal(sX, kX)
+		s4, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(time.Second))
+		if !ok || err != nil {
+			t.Fatalf("c4 acquire unrelated freed slot: ok=%v err=%v", ok, err)
+		}
+		close(resumeFirstWait)
+
+		select {
+		case <-secondWait:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before re-entering wait: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("expected c3 to re-enter wait without evicting c2 when unrelated slot was released and taken")
+		}
+
+		if got := c1.closeCalls.Load(); got != 1 {
+			t.Fatalf("expected c1 Close called once, got %d", got)
+		}
+		if got := c2.closeCalls.Load(); got != 0 {
+			t.Fatalf("unrelated slot release must not authorize evicting c2 while c1 is still unreleased (closeCalls=%d)", got)
+		}
+		lim.mu.Lock()
+		_, c2StillIdle := lim.idleMap[c2]
+		lim.mu.Unlock()
+		if !c2StillIdle {
+			t.Fatal("expected c2 to remain in idleMap after unrelated slot release")
+		}
+
+		// 最终 c1 真正归还后，c3 拿到名额且 c2 仍保持存活。
+		lim.releaseGlobal(s1, k1)
+		select {
+		case r := <-doneCh:
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected c3 to acquire slot once s1 released, got %+v", r)
+			}
+			lim.releaseGlobal(r.slot, k3)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for c3 after s1 release")
+		}
+		if got := c2.closeCalls.Load(); got != 0 {
+			t.Fatalf("c2 must remain untouched after c3 acquired s1 slot (closeCalls=%d)", got)
+		}
+		lim.releaseGlobal(s2, k2)
+		lim.releaseGlobal(s4, k4)
 	})
 
 	t.Run("slot_stolen_after_c1_release_allows_c3_to_evict_c2", func(t *testing.T) {
 		lim := newConnLimiter(2, 10)
+		defer lim.close()
 		k1 := connSourceKeys{primary: "192.0.2.11"}
 		k2 := connSourceKeys{primary: "192.0.2.12"}
 		k3 := connSourceKeys{primary: "192.0.2.13"}
 		k4 := connSourceKeys{primary: "192.0.2.14"}
 
-		_, _ = lim.acquireGlobalWithSource(k1, nil, time.Time{})
-		_, _ = lim.acquireGlobalWithSource(k2, nil, time.Time{})
-		c1 := newControllableIdleConn(net.ErrClosed)
-		c2 := newControllableIdleConn(nil)
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
+		}
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		c2 := newControllableIdleConn(s2, nil)
 		lim.onConnState(c1, http.StateIdle)
 		lim.onConnState(c2, http.StateIdle)
 
@@ -1403,95 +1525,257 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		}
 		lim.mu.Unlock()
 
-		doneCh := make(chan error, 1)
+		type res struct {
+			slot *connSlot
+			err  error
+		}
+		doneCh := make(chan res, 1)
 		go func() {
-			ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
 			if err != nil {
-				doneCh <- err
+				doneCh <- res{err: err}
 				return
 			}
 			if !ok {
-				doneCh <- fmt.Errorf("unexpected source rejection")
+				doneCh <- res{err: fmt.Errorf("unexpected source rejection")}
 				return
 			}
-			doneCh <- nil
+			doneCh <- res{slot: slot}
 		}()
 
-		<-enteredWait
-		// c1 归还名额后立刻被新到达的 c4 抢占，随后才放行 c3：c3 应看到 releaseSeq 推进并改驱逐 c2，避免死等。
-		lim.releaseGlobal(k1)
-		if ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(time.Second)); !ok || err != nil {
+		select {
+		case <-enteredWait:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before entering wait barrier: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for c3 to enter wait barrier")
+		}
+
+		// c1 归还名额后立刻被新到达的 c4 抢占，随后才放行 c3：c3 观测到自身驱逐的 s1 已归还，转而驱逐 c2 避免死等。
+		lim.releaseGlobal(s1, k1)
+		s4, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(time.Second))
+		if !ok || err != nil {
 			t.Fatalf("c4 steal slot: ok=%v err=%v", ok, err)
 		}
 		close(releaseC3Wake)
 
 		select {
 		case <-c2.closedCh:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before c2 eviction: %+v", r)
 		case <-time.After(time.Second):
 			t.Fatal("expected c3 to evict c2 after c4 stole c1 slot")
 		}
-		lim.releaseGlobal(k2)
+		lim.releaseGlobal(s2, k2)
 		select {
-		case err := <-doneCh:
-			if err != nil {
-				t.Fatalf("c3 acquire after c2 eviction: %v", err)
+		case r := <-doneCh:
+			if r.err != nil || r.slot == nil {
+				t.Fatalf("c3 acquire after c2 eviction: %+v", r)
 			}
+			lim.releaseGlobal(r.slot, k3)
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for c3 after c2 release")
 		}
+		lim.releaseGlobal(s4, k4)
 	})
 
-	t.Run("stale_already_released_idle_entry_skipped_without_hanging", func(t *testing.T) {
+	t.Run("release_atomically_purges_idle_entry_and_blocks_late_idle_registration", func(t *testing.T) {
 		lim := newConnLimiter(2, 10)
+		defer lim.close()
 		k1 := connSourceKeys{primary: "192.0.2.21"}
 		k2 := connSourceKeys{primary: "192.0.2.22"}
 		k3 := connSourceKeys{primary: "192.0.2.23"}
 		k4 := connSourceKeys{primary: "192.0.2.24"}
 
-		_, _ = lim.acquireGlobalWithSource(k1, nil, time.Time{})
-		_, _ = lim.acquireGlobalWithSource(k2, nil, time.Time{})
-		inner1 := &reportingIdleConn{controllableIdleConn: newControllableIdleConn(net.ErrClosed)}
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
+		}
+		inner1 := newControllableIdleConn(s1, net.ErrClosed)
 		wrapped1 := &fakeTLSWrapperConn{Conn: inner1, inner: inner1}
-		c2 := newControllableIdleConn(nil)
+		c2 := newControllableIdleConn(s2, nil)
 		lim.onConnState(wrapped1, http.StateIdle)
 		lim.onConnState(c2, http.StateIdle)
 
-		// 模拟 c1 底层已归还名额并被 c4 占用，但 http.Server 尚未调用 onConnState(StateClosed) 将其移出 idleList。
-		lim.releaseGlobal(k1)
-		inner1.released.Store(true)
-		if ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(time.Second)); !ok || err != nil {
-			t.Fatalf("c4 acquire after stale c1 release: ok=%v err=%v", ok, err)
+		// c1 底层名额归还时，即使 http.Server 尚未回调 onConnState(StateClosed)，
+		// releaseGlobal 也必须在同一临界区内将其从 idleList/idleMap 移除并标记 s1.released=true；
+		// 随后的迟到 StateIdle 回调也不得把已归还连接重新放回空闲队列。
+		lim.releaseGlobal(s1, k1)
+		lim.mu.Lock()
+		_, wrapped1StillIdle := lim.idleMap[wrapped1]
+		lim.mu.Unlock()
+		if wrapped1StillIdle {
+			t.Fatal("expected releaseGlobal to atomically purge wrapped1 from idleMap")
+		}
+		lim.onConnState(wrapped1, http.StateIdle)
+		lim.mu.Lock()
+		_, wrapped1Readded := lim.idleMap[wrapped1]
+		lim.mu.Unlock()
+		if wrapped1Readded {
+			t.Fatal("late StateIdle for released slot must not re-add wrapped1 to idleMap")
 		}
 
-		doneCh := make(chan error, 1)
+		s4, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(time.Second))
+		if !ok || err != nil {
+			t.Fatalf("c4 acquire after c1 release: ok=%v err=%v", ok, err)
+		}
+
+		type res struct {
+			slot *connSlot
+			err  error
+		}
+		doneCh := make(chan res, 1)
 		go func() {
-			ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
 			if err != nil {
-				doneCh <- err
+				doneCh <- res{err: err}
 				return
 			}
 			if !ok {
-				doneCh <- fmt.Errorf("unexpected source rejection")
+				doneCh <- res{err: fmt.Errorf("unexpected source rejection")}
 				return
 			}
-			doneCh <- nil
+			doneCh <- res{slot: slot}
 		}()
 
-		// c3 识别已归还的陈旧 c1 后，应直接继续驱逐真正存活的 c2 而不永久卡死。
+		// c3 应直接驱逐真正存活的 c2，既不卡死也不重复关闭已释放的 wrapped1。
 		select {
 		case <-c2.closedCh:
+		case r := <-doneCh:
+			t.Fatalf("c3 returned unexpectedly before c2 eviction: %+v", r)
 		case <-time.After(time.Second):
-			t.Fatal("expected c3 to skip stale released c1 and evict c2")
+			t.Fatal("expected c3 to directly evict live c2 without stalling on released c1")
 		}
-		lim.releaseGlobal(k2)
+		if got := inner1.closeCalls.Load(); got != 0 {
+			t.Fatalf("released wrapped1 should not be closed again during eviction, got closeCalls=%d", got)
+		}
+		lim.releaseGlobal(s2, k2)
 		select {
-		case err := <-doneCh:
-			if err != nil {
-				t.Fatalf("c3 acquire after skipping stale c1: %v", err)
+		case r := <-doneCh:
+			if r.err != nil || r.slot == nil {
+				t.Fatalf("c3 acquire after c2 release: %+v", r)
 			}
+			lim.releaseGlobal(r.slot, k3)
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for c3 after c2 release")
 		}
+		lim.releaseGlobal(s4, k4)
+	})
+
+	t.Run("blocked_evictor_does_not_swallow_idle_wakeup_for_subsequent_waiter", func(t *testing.T) {
+		lim := newConnLimiter(2, 10)
+		defer lim.close()
+		k1 := connSourceKeys{primary: "192.0.2.41"}
+		k2 := connSourceKeys{primary: "192.0.2.42"}
+		k3 := connSourceKeys{primary: "192.0.2.43"}
+		k4 := connSourceKeys{primary: "192.0.2.44"}
+
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		s2, ok, err := lim.acquireGlobalWithSource(k2, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c2: ok=%v err=%v", ok, err)
+		}
+		// 初始仅 c1 处于空闲，c2 仍为活跃连接。
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		c2 := newControllableIdleConn(s2, nil)
+		lim.onConnState(c1, http.StateIdle)
+
+		type res struct {
+			slot *connSlot
+			ok   bool
+			err  error
+		}
+		w1Done := make(chan res, 1)
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			w1Done <- res{slot: slot, ok: ok, err: err}
+		}()
+
+		select {
+		case <-c1.closedCh:
+		case r := <-w1Done:
+			t.Fatalf("W1 returned unexpectedly before c1 close: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("expected W1 to close c1")
+		}
+		waitForConnLimiterState(t, lim, "W1 queued waiting for s1", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 1
+		})
+
+		// W2 排在 W1 之后（无可用空闲连接，且尚未驱逐任何连接）。
+		w2Done := make(chan res, 1)
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(2*time.Second))
+			w2Done <- res{slot: slot, ok: ok, err: err}
+		}()
+		waitForConnLimiterState(t, lim, "W1 and W2 both queued", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 2
+		})
+
+		// 此时 c2 进入 StateIdle：W1 仍在等自己的 s1，不具备再次驱逐资格；
+		// onConnState 必须跳过 W1 直接唤醒 W2，由 W2 立即驱逐 c2 而不被 W1 吞掉唤醒。
+		lim.onConnState(c2, http.StateIdle)
+
+		select {
+		case <-c2.closedCh:
+		case r := <-w1Done:
+			t.Fatalf("W1 returned unexpectedly while s1 unreleased: %+v", r)
+		case r := <-w2Done:
+			t.Fatalf("W2 returned unexpectedly before c2 eviction: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("W2 starved: blocked evictor W1 swallowed StateIdle wakeup for c2")
+		}
+
+		// 释放 c2 名额：W2 应立即获得名额，而 W1 仍在等待 s1。
+		lim.releaseGlobal(s2, k2)
+		var sW2 *connSlot
+		select {
+		case r := <-w2Done:
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected W2 to acquire slot after c2 release, got %+v", r)
+			}
+			sW2 = r.slot
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for W2 admission after s2 release")
+		}
+
+		// 最后释放 c1 名额：W1 获得名额且整个账本回归干净。
+		lim.releaseGlobal(s1, k1)
+		var sW1 *connSlot
+		select {
+		case r := <-w1Done:
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected W1 to acquire slot after s1 release, got %+v", r)
+			}
+			sW1 = r.slot
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for W1 admission after s1 release")
+		}
+
+		lim.mu.Lock()
+		idleLen := lim.idleList.Len()
+		qLen := lim.waitQueue.Len()
+		active := lim.activeTotal
+		lim.mu.Unlock()
+		if idleLen != 0 || qLen != 0 || active != 2 || lim.waiters.Load() != 0 {
+			t.Fatalf("unexpected final limiter state: idle=%d queue=%d active=%d waiters=%d",
+				idleLen, qLen, active, lim.waiters.Load())
+		}
+		if got := c1.closeCalls.Load(); got != 1 {
+			t.Fatalf("expected c1 Close called once, got %d", got)
+		}
+		if got := c2.closeCalls.Load(); got != 1 {
+			t.Fatalf("expected c2 Close called once, got %d", got)
+		}
+		lim.releaseGlobal(sW1, k3)
+		lim.releaseGlobal(sW2, k4)
 	})
 }
 
