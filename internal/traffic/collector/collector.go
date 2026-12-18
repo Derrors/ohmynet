@@ -126,6 +126,7 @@ type evictedBaseline struct {
 	counted      bool
 	startMS      int64
 	hasStartMS   bool
+	evictedAtSeq uint64
 	elem         *list.Element
 }
 
@@ -176,6 +177,7 @@ type Collector struct {
 	overflowDegraded       bool
 	overflowMaxStartMS     int64
 	overflowAllHaveStartMS bool
+	snapshotSeq            uint64
 	startedAtMS            int64
 	lastSnapshotAtMS       int64
 	lastBroadcastMS        int64
@@ -492,6 +494,7 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	overflowBaselinedCount := 0
 
 	c.connMu.Lock()
+	c.snapshotSeq++
 	c.lastSnapshotAtMS = nowMS
 	inOverflowAtFrameStart := c.overflowDegraded
 	overflowMaxStart := c.overflowMaxStartMS
@@ -624,12 +627,15 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		)
 
 		// 判定有界驱逐记忆重入时的连接身份：
-		//   - 双方均有启动时间且相等，或双方均无启动时间：可确认是同一连接，基于上次观测计数计算确认增量；
+		//   - 双方均有启动时间且相等：凭可信启动时间确认同一连接；
 		//   - 双方均有启动时间但不同：ID 被新连接复用，按常规新连接路径处理；
-		//   - 一侧有启动时间另一侧缺失：身份不可确认，保守建基线不计增量。
-		evictedDifferentStart := wasEvicted && evictedPrev.hasStartMS && hasStartMS && evictedPrev.startMS != startMS
-		evictedSameConn := wasEvicted && evictedPrev.hasStartMS == hasStartMS && (!hasStartMS || evictedPrev.startMS == startMS)
-		evictedAmbiguous := wasEvicted && !evictedSameConn && !evictedDifferentStart
+		//   - 双方均缺启动时间：仅在紧邻上一完整快照连续在场（nil 心跳不中断连续性）时确认同一连接，
+		//     一旦在任意完整快照中明确缺席则视为新连接，不继承旧计数与连接数；
+		//   - 仅一侧具备启动时间：连续在场时身份不可确认保守建基线，明确缺席后按新连接处理。
+		evictedContinuous := wasEvicted && c.snapshotSeq == evictedPrev.evictedAtSeq+1
+		evictedSameConn := wasEvicted && ((evictedPrev.hasStartMS && hasStartMS && evictedPrev.startMS == startMS) ||
+			(!evictedPrev.hasStartMS && !hasStartMS && evictedContinuous))
+		evictedAmbiguous := wasEvicted && (evictedPrev.hasStartMS != hasStartMS) && evictedContinuous
 
 		if evictedSameConn {
 			upReset := conn.Upload < evictedPrev.lastUpload
@@ -897,6 +903,7 @@ func (c *Collector) recordCapacityEvictedLocked(conn *trackedConnection) {
 		existing.counted = conn.counted
 		existing.startMS = conn.startMS
 		existing.hasStartMS = conn.hasStartMS
+		existing.evictedAtSeq = c.snapshotSeq
 		c.evictedOrder.MoveToBack(existing.elem)
 		return
 	}
@@ -915,6 +922,7 @@ func (c *Collector) recordCapacityEvictedLocked(conn *trackedConnection) {
 		counted:      conn.counted,
 		startMS:      conn.startMS,
 		hasStartMS:   conn.hasStartMS,
+		evictedAtSeq: c.snapshotSeq,
 	}
 	entry.elem = c.evictedOrder.PushBack(entry)
 	c.evictedIDs[conn.id] = entry

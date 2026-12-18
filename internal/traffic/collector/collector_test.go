@@ -1736,3 +1736,239 @@ func TestCollectorReadmittedGrowingConnectionAfterFirstFrameTieAndCounterRegress
 		}
 	})
 }
+
+// TestCollectorEvictedBaselineRequiresContinuousPresenceWithoutStart 验证无 Start 的容量驱逐连接：
+//   - 连续在场（含中间穿插 nil 心跳包）可继承上次基线精确计算增量及单向回退；
+//   - 在任意完整快照（包含仅含其他连接的帧或空连接切片帧）中明确缺席后，后续同 ID 无 Start 重入
+//     必须按新连接记账（不继承旧 counted，也不扣除旧计数）；
+//   - 具备相同合法 Start 的已知连接跨缺席帧仍保留基线身份判定。
+func TestCollectorEvictedBaselineRequiresContinuousPresenceWithoutStart(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("complete_frame_absence_with_other_conn_treats_reentry_as_new_connection", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-absent-other",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		// 帧 1：无 Start 的 "1" (100/50) 与 "2" (100/50) 竞争 cap=1，"1" 被逐出进入有界记忆。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "reuse.example.com", DestinationIP: "203.0.113.51"}},
+				{ID: "2", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "other.example.com", DestinationIP: "203.0.113.52"}},
+			},
+		})
+
+		// 帧 2：完整快照仅包含 "2"（"1" 已明确缺席/关闭）。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "2", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "other.example.com", DestinationIP: "203.0.113.52"}},
+			},
+		})
+
+		// 帧 3：新连接复用无 Start 的 ID "1"（125/60），必须计为第二条连接（累计 225/110/2）。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "reuse.example.com", DestinationIP: "203.0.113.51"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-absent-other' AND domain='reuse.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		if up != 225 || down != 110 || conns != 2 {
+			t.Fatalf("expected new startless connection after complete-frame absence = 225/110/2, got %d/%d/%d", up, down, conns)
+		}
+	})
+
+	t.Run("empty_complete_frame_marks_absence_for_startless_evicted_id", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 19, 2, 10, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-absent-empty",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "empty.example.com", DestinationIP: "203.0.113.53"}},
+				{ID: "2", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "other.example.com", DestinationIP: "203.0.113.54"}},
+			},
+		})
+
+		// 完整空切片帧表示 0 条存活连接，构成明确缺席证据。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: []mihomo.Connection{}})
+
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "empty.example.com", DestinationIP: "203.0.113.53"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-absent-empty' AND domain='empty.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		if up != 225 || down != 110 || conns != 2 {
+			t.Fatalf("expected new startless connection after empty complete frame = 225/110/2, got %d/%d/%d", up, down, conns)
+		}
+	})
+
+	t.Run("continuous_presence_across_nil_heartbeat_and_single_direction_rollback", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 19, 2, 20, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-cont-nil",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		// 帧 1："1" (100/200) 被逐出，"2" (10/10) 保留。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "cont.example.com", DestinationIP: "203.0.113.55"}},
+				{ID: "2", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.56"}},
+			},
+		})
+
+		// nil 与 Connections==nil 心跳包不构成缺席证据。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(nil)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: nil})
+
+		// 帧 2（紧接帧 1）："1" 连续在场并增长至 140/260 -> 仅计增量 +40/+60，连接数保持 1。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 140, Download: 260, Metadata: mihomo.ConnectionMetadata{Host: "cont.example.com", DestinationIP: "203.0.113.55"}},
+				{ID: "2", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.56"}},
+			},
+		})
+		// 帧 3："2" 增长至 20/20（获得活跃槽位），"1" 保持 140/260 空闲再次被逐出记忆。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 140, Download: 260, Metadata: mihomo.ConnectionMetadata{Host: "cont.example.com", DestinationIP: "203.0.113.55"}},
+				{ID: "2", Upload: 20, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.56"}},
+			},
+		})
+		// 再次穿插 nil 心跳包，随后帧 4 "1" 发生上行单向回退（30/300）：应计 +30/+40，连接数仍为 1，counterResets=1。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: nil})
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Upload: 30, Download: 300, Metadata: mihomo.ConnectionMetadata{Host: "cont.example.com", DestinationIP: "203.0.113.55"}},
+				{ID: "2", Upload: 20, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.56"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-cont-nil' AND domain='cont.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		// 100/200 -> +40/+60 (140/260) -> +30/+40 (170/300)，全程同一连接 conns=1。
+		if up != 170 || down != 300 || conns != 1 {
+			t.Fatalf("expected continuous startless readmission + single-direction rollback = 170/300/1, got %d/%d/%d", up, down, conns)
+		}
+		if st := col.Status(); st.CounterResets != 1 {
+			t.Fatalf("expected counter_resets=1, got %d", st.CounterResets)
+		}
+	})
+
+	t.Run("known_same_start_retains_baseline_across_absent_frame", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 19, 2, 30, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-same-start",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Start: startStr, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "known.example.com", DestinationIP: "203.0.113.57"}},
+				{ID: "2", Start: startStr, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "other.example.com", DestinationIP: "203.0.113.58"}},
+			},
+		})
+
+		// 帧 2 仅含 "2"；帧 3 "1" 携带完全相同的 Start 重现 -> 凭借已知 Start 复用旧基线仅计增量 +25/+10。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "2", Start: startStr, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "other.example.com", DestinationIP: "203.0.113.58"}},
+			},
+		})
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "1", Start: startStr, Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "known.example.com", DestinationIP: "203.0.113.57"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-same-start' AND domain='known.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		if up != 125 || down != 60 || conns != 1 {
+			t.Fatalf("expected known same-Start connection to reuse baseline = 125/60/1, got %d/%d/%d", up, down, conns)
+		}
+	})
+}
