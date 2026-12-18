@@ -947,7 +947,9 @@ func (s *Service) enqueuePersist(ip string, loc *Location) {
 		return
 	}
 	if existing, ok := s.persistPending[ip]; ok {
-		if !ts.Before(existing.QueriedAt) {
+		// 正常时序下较新结果覆盖较旧结果；若待落盘旧条目的时间戳不合理地超前当前时钟（校时回拨），
+		// 也允许当前有效结果替换该异常未来条目。
+		if !ts.Before(existing.QueriedAt) || existing.QueriedAt.After(ts.Add(time.Minute)) {
 			s.persistPending[ip] = CacheEntry{IP: ip, Location: &cp, QueriedAt: ts}
 		}
 		s.persistMu.Unlock()

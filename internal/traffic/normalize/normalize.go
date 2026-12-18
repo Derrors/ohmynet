@@ -26,6 +26,9 @@ const (
 
 	// CanonicalUTCMin 为规范 UTC 字符串下界，用于在索引范围谓词中过滤空串或异常前缀。
 	CanonicalUTCMin = "0000-01-01T00:00:00.000000000Z"
+
+	// CanonicalUTCMax 为规范 UTC 字符串上界，用于在索引范围谓词中限定合法规范时间戳。
+	CanonicalUTCMax = "9999-12-31T23:59:59.999999999Z"
 )
 
 // RuleNameInput 为计算聚合规则名的输入参数。

@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/geoip"
@@ -32,15 +31,20 @@ import (
 // 将累计统计表与 geoip_cache 时间规整为规范 UTC 并补齐时间清理索引。
 const CurrentSchemaVersion = 3
 
-const geoIPPruneBatchSize = 5000
+const (
+	geoIPPruneBatchSize = 5000
+	// geoIPFutureSkewTolerance 为允许的时钟微小正向抖动容忍度；
+	// 超过当前时钟该阈值的 queried_at 视为宿主机校时前的异常未来时间，允许被当前有效结果替换并在过期清理时回收。
+	geoIPFutureSkewTolerance = time.Minute
+)
 
 // DB 封装独立的 traffic.db 读写连接与写序列化保护。
 type DB struct {
-	path    string
-	now     func() time.Time
-	writeMu sync.Mutex
-	writeDB *sql.DB
-	readDB  *sql.DB
+	path     string
+	now      func() time.Time
+	writeSem chan struct{}
+	writeDB  *sql.DB
+	readDB   *sql.DB
 }
 
 // Open 打开或创建独立的 traffic.db，启用 WAL 模式并执行版本化迁移。
@@ -118,10 +122,11 @@ func OpenWithClock(path string, nowFn func() time.Time) (*DB, error) {
 	}
 
 	d := &DB{
-		path:    path,
-		now:     nowFn,
-		writeDB: writeDB,
-		readDB:  readDB,
+		path:     path,
+		now:      nowFn,
+		writeSem: make(chan struct{}, 1),
+		writeDB:  writeDB,
+		readDB:   readDB,
 	}
 	if err := d.migrate(); err != nil {
 		_ = d.Close()
@@ -179,10 +184,32 @@ func (d *DB) AutoVacuumMode() (int, error) {
 	return mode, nil
 }
 
+func (d *DB) lockWrite(ctx context.Context) error {
+	if ctx == nil {
+		d.writeSem <- struct{}{}
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case d.writeSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *DB) unlockWrite() {
+	<-d.writeSem
+}
+
 // WithWriteLock 在写互斥锁保护下执行针对 writeDB 的写操作。
 func (d *DB) WithWriteLock(fn func(db *sql.DB) error) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	d.writeSem <- struct{}{}
+	defer d.unlockWrite()
 	return fn(d.writeDB)
 }
 
@@ -192,10 +219,13 @@ func (d *DB) WithWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 }
 
 // WithWriteTxCommit 在写互斥锁与单个 SQLite 事务中执行写逻辑；
+// 等待进入写入口前即响应 ctx 取消，不产生忙轮询；
 // 若提供 commitFn，则由调用方在自定义同步临界区（如实例读写锁）内触发 tx.Commit() 并原子清理内存实时增量。
 func (d *DB) WithWriteTxCommit(ctx context.Context, fn func(tx *sql.Tx) error, commitFn func(commit func() error) error) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	if err := d.lockWrite(ctx); err != nil {
+		return fmt.Errorf("acquire traffic.db write lock: %w", err)
+	}
+	defer d.unlockWrite()
 
 	tx, err := d.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -224,16 +254,20 @@ func (d *DB) IncrementalVacuum(ctx context.Context, pages int) error {
 	if pages <= 0 {
 		pages = 200
 	}
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	if err := d.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer d.unlockWrite()
 	_, err := d.writeDB.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, pages))
 	return err
 }
 
 // CheckpointPassive 在写锁下执行非阻塞被动 WAL checkpoint 与 PRAGMA optimize，不阻塞并发读且不会引发长时间写锁停顿。
 func (d *DB) CheckpointPassive(ctx context.Context) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	if err := d.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer d.unlockWrite()
 	if _, err := d.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
 		return err
 	}
@@ -573,6 +607,9 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 	}
 
 	now := d.currentTime()
+	futureLimit := now.Add(geoIPFutureSkewTolerance)
+	futureLimitStr := normalize.FormatCanonicalUTC(futureLimit)
+
 	order := make([]string, 0, len(entries))
 	merged := make(map[string]geoip.CacheEntry, len(entries))
 	for _, ent := range entries {
@@ -587,10 +624,16 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 			ts = ts.UTC()
 		}
 		if prev, exists := merged[ip]; exists {
-			if ts.Before(prev.QueriedAt) {
+			prevFuture := prev.QueriedAt.After(futureLimit)
+			curFuture := ts.After(futureLimit)
+			switch {
+			case prevFuture && !curFuture:
+				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+			case !prevFuture && curFuture:
 				continue
+			case !ts.Before(prev.QueriedAt):
+				merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
 			}
-			merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
 		} else {
 			order = append(order, ip)
 			merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
@@ -617,6 +660,7 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 			WHERE geoip_cache.queried_at IS NULL
 			   OR geoip_cache.queried_at < ?
 			   OR geoip_cache.queried_at <= excluded.queried_at
+			   OR (geoip_cache.queried_at > ? AND excluded.queried_at <= ?)
 		`)
 		if err != nil {
 			return fmt.Errorf("prepare geoip_cache batch upsert: %w", err)
@@ -639,8 +683,11 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 				loc.ContinentName,
 				qTS,
 				normalize.CanonicalUTCMin,
+				futureLimitStr,
+				futureLimitStr,
 			); err != nil {
-				return fmt.Errorf("upsert geoip_cache %s: %w", ip, err)
+				// 严禁将原始目的 IP 写入错误信息或告警日志，仅保留批大小与底层错误类别。
+				return fmt.Errorf("upsert geoip_cache batch (size=%d): %w", len(order), err)
 			}
 		}
 		return nil
@@ -648,7 +695,7 @@ func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry
 }
 
 // PruneGeoIPCache 实现 geoip.PrunableCacheStore：
-// 分批（每批独立短写事务）清理 geoip_cache，严格遵循「先清过期、再按最旧淘汰超限」顺序；
+// 分批（每批独立短写事务）清理 geoip_cache，严格遵循「先清过期（含校时遗留的异常未来时间）、再按最旧淘汰超限」顺序；
 // 过期判定严格早于 cutoff（边界时刻保留），容量淘汰按 (queried_at ASC, ip ASC) 确定性平手决断。
 func (d *DB) PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries int) (expiredDeleted int64, evictedDeleted int64, err error) {
 	// 1. 过期优先清理（使用 idx_geoip_cache_queried_at 覆盖索引范围扫描）
@@ -684,6 +731,55 @@ func (d *DB) PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries i
 				)
 				if execErr != nil {
 					return fmt.Errorf("prune expired geoip_cache: %w", execErr)
+				}
+				deleted, _ = res.RowsAffected()
+				return nil
+			})
+			if txErr != nil {
+				return expiredDeleted, evictedDeleted, txErr
+			}
+			expiredDeleted += deleted
+			if deleted < geoIPPruneBatchSize {
+				break
+			}
+		}
+
+		// 1b. 清理因宿主机时钟曾超前而遗留的不合理未来 queried_at 行（沿 idx_geoip_cache_queried_at 尾端范围扫描）
+		refNow := d.currentTime()
+		if cutoff.UTC().After(refNow) {
+			refNow = cutoff.UTC()
+		}
+		futureCutoffStr := normalize.FormatCanonicalUTC(refNow.Add(geoIPFutureSkewTolerance))
+		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return expiredDeleted, evictedDeleted, ctxErr
+			}
+			var deleted int64
+			txErr := d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+				res, execErr := tx.ExecContext(ctx, `
+					DELETE FROM geoip_cache
+					WHERE rowid IN (
+						SELECT rowid FROM geoip_cache
+						WHERE queried_at > ?
+						  AND queried_at <= ?
+						  AND LENGTH(queried_at) = 30
+						  AND SUBSTR(queried_at, 11, 1) = 'T'
+						  AND SUBSTR(queried_at, 20, 1) = '.'
+						  AND SUBSTR(queried_at, 30, 1) = 'Z'
+						LIMIT ?
+					)
+					AND queried_at > ?
+					AND queried_at <= ?
+					AND LENGTH(queried_at) = 30
+					AND SUBSTR(queried_at, 11, 1) = 'T'
+					AND SUBSTR(queried_at, 20, 1) = '.'
+					AND SUBSTR(queried_at, 30, 1) = 'Z'
+				`,
+					futureCutoffStr, normalize.CanonicalUTCMax, geoIPPruneBatchSize,
+					futureCutoffStr, normalize.CanonicalUTCMax,
+				)
+				if execErr != nil {
+					return fmt.Errorf("prune future-skewed geoip_cache: %w", execErr)
 				}
 				deleted, _ = res.RowsAffected()
 				return nil
