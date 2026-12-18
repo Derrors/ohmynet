@@ -381,7 +381,7 @@ func TestBatchBufferSingleMinuteOverflowPerformance(t *testing.T) {
 
 	var evictBatches int64
 	var evictedItems int64
-	buf.SetOnTrafficEvicted(func(evicted []writer.TrafficUpdate) {
+	buf.SetOnTrafficEvicted(func(evicted []buffer.TrackedTraffic) {
 		if len(evicted) > 0 {
 			evictBatches++
 			evictedItems += int64(len(evicted))

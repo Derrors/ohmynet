@@ -280,7 +280,7 @@ func New(opts Options) *Collector {
 	if opts.Realtime != nil {
 		rt := opts.Realtime
 		instID := opts.InstanceID
-		bb.SetOnTrafficEvictedDetailed(func(evicted []buffer.EvictedTraffic) {
+		bb.SetOnTrafficEvicted(func(evicted []buffer.TrackedTraffic) {
 			deltas := make([]realtime.TrafficDelta, 0, len(evicted))
 			for _, ev := range evicted {
 				upd := ev.Update
@@ -295,12 +295,11 @@ func New(opts Options) *Collector {
 						Upload:      upd.Upload,
 						Download:    upd.Download,
 					},
-					Connections:        writer.NormalizeConnections(upd.Connections),
-					TimestampMS:        upd.TimestampMS,
-					HasMinuteBucketGen: true,
-					MinuteBucketGen:    ev.MinuteGen,
-					MinuteUpload:       ev.MinuteUpload,
-					MinuteDownload:     ev.MinuteDownload,
+					Connections:     writer.NormalizeConnections(upd.Connections),
+					TimestampMS:     upd.TimestampMS,
+					MinuteBucketGen: ev.MinuteGen,
+					MinuteUpload:    ev.MinuteUpload,
+					MinuteDownload:  ev.MinuteDownload,
 				})
 			}
 			rt.SubtractTrafficBatch(instID, deltas)
@@ -987,7 +986,7 @@ func (c *Collector) recordDelta(
 			}, connections, nowMS, refNow)
 		}
 	}
-	c.batchBuffer.AddWithMinuteHook(c.instanceID, upd, onAdded)
+	c.batchBuffer.AddWithHook(c.instanceID, upd, onAdded)
 }
 
 func addGeoAgg(m map[string]*geoTrafficAgg, ip string, up, down, conns int64) {
@@ -1188,13 +1187,14 @@ func (c *Collector) FlushNow(ctx context.Context) buffer.FlushOutcome {
 			CommitLock: c.commitLock,
 		}
 		if c.realtime != nil {
-			hooks.OnTrafficCommittedTracked = func(remaining []writer.TrafficUpdate) []uint64 {
+			hooks.OnTrafficCommitted = func(remaining []buffer.TrackedTraffic) []uint64 {
 				if len(remaining) == 0 {
 					c.realtime.ClearTraffic(c.instanceID)
 					return nil
 				}
 				deltas := make([]realtime.TrafficDelta, len(remaining))
-				for i, upd := range remaining {
+				for i, item := range remaining {
+					upd := item.Update
 					deltas[i] = realtime.TrafficDelta{
 						Meta: realtime.TrafficMeta{
 							Domain:      upd.Domain,
@@ -1206,8 +1206,11 @@ func (c *Collector) FlushNow(ctx context.Context) buffer.FlushOutcome {
 							Upload:      upd.Upload,
 							Download:    upd.Download,
 						},
-						Connections: writer.NormalizeConnections(upd.Connections),
-						TimestampMS: upd.TimestampMS,
+						Connections:     writer.NormalizeConnections(upd.Connections),
+						TimestampMS:     upd.TimestampMS,
+						MinuteBucketGen: item.MinuteGen,
+						MinuteUpload:    item.MinuteUpload,
+						MinuteDownload:  item.MinuteDownload,
 					}
 				}
 				return c.realtime.ReplaceTraffic(c.instanceID, deltas, c.clock())

@@ -342,7 +342,7 @@ func TestSubtractTrafficBatchCleansNestedAssociationSets(t *testing.T) {
 	// 同一个域名经历两条流量：
 	// m1 经 IP 192.0.2.1 / RuleA / ProxyA（合计 10+90=100B），随后被缓冲聚合后整条驱逐；
 	// m2 经 IP 198.51.100.2 / RuleB / ProxyB（合计 20+180=200B），保留。
-	store.RecordTraffic("inst-1", TrafficMeta{
+	gen1 := store.RecordTraffic("inst-1", TrafficMeta{
 		Domain: "shared.example.com", IP: "192.0.2.1", SourceIP: "192.168.1.10",
 		Rule: "DOMAIN", RulePayload: "a.example.com", Chains: []string{"ProxyA"},
 		Upload: 4, Download: 36,
@@ -365,8 +365,11 @@ func TestSubtractTrafficBatchCleansNestedAssociationSets(t *testing.T) {
 			Rule: "DOMAIN", RulePayload: "a.example.com", Chains: []string{"ProxyA"},
 			Upload: 10, Download: 90,
 		},
-		Connections: 2,
-		TimestampMS: ts1,
+		Connections:     2,
+		TimestampMS:     ts1,
+		MinuteBucketGen: gen1,
+		MinuteUpload:    10,
+		MinuteDownload:  90,
 	}})
 
 	doms := store.MergeDomains("inst-1", nil, 10)
@@ -399,7 +402,7 @@ func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *tes
 	ts := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC).UnixMilli()
 
 	// 1. 填满 2 项上限：ip1(10B)、ip2(10B)。
-	store.RecordTraffic("inst-1", TrafficMeta{
+	gen := store.RecordTraffic("inst-1", TrafficMeta{
 		Domain: "cdn.example.com", IP: "192.0.2.1", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
 	}, 1, ts)
 	store.RecordTraffic("inst-1", TrafficMeta{
@@ -416,8 +419,11 @@ func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *tes
 		Meta: TrafficMeta{
 			Domain: "cdn.example.com", IP: "192.0.2.1", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
 		},
-		Connections: 1,
-		TimestampMS: ts,
+		Connections:     1,
+		TimestampMS:     ts,
+		MinuteBucketGen: gen,
+		MinuteUpload:    5,
+		MinuteDownload:  5,
 	}})
 
 	// 4. ip3 再次到来（50B）进入腾出的空位。
@@ -430,8 +436,11 @@ func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *tes
 		Meta: TrafficMeta{
 			Domain: "cdn.example.com", IP: "192.0.2.3", Upload: 50, Download: 50, Chains: []string{"ProxyA"},
 		},
-		Connections: 1,
-		TimestampMS: ts,
+		Connections:     1,
+		TimestampMS:     ts,
+		MinuteBucketGen: gen,
+		MinuteUpload:    50,
+		MinuteDownload:  50,
 	}})
 
 	doms := store.MergeDomains("inst-1", nil, 10)
@@ -459,8 +468,11 @@ func TestCappedNestedRefSetDoesNotPrematurelyDeleteUnflushedAfterOverflow(t *tes
 		Meta: TrafficMeta{
 			Domain: "cdn.example.com", IP: "192.0.2.2", Upload: 5, Download: 5, Chains: []string{"ProxyA"},
 		},
-		Connections: 1,
-		TimestampMS: ts,
+		Connections:     1,
+		TimestampMS:     ts,
+		MinuteBucketGen: gen,
+		MinuteUpload:    5,
+		MinuteDownload:  5,
 	}})
 	domsAfter := store.MergeDomains("inst-1", nil, 10)
 	for _, ip := range domsAfter[0].IPs {
@@ -524,8 +536,15 @@ func TestRealtimeMinuteBucketCachingAndPruneBoundaries(t *testing.T) {
 		ts := base.Add(10 * time.Second).UnixMilli()
 		meta := TrafficMeta{Domain: "sub.example.com", IP: "203.0.113.7", Upload: 100, Download: 200}
 
-		store.RecordTraffic(instID, meta, 1, ts)
-		store.SubtractTrafficBatch(instID, []TrafficDelta{{Meta: meta, Connections: 1, TimestampMS: ts}})
+		gen := store.RecordTraffic(instID, meta, 1, ts)
+		store.SubtractTrafficBatch(instID, []TrafficDelta{{
+			Meta:            meta,
+			Connections:     1,
+			TimestampMS:     ts,
+			MinuteBucketGen: gen,
+			MinuteUpload:    meta.Upload,
+			MinuteDownload:  meta.Download,
+		}})
 
 		if got := store.MergeTrend(instID, nil, 60, 1, base.UnixMilli(), 0); len(got) != 0 {
 			t.Fatalf("expected minute bucket removed after zero subtraction, got %+v", got)

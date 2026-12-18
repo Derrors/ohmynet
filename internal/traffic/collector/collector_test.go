@@ -2276,3 +2276,438 @@ func TestCollectorClockRollbackMinuteAttributionAndFlushReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectorFlushReplayPreservesLiveMinuteShareAcrossSameAndDistinctKeys(t *testing.T) {
+	ctx := context.Background()
+
+	rollbacks := []struct {
+		name     string
+		rollback time.Duration
+	}{
+		{name: "short_10m_rollback", rollback: 10 * time.Minute},
+		{name: "large_4h_rollback", rollback: 4 * time.Hour},
+	}
+
+	for _, rb := range rollbacks {
+		t.Run("same_key_"+rb.name, func(t *testing.T) {
+			var clockMu sync.Mutex
+			tTarget := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			tSeed := tTarget.Add(-rb.rollback - time.Minute)
+			curNow := tSeed
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			rtStore := realtime.NewStore(180, quietLogger())
+			rtStore.SetClock(nowFn)
+			var col *collector.Collector
+			hw := &hookCommitWriter{}
+			hw.onCommit = func(commit func() error) error {
+				// 1. 偏斜时钟 12:00 写入目标键 13/27。
+				setNow(tTarget)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "same-skew",
+						Upload:   13,
+						Download: 27,
+						Metadata: mihomo.ConnectionMetadata{Host: "shared.example.com", DestinationIP: "203.0.113.30", SourceIP: "192.168.1.30"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				// 2. 时钟回拨驱逐旧 12:00 桶（写入另一键 1/1 触发回拨清理）。
+				setNow(tTarget.Add(-rb.rollback))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "rollback-trigger",
+						Upload:   1,
+						Download: 1,
+						Metadata: mihomo.ConnectionMetadata{Host: "trigger.example.com", DestinationIP: "203.0.113.31", SourceIP: "192.168.1.31"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				// 3. 时钟自然走到 12:00，同一缓冲键到达真实流量 111/222（与旧 13/27 合并为 upd=124/249，但 12:00 现役份额仅为 111/222）。
+				setNow(tTarget)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "same-live",
+						Upload:   111,
+						Download: 222,
+						Metadata: mihomo.ConnectionMetadata{Host: "shared.example.com", DestinationIP: "203.0.113.30", SourceIP: "192.168.1.30"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				// 提交前校验：12:00 桶精确为 111/222。
+				preTrend := rtStore.MergeTrend("inst-same", nil, 10, 1, tTarget.UnixMilli(), 0)
+				var preUp, preDown int64
+				for _, pt := range preTrend {
+					if pt.Time == "2026-12-19T12:00:00" {
+						preUp, preDown = pt.Upload, pt.Download
+					}
+				}
+				if preUp != 111 || preDown != 222 {
+					t.Errorf("before commit 12:00 bucket = %d/%d, want 111/222", preUp, preDown)
+				}
+				return commit()
+			}
+
+			col = collector.New(collector.Options{
+				InstanceID:         "inst-same",
+				Writer:             hw,
+				Realtime:           rtStore,
+				Logger:             quietLogger(),
+				Clock:              nowFn,
+				MaxBufferEntries:   100,
+				FlushMaxBufferSize: 10000,
+			})
+			defer col.Stop(ctx)
+
+			// 写入种子记录触发本次刷盘提交。
+			col.ProcessSnapshot(&mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{{
+					ID:       "seed-same",
+					Upload:   2,
+					Download: 3,
+					Metadata: mihomo.ConnectionMetadata{Host: "seed.example.com", DestinationIP: "203.0.113.29", SourceIP: "192.168.1.29"},
+					Chains:   []string{"DIRECT"},
+					Rule:     "MATCH",
+				}},
+			})
+			if out := col.FlushNow(ctx); !out.TrafficOK {
+				t.Fatalf("FlushNow failed: %v", out.TrafficErr)
+			}
+
+			// 重放后 12:00 桶必须保持 111/222，绝不得把旧代 13/27 重新灌回变成 124/249。
+			postTrend := rtStore.MergeTrend("inst-same", nil, 10, 1, tTarget.UnixMilli(), 0)
+			var postUp, postDown int64
+			for _, pt := range postTrend {
+				if pt.Time == "2026-12-19T12:00:00" {
+					postUp, postDown = pt.Upload, pt.Download
+				}
+			}
+			if postUp != 111 || postDown != 222 {
+				t.Fatalf("after flush replay 12:00 bucket = %d/%d, want 111/222 (trend=%+v)", postUp, postDown, postTrend)
+			}
+			// 非分钟维度的 summary 与域名累计仍保留完整未刷盘字节 13+1+111=125 / 27+1+222=250。
+			if su, sd, sc := rtStore.SummaryDelta("inst-same"); su != 125 || sd != 250 || sc != 3 {
+				t.Fatalf("SummaryDelta after replay = %d/%d/%d, want 125/250/3", su, sd, sc)
+			}
+		})
+
+		t.Run("distinct_keys_old_evicted_not_resurrected_"+rb.name, func(t *testing.T) {
+			var clockMu sync.Mutex
+			tTarget := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			tSeed := tTarget.Add(-rb.rollback - time.Minute)
+			curNow := tSeed
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			rtStore := realtime.NewStore(180, quietLogger())
+			rtStore.SetClock(nowFn)
+			var col *collector.Collector
+			hw := &hookCommitWriter{}
+			hw.onCommit = func(commit func() error) error {
+				setNow(tTarget)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "distinct-old",
+						Upload:   13,
+						Download: 27,
+						Metadata: mihomo.ConnectionMetadata{Host: "old-key.example.com", DestinationIP: "203.0.113.40", SourceIP: "192.168.1.40"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				setNow(tTarget.Add(-rb.rollback))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "distinct-rollback",
+						Upload:   1,
+						Download: 1,
+						Metadata: mihomo.ConnectionMetadata{Host: "rb-key.example.com", DestinationIP: "203.0.113.41", SourceIP: "192.168.1.41"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				setNow(tTarget)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       "distinct-live",
+						Upload:   111,
+						Download: 222,
+						Metadata: mihomo.ConnectionMetadata{Host: "live-key.example.com", DestinationIP: "203.0.113.42", SourceIP: "192.168.1.42"},
+						Chains:   []string{"DIRECT"},
+						Rule:     "MATCH",
+					}},
+				})
+				return commit()
+			}
+
+			col = collector.New(collector.Options{
+				InstanceID:         "inst-distinct",
+				Writer:             hw,
+				Realtime:           rtStore,
+				Logger:             quietLogger(),
+				Clock:              nowFn,
+				MaxBufferEntries:   100,
+				FlushMaxBufferSize: 10000,
+			})
+			defer col.Stop(ctx)
+
+			col.ProcessSnapshot(&mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{{
+					ID:       "seed-distinct",
+					Upload:   2,
+					Download: 3,
+					Metadata: mihomo.ConnectionMetadata{Host: "seed.example.com", DestinationIP: "203.0.113.39", SourceIP: "192.168.1.39"},
+					Chains:   []string{"DIRECT"},
+					Rule:     "MATCH",
+				}},
+			})
+			if out := col.FlushNow(ctx); !out.TrafficOK {
+				t.Fatalf("FlushNow failed: %v", out.TrafficErr)
+			}
+
+			postTrend := rtStore.MergeTrend("inst-distinct", nil, 10, 1, tTarget.UnixMilli(), 0)
+			var postUp, postDown int64
+			for _, pt := range postTrend {
+				if pt.Time == "2026-12-19T12:00:00" {
+					postUp, postDown = pt.Upload, pt.Download
+				}
+			}
+			if postUp != 111 || postDown != 222 {
+				t.Fatalf("after flush replay distinct old key resurrected into 12:00 bucket: got %d/%d, want 111/222", postUp, postDown)
+			}
+			if su, sd, sc := rtStore.SummaryDelta("inst-distinct"); su != 125 || sd != 250 || sc != 3 {
+				t.Fatalf("SummaryDelta after distinct replay = %d/%d/%d, want 125/250/3", su, sd, sc)
+			}
+		})
+	}
+
+	t.Run("failed_flush_restore_and_subsequent_trim_preserve_live_share", func(t *testing.T) {
+		var clockMu sync.Mutex
+		tTarget := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		curNow := tTarget.Add(-5 * time.Hour)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+		setNow := func(ts time.Time) {
+			clockMu.Lock()
+			curNow = ts
+			clockMu.Unlock()
+		}
+
+		rtStore := realtime.NewStore(180, quietLogger())
+		rtStore.SetClock(nowFn)
+		hw := &hookCommitWriter{}
+		failErr := errors.New("synthetic flush failure")
+		hw.onCommit = func(commit func() error) error {
+			return failErr
+		}
+
+		col := collector.New(collector.Options{
+			InstanceID:         "inst-fail-restore",
+			Writer:             hw,
+			Realtime:           rtStore,
+			Logger:             quietLogger(),
+			Clock:              nowFn,
+			MaxBufferEntries:   3,
+			FlushMaxBufferSize: 10000,
+		})
+		defer col.Stop(ctx)
+
+		// 同键先写偏斜 12:00(13/27)，再回拨驱逐，再正常走到 12:00 写 111/222。
+		setNow(tTarget)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{{
+				ID:       "f-skew",
+				Upload:   13,
+				Download: 27,
+				Metadata: mihomo.ConnectionMetadata{Host: "restore.example.com", DestinationIP: "203.0.113.50", SourceIP: "192.168.1.50"},
+				Chains:   []string{"DIRECT"},
+				Rule:     "MATCH",
+			}},
+		})
+		setNow(tTarget.Add(-4 * time.Hour))
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{{
+				ID:       "f-rb",
+				Upload:   1,
+				Download: 1,
+				Metadata: mihomo.ConnectionMetadata{Host: "rb.example.com", DestinationIP: "203.0.113.51", SourceIP: "192.168.1.51"},
+				Chains:   []string{"DIRECT"},
+				Rule:     "MATCH",
+			}},
+		})
+		setNow(tTarget)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{{
+				ID:       "f-live",
+				Upload:   111,
+				Download: 222,
+				Metadata: mihomo.ConnectionMetadata{Host: "restore.example.com", DestinationIP: "203.0.113.50", SourceIP: "192.168.1.50"},
+				Chains:   []string{"DIRECT"},
+				Rule:     "MATCH",
+			}},
+		})
+		// 另一条稍晚 1 秒的 12:00 活跃键 50/60，确保单分钟裁剪按时间戳淘汰最早的 restore.example.com。
+		setNow(tTarget.Add(time.Second))
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{{
+				ID:       "f-other",
+				Upload:   50,
+				Download: 60,
+				Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.52", SourceIP: "192.168.1.52"},
+				Chains:   []string{"DIRECT"},
+				Rule:     "MATCH",
+			}},
+		})
+
+		// 刷盘失败并回滚恢复条目。
+		if out := col.FlushNow(ctx); out.TrafficOK {
+			t.Fatal("expected synthetic flush failure")
+		}
+
+		// 此时 08:00 已超出 180m 实时窗口被淘汰，12:00 桶应精确为 111+50=161 / 222+60=282。
+		up, down := rtStore.TodayDelta("inst-fail-restore", tTarget)
+		if up != 161 || down != 282 {
+			t.Fatalf("after failed flush TodayDelta = %d/%d, want 161/282", up, down)
+		}
+
+		// 下一次刷盘成功提交时，若期间仅提交旧记录、或者继续在 12:00 重放，份额仍精确不变；
+		// 这里再往 12:00 推入足够多的新键触发单分钟裁剪，淘汰最早的 restore.example.com（应只扣其 111/222 份额而非 124/249）。
+		setNow(tTarget.Add(10 * time.Second))
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "f-cap-1", Upload: 7, Download: 8, Metadata: mihomo.ConnectionMetadata{Host: "cap1.example.com", DestinationIP: "203.0.113.53", SourceIP: "192.168.1.53"}, Chains: []string{"DIRECT"}, Rule: "MATCH"},
+				{ID: "f-cap-2", Upload: 9, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "cap2.example.com", DestinationIP: "203.0.113.54", SourceIP: "192.168.1.54"}, Chains: []string{"DIRECT"}, Rule: "MATCH"},
+			},
+		})
+		// 08:00 桶先被整分钟淘汰，随后 12:00 内剩余 4 键超过 cap=3 裁剪最旧键 restore.example.com；
+		// 12:00 剩余应精确等于 keep(50/60) + cap1(7/8) + cap2(9/10) = 66/78（若误扣 124/249 会只剩 53/51）。
+		trend := rtStore.MergeTrend("inst-fail-restore", nil, 10, 1, tTarget.UnixMilli(), 0)
+		var gotUp, gotDown int64
+		for _, pt := range trend {
+			if pt.Time == "2026-12-19T12:00:00" {
+				gotUp, gotDown = pt.Upload, pt.Download
+			}
+		}
+		if gotUp != 66 || gotDown != 78 {
+			t.Fatalf("after failed-flush restore + single-minute trim 12:00 bucket = %d/%d, want 66/78", gotUp, gotDown)
+		}
+	})
+
+	t.Run("memory_hard_cap_evicted_bucket_not_resurrected_by_flush_replay", func(t *testing.T) {
+		var clockMu sync.Mutex
+		tRealStart := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		curNow := tRealStart.Add(-time.Minute)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+		setNow := func(ts time.Time) {
+			clockMu.Lock()
+			curNow = ts
+			clockMu.Unlock()
+		}
+
+		// 生产默认 180m / 240 桶硬上限：先在未校时前写入 181 个超前分钟桶，随后回拨并写入 70 个真实分钟，
+		// 触碰 240 桶硬上限并由校时/容量保护清理掉全部未来桶；刷盘重放后仍只保留 70 个真实分钟，不复活被清桶。
+		rtStore := realtime.NewStore(180, quietLogger())
+		rtStore.SetClock(nowFn)
+		var col *collector.Collector
+		hw := &hookCommitWriter{}
+		hw.onCommit = func(commit func() error) error {
+			tSkewStart := tRealStart.Add(3 * time.Hour)
+			for m := 0; m < 181; m++ {
+				setNow(tSkewStart.Add(time.Duration(m) * time.Minute))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       fmt.Sprintf("cap-skew-%d", m),
+						Upload:   1,
+						Download: 2,
+						Metadata: mihomo.ConnectionMetadata{
+							Host:          fmt.Sprintf("skew-%d.example.com", m),
+							DestinationIP: "203.0.113.60",
+							SourceIP:      "192.168.1.60",
+						},
+						Chains: []string{"DIRECT"},
+						Rule:   "MATCH",
+					}},
+				})
+			}
+			for m := 0; m < 70; m++ {
+				setNow(tRealStart.Add(time.Duration(m) * time.Minute))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{{
+						ID:       fmt.Sprintf("cap-real-%d", m),
+						Upload:   10,
+						Download: 20,
+						Metadata: mihomo.ConnectionMetadata{
+							Host:          fmt.Sprintf("real-%d.example.com", m),
+							DestinationIP: "203.0.113.61",
+							SourceIP:      "192.168.1.61",
+						},
+						Chains: []string{"DIRECT"},
+						Rule:   "MATCH",
+					}},
+				})
+			}
+			return commit()
+		}
+
+		col = collector.New(collector.Options{
+			InstanceID:         "inst-mem-cap",
+			Writer:             hw,
+			Realtime:           rtStore,
+			Logger:             quietLogger(),
+			Clock:              nowFn,
+			MaxBufferEntries:   500,
+			FlushMaxBufferSize: 10000,
+		})
+		defer col.Stop(ctx)
+
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{{
+				ID:       "seed-cap",
+				Upload:   1,
+				Download: 1,
+				Metadata: mihomo.ConnectionMetadata{Host: "seed.example.com", DestinationIP: "203.0.113.59", SourceIP: "192.168.1.59"},
+				Chains:   []string{"DIRECT"},
+				Rule:     "MATCH",
+			}},
+		})
+		if out := col.FlushNow(ctx); !out.TrafficOK {
+			t.Fatalf("FlushNow failed: %v", out.TrafficErr)
+		}
+
+		tEnd := tRealStart.Add(69 * time.Minute)
+		up, down := rtStore.TodayDelta("inst-mem-cap", tEnd)
+		if up != 70*10 || down != 70*20 {
+			t.Fatalf("after hard-cap flush replay TodayDelta = %d/%d, want %d/%d", up, down, 70*10, 70*20)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-mem-cap"); su != 181*1+70*10 || sd != 181*2+70*20 || sc != 251 {
+			t.Fatalf("after hard-cap flush replay SummaryDelta = %d/%d/%d, want %d/%d/251", su, sd, sc, 181*1+70*10, 181*2+70*20)
+		}
+	})
+}

@@ -64,8 +64,10 @@ const (
 	defaultDropLogInterval = 30 * time.Second
 )
 
-// EvictedTraffic 表示因触及缓冲硬上限而被驱逐的条目及其最后归属的实时分钟桶代次与贡献字节。
-type EvictedTraffic struct {
+// TrackedTraffic 表示缓冲中的一条流量条目及其当前归属的实时分钟桶代次与有效分钟份额。
+// Update 保存供持久化、summary 与各维度使用的完整累计增量；MinuteGen/MinuteUpload/MinuteDownload
+// 仅记录该条目当前在实时分钟桶中的有效贡献（校时淘汰或跨代同键合并后可小于 Update 总量）。
+type TrackedTraffic struct {
 	Update         writer.TrafficUpdate
 	MinuteGen      uint64
 	MinuteUpload   int64
@@ -83,21 +85,20 @@ type bufferedEntry struct {
 // 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试；
 // 当缓冲达到硬容量上限时，优先按最旧分钟桶驱逐并记录去重告警。
 type BatchBuffer struct {
-	mu                       sync.Mutex
-	entries                  map[string]bufferedEntry
-	minuteIndex              map[string]map[string]struct{}
-	geoQueue                 map[string]GeoResult
-	maxEntries               int
-	maxGeoEntries            int
-	trafficDropped           int64
-	droppedSinceLog          int64
-	lastDropLog              time.Time
-	dropLogInterval          time.Duration
-	clock                    func() time.Time
-	logger                   *slog.Logger
-	geoDropped               int64
-	onTrafficEvicted         func(evicted []writer.TrafficUpdate)
-	onTrafficEvictedDetailed func(evicted []EvictedTraffic)
+	mu               sync.Mutex
+	entries          map[string]bufferedEntry
+	minuteIndex      map[string]map[string]struct{}
+	geoQueue         map[string]GeoResult
+	maxEntries       int
+	maxGeoEntries    int
+	trafficDropped   int64
+	droppedSinceLog  int64
+	lastDropLog      time.Time
+	dropLogInterval  time.Duration
+	clock            func() time.Time
+	logger           *slog.Logger
+	geoDropped       int64
+	onTrafficEvicted func(evicted []TrackedTraffic)
 }
 
 // New 创建空批量缓冲器。
@@ -114,36 +115,19 @@ func New() *BatchBuffer {
 	}
 }
 
-// SetOnTrafficEvicted 注册因触及硬容量上限被驱逐条目时的同步回调（在持有缓冲锁期间触发，
-// 供调用方同步扣减内存实时增量，保持与待刷盘缓冲一致）。
-func (b *BatchBuffer) SetOnTrafficEvicted(fn func(evicted []writer.TrafficUpdate)) {
+// SetOnTrafficEvicted 注册因触及硬容量上限被驱逐条目时的同步回调（在持有缓冲锁期间触发），
+// 回调参数携带各条目当前归属的分钟桶代次与有效分钟份额，供调用方按统一归属模型同步扣减实时增量。
+func (b *BatchBuffer) SetOnTrafficEvicted(fn func(evicted []TrackedTraffic)) {
 	b.mu.Lock()
 	b.onTrafficEvicted = fn
 	b.mu.Unlock()
 }
 
-// SetOnTrafficEvictedDetailed 注册携带分钟桶代次与归属字节的同步驱逐回调（在持有缓冲锁期间触发），
-// 供调用方在扣减汇总与维度表的同时按桶代次精确维护实时分钟桶，防止旧代次项误扣重建桶。
-func (b *BatchBuffer) SetOnTrafficEvictedDetailed(fn func(evicted []EvictedTraffic)) {
-	b.mu.Lock()
-	b.onTrafficEvictedDetailed = fn
-	b.mu.Unlock()
-}
-
-func (b *BatchBuffer) notifyTrafficEvictedLocked(evicted []EvictedTraffic) {
-	if len(evicted) == 0 {
+func (b *BatchBuffer) notifyTrafficEvictedLocked(evicted []TrackedTraffic) {
+	if len(evicted) == 0 || b.onTrafficEvicted == nil {
 		return
 	}
-	if b.onTrafficEvictedDetailed != nil {
-		b.onTrafficEvictedDetailed(evicted)
-	}
-	if b.onTrafficEvicted != nil {
-		raw := make([]writer.TrafficUpdate, len(evicted))
-		for i, ev := range evicted {
-			raw[i] = ev.Update
-		}
-		b.onTrafficEvicted(raw)
-	}
+	b.onTrafficEvicted(evicted)
 }
 
 // SetMaxEntries 配置流量缓冲的硬容量上限。
@@ -197,22 +181,9 @@ func (b *BatchBuffer) Add(instanceID string, upd writer.TrafficUpdate) {
 	b.AddWithHook(instanceID, upd, nil)
 }
 
-// AddWithHook 在持有缓冲锁期间写入流量增量并执行可选同步回调（例如同步写入 realtime.Store），
-// 与 FlushWithHooks 的清空重放配合，保证刷盘并发窗口内既不漏记也不重复计数。
-func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate)) {
-	var hook func(writer.TrafficUpdate) uint64
-	if onAdded != nil {
-		hook = func(u writer.TrafficUpdate) uint64 {
-			onAdded(u)
-			return 0
-		}
-	}
-	b.AddWithMinuteHook(instanceID, upd, hook)
-}
-
-// AddWithMinuteHook 在持有缓冲锁期间执行可选同步回调并记录其返回的分钟桶代次（0 表示未归属任何桶），
+// AddWithHook 在持有缓冲锁期间执行可选同步回调并记录其返回的存活分钟桶代次（0 表示未落入任何存活分钟桶），
 // 随后将流量增量与该代次的分钟贡献原子合并进缓冲并按需触发硬上限裁剪。
-func (b *BatchBuffer) AddWithMinuteHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate) uint64) {
+func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate) uint64) {
 	tsMS := upd.TimestampMS
 	if tsMS <= 0 {
 		tsMS = time.Now().UTC().UnixMilli()
@@ -301,13 +272,13 @@ func extractEntryMinuteKey(key string, upd writer.TrafficUpdate) string {
 	return normalize.ToMinuteKey(time.UnixMilli(upd.TimestampMS).UTC())
 }
 
-func (b *BatchBuffer) evictOldestMinutesLocked() []EvictedTraffic {
+func (b *BatchBuffer) evictOldestMinutesLocked() []TrackedTraffic {
 	if b.maxEntries <= 0 || len(b.entries) <= b.maxEntries {
 		return nil
 	}
 
 	var (
-		evicted        []EvictedTraffic
+		evicted        []TrackedTraffic
 		droppedNow     int64
 		lastEvictedMin string
 	)
@@ -330,7 +301,7 @@ func (b *BatchBuffer) evictOldestMinutesLocked() []EvictedTraffic {
 			lastEvictedMin = oldestMin
 			for k := range bucket {
 				if ent, ok := b.entries[k]; ok {
-					evicted = append(evicted, EvictedTraffic{
+					evicted = append(evicted, TrackedTraffic{
 						Update:         ent.upd,
 						MinuteGen:      ent.minuteGen,
 						MinuteUpload:   ent.minuteUp,
@@ -378,7 +349,7 @@ func (b *BatchBuffer) evictOldestMinutesLocked() []EvictedTraffic {
 		for i := 0; i < trimCount; i++ {
 			k := items[i].key
 			if ent, ok := b.entries[k]; ok {
-				evicted = append(evicted, EvictedTraffic{
+				evicted = append(evicted, TrackedTraffic{
 					Update:         ent.upd,
 					MinuteGen:      ent.minuteGen,
 					MinuteUpload:   ent.minuteUp,
@@ -528,42 +499,42 @@ func (b *BatchBuffer) Clear() {
 	b.mu.Unlock()
 }
 
-// FlushHooks 定义刷盘提交成功后的原子回调（在持有缓冲锁时触发，参数为刷盘期间新到达尚未落库的条目）。
+// FlushHooks 定义刷盘提交成功后的原子回调（在持有缓冲锁时触发，参数为刷盘期间新到达尚未落库的条目及其现役分钟归属）。
 // 锁序约束：始终为 storage.writeMu -> CommitLock(W) -> BatchBuffer.mu -> RealtimeStore.mu，
 // 回调内禁止再次调用 BatchBuffer 方法。
 type FlushHooks struct {
 	// CommitLock 在提交 DB 事务与清理实时增量期间持有（通常为按实例的写锁），
 	// 使并发查询在「读 DB + 读实时增量」时绝不会观测到半提交状态。
-	CommitLock                func() (unlock func())
-	OnTrafficCommitted        func(remaining []writer.TrafficUpdate)
-	OnTrafficCommittedTracked func(remaining []writer.TrafficUpdate) []uint64
-	OnCountryCommitted        func(remaining []GeoResult)
-}
-
-func (b *BatchBuffer) hasTrafficCommittedHook(hooks FlushHooks) bool {
-	return hooks.OnTrafficCommittedTracked != nil || hooks.OnTrafficCommitted != nil
+	CommitLock         func() (unlock func())
+	OnTrafficCommitted func(remaining []TrackedTraffic) []uint64
+	OnCountryCommitted func(remaining []GeoResult)
 }
 
 func (b *BatchBuffer) fireTrafficCommitted(hooks FlushHooks) {
 	b.mu.Lock()
-	if hooks.OnTrafficCommittedTracked != nil {
+	if hooks.OnTrafficCommitted != nil {
 		var keys []string
-		var remaining []writer.TrafficUpdate
+		var remaining []TrackedTraffic
 		if len(b.entries) > 0 {
 			keys = make([]string, 0, len(b.entries))
-			remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
+			remaining = make([]TrackedTraffic, 0, len(b.entries))
 			for k, ent := range b.entries {
 				keys = append(keys, k)
-				remaining = append(remaining, ent.upd)
+				remaining = append(remaining, TrackedTraffic{
+					Update:         ent.upd,
+					MinuteGen:      ent.minuteGen,
+					MinuteUpload:   ent.minuteUp,
+					MinuteDownload: ent.minuteDown,
+				})
 			}
 		}
-		assignedGens := hooks.OnTrafficCommittedTracked(remaining)
+		assignedGens := hooks.OnTrafficCommitted(remaining)
 		for i, k := range keys {
 			ent := b.entries[k]
 			if i < len(assignedGens) && assignedGens[i] != 0 {
+				// 仅更新重放后的存活分钟桶代次，保持 ent.minuteUp / ent.minuteDown 为同键现役有效份额，
+				// 绝不回填为含历史已排除贡献的 ent.upd 总量。
 				ent.minuteGen = assignedGens[i]
-				ent.minuteUp = ent.upd.Upload
-				ent.minuteDown = ent.upd.Download
 			} else {
 				ent.minuteGen = 0
 				ent.minuteUp = 0
@@ -571,18 +542,6 @@ func (b *BatchBuffer) fireTrafficCommitted(hooks FlushHooks) {
 			}
 			b.entries[k] = ent
 		}
-		b.mu.Unlock()
-		return
-	}
-	if hooks.OnTrafficCommitted != nil {
-		var remaining []writer.TrafficUpdate
-		if len(b.entries) > 0 {
-			remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
-			for _, ent := range b.entries {
-				remaining = append(remaining, ent.upd)
-			}
-		}
-		hooks.OnTrafficCommitted(remaining)
 	}
 	b.mu.Unlock()
 }
@@ -655,7 +614,7 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 
 		var err error
 		hookRan := false
-		hasCommitHook := b.hasTrafficCommittedHook(hooks)
+		hasCommitHook := hooks.OnTrafficCommitted != nil
 		if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hasCommitHook) {
 			err = cw.WriteTrafficBatchWithCommit(ctx, instanceID, updates, func(commit func() error) error {
 				if hooks.CommitLock != nil {

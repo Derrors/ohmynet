@@ -23,8 +23,6 @@ type minuteBucket struct {
 	download    int64
 	lastUpdated int64
 	gen         uint64
-	minTSMS     int64
-	maxTSMS     int64
 }
 
 type proxyDelta struct {
@@ -264,9 +262,10 @@ func (s *Store) getOrCreateLocked(instanceID string) *instanceDeltas {
 	return d
 }
 
-// RecordTraffic 将一次未刷盘的连接增量写入内存实时视图，并对每个子 map 施加严格硬上限保护。
-func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections int64, tsMS int64) {
-	s.recordTrafficWithRef(instanceID, meta, connections, tsMS, time.Time{})
+// RecordTraffic 将一次未刷盘的连接增量写入内存实时视图，并对每个子 map 施加严格硬上限保护，
+// 返回该样本实际归属的存活分钟桶代次（0 表示未落入任何存活分钟桶）。
+func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections int64, tsMS int64) uint64 {
+	return s.recordTrafficWithRef(instanceID, meta, connections, tsMS, time.Time{})
 }
 
 // RecordTrafficTracked 写入一次未刷盘的连接增量，并返回该样本实际归属的存活分钟桶代次（0 表示未落入任何存活分钟桶）。
@@ -377,19 +376,8 @@ func (s *Store) recordTrafficWithRef(instanceID string, meta TrafficMeta, connec
 				gen = 1
 			}
 			inst.nextMinuteGen = gen + 1
-			mb = &minuteBucket{
-				gen:     gen,
-				minTSMS: tsMS,
-				maxTSMS: tsMS,
-			}
+			mb = &minuteBucket{gen: gen}
 			inst.minutes[minuteKey] = mb
-		} else {
-			if mb.minTSMS == 0 || tsMS < mb.minTSMS {
-				mb.minTSMS = tsMS
-			}
-			if tsMS > mb.maxTSMS {
-				mb.maxTSMS = tsMS
-			}
 		}
 		mb.upload += meta.Upload
 		mb.download += meta.Download
@@ -682,11 +670,15 @@ func (s *Store) RecordCountryTraffic(instanceID string, loc *geoip.Location, upl
 // ClearTraffic 清空实例的全部流量未刷盘增量（刷盘成功后调用）。
 // 通过整体替换 trafficEpoch 实现 O(1) 隔离：被换下的旧 epoch 不再接收后续写入，
 // 已通过 PinInstance 钉住该 epoch 的并发慢查询可在 Store 读锁保护下继续读取旧视图，
-// 既不阻塞写路径，也不会因并发刷盘发生撕裂或被迫重试。
+// 既不阻塞写路径，也不会因并发刷盘发生撕裂或被迫重试；同时延续单调递进的分钟桶代次计数器防止跨刷盘代次复用。
 func (s *Store) ClearTraffic(instanceID string) {
 	s.mu.Lock()
 	if inst := s.byInstance[instanceID]; inst != nil {
-		inst.trafficEpoch = newTrafficEpoch()
+		nextEpoch := newTrafficEpoch()
+		if inst.trafficEpoch != nil && inst.trafficEpoch.nextMinuteGen > nextEpoch.nextMinuteGen {
+			nextEpoch.nextMinuteGen = inst.trafficEpoch.nextMinuteGen
+		}
+		inst.trafficEpoch = nextEpoch
 	}
 	s.mu.Unlock()
 	s.notifyCleared(instanceID)
@@ -695,8 +687,10 @@ func (s *Store) ClearTraffic(instanceID string) {
 // ReplaceTraffic 在单次写锁内以全新 trafficEpoch 原子替换指定实例的实时流量增量，并按与顺序无关的两阶段窗口规则
 // 重放刷盘期间剩余的待落库增量：
 //   - 所有正增量均无损计入 summary 与各维度表；
-//   - 分钟桶仅接纳不晚于参考时刻 refNow 且落于最新有效窗口内的样本，避免无序重放重新引入未来偏斜点或挤掉当前有效分钟；
-//   - 返回与 deltas 一一对应的存活分钟桶代次切片（0 表示未落入存活分钟桶），供调用方同步缓冲归属代次。
+//   - 分钟桶仅承接在替换前 prevEpoch 中仍处于存活代次（prevMB.gen == d.MinuteBucketGen）的有效分钟份额
+//     （MinuteUpload/MinuteDownload），且不晚于参考时刻 refNow 并落于最新有效窗口内，
+//     避免旧代已排除贡献或同键跨代合并后的历史部分被重新灌回新桶；
+//   - 返回与 deltas 一一对应的存活分钟桶新代次切片（0 表示未落入存活分钟桶），供调用方同步缓冲归属代次。
 func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow time.Time) []uint64 {
 	if len(deltas) == 0 {
 		s.ClearTraffic(instanceID)
@@ -710,6 +704,10 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 		tsMS       int64
 		iso        string
 		minuteSec  int64
+		minuteKey  string
+		minuteGen  uint64
+		minuteUp   int64
+		minuteDown int64
 		fullChain  string
 		finalProxy string
 		ruleName   string
@@ -736,6 +734,7 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 			tsMS = fallbackNowMS
 		}
 		t := time.UnixMilli(tsMS).UTC()
+		minTime := t.Truncate(time.Minute)
 		chains := normalize.NormalizeChains(d.Meta.Chains)
 		prepped[i] = preparedDelta{
 			valid:      true,
@@ -743,7 +742,11 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 			conns:      conns,
 			tsMS:       tsMS,
 			iso:        normalize.FormatCanonicalUTC(t),
-			minuteSec:  t.Truncate(time.Minute).Unix(),
+			minuteSec:  minTime.Unix(),
+			minuteKey:  normalize.ToMinuteKey(minTime),
+			minuteGen:  d.MinuteBucketGen,
+			minuteUp:   d.MinuteUpload,
+			minuteDown: d.MinuteDownload,
 			fullChain:  normalize.FullChain(chains, "DIRECT"),
 			finalProxy: normalize.FinalProxy(chains),
 			ruleName: normalize.BuildRuleName(normalize.RuleNameInput{
@@ -758,9 +761,13 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 
 	s.mu.Lock()
 	inst := s.byInstance[instanceID]
+	var prevEpoch *trafficEpoch
 	prevRollbackActive := false
 	if inst != nil {
-		prevRollbackActive = inst.rollbackGuardActive
+		prevEpoch = inst.trafficEpoch
+		if prevEpoch != nil {
+			prevRollbackActive = prevEpoch.rollbackGuardActive
+		}
 	}
 
 	nowMin := fallbackNowUTC.Truncate(time.Minute).Unix()
@@ -789,6 +796,9 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 	}
 
 	nextEpoch := newTrafficEpoch()
+	if prevEpoch != nil && prevEpoch.nextMinuteGen > nextEpoch.nextMinuteGen {
+		nextEpoch.nextMinuteGen = prevEpoch.nextMinuteGen
+	}
 	lim := s.limits
 
 	eligible := make([]bool, len(deltas))
@@ -803,6 +813,16 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 			continue
 		}
 		applyNonMinuteTrafficLocked(nextEpoch, lim, p.meta, p.conns, p.tsMS, p.iso, p.fullChain, p.finalProxy, p.ruleName)
+		if p.minuteGen == 0 || (p.minuteUp <= 0 && p.minuteDown <= 0) {
+			continue
+		}
+		if prevEpoch == nil {
+			continue
+		}
+		prevMB := prevEpoch.minutes[p.minuteKey]
+		if prevMB == nil || prevMB.gen != p.minuteGen {
+			continue
+		}
 		if enforceFutureCap && p.minuteSec > nowMin {
 			sawFuture = true
 			continue
@@ -831,14 +851,9 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 			if p.minuteSec < cutoffSec {
 				continue
 			}
-			var mk string
-			if nextEpoch.lastMinuteKey != "" && nextEpoch.lastMinuteUnix == p.minuteSec {
-				mk = nextEpoch.lastMinuteKey
-			} else {
-				mk = normalize.ToMinuteKey(time.Unix(p.minuteSec, 0).UTC())
-				nextEpoch.lastMinuteUnix = p.minuteSec
-				nextEpoch.lastMinuteKey = mk
-			}
+			mk := p.minuteKey
+			nextEpoch.lastMinuteUnix = p.minuteSec
+			nextEpoch.lastMinuteKey = mk
 			mb := nextEpoch.minutes[mk]
 			if mb == nil {
 				gen := nextEpoch.nextMinuteGen
@@ -846,22 +861,11 @@ func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow 
 					gen = 1
 				}
 				nextEpoch.nextMinuteGen = gen + 1
-				mb = &minuteBucket{
-					gen:     gen,
-					minTSMS: p.tsMS,
-					maxTSMS: p.tsMS,
-				}
+				mb = &minuteBucket{gen: gen}
 				nextEpoch.minutes[mk] = mb
-			} else {
-				if mb.minTSMS == 0 || p.tsMS < mb.minTSMS {
-					mb.minTSMS = p.tsMS
-				}
-				if p.tsMS > mb.maxTSMS {
-					mb.maxTSMS = p.tsMS
-				}
 			}
-			mb.upload += p.meta.Upload
-			mb.download += p.meta.Download
+			mb.upload += p.minuteUp
+			mb.download += p.minuteDown
 			if p.tsMS > mb.lastUpdated {
 				mb.lastUpdated = p.tsMS
 			}
@@ -908,17 +912,16 @@ func (s *Store) ClearInstance(instanceID string) {
 	s.notifyCleared(instanceID)
 }
 
-// TrafficDelta 表示一条用于批量同步扣减实时增量的流量记录。
-// 当 HasMinuteBucketGen 为真时，仅当目标分钟桶当前代次与 MinuteBucketGen 一致时才扣减 MinuteUpload/MinuteDownload，
-// 防止因校时、过期或容量淘汰已离开分钟桶的旧缓冲项在后续裁剪时误扣重建的同名分钟桶。
+// TrafficDelta 表示一条用于刷盘重放或硬上限裁剪扣减的流量记录。
+// Meta 携带汇总与各维度的完整字节量；MinuteBucketGen/MinuteUpload/MinuteDownload 严格记录
+// 该记录当前归属的存活分钟桶代次及有效分钟份额（0 表示未归属任何存活分钟桶，不触碰当前分钟桶）。
 type TrafficDelta struct {
-	Meta               TrafficMeta
-	Connections        int64
-	TimestampMS        int64
-	HasMinuteBucketGen bool
-	MinuteBucketGen    uint64
-	MinuteUpload       int64
-	MinuteDownload     int64
+	Meta            TrafficMeta
+	Connections     int64
+	TimestampMS     int64
+	MinuteBucketGen uint64
+	MinuteUpload    int64
+	MinuteDownload  int64
 }
 
 func subClamp(cur, delta int64) int64 {
@@ -930,7 +933,8 @@ func subClamp(cur, delta int64) int64 {
 }
 
 // SubtractTrafficBatch 在单次写锁内批量扣减因缓冲触发硬上限而被丢弃的流量增量，
-// 保证实时摘要与各维度视图始终与待刷盘缓冲及最终落库数据保持一致。
+// 保证实时摘要与各维度视图始终与待刷盘缓冲及最终落库数据保持一致；
+// 分钟桶仅在代次严格匹配（mb.gen == d.MinuteBucketGen）时按对应有效分钟份额扣减。
 func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 	if len(deltas) == 0 {
 		return
@@ -957,27 +961,13 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 		inst.summary.download = subClamp(inst.summary.download, meta.Download)
 		inst.summary.connections = subClamp(inst.summary.connections, conns)
 
-		if d.TimestampMS > 0 {
+		if d.TimestampMS > 0 && d.MinuteBucketGen != 0 && (d.MinuteUpload > 0 || d.MinuteDownload > 0) {
 			minuteKey := normalize.ToMinuteKey(time.UnixMilli(d.TimestampMS).UTC())
-			if mb := inst.minutes[minuteKey]; mb != nil {
-				if d.HasMinuteBucketGen {
-					if d.MinuteBucketGen != 0 && mb.gen == d.MinuteBucketGen {
-						subUp, subDown := d.MinuteUpload, d.MinuteDownload
-						if subUp == 0 && subDown == 0 {
-							subUp, subDown = meta.Upload, meta.Download
-						}
-						mb.upload = subClamp(mb.upload, subUp)
-						mb.download = subClamp(mb.download, subDown)
-						if mb.upload == 0 && mb.download == 0 {
-							delete(inst.minutes, minuteKey)
-						}
-					}
-				} else if d.TimestampMS >= mb.minTSMS && d.TimestampMS <= mb.maxTSMS {
-					mb.upload = subClamp(mb.upload, meta.Upload)
-					mb.download = subClamp(mb.download, meta.Download)
-					if mb.upload == 0 && mb.download == 0 {
-						delete(inst.minutes, minuteKey)
-					}
+			if mb := inst.minutes[minuteKey]; mb != nil && mb.gen == d.MinuteBucketGen {
+				mb.upload = subClamp(mb.upload, d.MinuteUpload)
+				mb.download = subClamp(mb.download, d.MinuteDownload)
+				if mb.upload == 0 && mb.download == 0 {
+					delete(inst.minutes, minuteKey)
 				}
 			}
 		}
