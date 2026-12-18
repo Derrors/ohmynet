@@ -1223,3 +1223,115 @@ func TestAgentPoolDisableRaceManualEphemeralAndReenableLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 pooled entries after Stop, got %d", got)
 	}
 }
+
+// TestAgentPoolRepeatedDisableEnableTombstoneAndStaleEpochIsolation 验证：
+//  1. 反复 DisableAgent/EnableAgent 同一 ID 超过有界容量后仍保持禁用，再禁用第二个 Agent 时，
+//     历史位置绝不会把当前仍有效的禁用标记从集合中误删（不产生 pooled=true）；
+//  2. DeleteAgent/RegisterAgent 反复切换同样保持删除集合与顺序链表严格一致；
+//  3. 禁用前已开始的在途请求（旧 epoch）即使在 Disable -> Enable 之后才回执，也不得把旧客户端写回连接池；
+//  4. 重新启用后的新请求恢复池化复用，Close() 清理全部连接并拒绝再登记。
+func TestAgentPoolRepeatedDisableEnableTombstoneAndStaleEpochIsolation(t *testing.T) {
+	netMgr := netx.NewManager(netx.Config{
+		OverrideSourceV4: netip.MustParseAddr("192.0.2.10"),
+	})
+	client := NewClient(netMgr)
+	defer client.Close()
+
+	// 缩小有界集合容量至小值以快速、确定性触发边界，再按默认大值也验证无历史堆积。
+	const dummySPKI = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const endpoint = "https://198.51.100.10:8443"
+	scope := netMgr.BindingScope()
+
+	// 1. 反复切换 A 超过 maxDeletedAgentTombstones 次后保持禁用，再禁用 B。
+	for i := 0; i < maxDeletedAgentTombstones+8; i++ {
+		client.DisableAgent("agent-a")
+		client.EnableAgent("agent-a")
+	}
+	client.DisableAgent("agent-a")
+	client.DisableAgent("agent-b")
+
+	client.poolMu.Lock()
+	disabledOrderLen := client.disabledAgents.order.Len()
+	disabledMapLen := len(client.disabledAgents.items)
+	client.poolMu.Unlock()
+	if disabledOrderLen != 2 || disabledMapLen != 2 {
+		t.Fatalf("expected exactly 2 disabled markers without stale duplicates, got order=%d map=%d", disabledOrderLen, disabledMapLen)
+	}
+
+	hcA, keyA, stA, epA, pooledA, _, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil {
+		t.Fatalf("acquireClientForRequest(disabled agent-a): %v", err)
+	}
+	if pooledA {
+		t.Fatalf("expected pooled=false for still-disabled agent-a after repeated toggles")
+	}
+	client.finishClientForRequest(keyA, stA, epA, hcA, false, true)
+	if got := client.poolSizeFor("agent-a"); got != 0 {
+		t.Fatalf("disabled agent-a must not register pool entry, got %d", got)
+	}
+
+	// 2. DeleteAgent / AllowAgent 反复切换同样无历史堆积、不误删有效删除标记。
+	for i := 0; i < maxDeletedAgentTombstones+8; i++ {
+		client.DeleteAgent("agent-del-a")
+		client.AllowAgent("agent-del-a")
+	}
+	client.DeleteAgent("agent-del-a")
+	client.DeleteAgent("agent-del-b")
+
+	client.poolMu.Lock()
+	delOrderLen := client.deletedAgents.order.Len()
+	delMapLen := len(client.deletedAgents.items)
+	client.poolMu.Unlock()
+	if delOrderLen != 2 || delMapLen != 2 {
+		t.Fatalf("expected exactly 2 deleted markers without stale duplicates, got order=%d map=%d", delOrderLen, delMapLen)
+	}
+	hcDel, keyDel, stDel, epDel, pooledDel, _, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-del-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil {
+		t.Fatalf("acquireClientForRequest(deleted agent-del-a): %v", err)
+	}
+	if pooledDel {
+		t.Fatalf("expected pooled=false for still-deleted agent-del-a after repeated toggles")
+	}
+	client.finishClientForRequest(keyDel, stDel, epDel, hcDel, false, true)
+
+	// 3. 在途旧 epoch 隔离：在 Disable -> Enable 之前已获取的旧回执绝不得写入连接池。
+	client.EnableAgent("agent-a")
+	hcOld, keyOld, stOld, epOld, pooledOld, _, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil || !pooledOld {
+		t.Fatalf("expected pooled=true for enabled agent-a, pooled=%v err=%v", pooledOld, err)
+	}
+	// 请求在途期间经历禁用再重新启用。
+	client.DisableAgent("agent-a")
+	client.EnableAgent("agent-a")
+	// 旧回执归还时因 epoch 已变更，绝不得把 hcOld 登记进连接池。
+	client.finishClientForRequest(keyOld, stOld, epOld, hcOld, false, true)
+	if got := client.poolSizeFor("agent-a"); got != 0 {
+		t.Fatalf("stale pre-disable in-flight receipt must not populate pool after re-enable, got %d", got)
+	}
+
+	// 4. 重新启用后的新请求可正常入池并在同配置下命中缓存复用。
+	hcNew1, keyNew1, stNew1, epNew1, pooledNew1, fromCache1, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil || !pooledNew1 || fromCache1 {
+		t.Fatalf("expected fresh pooled client after re-enable, pooled=%v fromCache=%v err=%v", pooledNew1, fromCache1, err)
+	}
+	client.finishClientForRequest(keyNew1, stNew1, epNew1, hcNew1, fromCache1, true)
+	if got := client.poolSizeFor("agent-a"); got != 1 {
+		t.Fatalf("expected 1 pooled client after post-reenable request, got %d", got)
+	}
+	hcNew2, keyNew2, stNew2, epNew2, pooledNew2, fromCache2, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil || !pooledNew2 || !fromCache2 || hcNew2 != hcNew1 {
+		t.Fatalf("expected cache reuse after re-enable, pooled=%v fromCache=%v same=%v err=%v", pooledNew2, fromCache2, hcNew2 == hcNew1, err)
+	}
+	client.finishClientForRequest(keyNew2, stNew2, epNew2, hcNew2, fromCache2, true)
+
+	// 5. Close 回收全部池项并阻止后续获取进入连接池。
+	client.Close()
+	if got := client.poolSize(); got != 0 {
+		t.Fatalf("expected empty pool after Close, got %d", got)
+	}
+	hcClosed, keyClosed, stClosed, epClosed, pooledClosed, _, err := client.acquireClientForRequest(WithAgentID(context.Background(), "agent-a"), endpoint, dummySPKI, netx.FamilyAny, scope, defaultAgentHTTPTimeout)
+	if err != nil || pooledClosed {
+		t.Fatalf("expected pooled=false after Close, pooled=%v err=%v", pooledClosed, err)
+	}
+	client.finishClientForRequest(keyClosed, stClosed, epClosed, hcClosed, false, true)
+}

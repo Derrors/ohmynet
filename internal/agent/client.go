@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -87,23 +88,74 @@ type agentPoolState struct {
 	poolCount int
 }
 
+// boundedIDSet 维护严格有界且无重复历史项的 ID 集合（map + 双向链表，O(1) 增删与移尾）。
+// 删除成员时同步从顺序链表摘除，保证反复增删同一 ID 不会遗留旧位置并在超限时误删当前有效标记。
+type boundedIDSet struct {
+	max   int
+	items map[string]*list.Element
+	order *list.List
+}
+
+func newBoundedIDSet(max int) *boundedIDSet {
+	return &boundedIDSet{
+		max:   max,
+		items: make(map[string]*list.Element),
+		order: list.New(),
+	}
+}
+
+func (s *boundedIDSet) has(id string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.items[id]
+	return ok
+}
+
+func (s *boundedIDSet) add(id string) {
+	if s == nil || s.max <= 0 {
+		return
+	}
+	if elem, ok := s.items[id]; ok {
+		s.order.MoveToBack(elem)
+		return
+	}
+	for s.order.Len() >= s.max {
+		front := s.order.Front()
+		if front == nil {
+			break
+		}
+		oldest := s.order.Remove(front).(string)
+		delete(s.items, oldest)
+	}
+	s.items[id] = s.order.PushBack(id)
+}
+
+func (s *boundedIDSet) remove(id string) {
+	if s == nil {
+		return
+	}
+	if elem, ok := s.items[id]; ok {
+		s.order.Remove(elem)
+		delete(s.items, id)
+	}
+}
+
 // Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端，
 // 并维护一个 Agent 所有、有界且可关闭的按安全身份隔离的连接复用池。
 type Client struct {
 	netMgr *netx.Manager
 
-	poolMu              sync.Mutex
-	closed              bool
-	resolveHostFn       func(ctx context.Context, host string) ([]netip.Addr, error)
-	resolverGen         uint64
-	maxPoolEntries      int
-	pool                map[agentTransportKey]*pooledAgentClient
-	lruSeq              uint64
-	agentStates         map[string]*agentPoolState
-	disabledAgents      map[string]struct{}
-	disabledAgentsOrder []string
-	deletedAgents       map[string]struct{}
-	deletedAgentsOrder  []string
+	poolMu         sync.Mutex
+	closed         bool
+	resolveHostFn  func(ctx context.Context, host string) ([]netip.Addr, error)
+	resolverGen    uint64
+	maxPoolEntries int
+	pool           map[agentTransportKey]*pooledAgentClient
+	lruSeq         uint64
+	agentStates    map[string]*agentPoolState
+	disabledAgents *boundedIDSet
+	deletedAgents  *boundedIDSet
 }
 
 // NewClient 创建 agent HTTP 客户端包装器。
@@ -113,8 +165,8 @@ func NewClient(netMgr *netx.Manager) *Client {
 		maxPoolEntries: maxAgentPooledClients,
 		pool:           make(map[agentTransportKey]*pooledAgentClient),
 		agentStates:    make(map[string]*agentPoolState),
-		disabledAgents: make(map[string]struct{}),
-		deletedAgents:  make(map[string]struct{}),
+		disabledAgents: newBoundedIDSet(maxDeletedAgentTombstones),
+		deletedAgents:  newBoundedIDSet(maxDeletedAgentTombstones),
 	}
 }
 
@@ -129,10 +181,10 @@ func (c *Client) ensurePoolInitLocked() {
 		c.agentStates = make(map[string]*agentPoolState)
 	}
 	if c.disabledAgents == nil {
-		c.disabledAgents = make(map[string]struct{})
+		c.disabledAgents = newBoundedIDSet(maxDeletedAgentTombstones)
 	}
 	if c.deletedAgents == nil {
-		c.deletedAgents = make(map[string]struct{})
+		c.deletedAgents = newBoundedIDSet(maxDeletedAgentTombstones)
 	}
 }
 
@@ -170,12 +222,8 @@ func (c *Client) AllowAgent(agentID string) {
 		return
 	}
 	c.poolMu.Lock()
-	if c.deletedAgents != nil {
-		delete(c.deletedAgents, clean)
-	}
-	if c.disabledAgents != nil {
-		delete(c.disabledAgents, clean)
-	}
+	c.deletedAgents.remove(clean)
+	c.disabledAgents.remove(clean)
 	c.poolMu.Unlock()
 }
 
@@ -200,9 +248,7 @@ func (c *Client) EnableAgent(agentID string) {
 		return
 	}
 	c.poolMu.Lock()
-	if c.disabledAgents != nil {
-		delete(c.disabledAgents, clean)
-	}
+	c.disabledAgents.remove(clean)
 	c.poolMu.Unlock()
 }
 
@@ -264,27 +310,11 @@ func (c *Client) evictAgentLocked(agentID string, markDeleted, markDisabled bool
 		}
 	}
 	if markDisabled {
-		if _, exists := c.disabledAgents[agentID]; !exists {
-			if len(c.disabledAgentsOrder) >= maxDeletedAgentTombstones {
-				oldest := c.disabledAgentsOrder[0]
-				c.disabledAgentsOrder = c.disabledAgentsOrder[1:]
-				delete(c.disabledAgents, oldest)
-			}
-			c.disabledAgents[agentID] = struct{}{}
-			c.disabledAgentsOrder = append(c.disabledAgentsOrder, agentID)
-		}
+		c.disabledAgents.add(agentID)
 	}
 	if markDeleted {
-		delete(c.disabledAgents, agentID)
-		if _, exists := c.deletedAgents[agentID]; !exists {
-			if len(c.deletedAgentsOrder) >= maxDeletedAgentTombstones {
-				oldest := c.deletedAgentsOrder[0]
-				c.deletedAgentsOrder = c.deletedAgentsOrder[1:]
-				delete(c.deletedAgents, oldest)
-			}
-			c.deletedAgents[agentID] = struct{}{}
-			c.deletedAgentsOrder = append(c.deletedAgentsOrder, agentID)
-		}
+		c.disabledAgents.remove(agentID)
+		c.deletedAgents.add(agentID)
 	}
 	return toClose
 }
@@ -502,9 +532,7 @@ func (c *Client) acquireClientForRequest(
 	resolverGen := c.resolverGen
 
 	if allowPool && !c.closed {
-		_, deleted := c.deletedAgents[agentID]
-		_, disabled := c.disabledAgents[agentID]
-		if !deleted && !disabled {
+		if !c.deletedAgents.has(agentID) && !c.disabledAgents.has(agentID) {
 			key = agentTransportKey{
 				agentID:           agentID,
 				endpoint:          canonicalEndpoint,
@@ -570,9 +598,7 @@ func (c *Client) finishClientForRequest(
 	var toClose []*http.Client
 	c.poolMu.Lock()
 	c.ensurePoolInitLocked()
-	_, deleted := c.deletedAgents[key.agentID]
-	_, disabled := c.disabledAgents[key.agentID]
-	stale := c.closed || deleted || disabled || st.epoch != startEpoch
+	stale := c.closed || c.deletedAgents.has(key.agentID) || c.disabledAgents.has(key.agentID) || st.epoch != startEpoch
 
 	if hc != nil {
 		if fromCache {
