@@ -43,14 +43,15 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 - 两者同时省略：查询累计统计表（`domain_stats`、`ip_stats`、`proxy_stats`、`rule_stats`、`country_stats`、`device_stats`、`device_domain_stats`、`device_ip_stats`、`domain_proxy_stats`、`ip_proxy_stats`、`rule_chain_traffic`、`rule_domain_traffic`、`rule_ip_traffic` 及 `rule_proxy_map`），并自动合并内存实时未刷盘增量。无时间范围查询返回当前**保留行的历史累计值**（并非滚动最近 N 天的流量）：仅当某一行最后活动时间（`last_seen`）严格早于累计保留截止点（默认 90 天，`0` 表示永久）时整行清理，仍活跃的行不会扣减早期流量。
 - 两者同时提供：必须为合法 ISO 8601 / RFC3339 时间且 `start <= end`，否则返回 `400 Bad Request`。仅传其一返回 `400`。
-- **事实表自动路由**：
-  - 跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）：读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`。
-  - 跨度 `> 6h` 或 `start` 早于分钟表保留窗口：自动切换至 `hourly_dim_stats` / `hourly_country_stats` / `hourly_stats`。
-- **实时增量合并与统一时间窗口径**：
-  - 每次 REST（`summary`、`trend`、`trend/aggregated`）与 WebSocket `stats` 查询均只采样一次参考时钟 `refNow`（UTC），据此统一判定是否合并未刷盘实时增量（未指定时间范围或 `end >= refNow - 120s`）并驱动 SQLite 与 `RealtimeStore` 使用完全一致的闭区间与桶口径，避免刷盘前后或跨分钟边界出现跳变。
-  - **默认今日（未传 `start`/`end`）**：`todayUpload`/`todayDownload` 统一按 UTC 闭区间 `[00:00, refNow_minute]` 计算（SQLite 通过主键范围 `hourly_stats [00:00, currentHour)` + `minute_stats [currentHour, currentMin]` 拼接，实时增量匹配同一 `[00:00, currentMin]` 区间，排除同小时或跨日未来行）。在正常配置（`retention_minute_days >= 1`）下当前小时分钟明细始终留存；若极端历史/裁剪状态下仅存 `hourly_stats` 而对应小时的分钟行物理不存在，则无法从小时汇总逆向重构小时内分钟子区间，接口仅按现有落库表事实如实返回，不将缺失伪称确认无流量。
-  - **显式时间范围（传入 `start`、`end`）**：当路由至 `minute_stats` 时，SQLite 与实时侧共享分钟闭区间 `[startMin, endMin]`；当路由至 `hourly_stats`（跨度 `> 6h`、趋势分桶 `>= 60m` 或起点早于分钟保留期）时，SQLite 与实时侧共享小时闭区间 `[startHour, endHour]` 与小时桶键口径。
-  - **趋势查询（REST 与 WebSocket `includeTrend`）**：未传 `start`/`end` 时按单次采样 `refNow` 的闭区间 `[refNow - minutes, refNow]` 合并；传入 `start`/`end` 时按上述显式闭区间与有效分桶粒度对齐合并。
+- **事实表自动路由**（按接口区分）：
+  - **维度统计、汇总区间（`todayUpload`/`todayDownload`）与原始趋势（`GET /api/traffic/trend`）**：跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）时读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`；跨度 `> 6h` 或 `start` 早于分钟表保留窗口时自动切换至 `hourly_dim_stats` / `hourly_country_stats` / `hourly_stats`。
+  - **聚合趋势（`GET /api/traffic/trend/aggregated` 与 WebSocket `includeTrend`）**：按有效分桶粒度路由——当 `start` 处于分钟表保留窗口内且请求 `bucketMinutes < 60`（例如 8 小时范围请求 5 分钟桶）时继续读 `minute_stats`；当请求 `bucketMinutes >= 60`，或 `start` 早于分钟表保留窗口（自动升档为 `60m` 并在响应点标注 `bucketMinutes`）时读 `hourly_stats`。
+- **实时增量合并与时间窗口径**：
+  - 未指定时间范围，或 `end >= refNow - 120s` 时，自动叠加 `RealtimeStore` 中尚未刷盘的内存增量。其中顶层维度排行、总计与分页等字段沿用原有近实时整表增量合并语义；下方「单次时钟采样与同一闭区间」契约特指已收口的 `todayUpload`/`todayDownload` 与趋势字段：
+  - **`todayUpload`/`todayDownload` 与趋势（REST `summary`/`trend`/`trend/aggregated` 与 WebSocket `stats`）**：每次查询只采样一次参考时钟 `refNow`（UTC），统一驱动 `ShouldIncludeRealtimeAt`、SQLite 查询与 `RealtimeStore` 合并使用同一闭区间与分钟/小时桶口径，避免刷盘前后或跨分钟边界出现跳变：
+    - **默认今日（未传 `start`/`end` 时的 `todayUpload`/`todayDownload`）**：统一按 UTC 闭区间 `[00:00, refNow_minute]` 计算（SQLite 通过主键范围 `hourly_stats [00:00, currentHour)` + `minute_stats [currentHour, currentMin]` 拼接，实时增量匹配同一 `[00:00, currentMin]` 区间，排除同小时或跨日未来行）。在正常配置（`retention_minute_days >= 1`）下当前小时分钟明细始终留存；若极端历史/裁剪状态下仅存 `hourly_stats` 而对应小时的分钟行物理不存在，则无法从小时汇总逆向重构小时内分钟子区间，接口仅按现有落库表事实如实返回，不将缺失伪称确认无流量。
+    - **显式范围的 `todayUpload`/`todayDownload`**：按上述汇总区间路由——路由至 `minute_stats` 时 SQLite 与实时侧共享分钟闭区间 `[startMin, endMin]`；路由至 `hourly_stats`（跨度 `> 6h` 或起点早于分钟保留期）时共享小时闭区间 `[startHour, endHour]` 与小时桶键口径。
+    - **趋势（原始趋势 `trend`、聚合趋势 `trend/aggregated` 与 WebSocket `includeTrend`）**：未传 `start`/`end` 时按单次采样 `refNow` 的闭区间 `[refNow - minutes, refNow]` 合并；传入 `start`/`end` 时按上述各自实际路由（`minute_stats` 用 `[startMin, endMin]`，`hourly_stats` 用 `[startHour, endHour]` 与小时桶键）对齐合并。
 
 ### 2.3 鉴权要求
 
