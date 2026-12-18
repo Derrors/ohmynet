@@ -216,7 +216,7 @@ def open_validated_subdir_fd(parent_dfd, name, expected_uid):
     return dfd
 
 
-def _read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes):
+def read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(name, flags, dir_fd=dfd)
@@ -249,11 +249,6 @@ def _read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes):
             os.close(fd)
         except OSError:
             pass
-
-
-def read_validated_regular_in_dir(dfd, name, expected_uid, max_bytes):
-    raw, _ = _read_validated_regular_in_dir_checked(dfd, name, expected_uid, max_bytes)
-    return raw
 
 
 def write_all(fd, data):
@@ -348,6 +343,32 @@ def create_descendant_markers(session_dir, prev_ancestors, expected_uid):
         os.close(sfd)
 
 
+def acknowledge_descendant_markers(marker_paths, expected_uid):
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    for path in marker_paths:
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != expected_uid
+                or (st.st_mode & 0o077) != 0
+                or st.st_size + 4 > MAX_MARKER_BYTES
+            ):
+                continue
+            write_all(fd, b"ack\n")
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def remove_file_quiet(path):
     if not path:
         return
@@ -357,7 +378,7 @@ def remove_file_quiet(path):
         pass
 
 
-def _check_pid_active_in_proc(pid):
+def check_pid_active_in_proc(pid):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(f"/proc/{pid}/stat", flags)
@@ -378,10 +399,6 @@ def _check_pid_active_in_proc(pid):
     return "active" if raw[idx + 2] not in ("Z", "X") else "inactive"
 
 
-def is_pid_active_in_proc(pid):
-    return _check_pid_active_in_proc(pid) == "active"
-
-
 def inspect_descendant_runners(
     session_dir,
     owner_token,
@@ -390,20 +407,20 @@ def inspect_descendant_runners(
     pid_active_fn=None,
 ):
     if not session_dir and not owner_token:
-        return "none", set()
+        return "none", {}
     if not owner_token or not OWNER_TOKEN_RE.match(owner_token):
-        return "invalid", set()
+        return "invalid", {}
     sfd, s_status = _open_dir_fd_checked(session_dir, expected_uid)
     if sfd < 0:
-        return ("unknown" if s_status == "transient" else "invalid"), set()
+        return ("unknown" if s_status == "transient" else "invalid"), {}
     try:
         afd, a_status = _open_dir_fd_checked(f"a.{owner_token}", expected_uid, parent_dfd=sfd)
     finally:
         os.close(sfd)
     if afd < 0:
-        return ("unknown" if a_status == "transient" else "invalid"), set()
+        return ("unknown" if a_status == "transient" else "invalid"), {}
 
-    active_pids = set()
+    active_instances = {}
     saw_transient = False
     try:
         seen = 0
@@ -411,8 +428,8 @@ def inspect_descendant_runners(
             for entry in it:
                 seen += 1
                 if seen > max_entries:
-                    # 超过单次枚举上限且尚未完结：明确报告 unknown 并返回已收集的活跃后代 PID。
-                    return "unknown", active_pids
+                    # 超过单次枚举上限且尚未完结：明确报告 unknown 并返回已收集的活跃后代实例。
+                    return "unknown", active_instances
                 parts = entry.name.split(".")
                 if len(parts) != 3 or parts[0] != "r" or not parts[1].isdigit():
                     continue
@@ -421,7 +438,7 @@ def inspect_descendant_runners(
                 pid = int(parts[1])
                 if pid <= 1 or pid == os.getpid():
                     continue
-                raw, transient = _read_validated_regular_in_dir_checked(
+                raw, transient = read_validated_regular_in_dir_checked(
                     afd, entry.name, expected_uid, MAX_MARKER_BYTES
                 )
                 if transient:
@@ -429,10 +446,12 @@ def inspect_descendant_runners(
                     continue
                 if raw is None:
                     continue
-                if raw.decode("ascii", errors="ignore").strip() != owner_token:
+                lines = [ln.strip() for ln in raw.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+                if not lines or lines[0] != owner_token or not all(ln == "ack" for ln in lines[1:]):
                     continue
+                is_acked = len(lines) >= 2
                 if pid_active_fn is None:
-                    pid_state = _check_pid_active_in_proc(pid)
+                    pid_state = check_pid_active_in_proc(pid)
                 else:
                     try:
                         res = pid_active_fn(pid)
@@ -446,14 +465,15 @@ def inspect_descendant_runners(
                         else:
                             pid_state = "inactive"
                 if pid_state == "active":
-                    active_pids.add(pid)
+                    inst = (pid, parts[2])
+                    active_instances[inst] = active_instances.get(inst, False) or is_acked
                 elif pid_state == "transient":
                     saw_transient = True
         if saw_transient:
-            return "unknown", active_pids
-        return ("active" if active_pids else "none"), active_pids
+            return "unknown", active_instances
+        return ("active" if active_instances else "none"), active_instances
     except OSError:
-        return "unknown", active_pids
+        return "unknown", active_instances
     finally:
         os.close(afd)
 
@@ -711,31 +731,43 @@ def signal_owned_targets(
     return not enum_failed
 
 
-def notify_registered_nested_runners(sig, candidate_pids, notified_pids, backend):
-    if not candidate_pids:
-        return
-    live_children = set(backend.list_direct_children())
-    for cpid in sorted(candidate_pids):
-        if cpid in notified_pids or cpid not in live_children:
+def notify_registered_nested_runners(sig, unacked_instances, delivered_instances, backend, live_children=None):
+    if not unacked_instances:
+        return set()
+    if live_children is None:
+        live_children = set(backend.list_direct_children())
+    newly_delivered = set()
+    for inst in sorted(unacked_instances):
+        cpid, _tok = inst
+        if inst in delivered_instances or cpid not in live_children:
             continue
         try:
             backend.kill(cpid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # 失败的投递（含 EPERM/ESRCH）绝不计作已送达，保留给后续有效窗口重试或自然回收。
             continue
-        except PermissionError:
-            notified_pids.add(cpid)
-            continue
-        notified_pids.add(cpid)
+        delivered_instances.add(inst)
+        newly_delivered.add(inst)
+    return newly_delivered
 
 
 def _normalize_deeper_result(res):
     if isinstance(res, tuple):
-        return res[0], set(res[1])
+        status, items = res[0], res[1]
+        if isinstance(items, dict):
+            return status, dict(items)
+        out = {}
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2:
+                out[item] = False
+            else:
+                out[(int(item), f"pid-{int(item)}")] = False
+        return status, out
     if res is True:
-        return "active", set()
+        return "active", {}
     if res is False:
-        return "none", set()
-    return res, set()
+        return "none", {}
+    return res, {}
 
 
 def reap_subreaper_tree(
@@ -747,17 +779,20 @@ def reap_subreaper_tree(
     poller=None,
     forced_sig=0,
     state=None,
+    cancel_ack_fn=None,
 ):
     if state is None:
         state = {
             "leader_reaped": False,
             "leader_rc": 0,
             "cancel_forwarded": False,
+            "cancel_acked": False,
             "cancel_first_seen": None,
             "grace_start": None,
             "kill_sent": False,
             "broadcast_pgids": set(),
-            "notified_pids": set(),
+            "broadcast_pids": set(),
+            "directed_delivered": set(),
         }
 
     while True:
@@ -786,6 +821,11 @@ def reap_subreaper_tree(
             allow_retry = forced_sig != 0
             if state["cancel_first_seen"] is None:
                 state["cancel_first_seen"] = now
+            if forced_sig == 0 and cancel_ack_fn is not None and not state["cancel_acked"]:
+                state["cancel_acked"] = True
+                cancel_ack_fn()
+
+            fresh_direct_pids = set()
             if not state["cancel_forwarded"]:
                 enum_ok = signal_owned_targets(
                     eff_sig,
@@ -794,32 +834,51 @@ def reap_subreaper_tree(
                     backend,
                     allow_enum_retry=allow_retry,
                     skip_pgids=state["broadcast_pgids"],
-                    skip_pids=state["notified_pids"],
-                    record_covered_pids=state["notified_pids"],
+                    skip_pids=state["broadcast_pids"],
+                    record_covered_pids=fresh_direct_pids if forced_sig == 0 else None,
                 )
                 if enum_ok:
                     state["cancel_forwarded"] = True
 
-            active_nested_pids = set()
+            hold_grace_for_deeper = False
             if forced_sig == 0:
-                deeper_state, active_nested_pids = _normalize_deeper_result(deeper_check())
-                deeper_active = (
-                    deeper_state in ("active", "unknown")
-                    and (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
-                )
-                # 在剩余嵌套兜底期限内，按已验证归属的直接子进程实例定向补发一次协作取消信号，
-                # 不受旧外层组此前是否已升级 SIGKILL 或历史组号广播记录影响，且不波及同组未登记成员。
-                if deeper_active and active_nested_pids:
-                    notify_registered_nested_runners(
-                        eff_sig,
-                        active_nested_pids,
-                        state["notified_pids"],
-                        backend,
-                    )
-            else:
-                deeper_active = False
+                deeper_state, active_instances = _normalize_deeper_result(deeper_check())
+                within_backstop = (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
+                # 仅把本轮首播中确实已作为直接子进程被触达且已登记的实例记入已投递；
+                # 绝不依据组号历史推断孙进程或新加入成员是否已收到取消。
+                if fresh_direct_pids and active_instances:
+                    for inst in active_instances:
+                        if inst[0] in fresh_direct_pids:
+                            state["directed_delivered"].add(inst)
 
-            if deeper_active:
+                any_acked = any(acked for acked in active_instances.values())
+                owned_instances = set()
+                unacked_owned = set()
+                if active_instances:
+                    live_children = set(backend.list_direct_children())
+                    for inst, is_acked in active_instances.items():
+                        if inst[0] in live_children:
+                            owned_instances.add(inst)
+                            if not is_acked:
+                                unacked_owned.add(inst)
+                    # 仅对已取得直接子进程所有权且尚未确认消费取消的登记实例定向投递，
+                    # 失败投递（如 EPERM）绝不计入已送达。
+                    if within_backstop and unacked_owned:
+                        notify_registered_nested_runners(
+                            eff_sig,
+                            unacked_owned,
+                            state["directed_delivered"],
+                            backend,
+                            live_children=live_children,
+                        )
+
+                # 仅当暂不可读（unknown）、存在已确认收尾的登记实例（acked）或已接管为直接子进程（owned）时
+                # 暂停 SIGKILL 宽限计时；未确认取消且尚未接管的孙进程不得让无响应外层组长拖满 8s 兜底。
+                hold_grace_for_deeper = within_backstop and (
+                    deeper_state == "unknown" or any_acked or bool(owned_instances)
+                )
+
+            if hold_grace_for_deeper:
                 state["grace_start"] = None
                 timeout = 0.05
             else:
@@ -861,6 +920,7 @@ def supervise_one(
     backend=None,
     deeper_check=None,
     wakeup_drain=None,
+    cancel_ack_fn=None,
 ):
     if backend is None:
         backend = PosixProcessBackend()
@@ -871,6 +931,8 @@ def supervise_one(
 
     wakeup_drain()
     if cancel_sig != 0:
+        if cancel_ack_fn is not None:
+            cancel_ack_fn()
         return 128 + cancel_sig
 
     # 启动任何负载前先核验内核子进程枚举能力可用，避免启动后把读取失败静默当作空列表。
@@ -879,6 +941,8 @@ def supervise_one(
     # 预检返回后再消费一次取消状态，确保预检期间到达的取消信号绝不会继续调用 spawn。
     wakeup_drain()
     if cancel_sig != 0:
+        if cancel_ack_fn is not None:
+            cancel_ack_fn()
         return 128 + cancel_sig
 
     pid = backend.spawn(cmd, child_env, quiet_io)
@@ -886,11 +950,13 @@ def supervise_one(
         "leader_reaped": False,
         "leader_rc": 0,
         "cancel_forwarded": False,
+        "cancel_acked": False,
         "cancel_first_seen": None,
         "grace_start": None,
         "kill_sent": False,
         "broadcast_pgids": set(),
-        "notified_pids": set(),
+        "broadcast_pids": set(),
+        "directed_delivered": set(),
     }
 
     try:
@@ -904,6 +970,7 @@ def supervise_one(
             poller=poller,
             forced_sig=0,
             state=state,
+            cancel_ack_fn=cancel_ack_fn,
         )
     except BaseException:
         # 正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环，覆盖多代异步重挂载并保留原异常。
@@ -916,6 +983,7 @@ def supervise_one(
             poller=None,
             forced_sig=signal.SIGTERM,
             state=state,
+            cancel_ack_fn=cancel_ack_fn,
         )
         raise
 
@@ -1042,7 +1110,18 @@ def run_inner_mode(argv, supervise_fn=None):
 
         drain_wakeup()
         if cancel_sig == 0:
-            rc = supervise_fn(child_cmd, child_env, GRACE_SEC, session_dir, owner_token, owner_uid)
+            if supervise_fn is supervise_one and marker_paths:
+                rc = supervise_fn(
+                    child_cmd,
+                    child_env,
+                    GRACE_SEC,
+                    session_dir,
+                    owner_token,
+                    owner_uid,
+                    cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_paths, owner_uid),
+                )
+            else:
+                rc = supervise_fn(child_cmd, child_env, GRACE_SEC, session_dir, owner_token, owner_uid)
         else:
             rc = 128 + cancel_sig
 
@@ -1207,7 +1286,18 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
         ])
         sudo_cmd.extend(cmd)
 
-        rc = supervise_fn(sudo_cmd, os.environ.copy(), ROOTNS_WRAPPER_GRACE_SEC, session_dir, MY_TOKEN, uid)
+        if supervise_fn is supervise_one and marker_paths:
+            rc = supervise_fn(
+                sudo_cmd,
+                os.environ.copy(),
+                ROOTNS_WRAPPER_GRACE_SEC,
+                session_dir,
+                MY_TOKEN,
+                uid,
+                cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_paths, uid),
+            )
+        else:
+            rc = supervise_fn(sudo_cmd, os.environ.copy(), ROOTNS_WRAPPER_GRACE_SEC, session_dir, MY_TOKEN, uid)
         return finalize_outcome(rc, False, cleanup)
     except BaseException:
         cleanup()

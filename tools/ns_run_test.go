@@ -3115,7 +3115,8 @@ try:
         )
 
     # 3b. 相对 TMPDIR=cache 下，子作业从真实 child.env 恢复环境并切换至不含 cache/ 的子目录后再嵌套调用，
-    #     嵌套运行器必须复用顶层已验证可写的绝对父临时基目录并成功清理，且保留用户工作进程的原始 TMPDIR。
+    #     嵌套运行器必须复用顶层已验证可写的绝对父临时基目录并成功清理，且保留用户工作进程的原始 TMPDIR；
+    #     失败诊断仅报告 TMPDIR 本身，绝不格式化整份环境字典或任何代理字段。
     parent_cwd = os.path.join(scratch_root, "rel-parent")
     child_cwd = os.path.join(scratch_root, "rel-child")
     os.makedirs(os.path.join(parent_cwd, "cache"), mode=0o700, exist_ok=True)
@@ -3123,9 +3124,18 @@ try:
     assert not os.path.exists(os.path.join(child_cwd, "cache"))
     orig_cwd = os.getcwd()
     old_tmpdir = os.environ.get("TMPDIR")
+    old_http_proxy = os.environ.get("HTTP_PROXY")
     os.chdir(parent_cwd)
     os.environ["TMPDIR"] = "cache"
+    os.environ["HTTP_PROXY"] = sentinel
     nested_seen = {"n": 0, "outer_env_dir": "", "outer_sess_dir": "", "inner_env_dir": ""}
+
+    def format_tmpdir_mismatch(actual_tmpdir):
+        return f"caller TMPDIR should remain 'cache', got {actual_tmpdir!r}"
+
+    sample_err = format_tmpdir_mismatch("wrong-dir")
+    assert sentinel not in sample_err and "HTTP_PROXY" not in sample_err, "failure diagnostic must not expose proxy values"
+
     try:
         mod_rel_outer = load_mod(sys.argv[1])
         def rel_outer_supervise(cmd, env, grace, sdir, owner_tok, owner_uid, quiet_io=False):
@@ -3138,14 +3148,14 @@ try:
             assert os.path.isabs(sdir), f"expected absolute session_dir from relative TMPDIR, got {sdir!r}"
             expected_base = os.path.join(parent_cwd, "cache")
             assert os.path.dirname(sdir) == expected_base, f"unexpected session_dir {sdir!r}"
-            # 从真实写出的 child.env 还原工作进程环境（包含原样保留的相对 TMPDIR=cache 与绝对会话目录）。
+            # 从真实写出的合成 child.env 还原工作进程环境（包含原样保留的相对 TMPDIR=cache 与绝对会话目录）。
             with open(outer_env_file, "rb") as ef:
                 raw_entries = [item.decode("utf-8", errors="surrogateescape") for item in ef.read().split(b"\x00") if item]
             parsed_child_env = {}
             for entry in raw_entries:
                 k, v = entry.split("=", 1)
                 parsed_child_env[k] = v
-            assert parsed_child_env.get("TMPDIR") == "cache", f"caller TMPDIR should remain untouched: {parsed_child_env}"
+            assert parsed_child_env.get("TMPDIR") == "cache", format_tmpdir_mismatch(parsed_child_env.get("TMPDIR"))
             assert parsed_child_env.get("NS_RUN_SESSION_DIR") == sdir
             assert parsed_child_env.get("NS_RUN_ANCESTORS") == owner_tok
             assert parsed_child_env.get("NS_RUN_DEPTH") == "1"
@@ -3203,6 +3213,10 @@ try:
             os.environ.pop("TMPDIR", None)
         else:
             os.environ["TMPDIR"] = old_tmpdir
+        if old_http_proxy is None:
+            os.environ.pop("HTTP_PROXY", None)
+        else:
+            os.environ["HTTP_PROXY"] = old_http_proxy
 
     # 3c. create_descendant_markers 在 write_all 遭遇合成 ENOSPC 时，必须立刻回滚本次独占创建的当前标记文件，且不误删既有文件。
     preexisting = os.path.join(anc_dir, "keep-existing.marker")
@@ -3227,11 +3241,13 @@ try:
     assert os.listdir(anc_dir) == ["keep-existing.marker"], f"leftover marker after write_all failure: {os.listdir(anc_dir)}"
     os.unlink(preexisting)
 
-    # 4. 单一已知活跃测试身份（ppid）逐次仅改一个条件，同时直接断言 FD 读函数拒绝结果；
+    # 4. 单一已知活跃测试身份（ppid）逐次仅改一个条件，直接测试生产使用的带状态 FD 读与进程检查函数；
     #    符号链接目标位于自有临时目录内且内容/权限本身均合法，确保仅由符号链接校验拒绝。
     ppid = os.getppid()
-    assert mod.is_pid_active_in_proc(ppid) is True, "expected parent test PID to be active"
-    marker_name = f"r.{ppid}.{ppid}-55555555"
+    assert mod.check_pid_active_in_proc(ppid) == "active", "expected parent test PID to be active"
+    marker_tok = f"{ppid}-55555555"
+    marker_inst = (ppid, marker_tok)
+    marker_name = f"r.{ppid}.{marker_tok}"
     marker_path = os.path.join(anc_dir, marker_name)
     symlink_target = os.path.join(scratch_root, "valid-self-owned-target.txt")
     with open(symlink_target, "w") as f:
@@ -3240,41 +3256,51 @@ try:
 
     afd = os.open(anc_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> FD 读成功且 inspect 返回 ("active", {ppid})。
+        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> 未确认态 False，ack 后转为 True。
         with open(marker_path, "w") as f:
             f.write(tok + "\n")
         os.chmod(marker_path, 0o600)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (tok + "\n").encode()
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {ppid})
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == ((tok + "\n").encode(), False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: False})
+        mod.acknowledge_descendant_markers([marker_path], uid)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: True})
 
-        # 仅改权限为 0644（其余与基线完全相同，含同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
+        # 恢复未 ack 基线，检验非法附加行被拒绝。
+        with open(marker_path, "w") as f:
+            f.write(tok + "\nextra-unexpected-line\n")
+        os.chmod(marker_path, 0o600)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
+
+        # 仅改权限为 0644（其余与基线完全相同，含同一活跃 ppid）-> FD 读拒绝 (None, False)，inspect 返回 none。
+        with open(marker_path, "w") as f:
+            f.write(tok + "\n")
         os.chmod(marker_path, 0o644)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (None, False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
 
-        # 仅改权限为 0640 -> FD 读拒绝 None，inspect 返回 none。
+        # 仅改权限为 0640 -> FD 读拒绝 (None, False)，inspect 返回 none。
         os.chmod(marker_path, 0o640)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (None, False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
 
-        # 仅改大小超上限（恢复 0600、同一活跃 ppid）-> FD 读拒绝 None，inspect 返回 none。
+        # 仅改大小超上限（恢复 0600、同一活跃 ppid）-> FD 读拒绝 (None, False)，inspect 返回 none。
         with open(marker_path, "w") as f:
             f.write(tok + "\n" + "x" * (mod.MAX_MARKER_BYTES + 64))
         os.chmod(marker_path, 0o600)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (None, False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
         os.unlink(marker_path)
 
-        # 仅改类型为 0600 FIFO（同一活跃 ppid）-> 非阻塞拒绝 None，inspect 返回 none。
+        # 仅改类型为 0600 FIFO（同一活跃 ppid）-> 非阻塞拒绝 (None, False)，inspect 返回 none。
         os.mkfifo(marker_path, 0o600)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (None, False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
         os.unlink(marker_path)
 
-        # 仅改类型为指向自有合法 0600 目标的符号链接（同一活跃 ppid）-> 拒绝 None，inspect 返回 none。
+        # 仅改类型为指向自有合法 0600 目标的符号链接（同一活跃 ppid）-> 拒绝 (None, False)，inspect 返回 none。
         os.symlink(symlink_target, marker_path)
-        assert mod.read_validated_regular_in_dir(afd, marker_name, uid, mod.MAX_MARKER_BYTES) is None
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", set())
+        assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == (None, False)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
         os.unlink(marker_path)
     finally:
         os.close(afd)
@@ -3285,35 +3311,35 @@ try:
     for i in range(50):
         with open(os.path.join(sibling_dir, f"unrelated-{i}"), "w") as f:
             f.write("x\n")
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("none", set())
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("none", {})
 
     with open(marker_path, "w") as f:
         f.write(tok + "\n")
     os.chmod(marker_path, 0o600)
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {ppid})
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: False})
 
     orig_open_emfile = os.open
     orig_read_eagain = os.read
     try:
-        # 5a. 打不开祖先目录 -> ("unknown", set())
+        # 5a. 打不开祖先目录 -> ("unknown", {})
         def transient_dir_open(path, *args, **kwargs):
             import errno as _e
             if str(path).startswith("a."):
                 raise OSError(_e.EMFILE, "transient dir open failure")
             return orig_open_emfile(path, *args, **kwargs)
         os.open = transient_dir_open
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", set())
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", {})
 
-        # 5b. 打不开合规标记文件 -> ("unknown", set())，绝不误判为 none，也不加入未验证 ppid
+        # 5b. 打不开合规标记文件 -> ("unknown", {})，绝不误判为 none，也不加入未验证 ppid
         def transient_marker_open(path, *args, **kwargs):
             import errno as _e
             if str(path) == marker_name:
                 raise OSError(_e.EMFILE, "transient marker open failure")
             return orig_open_emfile(path, *args, **kwargs)
         os.open = transient_marker_open
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", set())
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", {})
 
-        # 5c. 读合规标记文件报暂时错误 EAGAIN -> ("unknown", set())
+        # 5c. 读合规标记文件报暂时错误 EAGAIN -> ("unknown", {})
         os.open = orig_open_emfile
         marker_fds = set()
         def track_marker_open(path, *args, **kwargs):
@@ -3329,9 +3355,9 @@ try:
             return orig_read_eagain(fd, n)
         os.open = track_marker_open
         os.read = transient_marker_read
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", set())
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", {})
 
-        # 5d. 打不开 /proc/<ppid>/stat -> ("unknown", set())，绝不误判为 none，也不加入未验证 ppid
+        # 5d. 打不开 /proc/<ppid>/stat -> ("unknown", {})，绝不误判为 none，也不加入未验证 ppid
         os.read = orig_read_eagain
         def transient_proc_open(path, *args, **kwargs):
             import errno as _e
@@ -3339,13 +3365,13 @@ try:
                 raise OSError(_e.EMFILE, "transient proc stat open failure")
             return orig_open_emfile(path, *args, **kwargs)
         os.open = transient_proc_open
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", set())
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("unknown", {})
     finally:
         os.open = orig_open_emfile
         os.read = orig_read_eagain
 
-    # 恢复后同一合规标记立即回到 ("active", {ppid})
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {ppid})
+    # 恢复后同一合规标记立即回到 ("active", {marker_inst: False})
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: False})
     os.unlink(marker_path)
 
     for i in range(4):
@@ -3353,13 +3379,15 @@ try:
         with open(p, "w") as f:
             f.write("x\n")
         os.chmod(p, 0o600)
-    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("unknown", set())
+    assert mod.inspect_descendant_runners(sess_dir, tok, uid, max_entries=3) == ("unknown", {})
 finally:
     shutil.rmtree(env_dir, ignore_errors=True)
     shutil.rmtree(sess_dir, ignore_errors=True)
 print("PRIVILEGED_BOUNDARY_OK")
 `
 			cmd := exec.Command("/usr/bin/python3", "-I", "-c", driver, supPath, scratchRoot)
+			// 剥离宿主环境中的代理变量，保证全用例只使用自有合成哨兵数据。
+			cmd.Env = filterEnv(os.Environ(), "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
 			out, runErr := cmd.CombinedOutput()
 			if runErr != nil || !strings.Contains(string(out), "PRIVILEGED_BOUNDARY_OK") {
 				t.Fatalf("privileged boundary test failed: err=%v\noutput:\n%s", runErr, string(out))
@@ -3509,9 +3537,10 @@ assert b.delivered == {502: 1}, f"case6 delivered: {b.delivered}"
 
 # Case 7: 外层组 500 收到 TERM 退出后移交同属进程组 501 的已登记嵌套 runner 501 与未登记成员 502：
 #         定向补发必须按已验证的进程实例仅发 kill(501, TERM) 一次，绝不向同组未登记 502 发送 TERM，
-#         501 协作退出后未登记 502 在宽限期后被 SIGKILL 回收至 ECHILD。
+#         501 确认并协作退出后，未登记 502 在宽限期后被 SIGKILL 回收至 ECHILD。
 mod = load_mod(sys.argv[1])
 mod.sig_r = 99
+TOK_501 = "501-aaaaaaaa"
 class ReparentedSameGroupBackend:
     def __init__(self):
         self.calls = []
@@ -3520,6 +3549,7 @@ class ReparentedSameGroupBackend:
         self.live = {500: 500}
         self.zombies = []
         self.nested_active = False
+        self.nested_acked = False
         self.inner_term_ticks = 0
         self.steps = 0
     def get_my_pgid(self): return 10
@@ -3535,6 +3565,7 @@ class ReparentedSameGroupBackend:
             raise ProcessLookupError(pid)
         self._record_delivery(pid, sig)
         if pid == 501 and sig == signal.SIGTERM:
+            self.nested_acked = True
             self.inner_term_ticks = 1
         elif pid == 502 and sig == signal.SIGKILL:
             del self.live[502]
@@ -3587,7 +3618,7 @@ def drain_case7():
         mod.cancel_sig = signal.SIGTERM
     return False
 def deeper_case7():
-    return ("active", {501}) if rb.nested_active else ("none", set())
+    return ("active", {(501, TOK_501): rb.nested_acked}) if rb.nested_active else ("none", {})
 rc7 = mod.supervise_one(["true"], {}, 1.0, "", "", 1000, backend=rb, deeper_check=deeper_case7, wakeup_drain=drain_case7)
 assert rc7 == 128 + signal.SIGTERM, f"case7 rc={rc7}"
 assert rb.calls.count(("kill", 501, signal.SIGTERM)) == 1, f"case7 expected 1 directed kill TERM to 501: {rb.calls}"
@@ -3597,21 +3628,28 @@ assert rb.delivered.get((501, signal.SIGKILL), 0) == 0, f"case7 501 must not rec
 assert rb.delivered.get((502, signal.SIGTERM), 0) == 0, f"case7 unregistered same-pgid 502 got TERM: {rb.delivered}"
 assert rb.delivered.get((502, signal.SIGKILL), 0) >= 1, f"case7 502 should be SIGKILLed after grace: {rb.delivered}"
 
-# Case 8a: 旧组长 500 忽略 TERM、在 2.0s 被 SIGKILL 后才接管已登记内层 501（仍处于 8s 兜底期限内）：
-#          501 必须仍在剩余期限内收到且只收到一次协作 TERM，并得以协作退出（零 SIGKILL）。
-mod = load_mod(sys.argv[1])
-mod.sig_r = 99
-class PostKillReparentBackend:
-    def __init__(self, inner_cooperates=True, unknown_ticks=0):
+# Case 8: 区分“已登记”“已接管（直接子进程）”与“已确认收到取消（acked）”三件事：
+#   8a-1) 旧组长 500 忽略 TERM；内层 501 在接管【前】（t=0.0）就已登记但尚未接管也未收到 TERM ->
+#         外层绝不因未接管未确认的 501 耗光 8s 兜底，而是在 2.0s 结束旧组长 500、接管 501 后立刻在剩余期限内发 1 次 TERM，501 协作退出（零 SIGKILL）。
+#   8a-2) 旧组长 500 忽略 TERM；内层 501 在接管【时】（2.0s）才出现 -> 同样收到 1 次 TERM 并协作退出（零 SIGKILL）。
+#   8a-3) 真实协作嵌套对照：内层 501 仍在 500 下但已收到广播并确认 acked=True，耗时 3.0s（>2.0s 宽限）后完成收尾 ->
+#         外层在 8s 兜底内等待而不提前 SIGKILL 500，500 与 501 均零 SIGKILL 退出至 ECHILD。
+class LifecycleNestedBackend:
+    def __init__(self, pre_registered=False, inner_cooperates=True, unknown_ticks=0, eperm_once=False, grandchild_acked_duration=0.0):
+        self.pre_registered = pre_registered
         self.inner_cooperates = inner_cooperates
         self.unknown_ticks = unknown_ticks
+        self.eperm_once = eperm_once
+        self.grandchild_acked_duration = grandchild_acked_duration
         self.calls = []
+        self.attempts = {}
         self.delivered = {}
         self.events = []
         self.now = 0.0
         self.live = {500: 500}
         self.zombies = []
-        self.nested_active = False
+        self.nested_registered = pre_registered
+        self.nested_acked = False
         self.inner_term_ticks = 0
         self.steps = 0
     def get_my_pgid(self): return 10
@@ -3624,14 +3662,22 @@ class PostKillReparentBackend:
         self.events.append((round(self.now, 2), pid, sig))
     def kill(self, pid, sig):
         self.calls.append(("kill", pid, sig))
+        self.attempts[(pid, sig)] = self.attempts.get((pid, sig), 0) + 1
         if pid not in self.live:
             raise ProcessLookupError(pid)
+        if pid == 501 and sig == signal.SIGTERM and self.eperm_once:
+            self.eperm_once = False
+            raise PermissionError(1, "transient EPERM on first directed kill")
         self._record(pid, sig)
-        if pid == 501 and sig == signal.SIGTERM and self.inner_cooperates:
-            self.inner_term_ticks = 1
+        if pid == 501 and sig == signal.SIGTERM:
+            self.nested_acked = True
+            if self.inner_cooperates:
+                self.inner_term_ticks = 1
         elif sig == signal.SIGKILL:
             del self.live[pid]
             self.zombies.append((pid, signal.SIGKILL))
+            if pid == 501:
+                self.nested_registered = False
     def killpg(self, pgid, sig):
         self.calls.append(("killpg", pgid, sig))
         members = [p for p, pg in list(self.live.items()) if pg == pgid]
@@ -3639,15 +3685,19 @@ class PostKillReparentBackend:
             raise ProcessLookupError(pgid)
         for p in members:
             self._record(p, sig)
-        if pgid == 500 and sig == signal.SIGKILL and 500 in self.live:
+        if pgid == 500 and sig == signal.SIGTERM and self.grandchild_acked_duration > 0:
+            # 模拟真实协作嵌套：广播已送达孙进程 501，501 确认消费取消并在 500 下收尾。
+            self.nested_registered = True
+            self.nested_acked = True
+        elif pgid == 500 and sig == signal.SIGKILL and 500 in self.live:
             del self.live[500]
             self.zombies.append((500, signal.SIGKILL))
             self.live[501] = 501
-            self.nested_active = True
+            self.nested_registered = True
         elif pgid == 501 and sig == signal.SIGKILL and 501 in self.live:
             del self.live[501]
             self.zombies.append((501, signal.SIGKILL))
-            self.nested_active = False
+            self.nested_registered = False
     def list_direct_children(self): return list(self.live.keys())
     def verify_children_enumeration(self): self.list_direct_children()
     def monotonic(self): return self.now
@@ -3657,12 +3707,17 @@ class PostKillReparentBackend:
         self.steps += 1
         assert self.steps < 300, f"step budget exceeded at t={self.now}: {self.events}"
         self.now += (0.5 if timeout_sec is not None else 0.05)
+        if self.grandchild_acked_duration > 0 and self.nested_acked and self.now >= self.grandchild_acked_duration:
+            self.nested_registered = False
+            if 500 in self.live:
+                del self.live[500]
+                self.zombies.append((500, signal.SIGTERM))
         if self.inner_cooperates and self.inner_term_ticks == 1:
             self.inner_term_ticks = 2
         elif self.inner_cooperates and self.inner_term_ticks == 2 and 501 in self.live:
             del self.live[501]
             self.zombies.append((501, signal.SIGTERM))
-            self.nested_active = False
+            self.nested_registered = False
     def spawn(self, cmd, env, quiet_io): return 500
     def waitpid_nohang(self):
         if self.zombies:
@@ -3671,28 +3726,52 @@ class PostKillReparentBackend:
             raise ChildProcessError()
         return (0, 0)
 
-pk_coop = PostKillReparentBackend(inner_cooperates=True)
-d8a = {"n": 0}
-def drain_8a():
-    d8a["n"] += 1
-    if d8a["n"] == 3:
+for pre_reg in (True, False):
+    mod = load_mod(sys.argv[1])
+    mod.sig_r = 99
+    pk = LifecycleNestedBackend(pre_registered=pre_reg, inner_cooperates=True)
+    st = {"n": 0}
+    def drain_8a():
+        st["n"] += 1
+        if st["n"] == 3:
+            mod.cancel_sig = signal.SIGTERM
+        return False
+    def deeper_8a():
+        return ("active", {(501, TOK_501): pk.nested_acked}) if pk.nested_registered else ("none", {})
+    rc = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=pk, deeper_check=deeper_8a, wakeup_drain=drain_8a)
+    assert rc == 128 + signal.SIGTERM, f"case8a(pre_reg={pre_reg}) rc={rc}"
+    assert pk.delivered.get((500, signal.SIGTERM), 0) == 1, f"case8a(pre_reg={pre_reg}) 500 TERM: {pk.events}"
+    assert pk.delivered.get((500, signal.SIGKILL), 0) == 1, f"case8a(pre_reg={pre_reg}) 500 KILL: {pk.events}"
+    assert pk.delivered.get((501, signal.SIGTERM), 0) == 1, f"case8a(pre_reg={pre_reg}) 501 must get 1 TERM: {pk.events}"
+    assert pk.delivered.get((501, signal.SIGKILL), 0) == 0, f"case8a(pre_reg={pre_reg}) cooperative 501 got SIGKILL: {pk.events}"
+    kill500_t = [t for t, p, s in pk.events if p == 500 and s == signal.SIGKILL][0]
+    term501_t = [t for t, p, s in pk.events if p == 501 and s == signal.SIGTERM][0]
+    assert kill500_t == 2.0 and 2.0 < term501_t < mod.NESTED_BACKSTOP_SEC, (
+        f"case8a(pre_reg={pre_reg}) timeline invalid: {pk.events}"
+    )
+
+# Case 8a-3: 已确认 acked 的孙进程在 500 下收尾 3.0s（超过 2.0s 宽限）-> 500 不被提前 SIGKILL。
+mod = load_mod(sys.argv[1])
+mod.sig_r = 99
+pk_acked = LifecycleNestedBackend(pre_registered=True, grandchild_acked_duration=3.0)
+st_acked = {"n": 0}
+def drain_acked():
+    st_acked["n"] += 1
+    if st_acked["n"] == 3:
         mod.cancel_sig = signal.SIGTERM
     return False
-def deeper_8a():
-    return ("active", {501}) if pk_coop.nested_active else ("none", set())
-rc8a = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=pk_coop, deeper_check=deeper_8a, wakeup_drain=drain_8a)
-assert rc8a == 128 + signal.SIGTERM, f"case8a rc={rc8a}"
-assert pk_coop.delivered.get((500, signal.SIGTERM), 0) == 1, f"case8a 500 TERM: {pk_coop.events}"
-assert pk_coop.delivered.get((500, signal.SIGKILL), 0) == 1, f"case8a 500 KILL: {pk_coop.events}"
-assert pk_coop.delivered.get((501, signal.SIGTERM), 0) == 1, f"case8a 501 must get 1 TERM after 500 KILL: {pk_coop.events}"
-assert pk_coop.delivered.get((501, signal.SIGKILL), 0) == 0, f"case8a cooperative 501 must not get SIGKILL: {pk_coop.events}"
-assert pk_coop.now < mod.NESTED_BACKSTOP_SEC, f"case8a should finish within backstop, got t={pk_coop.now}"
+def deeper_acked():
+    return ("active", {(501, TOK_501): pk_acked.nested_acked}) if pk_acked.nested_registered else ("none", {})
+rc_acked = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=pk_acked, deeper_check=deeper_acked, wakeup_drain=drain_acked)
+assert rc_acked == 128 + signal.SIGTERM, f"case8a3 rc={rc_acked}"
+assert pk_acked.delivered.get((500, signal.SIGKILL), 0) == 0, f"case8a3 must not SIGKILL 500 while acked inner cleans up: {pk_acked.events}"
+assert pk_acked.delivered.get((501, signal.SIGKILL), 0) == 0, f"case8a3 must not SIGKILL 501: {pk_acked.events}"
 
 # Case 8b: 旧组长 500 在 2.0s 被 SIGKILL 后先遭遇一次暂不可读 unknown（绝不误发信号也不提前 SIGKILL），
 #          恢复为 active 后 501 收到 1 次 TERM；若 501 拒不退出则在全局兜底上限后强制 SIGKILL 收敛至 ECHILD。
 mod = load_mod(sys.argv[1])
 mod.sig_r = 99
-pk_hang = PostKillReparentBackend(inner_cooperates=False, unknown_ticks=1)
+pk_hang = LifecycleNestedBackend(pre_registered=True, inner_cooperates=False, unknown_ticks=1)
 d8b = {"n": 0}
 def drain_8b():
     d8b["n"] += 1
@@ -3700,12 +3779,12 @@ def drain_8b():
         mod.cancel_sig = signal.SIGTERM
     return False
 def deeper_8b():
-    if not pk_hang.nested_active:
-        return ("none", set())
-    if pk_hang.unknown_ticks > 0:
+    if not pk_hang.nested_registered:
+        return ("none", {})
+    if 501 in pk_hang.live and pk_hang.unknown_ticks > 0:
         pk_hang.unknown_ticks -= 1
-        return ("unknown", set())
-    return ("active", {501})
+        return ("unknown", {})
+    return ("active", {(501, TOK_501): pk_hang.nested_acked})
 rc8b = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=pk_hang, deeper_check=deeper_8b, wakeup_drain=drain_8b)
 assert rc8b == 128 + signal.SIGTERM, f"case8b rc={rc8b}"
 assert pk_hang.delivered.get((501, signal.SIGTERM), 0) == 1, f"case8b 501 TERM count: {pk_hang.events}"
@@ -3714,99 +3793,135 @@ term_t = [t for t, p, s in pk_hang.events if p == 501 and s == signal.SIGTERM][0
 kill_t = [t for t, p, s in pk_hang.events if p == 501 and s == signal.SIGKILL][0]
 assert 2.0 < term_t < mod.NESTED_BACKSTOP_SEC <= kill_t, f"case8b timeline invalid: {pk_hang.events}"
 
-# Case 9: 早期整组广播已向组 500 发送过 TERM；随后 500 退出并移交留在同一历史组号 500 中的新登记内层 501 ->
-#         不得因旧组号 500 在历史广播集中而漏发，501 必须收到且只收到一次 kill(501, TERM) 并协作退出；
-#         反过来，若 503 在首轮组广播时已是存活直接子进程且已被 killpg(500, TERM) 覆盖，则绝不再重复补发。
+# Case 8c: 第一次定向投递返回 EPERM（失败不算已送达），下一轮可投递时成功送达且总成功送达次数精确为 1，501 协作退出至 ECHILD。
 mod = load_mod(sys.argv[1])
 mod.sig_r = 99
-class ReusedGroupHistoryBackend:
-    def __init__(self):
-        self.calls = []
-        self.delivered = {}
-        self.now = 0.0
-        self.live = {500: 500}
-        self.zombies = []
-        self.nested_active = False
-        self.inner_term_ticks = 0
-        self.steps = 0
-    def get_my_pgid(self): return 10
-    def getpgid(self, pid):
-        if pid not in self.live:
-            raise ProcessLookupError(pid)
-        return self.live[pid]
-    def _record(self, pid, sig):
-        self.delivered[(pid, sig)] = self.delivered.get((pid, sig), 0) + 1
-    def kill(self, pid, sig):
-        self.calls.append(("kill", pid, sig))
-        if pid not in self.live:
-            raise ProcessLookupError(pid)
-        self._record(pid, sig)
-        if pid == 501 and sig == signal.SIGTERM:
-            self.inner_term_ticks = 1
-    def killpg(self, pgid, sig):
-        self.calls.append(("killpg", pgid, sig))
-        members = [p for p, pg in list(self.live.items()) if pg == pgid]
-        if not members:
-            raise ProcessLookupError(pgid)
-        for p in members:
-            self._record(p, sig)
-        if pgid == 500 and sig == signal.SIGTERM and 500 in self.live:
-            del self.live[500]
-            self.zombies.append((500, signal.SIGTERM))
-            self.live[501] = 500  # 新登记内层仍处于历史已广播组号 500 中
-            self.nested_active = True
-    def list_direct_children(self): return list(self.live.keys())
-    def verify_children_enumeration(self): self.list_direct_children()
-    def monotonic(self): return self.now
-    def sleep(self, sec): self.now += sec
-    def make_poller(self, fd): return object()
-    def poll(self, poller, timeout_sec):
-        self.steps += 1
-        assert self.steps < 100, "step budget exceeded"
-        self.now += 0.5
-        if self.inner_term_ticks == 1:
-            self.inner_term_ticks = 2
-        elif self.inner_term_ticks == 2 and 501 in self.live:
-            del self.live[501]
-            self.zombies.append((501, signal.SIGTERM))
-            self.nested_active = False
-    def spawn(self, cmd, env, quiet_io): return 500
-    def waitpid_nohang(self):
-        if self.zombies:
-            return self.zombies.pop(0)
-        if not self.live:
-            raise ChildProcessError()
-        return (0, 0)
-
-rgh = ReusedGroupHistoryBackend()
-d9 = {"n": 0}
-def drain_9():
-    d9["n"] += 1
-    if d9["n"] == 3:
+pk_eperm = LifecycleNestedBackend(pre_registered=False, inner_cooperates=True, eperm_once=True)
+d8c = {"n": 0}
+def drain_8c():
+    d8c["n"] += 1
+    if d8c["n"] == 3:
         mod.cancel_sig = signal.SIGTERM
     return False
-def deeper_9():
-    return ("active", {501}) if rgh.nested_active else ("none", set())
-rc9 = mod.supervise_one(["true"], {}, 1.0, "", "", 1000, backend=rgh, deeper_check=deeper_9, wakeup_drain=drain_9)
-assert rc9 == 128 + signal.SIGTERM, f"case9 rc={rc9}"
-assert rgh.calls == [("killpg", 500, signal.SIGTERM), ("kill", 501, signal.SIGTERM)], f"case9 calls={rgh.calls}"
-assert rgh.delivered == {(500, signal.SIGTERM): 1, (501, signal.SIGTERM): 1}, f"case9 delivered={rgh.delivered}"
+def deeper_8c():
+    return ("active", {(501, TOK_501): pk_eperm.nested_acked}) if pk_eperm.nested_registered else ("none", {})
+rc8c = mod.supervise_one(["true"], {}, 2.0, "", "", 1000, backend=pk_eperm, deeper_check=deeper_8c, wakeup_drain=drain_8c)
+assert rc8c == 128 + signal.SIGTERM, f"case8c rc={rc8c}"
+assert pk_eperm.attempts.get((501, signal.SIGTERM), 0) == 2, f"case8c expected 2 attempts (1 EPERM + 1 success): {pk_eperm.calls}"
+assert pk_eperm.delivered.get((501, signal.SIGTERM), 0) == 1, f"case8c expected 1 delivered TERM: {pk_eperm.events}"
+assert pk_eperm.delivered.get((501, signal.SIGKILL), 0) == 0, f"case8c cooperative 501 got SIGKILL: {pk_eperm.events}"
 
-# Case 9b: 若已登记的 503 在首轮整组广播时已是存活直接子进程（被 killpg(500, TERM) 覆盖），
-#          定向补发不得再次对其重复发送 kill(503, TERM)。
+# Case 9: 广播覆盖非直接后代 vs 广播后新加入成员的对称正反对照：
+#   9a) 孙进程 501 在首轮 killpg(500, TERM) 广播时已在组 500 中 -> 组播已送达并被 501 确认消费（acked=True），
+#       随后 500 退出移交 501 后外层绝不重复发 kill(501, TERM)，501 累计收到恰好 1 次 TERM；
+#   9b) 新登记 501 在首轮广播后才出现在旧组号 500 中（acked=False）-> 移交后外层补发 1 次 kill(501, TERM)，累计收到恰好 1 次 TERM。
+for grandchild_present_at_broadcast in (True, False):
+    mod = load_mod(sys.argv[1])
+    mod.sig_r = 99
+    class BroadcastVsLateJoinBackend:
+        def __init__(self, present_at_broadcast):
+            self.present_at_broadcast = present_at_broadcast
+            self.calls = []
+            self.delivered = {}
+            self.now = 0.0
+            self.live = {500: 500}
+            self.zombies = []
+            self.nested_active = present_at_broadcast
+            self.nested_acked = False
+            self.inner_term_ticks = 0
+            self.steps = 0
+        def get_my_pgid(self): return 10
+        def getpgid(self, pid):
+            if pid not in self.live:
+                raise ProcessLookupError(pid)
+            return self.live[pid]
+        def _record(self, pid, sig):
+            self.delivered[(pid, sig)] = self.delivered.get((pid, sig), 0) + 1
+        def kill(self, pid, sig):
+            self.calls.append(("kill", pid, sig))
+            if pid not in self.live:
+                raise ProcessLookupError(pid)
+            self._record(pid, sig)
+            if pid == 501 and sig == signal.SIGTERM:
+                self.nested_acked = True
+                self.inner_term_ticks = 1
+        def killpg(self, pgid, sig):
+            self.calls.append(("killpg", pgid, sig))
+            members = [p for p, pg in list(self.live.items()) if pg == pgid]
+            if not members:
+                raise ProcessLookupError(pgid)
+            for p in members:
+                self._record(p, sig)
+            if pgid == 500 and sig == signal.SIGTERM and 500 in self.live:
+                if self.present_at_broadcast:
+                    # 组播同样送达当时同在组 500 中的非直接孙进程 501，501 幂等消费并标记 acked=True。
+                    self._record(501, sig)
+                    self.nested_acked = True
+                    self.inner_term_ticks = 1
+                del self.live[500]
+                self.zombies.append((500, signal.SIGTERM))
+                self.live[501] = 500
+                self.nested_active = True
+        def list_direct_children(self): return list(self.live.keys())
+        def verify_children_enumeration(self): self.list_direct_children()
+        def monotonic(self): return self.now
+        def sleep(self, sec): self.now += sec
+        def make_poller(self, fd): return object()
+        def poll(self, poller, timeout_sec):
+            self.steps += 1
+            assert self.steps < 100, "step budget exceeded"
+            self.now += 0.5
+            if self.inner_term_ticks == 1:
+                self.inner_term_ticks = 2
+            elif self.inner_term_ticks == 2 and 501 in self.live:
+                del self.live[501]
+                self.zombies.append((501, signal.SIGTERM))
+                self.nested_active = False
+        def spawn(self, cmd, env, quiet_io): return 500
+        def waitpid_nohang(self):
+            if self.zombies:
+                return self.zombies.pop(0)
+            if not self.live:
+                raise ChildProcessError()
+            return (0, 0)
+
+    bg = BroadcastVsLateJoinBackend(grandchild_present_at_broadcast)
+    d9 = {"n": 0}
+    def drain_9():
+        d9["n"] += 1
+        if d9["n"] == 3:
+            mod.cancel_sig = signal.SIGTERM
+        return False
+    def deeper_9():
+        return ("active", {(501, TOK_501): bg.nested_acked}) if bg.nested_active else ("none", {})
+    rc9 = mod.supervise_one(["true"], {}, 1.0, "", "", 1000, backend=bg, deeper_check=deeper_9, wakeup_drain=drain_9)
+    assert rc9 == 128 + signal.SIGTERM, f"case9(present={grandchild_present_at_broadcast}) rc={rc9}"
+    assert bg.delivered == {(500, signal.SIGTERM): 1, (501, signal.SIGTERM): 1}, (
+        f"case9(present={grandchild_present_at_broadcast}) expected exactly 1 TERM to 501, got {bg.delivered} calls={bg.calls}"
+    )
+    if grandchild_present_at_broadcast:
+        assert bg.calls == [("killpg", 500, signal.SIGTERM)], f"case9a must not re-kill acked grandchild: {bg.calls}"
+    else:
+        assert bg.calls == [("killpg", 500, signal.SIGTERM), ("kill", 501, signal.SIGTERM)], f"case9b calls={bg.calls}"
+
+# Case 9c: 实例身份去重按 (pid, token) 区分，而非仅靠整数 PID；且已通过首轮组播覆盖的直接子进程实例不会重复发。
 mod = load_mod(sys.argv[1])
-b9b = FakeBackend()
-b9b.direct_children = [503]
-b9b.pgids = {503: 500}
+b9c = FakeBackend()
+b9c.direct_children = [503]
+b9c.pgids = {503: 500}
 broadcast_pgids = set()
-notified_pids = set()
+broadcast_pids = set()
+fresh_direct = set()
 mod.signal_owned_targets(
-    signal.SIGTERM, 500, True, b9b,
-    skip_pgids=broadcast_pgids, skip_pids=notified_pids, record_covered_pids=notified_pids,
+    signal.SIGTERM, 500, True, b9c,
+    skip_pgids=broadcast_pgids, skip_pids=broadcast_pids, record_covered_pids=fresh_direct,
 )
-mod.notify_registered_nested_runners(signal.SIGTERM, {503}, notified_pids, b9b)
-assert b9b.calls == [("killpg", 500, signal.SIGTERM)], f"case9b duplicate signal to already-covered 503: {b9b.calls}"
-assert b9b.delivered == {503: 1}, f"case9b delivered={b9b.delivered}"
+delivered_insts = {(503, "503-11111111")} if 503 in fresh_direct else set()
+mod.notify_registered_nested_runners(signal.SIGTERM, {(503, "503-11111111")}, delivered_insts, b9c)
+assert b9c.calls == [("killpg", 500, signal.SIGTERM)], f"case9c duplicate signal to same instance: {b9c.calls}"
+# 若出现不同令牌的新登记实例 (503, "503-22222222")，不被旧实例令牌屏蔽。
+mod.notify_registered_nested_runners(signal.SIGTERM, {(503, "503-22222222")}, delivered_insts, b9c)
+assert b9c.calls == [("killpg", 500, signal.SIGTERM), ("kill", 503, signal.SIGTERM)], f"case9c new token should be notified: {b9c.calls}"
 
 print("SIGNAL_OWNERSHIP_OK")
 `
