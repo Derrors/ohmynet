@@ -770,14 +770,13 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 				counted = true
 			} else {
 				switch {
+				case evictedAmbiguous:
+					// 逐出记忆优先于仅凭新样本补出旧 Start 触发的启动前推断，避免无正当理由覆盖已有逐出计数证据；
+					// 同时统一覆盖前次未计数、单向归零保持已计数以及双向同时回退开启新计数周期三种边界。
+					counted = resolveEvictedAmbiguousCounted(evictedPrev, conn.Upload, conn.Download)
 				case preexisting || overflowBaseline:
 					// 启动前已产生流量的连接由旧进程计过连接数；超限降级遗忘后无法知晓前次计数状态，有流量时保守置真避免重计。
 					counted = conn.Upload > 0 || conn.Download > 0
-				case evictedAmbiguous:
-					// 将「身份不可确认」与「前次是否曾计连接数」严格分离：
-					// 保留逐出记忆最后已知的 counted 状态——前次明确未计数（false）待首次确认增量补计 1 次，
-					// 前次已计过（true）即使缺帧重现基线归零（0/0）也保持已计数不重计，仅在具备可信新连接证据时解除。
-					counted = evictedPrev.counted
 				default:
 					counted = false
 				}
@@ -978,6 +977,22 @@ func (c *Collector) pruneActiveConnectionsToCapLocked() (enteredOverflow bool, e
 	c.overflowAllHaveStartMS = nextAllHaveStart
 	c.overflowDegradedActive.Store(true)
 	return enteredOverflow, false, forgotten
+}
+
+// resolveEvictedAmbiguousCounted 在有界驱逐记忆以「身份不可确认」路径重入并重基线时，
+// 按纯状态判定计算重基线后的 counted 标记：
+//   - 前次本就未计过连接数（!prev.counted）：保持 false，待后续首个确认增量补计 1 次；
+//   - 前次双方向均已计数且本帧双方向均严格回退（upload < prev.lastUpload && download < prev.lastDownload）：
+//     视为新的连接计数周期，置 false，待后续首个确认增量计 1 次（不计入当前有歧义帧自身字节）；
+//   - 其余情形（含单向归零、仅单向曾有流量而归零、以及未回退/继续增长）：保留前次已计数状态（true），避免重复计连接数。
+func resolveEvictedAmbiguousCounted(prev *evictedBaseline, upload, download int64) bool {
+	if prev == nil || !prev.counted {
+		return false
+	}
+	if upload < prev.lastUpload && download < prev.lastDownload {
+		return false
+	}
+	return true
 }
 
 func (c *Collector) recordCapacityEvictedLocked(conn *trackedConnection) {

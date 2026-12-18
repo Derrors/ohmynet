@@ -3599,5 +3599,286 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 				t.Fatalf("after 0/0 gap rebaseline + 20/0 growth SummaryDelta = %d/%d/%d, want 130/10/2", su, sd, sc)
 			}
 		})
+
+		t.Run("dual_reset_after_gap_restarts_connection_count_matrix", func(t *testing.T) {
+			cases := []struct {
+				name           string
+				evictUp        int64
+				evictDown      int64
+				reappearUp     int64
+				reappearDown   int64
+				nextUp         int64
+				nextDown       int64
+				wantMidUp      int64
+				wantMidDown    int64
+				wantMidConns   int64
+				wantFinalUp    int64
+				wantFinalDown  int64
+				wantFinalConns int64
+			}{
+				{
+					name:           "dual_reset_to_zero_then_confirmed_delta",
+					evictUp:        100,
+					evictDown:      50,
+					reappearUp:     0,
+					reappearDown:   0,
+					nextUp:         20,
+					nextDown:       10,
+					wantMidUp:      110,
+					wantMidDown:    60,
+					wantMidConns:   2,
+					wantFinalUp:    130,
+					wantFinalDown:  70,
+					wantFinalConns: 3,
+				},
+				{
+					name:           "dual_reset_to_nonzero_ambiguous_frame_excludes_raw_bytes",
+					evictUp:        100,
+					evictDown:      50,
+					reappearUp:     10,
+					reappearDown:   5,
+					nextUp:         30,
+					nextDown:       15,
+					wantMidUp:      110,
+					wantMidDown:    60,
+					wantMidConns:   2,
+					wantFinalUp:    130,
+					wantFinalDown:  70,
+					wantFinalConns: 3,
+				},
+				{
+					name:           "dual_reset_without_subsequent_growth_does_not_count",
+					evictUp:        100,
+					evictDown:      50,
+					reappearUp:     0,
+					reappearDown:   0,
+					nextUp:         0,
+					nextDown:       0,
+					wantMidUp:      110,
+					wantMidDown:    60,
+					wantMidConns:   2,
+					wantFinalUp:    110,
+					wantFinalDown:  60,
+					wantFinalConns: 2,
+				},
+				{
+					name:           "single_dir_reset_when_other_dir_unchanged_keeps_counted",
+					evictUp:        100,
+					evictDown:      50,
+					reappearUp:     0,
+					reappearDown:   50,
+					nextUp:         20,
+					nextDown:       60,
+					wantMidUp:      110,
+					wantMidDown:    60,
+					wantMidConns:   2,
+					wantFinalUp:    130,
+					wantFinalDown:  70,
+					wantFinalConns: 2,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					instID := "inst-dual-" + tc.name
+					rtStore := realtime.NewStore(60, quietLogger())
+					sub := newFakeHubSub()
+					col := collector.New(collector.Options{
+						InstanceID:           instID,
+						Writer:               &hookCommitWriter{},
+						Realtime:             rtStore,
+						Logger:               quietLogger(),
+						Clock:                func() time.Time { return baseNow },
+						MaxActiveConnections: 1,
+					})
+					defer col.Stop(ctx)
+
+					frameDone := make(chan struct{}, 8)
+					col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+					col.Start(sub)
+
+					// Frame 1 (Seq=1): conn-a 被逐出，conn-z (10/10) 保留。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow,
+						SessionID:   1,
+						CompleteSeq: 1,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Upload: tc.evictUp, Download: tc.evictDown, Metadata: mihomo.ConnectionMetadata{Host: "dual.example.com", DestinationIP: "192.0.2.1"}},
+								{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 1")
+
+					// Frame 3 (Seq=3 缺帧): conn-a 重现，不计入有歧义帧自身字节，并按双/单向回退判定新计数周期。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow.Add(2 * time.Second),
+						SessionID:   1,
+						CompleteSeq: 3,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Upload: tc.reappearUp, Download: tc.reappearDown, Metadata: mihomo.ConnectionMetadata{Host: "dual.example.com", DestinationIP: "192.0.2.1"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 3")
+
+					if su, sd, sc := rtStore.SummaryDelta(instID); su != tc.wantMidUp || sd != tc.wantMidDown || sc != tc.wantMidConns {
+						t.Fatalf("after gap rebaseline SummaryDelta = %d/%d/%d, want %d/%d/%d",
+							su, sd, sc, tc.wantMidUp, tc.wantMidDown, tc.wantMidConns)
+					}
+
+					// Frame 4 (Seq=4): 连续确认帧。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow.Add(3 * time.Second),
+						SessionID:   1,
+						CompleteSeq: 4,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Upload: tc.nextUp, Download: tc.nextDown, Metadata: mihomo.ConnectionMetadata{Host: "dual.example.com", DestinationIP: "192.0.2.1"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 4")
+
+					if su, sd, sc := rtStore.SummaryDelta(instID); su != tc.wantFinalUp || sd != tc.wantFinalDown || sc != tc.wantFinalConns {
+						t.Fatalf("after confirmed delta SummaryDelta = %d/%d/%d, want %d/%d/%d",
+							su, sd, sc, tc.wantFinalUp, tc.wantFinalDown, tc.wantFinalConns)
+					}
+				})
+			}
+		})
+
+		t.Run("ambiguous_reentry_with_added_old_start_preserves_evicted_counted_evidence", func(t *testing.T) {
+			oldStart := baseNow.Add(-5 * time.Minute).Format(time.RFC3339Nano)
+			cases := []struct {
+				name           string
+				evictUp        int64
+				evictDown      int64
+				reappearUp     int64
+				reappearDown   int64
+				nextUp         int64
+				nextDown       int64
+				wantFinalUp    int64
+				wantFinalDown  int64
+				wantFinalConns int64
+			}{
+				{
+					// 前次明确未计数（0/0, counted=false），下一帧补出早于启动时刻的旧 Start 且已有流量 50/0：
+					// 逐出计数证据优先于启动前推断，不得被 preexisting 覆盖为 counted=true，首个确认增量必须补计 1 次。
+					name:           "uncounted_evicted_plus_old_start_nonzero",
+					evictUp:        0,
+					evictDown:      0,
+					reappearUp:     50,
+					reappearDown:   0,
+					nextUp:         70,
+					nextDown:       0,
+					wantFinalUp:    30,
+					wantFinalDown:  10,
+					wantFinalConns: 2,
+				},
+				{
+					// 前次已计数（100/0, counted=true），下一帧补出早于启动时刻的旧 Start 且单向归零 0/0：
+					// 逐出计数证据优先于启动前推断，不得被 preexisting 覆盖为 counted=false 造成重复计数。
+					name:           "counted_single_dir_evicted_plus_old_start_zero",
+					evictUp:        100,
+					evictDown:      0,
+					reappearUp:     0,
+					reappearDown:   0,
+					nextUp:         20,
+					nextDown:       0,
+					wantFinalUp:    130,
+					wantFinalDown:  10,
+					wantFinalConns: 2,
+				},
+				{
+					// 前次双方向均已计数（100/50, counted=true），下一帧补出旧 Start 且双方向同时归零 0/0：
+					// 双向回退开启新计数周期，首个确认增量补计 1 次。
+					name:           "counted_dual_dir_evicted_plus_old_start_dual_reset",
+					evictUp:        100,
+					evictDown:      50,
+					reappearUp:     0,
+					reappearDown:   0,
+					nextUp:         20,
+					nextDown:       10,
+					wantFinalUp:    130,
+					wantFinalDown:  70,
+					wantFinalConns: 3,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					instID := "inst-oldstart-" + tc.name
+					rtStore := realtime.NewStore(60, quietLogger())
+					sub := newFakeHubSub()
+					col := collector.New(collector.Options{
+						InstanceID:           instID,
+						Writer:               &hookCommitWriter{},
+						Realtime:             rtStore,
+						Logger:               quietLogger(),
+						Clock:                func() time.Time { return baseNow },
+						MaxActiveConnections: 1,
+					})
+					defer col.Stop(ctx)
+
+					frameDone := make(chan struct{}, 8)
+					col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+					col.Start(sub)
+
+					// Frame 1 (Seq=1): 无 Start 的 conn-a 被逐出，conn-z (10/10) 保留。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow,
+						SessionID:   1,
+						CompleteSeq: 1,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Upload: tc.evictUp, Download: tc.evictDown, Metadata: mihomo.ConnectionMetadata{Host: "oldstart.example.com", DestinationIP: "192.0.2.1"}},
+								{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 1")
+
+					// Frame 2 (Seq=2): 紧邻下一帧，仅新样本补出早于启动时刻的 oldStart -> 同时触发 evictedAmbiguous 与 preexisting。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow.Add(time.Second),
+						SessionID:   1,
+						CompleteSeq: 2,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Start: oldStart, Upload: tc.reappearUp, Download: tc.reappearDown, Metadata: mihomo.ConnectionMetadata{Host: "oldstart.example.com", DestinationIP: "192.0.2.1"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 2")
+
+					// Frame 3 (Seq=3): 首个确认增量帧。
+					sub.deliver(mihomo.Snapshot{
+						InstanceID:  instID,
+						ReceivedAt:  baseNow.Add(2 * time.Second),
+						SessionID:   1,
+						CompleteSeq: 3,
+						Data: &mihomo.ConnectionsData{
+							Connections: []mihomo.Connection{
+								{ID: "conn-a", Start: oldStart, Upload: tc.nextUp, Download: tc.nextDown, Metadata: mihomo.ConnectionMetadata{Host: "oldstart.example.com", DestinationIP: "192.0.2.1"}},
+							},
+						},
+					})
+					waitDone(t, frameDone, "frame 3")
+
+					if su, sd, sc := rtStore.SummaryDelta(instID); su != tc.wantFinalUp || sd != tc.wantFinalDown || sc != tc.wantFinalConns {
+						t.Fatalf("after old-start ambiguous reentry + delta SummaryDelta = %d/%d/%d, want %d/%d/%d",
+							su, sd, sc, tc.wantFinalUp, tc.wantFinalDown, tc.wantFinalConns)
+					}
+				})
+			}
+		})
 	})
 }
