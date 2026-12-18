@@ -78,6 +78,7 @@ type connLimiter struct {
 
 	mu          sync.Mutex
 	activeTotal int
+	releaseSeq  uint64
 	perSource   map[string]int
 	perSource56 map[string]int
 	idleList    *list.List
@@ -194,6 +195,8 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 	}
 
 	woken := false
+	evictedOnce := false
+	var evictedAtSeq uint64
 	for {
 		l.mu.Lock()
 		if l.closed {
@@ -215,19 +218,32 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			if keys.agg56 != "" {
 				l.perSource56[keys.agg56]++
 			}
+			if l.idleList.Len() > 0 {
+				l.signalOneLocked()
+			}
 			l.mu.Unlock()
 			return true, nil
 		}
 		// 全局名额已满且本来源未超限：优先关闭最早进入空闲状态的 Keep-Alive 连接以腾出名额。
-		if front := l.idleList.Front(); front != nil {
-			evicted := front.Value.(net.Conn)
-			l.idleList.Remove(front)
-			delete(l.idleMap, evicted)
-			l.mu.Unlock()
-			_ = evicted.SetDeadline(time.Now())
-			_ = evicted.Close()
-			woken = false
-			continue
+		// 当被驱逐连接的 Close() 早于底层名额归还（例如并发 tls.Conn.Close 返回 net.ErrClosed）时，
+		// 同一准入在观测到新的名额归还前不得连续驱逐下一条空闲连接，避免多驱逐误伤较新的空闲连接；
+		// 若被驱逐连接在驱逐前已归还名额（尚未执行 StateClosed 移除的陈旧表项），则跳过该项继续腾退。
+		if !evictedOnce || l.releaseSeq != evictedAtSeq {
+			if front := l.idleList.Front(); front != nil {
+				evicted := front.Value.(net.Conn)
+				l.idleList.Remove(front)
+				delete(l.idleMap, evicted)
+				seqBeforeEvict := l.releaseSeq
+				l.mu.Unlock()
+				_ = evicted.SetDeadline(time.Now())
+				_ = evicted.Close()
+				if !isConnSlotReleased(evicted) {
+					evictedOnce = true
+					evictedAtSeq = seqBeforeEvict
+				}
+				woken = false
+				continue
+			}
 		}
 
 		waiter := &connWaiter{ch: make(chan struct{})}
@@ -287,6 +303,7 @@ func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
 	if l.activeTotal > 0 {
 		l.activeTotal--
 	}
+	l.releaseSeq++
 	if keys.primary != "" {
 		if n := l.perSource[keys.primary]; n <= 1 {
 			delete(l.perSource, keys.primary)
@@ -303,6 +320,30 @@ func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
 	}
 	l.signalOneLocked()
 	l.mu.Unlock()
+}
+
+func isConnSlotReleased(c net.Conn) bool {
+	type netConnUnwrapper interface {
+		NetConn() net.Conn
+	}
+	type slotReleaseReporter interface {
+		slotReleased() bool
+	}
+	for cur := c; cur != nil; {
+		if r, ok := cur.(slotReleaseReporter); ok {
+			return r.slotReleased()
+		}
+		u, ok := cur.(netConnUnwrapper)
+		if !ok {
+			return false
+		}
+		next := u.NetConn()
+		if next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
 }
 
 // onConnState 接入 http.Server.ConnState，维护按进入空闲时间先后排序的空闲连接队列。
@@ -378,12 +419,18 @@ type trackedConn struct {
 	limiter    *connLimiter
 	sourceKeys connSourceKeys
 	closeOnce  sync.Once
+	released   atomic.Bool
+}
+
+func (c *trackedConn) slotReleased() bool {
+	return c.released.Load()
 }
 
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.closeOnce.Do(func() {
 		c.limiter.releaseGlobal(c.sourceKeys)
+		c.released.Store(true)
 	})
 	return err
 }
@@ -464,6 +511,11 @@ type frpLimitedConn struct {
 	closedCh     chan struct{}
 	closeChOnce  sync.Once
 	preAdmitOnce sync.Once
+	released     atomic.Bool
+}
+
+func (c *frpLimitedConn) slotReleased() bool {
+	return c.released.Load()
 }
 
 func (c *frpLimitedConn) SetDeadline(t time.Time) error {
@@ -574,6 +626,7 @@ func (c *frpLimitedConn) ensureAdmitted() error {
 		c.rejectErr = net.ErrClosed
 		c.mu.Unlock()
 		c.limiter.releaseGlobal(keys)
+		c.released.Store(true)
 		return net.ErrClosed
 	}
 	c.checked = true
@@ -612,6 +665,7 @@ func (c *frpLimitedConn) Close() error {
 
 	if wasAdmitted {
 		c.limiter.releaseGlobal(keys)
+		c.released.Store(true)
 	}
 	if !wasClosed {
 		return c.Conn.Close()
