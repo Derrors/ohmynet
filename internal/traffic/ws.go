@@ -907,13 +907,14 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 			hasIPPage      bool
 		)
 
+		refNow := s.svc.clock().UTC()
 		if st.includeSummary {
 			if st.summaryFields.totals {
 				if v, err := txRepo.GetSummary(txCtx, inst.ID, tr.Start, tr.End); err == nil {
 					sumTotals = v
 					hasSumTotals = true
 				}
-				if up, down, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End); err == nil {
+				if up, down, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow); err == nil {
 					todayUp, todayDown = up, down
 					hasToday = true
 				}
@@ -1026,8 +1027,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		// 在单次实时读锁内原子合并所有已订阅维度，避免重复克隆与跨组件撕裂。
 		var ruleChainRT []realtime.RuleChainRow
 		if includeRT && rt != nil {
-			nowClock := s.svc.clock()
-			nowMS := nowClock.UTC().UnixMilli()
+			nowMS := refNow.UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
 				if hasSumTotals {
 					up, down, conns := v.SummaryDelta()
@@ -1036,7 +1036,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 					sumTotals.TotalConnections += conns
 				}
 				if hasToday {
-					dUp, dDown := v.TodayDelta(nowClock)
+					dUp, dDown := v.TodayDelta(refNow)
 					todayUp += dUp
 					todayDown += dDown
 				}

@@ -184,7 +184,8 @@ func (v *InstanceView) SummaryDelta() (int64, int64, int64) {
 	return v.inst.summary.upload, v.inst.summary.download, v.inst.summary.connections
 }
 
-// TodayDelta 返回指定实例今日（UTC 日期前缀匹配）尚未刷盘的上传与下载字节增量。
+// TodayDelta 返回指定实例在 UTC 今日 [00:00, now 所在分钟] 窗口内尚未刷盘的上传与下载字节增量，
+// 与持久化查询共享同一精确分钟上界，不提前计入同日未来分钟。
 func (v *InstanceView) TodayDelta(now time.Time) (int64, int64) {
 	if v == nil || v.inst == nil || len(v.inst.minutes) == 0 {
 		return 0, 0
@@ -192,10 +193,12 @@ func (v *InstanceView) TodayDelta(now time.Time) (int64, int64) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	todayPrefix := now.UTC().Format("2006-01-02")
+	nowUTC := now.UTC()
+	dayStart := normalize.ToMinuteKey(time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC))
+	endMin := normalize.ToMinuteKey(nowUTC)
 	var up, down int64
 	for mKey, b := range v.inst.minutes {
-		if strings.HasPrefix(mKey, todayPrefix) {
+		if mKey >= dayStart && mKey <= endMin {
 			up += b.upload
 			down += b.download
 		}

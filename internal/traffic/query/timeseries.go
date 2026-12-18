@@ -59,25 +59,55 @@ func scanHourlyStats(rows interface {
 	return out, rows.Err()
 }
 
-// GetTodayTraffic 查询 UTC 今日累计上传/下载字节数。
+// GetTodayTraffic 查询当前时钟对应 UTC 今日（[00:00, 当前分钟]）累计上传/下载字节数。
 func (r *Repository) GetTodayTraffic(ctx context.Context, instanceID string) (int64, int64, error) {
-	today := r.clock().UTC().Format("2006-01-02")
+	return r.GetTodayTrafficAt(ctx, instanceID, r.clock())
+}
+
+// GetTodayTrafficAt 查询指定参考时刻 refNow 对应的 UTC 今日（[00:00, refNow 所在分钟]）累计上传/下载字节数。
+// 已完成小时读取 hourly_stats（[dayStart, currentHour)），当前小时读取 minute_stats（[currentHour, currentMin]），
+// 两段均走主键前缀范围扫描且边界不重叠，排除同小时未来分钟与未来日期偏斜行，同时不改动已落库历史事实。
+func (r *Repository) GetTodayTrafficAt(ctx context.Context, instanceID string, refNow time.Time) (int64, int64, error) {
+	if refNow.IsZero() {
+		refNow = r.clock()
+	}
+	nowUTC := refNow.UTC()
+	dayStartHour := normalize.ToHourKey(time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC))
+	currentHour := normalize.ToHourKey(nowUTC)
+	currentMin := normalize.ToMinuteKey(nowUTC)
+
 	var up, down int64
 	err := r.readDB().QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(upload), 0), COALESCE(SUM(download), 0)
-		FROM hourly_stats
-		WHERE instance_id = ? AND hour >= ?
-	`, instanceID, today).Scan(&up, &down)
+		FROM (
+			SELECT upload, download
+			FROM hourly_stats
+			WHERE instance_id = ? AND hour >= ? AND hour < ?
+			UNION ALL
+			SELECT upload, download
+			FROM minute_stats
+			WHERE instance_id = ? AND minute >= ? AND minute <= ?
+		)
+	`, instanceID, dayStartHour, currentHour, instanceID, currentHour, currentMin).Scan(&up, &down)
 	return up, down, err
 }
 
 // GetTrafficInRange 查询给定时间窗口内的上传/下载总量；未指定范围时回退至今日统计。
 func (r *Repository) GetTrafficInRange(ctx context.Context, instanceID, start, end string) (int64, int64, error) {
+	return r.GetTrafficInRangeAt(ctx, instanceID, start, end, r.clock())
+}
+
+// GetTrafficInRangeAt 以统一参考时刻 refNow 查询给定时间窗口内的上传/下载总量；
+// 未指定范围时回退至 GetTodayTrafficAt(ctx, instanceID, refNow)，使 SQLite 与实时增量共享同一 UTC 窗口边界。
+func (r *Repository) GetTrafficInRangeAt(ctx context.Context, instanceID, start, end string, refNow time.Time) (int64, int64, error) {
+	if refNow.IsZero() {
+		refNow = r.clock()
+	}
 	startMin, endMin, st, et, ok := ParseMinuteRange(start, end)
 	if !ok {
-		return r.GetTodayTraffic(ctx, instanceID)
+		return r.GetTodayTrafficAt(ctx, instanceID, refNow)
 	}
-	if r.router.ShouldUseHourlyTables(st.UnixMilli(), et.UnixMilli(), r.clock().UTC().UnixMilli()) {
+	if r.router.ShouldUseHourlyTables(st.UnixMilli(), et.UnixMilli(), refNow.UTC().UnixMilli()) {
 		var up, down int64
 		err := r.readDB().QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(upload), 0), COALESCE(SUM(download), 0)

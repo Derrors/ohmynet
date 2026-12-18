@@ -452,6 +452,167 @@ func (p stubBroadcastInstanceProvider) HubStatus(string) mihomo.HubInstanceStatu
 }
 func (p stubBroadcastInstanceProvider) RegisterHooks(mihomo.InstanceHooks) {}
 
+func TestTodayTotalsConsistentAcrossFlushAfterShortRollbackAndCrossDaySkew(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	svc, err := NewService(ServiceConfig{
+		DBPath:     filepath.Join(t.TempDir(), "traffic.db"),
+		Clock:      func() time.Time { return curNow },
+		UserLookup: func(string) (string, bool, error) { return "", true, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Stop()
+
+	instID := "inst-today-flush"
+	instDTO := &mihomo.InstanceDTO{ID: instID, Name: "inst-today", Enabled: true, CollectTraffic: true}
+
+	col := collector.New(collector.Options{
+		InstanceID: instID,
+		Writer:     svc.Writer(),
+		Realtime:   svc.Realtime(),
+		Clock:      func() time.Time { return curNow },
+		CommitLock: func() func() { return svc.BeginInstanceCommit(instID) },
+	})
+	defer col.Stop(ctx)
+
+	readWSToday := func() (int64, int64) {
+		t.Helper()
+		st := wsClientState{
+			instance:       instID,
+			includeSummary: true,
+			summaryFields:  summaryFieldMask{totals: true},
+		}
+		payload, ok := svc.ws.buildStatsPayload(ctx, instDTO, st, curNow)
+		if !ok || len(payload) == 0 {
+			t.Fatal("expected non-empty WS stats payload")
+		}
+		var msg struct {
+			Data struct {
+				TodayUpload   int64 `json:"todayUpload"`
+				TodayDownload int64 `json:"todayDownload"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			t.Fatalf("unmarshal WS payload: %v", err)
+		}
+		return msg.Data.TodayUpload, msg.Data.TodayDownload
+	}
+
+	// 1. 同小时短回拨：先以偏斜时钟 12:20 写入 13/27，再校回 12:10 写入 11/23。
+	curNow = time.Date(2026, 12, 19, 12, 20, 0, 0, time.UTC)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{{
+			ID:       "conn-skew-1220",
+			Upload:   13,
+			Download: 27,
+			Start:    curNow.Format(time.RFC3339Nano),
+			Metadata: mihomo.ConnectionMetadata{Host: "skew.example.com", DestinationIP: "192.0.2.10", SourceIP: "192.168.1.10"},
+			Chains:   []string{"DIRECT"},
+			Rule:     "MATCH",
+		}},
+	})
+
+	curNow = time.Date(2026, 12, 19, 12, 10, 0, 0, time.UTC)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{{
+			ID:       "conn-real-1210",
+			Upload:   11,
+			Download: 23,
+			Start:    curNow.Format(time.RFC3339Nano),
+			Metadata: mihomo.ConnectionMetadata{Host: "real.example.com", DestinationIP: "192.0.2.11", SourceIP: "192.168.1.10"},
+			Chains:   []string{"DIRECT"},
+			Rule:     "MATCH",
+		}},
+	})
+
+	beforeFlush, err := svc.GetSummary(ctx, instDTO, query.TimeRange{})
+	if err != nil {
+		t.Fatalf("GetSummary before flush: %v", err)
+	}
+	if beforeFlush.TodayUpload != 11 || beforeFlush.TodayDownload != 23 {
+		t.Fatalf("before flush GetSummary Today = (%d, %d), want (11, 23)", beforeFlush.TodayUpload, beforeFlush.TodayDownload)
+	}
+	if wsUp, wsDown := readWSToday(); wsUp != 11 || wsDown != 23 {
+		t.Fatalf("before flush WS Today = (%d, %d), want (11, 23)", wsUp, wsDown)
+	}
+
+	// 无新增流量穿过刷盘：落库后同一 UTC 时刻 12:10 的今日统计不得跳变回 24/50，
+	// 同时总计仍保留全部已落库事实 24/50。
+	if out := col.FlushNow(ctx); !out.TrafficOK {
+		t.Fatalf("FlushNow(1) failed: %v", out.TrafficErr)
+	}
+
+	afterFlush, err := svc.GetSummary(ctx, instDTO, query.TimeRange{})
+	if err != nil {
+		t.Fatalf("GetSummary after flush: %v", err)
+	}
+	if afterFlush.TodayUpload != 11 || afterFlush.TodayDownload != 23 {
+		t.Fatalf("after flush GetSummary Today jumped to (%d, %d), want (11, 23)", afterFlush.TodayUpload, afterFlush.TodayDownload)
+	}
+	if afterFlush.TotalUpload != 24 || afterFlush.TotalDownload != 50 {
+		t.Fatalf("after flush GetSummary Total = (%d, %d), want (24, 50)", afterFlush.TotalUpload, afterFlush.TotalDownload)
+	}
+	if wsUp, wsDown := readWSToday(); wsUp != 11 || wsDown != 23 {
+		t.Fatalf("after flush WS Today jumped to (%d, %d), want (11, 23)", wsUp, wsDown)
+	}
+
+	// 2. 补写今日已完成小时（10:00 40/80）、跨日未来偏斜（次日 01:00 99/199）与当前实时（12:10 5/6）：
+	//    小时+分钟拼接不得重叠、不得计入跨日未来行，刷盘前后严格守恒 (40+11+5=56, 80+23+6=109)。
+	if err := svc.Writer().WriteTrafficBatch(ctx, instID, []writer.TrafficUpdate{
+		{
+			Domain: "earlier.example.com", IP: "198.51.100.1", Chain: "DIRECT", Chains: []string{"DIRECT"},
+			Rule: "MATCH", Upload: 40, Download: 80, Connections: writer.Int64Ptr(1),
+			TimestampMS: time.Date(2026, 12, 19, 10, 15, 0, 0, time.UTC).UnixMilli(),
+		},
+		{
+			Domain: "tomorrow.example.com", IP: "198.51.100.2", Chain: "DIRECT", Chains: []string{"DIRECT"},
+			Rule: "MATCH", Upload: 99, Download: 199, Connections: writer.Int64Ptr(1),
+			TimestampMS: time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC).UnixMilli(),
+		},
+	}); err != nil {
+		t.Fatalf("seed earlier + tomorrow rows: %v", err)
+	}
+
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{{
+			ID:       "conn-live-1210",
+			Upload:   5,
+			Download: 6,
+			Start:    curNow.Format(time.RFC3339Nano),
+			Metadata: mihomo.ConnectionMetadata{Host: "live.example.com", DestinationIP: "192.0.2.12", SourceIP: "192.168.1.10"},
+			Chains:   []string{"DIRECT"},
+			Rule:     "MATCH",
+		}},
+	})
+
+	midSum, err := svc.GetSummary(ctx, instDTO, query.TimeRange{})
+	if err != nil {
+		t.Fatalf("GetSummary with earlier+tomorrow+live: %v", err)
+	}
+	if midSum.TodayUpload != 56 || midSum.TodayDownload != 109 {
+		t.Fatalf("mid GetSummary Today = (%d, %d), want (56, 109)", midSum.TodayUpload, midSum.TodayDownload)
+	}
+	if wsUp, wsDown := readWSToday(); wsUp != 56 || wsDown != 109 {
+		t.Fatalf("mid WS Today = (%d, %d), want (56, 109)", wsUp, wsDown)
+	}
+
+	if out := col.FlushNow(ctx); !out.TrafficOK {
+		t.Fatalf("FlushNow(2) failed: %v", out.TrafficErr)
+	}
+	finalSum, err := svc.GetSummary(ctx, instDTO, query.TimeRange{})
+	if err != nil {
+		t.Fatalf("GetSummary final: %v", err)
+	}
+	if finalSum.TodayUpload != 56 || finalSum.TodayDownload != 109 {
+		t.Fatalf("final GetSummary Today = (%d, %d), want (56, 109)", finalSum.TodayUpload, finalSum.TodayDownload)
+	}
+	if wsUp, wsDown := readWSToday(); wsUp != 56 || wsDown != 109 {
+		t.Fatalf("final WS Today = (%d, %d), want (56, 109)", wsUp, wsDown)
+	}
+}
+
 func TestWSBroadcastCanceledDuringLastGroupSkipsAllEnqueueAndMetrics(t *testing.T) {
 	now := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
 	instID := "inst-ws-cancel"

@@ -1191,13 +1191,13 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 		if err != nil {
 			return err
 		}
-		dbTodayUp, dbTodayDown, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End)
+		refNow := s.clock().UTC()
+		dbTodayUp, dbTodayDown, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow)
 		if err != nil {
 			return err
 		}
 
 		if includeRT && rt != nil {
-			now := s.clock()
 			rt.WithRead(func(v *realtime.InstanceView) {
 				up, down, conns := v.SummaryDelta()
 				dbSum.TotalUpload += up
@@ -1207,7 +1207,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 				dbTopIPs = v.MergeIPs(dbTopIPs, 10)
 				dbProxyStats = mergeProxyStatsFirstHop(v.MergeProxies(dbProxyStats))
 				dbRuleStats = v.MergeRules(dbRuleStats)
-				dUp, dDown := v.TodayDelta(now)
+				dUp, dDown := v.TodayDelta(refNow)
 				dbTodayUp += dUp
 				dbTodayDown += dDown
 			})
