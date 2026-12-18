@@ -621,3 +621,191 @@ func explainQueryPlan(t *testing.T, db *sql.DB, query string) string {
 	}
 	return strings.Join(parts, " | ")
 }
+
+// TestMigrateV3LegacyGoTimeStringAndMultiPageKeysetRollback 验证：
+//  1. 模拟旧版导入器按 any 扫描 DATETIME 回绑产生的 Go time.Time.String() 文本（含非 UTC 偏移、小数、UTC），
+//     升级 v3 后必须保留真实历史年龄，不得误走宽限时间；仅 NULL/空/损坏行获得一次性升级宽限；
+//  2. 多页（4500 行、跨越 2000 行 keyset 页边界且含删除导致的 rowid 空洞）按 keyset 游标全量规整无遗漏，
+//     且查询计划走 INTEGER PRIMARY KEY (rowid>?) 而非 OFFSET 或全表扫描；
+//  3. 迁移中后段（第 3 页）触发写故障时，单事务整库回滚（user_version 保持 2、asn_cache 仍在、前两页未半提交），
+//     移除故障后重新打开可 cleanly 重试并全部规整成功。
+func TestMigrateV3LegacyGoTimeStringAndMultiPageKeysetRollback(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v2-multipage.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+
+	// 构造真实 v2 结构（含 DATETIME 列与旧版 asn_cache）
+	for _, stmt := range []string{
+		`PRAGMA journal_mode=WAL;`,
+		`CREATE TABLE domain_stats (instance_id TEXT NOT NULL, domain TEXT NOT NULL, ips TEXT, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, rules TEXT, chains TEXT, PRIMARY KEY (instance_id, domain));`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT, queried_at DATETIME DEFAULT CURRENT_TIMESTAMP);`,
+		`CREATE TABLE asn_cache (ip TEXT PRIMARY KEY, asn TEXT, org TEXT, queried_at DATETIME DEFAULT CURRENT_TIMESTAMP);`,
+		`CREATE TABLE rule_proxy_map (instance_id TEXT NOT NULL, rule TEXT NOT NULL, proxy TEXT NOT NULL, PRIMARY KEY (instance_id, rule, proxy));`,
+		`PRAGMA user_version = 2;`,
+	} {
+		if _, err := raw.Exec(stmt); err != nil {
+			raw.Close()
+			t.Fatalf("seed v2 schema %q: %v", stmt, err)
+		}
+	}
+
+	// 写入 4500 行跨越 3 个 keyset 页（pageSize=2000），混入多种旧时间格式（含 Go time.Time.String()、非 UTC 偏移、小数、NULL、损坏）
+	tx, err := raw.Begin()
+	if err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	ins, err := tx.Prepare(`INSERT INTO domain_stats (instance_id, domain, ips, total_upload, total_download, total_connections, last_seen, rules, chains) VALUES ('inst-1', ?, '203.0.113.1', 10, 20, 1, ?, 'DIRECT', 'DIRECT')`)
+	if err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4500; i++ {
+		var rawTS any
+		switch i {
+		case 1:
+			rawTS = "2024-01-01 00:00:00 +0000 UTC"
+		case 2:
+			rawTS = "2024-06-15 08:30:00.25 +0800 CST"
+		case 2000:
+			rawTS = "2024-07-01 12:00:00.5 +0000 +0000"
+		case 2001:
+			rawTS = "2024-07-02T20:00:00+08:00"
+		case 4000:
+			rawTS = "2024-08-01 00:00:00"
+		case 4001:
+			rawTS = nil
+		case 4500:
+			rawTS = "corrupt-ts-value"
+		default:
+			rawTS = "2024-03-10 00:00:00 +0000 UTC"
+		}
+		if _, err := ins.Exec(fmt.Sprintf("d%05d.example.com", i), rawTS); err != nil {
+			raw.Close()
+			t.Fatalf("insert row %d: %v", i, err)
+		}
+	}
+	_ = ins.Close()
+	// 在页边界制造 rowid 空洞（删除 rowid=1999 与 3999），验证 keyset 游标对稀疏 rowid 同样不漏行。
+	if _, err := tx.Exec(`DELETE FROM domain_stats WHERE domain IN ('d01999.example.com', 'd03999.example.com')`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO geoip_cache VALUES ('203.0.113.9', 'US', 'United States', 'Austin', '', '', '', 'NA', 'North America', '2024-01-01 00:00:00 +0000 UTC')`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO asn_cache VALUES ('203.0.113.9', 'AS64599', 'Legacy Org', '2024-01-01 00:00:00 +0000 UTC')`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO rule_proxy_map VALUES ('inst-1', 'Proxy', 'NodeA')`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	// 安装第 3 页（rowid > 4100）故障触发器，强制中后段失败以验证单事务整库回滚。
+	if _, err := tx.Exec(`CREATE TRIGGER fail_late_v3_page BEFORE UPDATE ON domain_stats WHEN NEW.rowid > 4100 BEGIN SELECT RAISE(ABORT, 'injected mid-migration fault'); END;`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	migNow := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	wantGrace := normalize.FormatCanonicalUTC(migNow)
+
+	// 1. 首次打开因第 3 页故障失败：必须整事务回滚，不留半个 v3 状态。
+	if failedDB, openErr := storage.OpenWithClock(dbPath, func() time.Time { return migNow }); openErr == nil {
+		_ = failedDB.Close()
+		t.Fatal("expected v3 migration to fail on injected page-3 trigger")
+	}
+
+	checkRaw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uv int
+	if err := checkRaw.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil || uv != 2 {
+		checkRaw.Close()
+		t.Fatalf("failed v3 migration did not keep user_version=2: got %d err=%v", uv, err)
+	}
+	var asnExists string
+	if err := checkRaw.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='asn_cache'`).Scan(&asnExists); err != nil || asnExists != "asn_cache" {
+		checkRaw.Close()
+		t.Fatalf("failed v3 migration dropped asn_cache before rollback: got %q err=%v", asnExists, err)
+	}
+	var page1TS string
+	if err := checkRaw.QueryRow(`SELECT CAST(last_seen AS TEXT) FROM domain_stats WHERE domain='d00001.example.com'`).Scan(&page1TS); err != nil || page1TS != "2024-01-01 00:00:00 +0000 UTC" {
+		checkRaw.Close()
+		t.Fatalf("page-1 update leaked past failed v3 transaction rollback: got %q err=%v", page1TS, err)
+	}
+	// 移除故障触发器后重试打开。
+	if _, err := checkRaw.Exec(`DROP TRIGGER fail_late_v3_page`); err != nil {
+		checkRaw.Close()
+		t.Fatal(err)
+	}
+	_ = checkRaw.Close()
+
+	// 2. 重试升级必须单事务完整通过。
+	db, err := storage.OpenWithClock(dbPath, func() time.Time { return migNow })
+	if err != nil {
+		t.Fatalf("retry OpenWithClock failed: %v", err)
+	}
+	defer db.Close()
+
+	if ver, err := db.SchemaVersion(); err != nil || ver != storage.CurrentSchemaVersion {
+		t.Fatalf("expected schema version %d after retry, got %d (err=%v)", storage.CurrentSchemaVersion, ver, err)
+	}
+
+	// 验证全部 4498 行均已规整为 30 字节规范 UTC（无任何页边界漏行）。
+	var nonCanonical int
+	if err := db.ReadDB().QueryRow(`
+		SELECT COUNT(*) FROM domain_stats
+		WHERE last_seen IS NULL
+		   OR LENGTH(CAST(last_seen AS TEXT)) != 30
+		   OR SUBSTR(CAST(last_seen AS TEXT), 11, 1) != 'T'
+		   OR SUBSTR(CAST(last_seen AS TEXT), 20, 1) != '.'
+		   OR SUBSTR(CAST(last_seen AS TEXT), 30, 1) != 'Z'
+	`).Scan(&nonCanonical); err != nil || nonCanonical != 0 {
+		t.Fatalf("expected 0 non-canonical rows across all 3 keyset pages, got %d (err=%v)", nonCanonical, err)
+	}
+
+	wantDomains := map[string]string{
+		"d00001.example.com": "2024-01-01T00:00:00.000000000Z",
+		"d00002.example.com": "2024-06-15T00:30:00.250000000Z",
+		"d02000.example.com": "2024-07-01T12:00:00.500000000Z",
+		"d02001.example.com": "2024-07-02T12:00:00.000000000Z",
+		"d04000.example.com": "2024-08-01T00:00:00.000000000Z",
+		"d04001.example.com": wantGrace,
+		"d04500.example.com": wantGrace,
+	}
+	for dom, want := range wantDomains {
+		var got string
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM domain_stats WHERE domain=?`, dom).Scan(&got); err != nil {
+			t.Fatalf("read %s: %v", dom, err)
+		}
+		if got != want {
+			t.Fatalf("domain %s last_seen = %q, want %q", dom, got, want)
+		}
+	}
+
+	var geoQ, geoASN string
+	if err := db.ReadDB().QueryRow(`SELECT CAST(queried_at AS TEXT), asn FROM geoip_cache WHERE ip='203.0.113.9'`).Scan(&geoQ, &geoASN); err != nil {
+		t.Fatalf("read geoip_cache: %v", err)
+	}
+	if geoQ != "2024-01-01T00:00:00.000000000Z" || geoASN != "AS64599" {
+		t.Fatalf("geoip_cache legacy Go time string + ASN backfill mismatch: queried_at=%q asn=%q", geoQ, geoASN)
+	}
+
+	// 验证 keyset 分页查询走 INTEGER PRIMARY KEY 索引而非全表扫描。
+	keysetPlan := explainQueryPlan(t, db.ReadDB(), `EXPLAIN QUERY PLAN SELECT rowid, CAST(last_seen AS TEXT) FROM domain_stats WHERE rowid > 2000 ORDER BY rowid ASC LIMIT 2000`)
+	if !strings.Contains(keysetPlan, "INTEGER PRIMARY KEY") || strings.Contains(keysetPlan, "TEMP B-TREE") {
+		t.Fatalf("keyset migration query must seek INTEGER PRIMARY KEY without temp sort: %s", keysetPlan)
+	}
+}
+

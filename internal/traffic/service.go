@@ -1709,12 +1709,11 @@ func mergeProxyStatsFirstHop(rows []realtime.ProxyStats) []realtime.ProxyStats {
 			cur.TotalUpload += r.TotalUpload
 			cur.TotalDownload += r.TotalDownload
 			cur.TotalConnections += r.TotalConnections
-			if r.LastSeen > cur.LastSeen {
-				cur.LastSeen = r.LastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, r.LastSeen)
 			merged[hop] = cur
 		} else {
 			r.Chain = hop
+			r.LastSeen = normalize.CanonicalizeTimestamp(r.LastSeen)
 			merged[hop] = r
 		}
 	}

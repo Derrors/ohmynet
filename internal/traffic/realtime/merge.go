@@ -131,7 +131,7 @@ func domainDeltaPageBetter(sortBy string, asc bool) func(a, b *domainDelta) bool
 		case "totalConnections":
 			cmp = cmpInt64(a.totalConnections, b.totalConnections)
 		case "lastSeen":
-			cmp = strings.Compare(a.lastSeen, b.lastSeen)
+			cmp = normalize.CompareTimestamp(a.lastSeen, b.lastSeen)
 		default: // totalDownload
 			cmp = cmpInt64(a.totalDownload, b.totalDownload)
 		}
@@ -158,7 +158,7 @@ func ipDeltaPageBetter(sortBy string, asc bool) func(a, b *ipDelta) bool {
 		case "totalConnections":
 			cmp = cmpInt64(a.totalConnections, b.totalConnections)
 		case "lastSeen":
-			cmp = strings.Compare(a.lastSeen, b.lastSeen)
+			cmp = normalize.CompareTimestamp(a.lastSeen, b.lastSeen)
 		default: // totalDownload
 			cmp = cmpInt64(a.totalDownload, b.totalDownload)
 		}
@@ -319,9 +319,7 @@ func mergeDomainMapWithTopK(
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			if mergeSetsOnExisting {
 				cur.IPs = mergeStringSet(cur.IPs, delta.ips)
 				cur.Rules = mergeStringSet(cur.Rules, delta.rules)
@@ -389,9 +387,7 @@ func mergeIPMapWithTopK(
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			if mergeSetsOnExisting {
 				cur.Domains = mergeStringSet(cur.Domains, delta.domains)
 				cur.Chains = mergeStringSet(cur.Chains, delta.chains)
@@ -487,9 +483,7 @@ func (v *InstanceView) MergeDomainsPage(base PaginatedDomainStats, opts PageOpti
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			cur.IPs = mergeStringSet(cur.IPs, delta.ips)
 			cur.Rules = mergeStringSet(cur.Rules, delta.rules)
 			cur.Chains = mergeStringSet(cur.Chains, delta.chains)
@@ -564,9 +558,7 @@ func (v *InstanceView) MergeIPsPage(base PaginatedIPStats, opts PageOptions) Pag
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			cur.Domains = mergeStringSet(cur.Domains, delta.domains)
 			cur.Chains = mergeStringSet(cur.Chains, delta.chains)
 			cur.Rules = mergeStringSet(cur.Rules, delta.rules)
@@ -610,9 +602,7 @@ func (v *InstanceView) MergeProxies(base []ProxyStats) []ProxyStats {
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			merged[chain] = cur
 		} else {
 			merged[chain] = ProxyStats{
@@ -653,9 +643,7 @@ func (v *InstanceView) MergeRules(base []RuleStats) []RuleStats {
 			if delta.finalProxy != "" {
 				cur.FinalProxy = delta.finalProxy
 			}
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			merged[rule] = cur
 		} else {
 			merged[rule] = RuleStats{
@@ -700,9 +688,7 @@ func (v *InstanceView) MergeCountries(base []CountryStats, limit int) []CountryS
 			if cur.Continent == "" {
 				cur.Continent = delta.continent
 			}
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			merged[country] = cur
 		} else {
 			merged[country] = CountryStats{
@@ -745,9 +731,7 @@ func (v *InstanceView) MergeDevices(base []DeviceStats, limit int) []DeviceStats
 			cur.TotalUpload += delta.totalUpload
 			cur.TotalDownload += delta.totalDownload
 			cur.TotalConnections += delta.totalConnections
-			if delta.lastSeen > cur.LastSeen {
-				cur.LastSeen = delta.lastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, delta.lastSeen)
 			merged[src] = cur
 		} else {
 			merged[src] = DeviceStats{
@@ -1152,7 +1136,7 @@ func sortDomains(items []DomainStats, sortBy, sortOrder string) {
 		case "totalConnections":
 			cmp = cmpInt64(a.TotalConnections, b.TotalConnections)
 		case "lastSeen":
-			cmp = strings.Compare(a.LastSeen, b.LastSeen)
+			cmp = normalize.CompareTimestamp(a.LastSeen, b.LastSeen)
 		default: // totalDownload
 			cmp = cmpInt64(a.TotalDownload, b.TotalDownload)
 		}
@@ -1181,7 +1165,7 @@ func sortIPs(items []IPStats, sortBy, sortOrder string) {
 		case "totalConnections":
 			cmp = cmpInt64(a.TotalConnections, b.TotalConnections)
 		case "lastSeen":
-			cmp = strings.Compare(a.LastSeen, b.LastSeen)
+			cmp = normalize.CompareTimestamp(a.LastSeen, b.LastSeen)
 		default: // totalDownload
 			cmp = cmpInt64(a.TotalDownload, b.TotalDownload)
 		}

@@ -146,7 +146,7 @@ func IsCanonicalUTC(raw string) bool {
 }
 
 // ParseTimestampUTC 解析各类合法历史时间文本（规范 UTC、RFC3339/RFC3339Nano 含时区、
-// SQLite CURRENT_TIMESTAMP 空格格式及无时区 ISO 格式）为 UTC time.Time。
+// SQLite CURRENT_TIMESTAMP 空格格式、Go time.Time.String() 文本及无时区 ISO 格式）为 UTC time.Time。
 // 无法识别、为空或年份超出 [0, 9999] 时返回 (zero, false)。
 func ParseTimestampUTC(raw string) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
@@ -160,6 +160,11 @@ func ParseTimestampUTC(raw string) (time.Time, bool) {
 			}
 		}
 	}
+	// 兼容旧版通过 any 扫描 DATETIME 回绑产生的 Go time.Time.String() 文本，
+	// 如 "2024-01-01 00:00:00 +0000 UTC"、"2024-01-01 08:00:00.5 +0800 CST"、"2024-01-01 08:00:00 +0800 +0800 m=+0.12"。
+	if t, ok := parseGoTimeStringUTC(s); ok {
+		return t, true
+	}
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
@@ -167,6 +172,8 @@ func ParseTimestampUTC(raw string) (time.Time, bool) {
 		"2006-01-02 15:04:05Z07:00",
 		"2006-01-02 15:04:05.999999999-0700",
 		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05.999999999 -0700",
+		"2006-01-02 15:04:05 -0700",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05.999999999",
@@ -183,6 +190,98 @@ func ParseTimestampUTC(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+func parseGoTimeStringUTC(s string) (time.Time, bool) {
+	// 先剥离可选 Go 单调时钟后缀 " m=+..." / " m=-..."。
+	if idx := strings.Index(s, " m="); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	fields := strings.Fields(s)
+	if len(fields) != 4 {
+		return time.Time{}, false
+	}
+	off := fields[2]
+	if len(off) != 5 || (off[0] != '+' && off[0] != '-') {
+		return time.Time{}, false
+	}
+	for i := 1; i < 5; i++ {
+		if off[i] < '0' || off[i] > '9' {
+			return time.Time{}, false
+		}
+	}
+	zone := fields[3]
+	if zone == "" {
+		return time.Time{}, false
+	}
+	for i := 0; i < len(zone); i++ {
+		c := zone[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '-' || c == '_' || c == '/'
+		if !ok {
+			return time.Time{}, false
+		}
+	}
+	// 直接使用精确数字偏移量解析，避免依赖缩写的歧义映射，同时兼容 "+08" / "+0800" / "UTC" / "CST" 等任意时区名。
+	candidate := fields[0] + " " + fields[1] + " " + off
+	t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", candidate)
+	if err != nil {
+		return time.Time{}, false
+	}
+	u := t.UTC()
+	if y := u.Year(); y < 0 || y > 9999 {
+		return time.Time{}, false
+	}
+	return u, true
+}
+
+// CanonicalizeTimestamp 若字符串为合法时间戳则返回统一 30 字节规范 UTC 格式；
+// 已是规范格式时零分配直返，无法解析或为空时原样返回。
+func CanonicalizeTimestamp(raw string) string {
+	if raw == "" || IsCanonicalUTC(raw) {
+		return raw
+	}
+	if t, ok := ParseTimestampUTC(raw); ok {
+		return FormatCanonicalUTC(t)
+	}
+	return raw
+}
+
+// CompareTimestamp 按真实时间先后比较两个时间字符串，避免同秒内去尾零格式（如 "...03Z"）与
+// 定长格式（如 "...03.500000000Z"）在 ASCII 字典序上出现 '.' < 'Z' 的反转误判。
+func CompareTimestamp(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if IsCanonicalUTC(a) && IsCanonicalUTC(b) {
+		return strings.Compare(a, b)
+	}
+	ta, oka := ParseTimestampUTC(a)
+	tb, okb := ParseTimestampUTC(b)
+	switch {
+	case oka && okb:
+		return ta.Compare(tb)
+	case oka:
+		return 1
+	case okb:
+		return -1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+// MaxTimestamp 返回两个时间字符串中真实时刻更晚的一项，并将合法结果统一为规范 UTC 格式。
+func MaxTimestamp(a, b string) string {
+	if a == "" {
+		return CanonicalizeTimestamp(b)
+	}
+	if b == "" {
+		return CanonicalizeTimestamp(a)
+	}
+	if CompareTimestamp(b, a) > 0 {
+		return CanonicalizeTimestamp(b)
+	}
+	return CanonicalizeTimestamp(a)
 }
 
 // ParseAnyTimestampUTC 从 SQL 扫描得到的任意值（string、[]byte、time.Time）中解析合法 UTC 时间。

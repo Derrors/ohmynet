@@ -305,6 +305,10 @@ func TestCanonicalUTCTimestampParsingAndOrdering(t *testing.T) {
 		{"2026-06-01T12:30:45Z", "2026-06-01T12:30:45.000000000Z", false},
 		{"2026-06-01T12:30:45.5Z", "2026-06-01T12:30:45.500000000Z", false},
 		{"2026-06-01T12:30:45.000000001Z", "2026-06-01T12:30:45.000000001Z", false},
+		{"2024-01-01 00:00:00 +0000 UTC", "2024-01-01T00:00:00.000000000Z", false},
+		{"2024-01-01 08:00:00.5 +0800 CST", "2024-01-01T00:00:00.500000000Z", false},
+		{"2024-01-01 08:00:00.25 +0800 +0800 m=+1.2345", "2024-01-01T00:00:00.250000000Z", false},
+		{"2024-01-01 08:00:00 +0800 UTC extra", "2026-12-18T12:00:00.000000000Z", true},
 		{"", "2026-12-18T12:00:00.000000000Z", true},
 		{"not-a-timestamp", "2026-12-18T12:00:00.000000000Z", true},
 	}
@@ -324,5 +328,23 @@ func TestCanonicalUTCTimestampParsingAndOrdering(t *testing.T) {
 	t5 := normalize.FormatCanonicalUTC(time.Date(2026, 6, 1, 12, 30, 45, 500_000_000, time.UTC))
 	if !(t0 < t1 && t1 < t5) {
 		t.Fatalf("canonical UTC strings not strictly ordered: %q < %q < %q", t0, t1, t5)
+	}
+
+	// 验证同秒内混合精度（去尾零 "...03Z" 与定长 "...03.500000000Z"）比较与取最大值绝不反转。
+	strippedWhole := "2026-12-18T12:00:03Z"
+	canonicalHalf := "2026-12-18T12:00:03.500000000Z"
+	strippedHalf := "2026-12-18T12:00:03.5Z"
+	canonicalWhole := "2026-12-18T12:00:03.000000000Z"
+	if got := normalize.CompareTimestamp(strippedWhole, canonicalHalf); got >= 0 {
+		t.Fatalf("CompareTimestamp(%q, %q) = %d, want < 0", strippedWhole, canonicalHalf, got)
+	}
+	if got := normalize.CompareTimestamp(strippedHalf, canonicalHalf); got != 0 {
+		t.Fatalf("CompareTimestamp(%q, %q) = %d, want 0", strippedHalf, canonicalHalf, got)
+	}
+	if got := normalize.MaxTimestamp(strippedWhole, canonicalHalf); got != canonicalHalf {
+		t.Fatalf("MaxTimestamp(%q, %q) = %q, want %q", strippedWhole, canonicalHalf, got, canonicalHalf)
+	}
+	if got := normalize.MaxTimestamp(canonicalWhole, strippedHalf); got != canonicalHalf {
+		t.Fatalf("MaxTimestamp(%q, %q) = %q, want %q", canonicalWhole, strippedHalf, got, canonicalHalf)
 	}
 }

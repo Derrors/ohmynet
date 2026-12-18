@@ -608,4 +608,54 @@ func TestImportNekoASNBackfillWithoutASNTableAndTimestampGrace(t *testing.T) {
 	if repB.TableRows["domain_stats"] != 1 || repB.TableRows["geoip_cache"] != 1 || repB.DomainUpload != 42 || repB.DomainDownload != 84 {
 		t.Fatalf("unexpected import without asn_cache: %+v", repB)
 	}
+
+	// 场景 C：源库使用 DATETIME 列类型，含 Go time.Time.String()、非 UTC 偏移、小数、NULL 与损坏时间边界。
+	srcDT := filepath.Join(t.TempDir(), "neko-datetime-col.db")
+	rawC, err := sql.Open("sqlite", srcDT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE domain_stats (backend_id INTEGER, domain TEXT, ips TEXT, total_upload INTEGER, total_download INTEGER, total_connections INTEGER, last_seen DATETIME, rules TEXT, chains TEXT, PRIMARY KEY (backend_id, domain))`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT, queried_at DATETIME)`,
+		`INSERT INTO domain_stats VALUES (3, 'gotime.example.com', '203.0.113.10', 11, 22, 1, '2024-01-01 00:00:00 +0000 UTC', 'DIRECT', 'DIRECT')`,
+		`INSERT INTO domain_stats VALUES (3, 'tzfrac.example.com', '203.0.113.11', 12, 24, 1, '2024-05-02T08:00:00.5+08:00', 'DIRECT', 'DIRECT')`,
+		`INSERT INTO domain_stats VALUES (3, 'bad.example.com', '203.0.113.12', 13, 26, 1, 'garbage-dt', 'DIRECT', 'DIRECT')`,
+		`INSERT INTO geoip_cache VALUES ('203.0.113.10', 'US', 'United States', 'Austin', 'AS64510', 'Org', 'org.example.com', 'NA', 'North America', '2024-01-01 00:00:00 +0000 UTC')`,
+	} {
+		if _, err := rawC.Exec(stmt); err != nil {
+			rawC.Close()
+			t.Fatalf("seed srcDT %q: %v", stmt, err)
+		}
+	}
+	_ = rawC.Close()
+
+	if _, err := importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcDT,
+		BackendID:  3,
+		InstanceID: "inst-c",
+		Now:        func() time.Time { return importNow },
+	}); err != nil {
+		t.Fatalf("ImportNeko (DATETIME source) failed: %v", err)
+	}
+	for dom, want := range map[string]string{
+		"gotime.example.com": "2024-01-01T00:00:00.000000000Z",
+		"tzfrac.example.com": "2024-05-02T00:00:00.500000000Z",
+		"bad.example.com":    wantGrace,
+	} {
+		var got string
+		if err := dstDB.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM domain_stats WHERE instance_id='inst-c' AND domain=?`, dom).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("DATETIME import domain %s last_seen=%q, want %q", dom, got, want)
+		}
+	}
+	var gotGeoDT string
+	if err := dstDB.ReadDB().QueryRow(`SELECT CAST(queried_at AS TEXT) FROM geoip_cache WHERE ip='203.0.113.10'`).Scan(&gotGeoDT); err != nil {
+		t.Fatal(err)
+	}
+	if gotGeoDT != "2024-01-01T00:00:00.000000000Z" {
+		t.Fatalf("DATETIME import geoip_cache queried_at=%q, want 2024-01-01T00:00:00.000000000Z", gotGeoDT)
+	}
 }

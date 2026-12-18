@@ -525,3 +525,87 @@ func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
 		t.Fatalf("expected links covering both NodeUS and NodeJP paths, got %+v", flow)
 	}
 }
+
+func TestSameSecondMixedPrecisionLastSeenReadAndRealtimeMerge(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		tsWholeCanon    = "2026-12-18T12:00:03.000000000Z"
+		tsHalfCanon     = "2026-12-18T12:00:03.500000000Z"
+		tsStrippedWhole = "2026-12-18T12:00:03Z"
+	)
+
+	// 在同一个 proxy 首跳 NodeA 下分别写入整秒（.000000000Z）与半秒（.500000000Z）两行；
+	// 以及在 domain_stats / ip_stats 写入整秒行。
+	for _, stmt := range []string{
+		`INSERT INTO proxy_stats (instance_id, chain, total_upload, total_download, total_connections, last_seen) VALUES ('inst-1', 'NodeA > Group1', 10, 20, 1, '` + tsWholeCanon + `')`,
+		`INSERT INTO proxy_stats (instance_id, chain, total_upload, total_download, total_connections, last_seen) VALUES ('inst-1', 'NodeA > Group2', 30, 40, 2, '` + tsHalfCanon + `')`,
+		`INSERT INTO domain_stats (instance_id, domain, ips, total_upload, total_download, total_connections, last_seen, rules, chains) VALUES ('inst-1', 'a.example.com', '203.0.113.1', 10, 20, 1, '` + tsWholeCanon + `', 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO ip_stats (instance_id, ip, domains, total_upload, total_download, total_connections, last_seen, asn, geoip, chains, rules) VALUES ('inst-1', '203.0.113.1', 'a.example.com', 10, 20, 1, '` + tsWholeCanon + `', '', '', 'NodeA > Proxy', 'Proxy')`,
+	} {
+		if _, err := db.WriteDB().Exec(stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	repo := query.NewRepository(db, nil)
+
+	// 1. 读路径与首跳聚合必须保留定长规范时间并正确选出 .500000000Z（而非被去尾零 "...03Z" > "...03.5Z" 反转）。
+	proxies, err := repo.GetProxyStats(ctx, "inst-1", "", "")
+	if err != nil || len(proxies) != 1 {
+		t.Fatalf("GetProxyStats: got %+v err=%v", proxies, err)
+	}
+	if proxies[0].LastSeen != tsHalfCanon {
+		t.Fatalf("GetProxyStats LastSeen = %q, want %q", proxies[0].LastSeen, tsHalfCanon)
+	}
+
+	domPage, err := repo.GetDomainStatsPaginated(ctx, "inst-1", realtime.PageOptions{Limit: 10}, "", "")
+	if err != nil || len(domPage.Data) != 1 {
+		t.Fatalf("GetDomainStatsPaginated: got %+v err=%v", domPage, err)
+	}
+	if domPage.Data[0].LastSeen != tsWholeCanon {
+		t.Fatalf("domain_stats read stripped trailing zeros: got %q, want %q", domPage.Data[0].LastSeen, tsWholeCanon)
+	}
+
+	// 2. 实时合并即使面对已被去尾零的 "...03Z" 基准值，也必须正确选出同秒内更晚的 "...03.500000000Z"，
+	//    且按 lastSeen 排序时精确按真实时刻排序。
+	rt := realtime.NewStore(60, nil)
+	halfTime := time.Date(2026, 12, 18, 12, 0, 3, 500_000_000, time.UTC)
+	rt.RecordTraffic("inst-1", realtime.TrafficMeta{
+		Domain:   "a.example.com",
+		IP:       "203.0.113.1",
+		SourceIP: "192.168.1.10",
+		Chains:   []string{"NodeA", "Proxy"},
+		Rule:     "Proxy",
+		Upload:   5,
+		Download: 5,
+	}, 1, halfTime.UnixMilli())
+
+	mergedDoms := rt.MergeDomains("inst-1", []realtime.DomainStats{{
+		Domain:           "a.example.com",
+		TotalUpload:      10,
+		TotalDownload:    20,
+		TotalConnections: 1,
+		LastSeen:         tsStrippedWhole,
+	}}, 10)
+	if len(mergedDoms) != 1 || mergedDoms[0].LastSeen != tsHalfCanon {
+		t.Fatalf("MergeDomains mixed-precision LastSeen = %+v, want %q", mergedDoms, tsHalfCanon)
+	}
+
+	mergedPage := rt.MergeDomainsPage("inst-1", realtime.PaginatedDomainStats{
+		Data: []realtime.DomainStats{
+			{Domain: "whole.example.com", TotalUpload: 10, TotalDownload: 10, LastSeen: tsStrippedWhole},
+			{Domain: "a.example.com", TotalUpload: 10, TotalDownload: 20, LastSeen: tsStrippedWhole},
+		},
+		Total: 2,
+	}, realtime.PageOptions{Limit: 10, SortBy: "lastSeen", SortOrder: "desc"})
+	if len(mergedPage.Data) != 2 || mergedPage.Data[0].Domain != "a.example.com" || mergedPage.Data[0].LastSeen != tsHalfCanon {
+		t.Fatalf("MergeDomainsPage sortBy=lastSeen desc inverted same-second precision: %+v", mergedPage.Data)
+	}
+}
+

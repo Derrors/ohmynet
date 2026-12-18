@@ -543,56 +543,98 @@ func txTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bo
 	return false, rows.Err()
 }
 
+const migrateV3TimestampPageSize = 2000
+
 func normalizeTableTimestampsTx(ctx context.Context, tx *sql.Tx, table, column string, grace time.Time) error {
 	hasCol, err := txTableHasColumn(ctx, tx, table, column)
 	if err != nil || !hasCol {
 		return err
 	}
 
-	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT rowid, CAST(%s AS TEXT) FROM %s`, column, table))
+	firstPageStmt, err := tx.PrepareContext(ctx, fmt.Sprintf(
+		`SELECT rowid, CAST(%s AS TEXT) FROM %s ORDER BY rowid ASC LIMIT ?`,
+		column, table,
+	))
 	if err != nil {
-		return fmt.Errorf("scan %s.%s for timestamp normalization: %w", table, column, err)
+		return fmt.Errorf("prepare %s.%s first page scan: %w", table, column, err)
 	}
+	defer firstPageStmt.Close()
+
+	nextPageStmt, err := tx.PrepareContext(ctx, fmt.Sprintf(
+		`SELECT rowid, CAST(%s AS TEXT) FROM %s WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+		column, table,
+	))
+	if err != nil {
+		return fmt.Errorf("prepare %s.%s keyset scan: %w", table, column, err)
+	}
+	defer nextPageStmt.Close()
+
+	updStmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, table, column))
+	if err != nil {
+		return fmt.Errorf("prepare timestamp update on %s: %w", table, err)
+	}
+	defer updStmt.Close()
+
 	type tsFix struct {
 		rowid int64
 		val   string
 	}
-	var updates []tsFix
-	for rows.Next() {
-		var rowid int64
-		var raw sql.NullString
-		if err := rows.Scan(&rowid, &raw); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan row in %s: %w", table, err)
-		}
-		if raw.Valid && normalize.IsCanonicalUTC(raw.String) {
-			continue
-		}
-		rawStr := ""
-		if raw.Valid {
-			rawStr = raw.String
-		}
-		canon, _ := normalize.NormalizeTimestampOrGrace(rawStr, grace)
-		updates = append(updates, tsFix{rowid: rowid, val: canon})
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(updates) == 0 {
-		return nil
-	}
+	// 单页有界缓冲：在同一个 v3 事务内按 rowid keyset 分页读取，关闭当前页游标后立即回写本页，
+	// 复用固定容量切片，使内存占用与页大小而非全表行数成正比，且无 OFFSET 二次扫描开销。
+	updates := make([]tsFix, 0, migrateV3TimestampPageSize)
+	hasCursor := false
+	var lastRowID int64
 
-	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, table, column))
-	if err != nil {
-		return fmt.Errorf("prepare timestamp update on %s: %w", table, err)
-	}
-	defer stmt.Close()
-	for _, u := range updates {
-		if _, err := stmt.ExecContext(ctx, u.val, u.rowid); err != nil {
-			return fmt.Errorf("update %s.%s rowid=%d: %w", table, column, u.rowid, err)
+	for {
+		var rows *sql.Rows
+		if !hasCursor {
+			rows, err = firstPageStmt.QueryContext(ctx, migrateV3TimestampPageSize)
+		} else {
+			rows, err = nextPageStmt.QueryContext(ctx, lastRowID, migrateV3TimestampPageSize)
+		}
+		if err != nil {
+			return fmt.Errorf("scan %s.%s page for timestamp normalization: %w", table, column, err)
+		}
+
+		updates = updates[:0]
+		scanned := 0
+		for rows.Next() {
+			var rowid int64
+			var raw sql.NullString
+			if err := rows.Scan(&rowid, &raw); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan row in %s: %w", table, err)
+			}
+			scanned++
+			lastRowID = rowid
+			hasCursor = true
+			if raw.Valid && normalize.IsCanonicalUTC(raw.String) {
+				continue
+			}
+			rawStr := ""
+			if raw.Valid {
+				rawStr = raw.String
+			}
+			canon, _ := normalize.NormalizeTimestampOrGrace(rawStr, grace)
+			updates = append(updates, tsFix{rowid: rowid, val: canon})
+		}
+		rowErr := rows.Err()
+		closeErr := rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("iterate %s.%s rows: %w", table, column, rowErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close %s.%s cursor: %w", table, column, closeErr)
+		}
+
+		for _, u := range updates {
+			if _, err := updStmt.ExecContext(ctx, u.val, u.rowid); err != nil {
+				return fmt.Errorf("update %s.%s rowid=%d: %w", table, column, u.rowid, err)
+			}
+		}
+
+		if scanned < migrateV3TimestampPageSize {
+			break
 		}
 	}
 	return nil
