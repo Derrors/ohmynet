@@ -633,19 +633,19 @@ func (c *Client) DialLogsWS(ctx context.Context, controllerURL, secret, level st
 		headers.Set("Authorization", "Bearer "+secret)
 	}
 
-	httpClient := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
-		Timeout:              defaultLogsDialTimeout,
-		DisableRedirect:      true,
-		DisableClientTimeout: true,
+	httpClient, abortFailedDial := c.netMgr.NewUpgradeHTTPClient(netx.HTTPClientOptions{
+		Timeout:         defaultLogsDialTimeout,
+		DisableRedirect: true,
 	})
 	dialCtx, cancel := context.WithTimeout(ctx, defaultLogsDialTimeout)
-	defer cancel()
 
 	conn, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
 		HTTPClient: httpClient,
 		HTTPHeader: headers,
 	})
+	cancel()
 	if err != nil {
+		abortFailedDial()
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			return nil, fmt.Errorf("%w: logs websocket auth failed (HTTP %d)", ErrUpstreamStatus, resp.StatusCode)
 		}
