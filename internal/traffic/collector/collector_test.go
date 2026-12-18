@@ -692,10 +692,11 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 		},
 	})
 
-	// t=1s: c2 刷新 lastSeenMS，c3 挤出最旧的 c1（c1 被容量驱逐）
+	// t=1s: 3 条连接同时存活超过上限 2（c1/c2 均停留在 t=0 活动，c3 为新活跃连接），按确定性规则驱逐 c1。
 	now = now.Add(time.Second)
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
 			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
 			{ID: "c3", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "203.0.113.3"}},
 		},
@@ -704,7 +705,7 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 		t.Fatalf("expected tracked=2, capacity_evictions=1, got %+v", st)
 	}
 
-	// t=2s: 仍存活的 c1 带着累计值 (100/200) 再次出现 -> 按基线处理，绝不重复计入 100/200！
+	// t=2s: c3 正常关闭，仍存活的 c1 带着累计值 (100/200) 再次出现 -> 按基线处理，绝不重复计入 100/200！
 	now = now.Add(time.Second)
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
@@ -733,24 +734,32 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 	}
 
 	// 验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
-	// 当前 active={c1, c2}，evictedOrder=[{c1,1}]，evictedIDs={}。
-	// t=4s: 刷新 c2，加入 c4 挤出 c1（c1 第二次被驱逐 -> seq=2，FIFO=[{c1,1},{c1,2}]）。
+	// 当前 active={c1(t=3s), c2(t=0s)}，evictedOrder=[{c1,1}]，evictedIDs={}。
+	// t=4s: 3 条连接同时存活（c2 产生新增量刷新至 t=4s，c4 为新活跃连接），驱逐活动最旧的 c1（seq=2，FIFO=[{c1,1},{c1,2}]）。
 	now = now.Add(time.Second)
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
-			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "c1", Start: startStr, Upload: 125, Download: 240, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 55, Download: 65, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
 			{ID: "c4", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "203.0.113.4"}},
 		},
 	})
-	// t=5s: 刷新 c4，加入 c5 挤出 c2（seq=3，FIFO 溢出淘汰最旧的 {c1,1} -> 必须保留 {c1,2}！）。
+	if st := col.Status(); st.TrackedConnections != 2 || st.CapacityEvictions != 2 {
+		t.Fatalf("expected tracked=2, capacity_evictions=2 after second eviction, got %+v", st)
+	}
+	// t=5s: 3 条连接同时存活（c4 产生新增量刷新至 t=5s，c5 为新活跃连接），驱逐活动最旧的 c2（seq=3，FIFO 溢出淘汰 {c1,1} 但保留 {c1,2}）。
 	now = now.Add(time.Second)
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
-			{ID: "c4", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "203.0.113.4"}},
+			{ID: "c2", Start: startStr, Upload: 55, Download: 65, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "c4", Start: startStr, Upload: 15, Download: 15, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "203.0.113.4"}},
 			{ID: "c5", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "e.example.com", DestinationIP: "203.0.113.5"}},
 		},
 	})
-	// t=6s: c1 带着累计值 (125/240) 再次重入 -> 因为 {c1,2} 仍受保护，必须按基线处理不重复计数！
+	if st := col.Status(); st.TrackedConnections != 2 || st.CapacityEvictions != 3 {
+		t.Fatalf("expected tracked=2, capacity_evictions=3 after third eviction, got %+v", st)
+	}
+	// t=6s: c4 正常关闭，c1 带着累计值 (125/240) 再次重入 -> 因为 {c1,2} 仍受保护，必须按基线处理不重复计数！
 	now = now.Add(time.Second)
 	col.ProcessSnapshot(&mihomo.ConnectionsData{
 		Connections: []mihomo.Connection{
@@ -765,6 +774,323 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 	}
 	if up != 125 || down != 240 || conns != 1 {
 		t.Fatalf("expected double-evicted conn still re-baselined without double count (125/240/1), got (%d/%d/%d)", up, down, conns)
+	}
+}
+
+func TestCollectorNormalCloseNotCountedAsCapacityEviction(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := writer.New(db, nil)
+	defer w.Close()
+
+	base := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+	now := base
+	col := collector.New(collector.Options{
+		InstanceID:           "inst-close",
+		Writer:               w,
+		Logger:               quietLogger(),
+		Clock:                func() time.Time { return now },
+		MaxActiveConnections: 2,
+	})
+	defer col.Stop(ctx)
+
+	startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+	// t=0: c1、c2 占满 2 条上限。
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c1", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "c2", Start: startStr, Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+		},
+	})
+	// t=1s: c1 正常关闭并由新连接 c3 接替，同帧存活数仍为 2，绝不应计入容量驱逐。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{
+		Connections: []mihomo.Connection{
+			{ID: "c2", Start: startStr, Upload: 70, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "c3", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "203.0.113.3"}},
+		},
+	})
+	if st := col.Status(); st.TrackedConnections != 2 || st.CapacityEvictions != 0 {
+		t.Fatalf("normal close replacement must not trigger capacity eviction: got %+v", st)
+	}
+
+	// 心跳包（Connections == nil）应忽略，不清理活跃连接。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: nil})
+	if st := col.Status(); st.TrackedConnections != 2 || st.CapacityEvictions != 0 {
+		t.Fatalf("nil-connections keepalive should preserve active connections: got %+v", st)
+	}
+
+	// 空连接列表帧（Connections == []）应清空跟踪表且不计容量驱逐。
+	now = now.Add(time.Second)
+	col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: []mihomo.Connection{}})
+	if st := col.Status(); st.TrackedConnections != 0 || st.CapacityEvictions != 0 {
+		t.Fatalf("empty frame should clear active connections without eviction: got %+v", st)
+	}
+
+	col.FlushNow(ctx)
+	var up, down, conns int64
+	if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-close' AND domain='b.example.com'`).Scan(&up, &down, &conns); err != nil {
+		t.Fatal(err)
+	}
+	if up != 70 || down != 90 || conns != 1 {
+		t.Fatalf("expected b.example.com totals 70/90/1, got %d/%d/%d", up, down, conns)
+	}
+}
+
+func TestCollectorBatchEvictionOrderInvarianceAndExistingDeltaPriority(t *testing.T) {
+	ctx := context.Background()
+
+	type runOutcome struct {
+		tracked    int
+		evictions  int64
+		resets     int64
+		baselined  int64
+		totalsByID map[string][3]int64
+	}
+
+	runWithOrder := func(name string, reorder func([]mihomo.Connection) []mihomo.Connection) runOutcome {
+		t.Helper()
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		base := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+		now := base
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-order",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 4,
+		})
+		defer col.Stop(ctx)
+
+		startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+		// 帧 1 (t=0): 4 条已跟踪连接占满上限。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "old-a", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-a.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "old-b", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-b.example.com", DestinationIP: "203.0.113.2"}},
+				{ID: "old-c", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-c.example.com", DestinationIP: "203.0.113.3"}},
+				{ID: "old-d", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-d.example.com", DestinationIP: "203.0.113.4"}},
+			},
+		})
+
+		// 帧 2 (t=1s): 4 条老连接均存活（old-a 空闲，old-b 正常增量 +30/+40，old-c 单向回退，old-d 双向回退），
+		// 同时涌入 4 条新连接（含一条 0/0 空闲新连接 new-idle 和一条同帧重复 ID），总计 8 条超限需批量驱逐 4 条。
+		// 即使新连接排在切片最前面，老连接的增量也必须在任何裁剪前先结算。
+		now = now.Add(time.Second)
+		frame2 := []mihomo.Connection{
+			{ID: "old-a", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-a.example.com", DestinationIP: "203.0.113.1"}},
+			{ID: "old-b", Start: startStr, Upload: 130, Download: 240, Metadata: mihomo.ConnectionMetadata{Host: "old-b.example.com", DestinationIP: "203.0.113.2"}},
+			{ID: "old-c", Start: startStr, Upload: 20, Download: 250, Metadata: mihomo.ConnectionMetadata{Host: "old-c.example.com", DestinationIP: "203.0.113.3"}},
+			{ID: "old-d", Start: startStr, Upload: 15, Download: 25, Metadata: mihomo.ConnectionMetadata{Host: "old-d.example.com", DestinationIP: "203.0.113.4"}},
+			{ID: "new-idle", Start: startStr, Upload: 0, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "new-idle.example.com", DestinationIP: "203.0.113.10"}},
+			{ID: "new-1", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "new-1.example.com", DestinationIP: "203.0.113.11"}},
+			{ID: "new-2", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "new-2.example.com", DestinationIP: "203.0.113.12"}},
+			{ID: "new-3", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "new-3.example.com", DestinationIP: "203.0.113.13"}},
+		}
+		ordered := reorder(frame2)
+		// 追加一条重复 ID，验证同帧重复连接不会重复计费。
+		ordered = append(ordered, mihomo.Connection{
+			ID: "new-1", Start: startStr, Upload: 999, Download: 999,
+			Metadata: mihomo.ConnectionMetadata{Host: "new-1.example.com", DestinationIP: "203.0.113.11"},
+		})
+		col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: ordered})
+
+		// 帧 3 (t=2s): 被驱逐的连接（new-idle, old-a, new-1, new-2 按 (lastSeenMS, lastActivityMS, id) 序被驱逐）
+		// 中的 old-a 与 new-1 带着既有累计值重入，仅在确实被驱逐过时按基线计入（baselinedCount 一致）。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "old-a", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "old-a.example.com", DestinationIP: "203.0.113.1"}},
+				{ID: "new-1", Start: startStr, Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "new-1.example.com", DestinationIP: "203.0.113.11"}},
+				{ID: "old-b", Start: startStr, Upload: 135, Download: 245, Metadata: mihomo.ConnectionMetadata{Host: "old-b.example.com", DestinationIP: "203.0.113.2"}},
+				{ID: "old-d", Start: startStr, Upload: 20, Download: 30, Metadata: mihomo.ConnectionMetadata{Host: "old-d.example.com", DestinationIP: "203.0.113.4"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		st := col.Status()
+		out := runOutcome{
+			tracked:    st.TrackedConnections,
+			evictions:  st.CapacityEvictions,
+			resets:     st.CounterResets,
+			baselined:  st.BaselinedConnections,
+			totalsByID: make(map[string][3]int64),
+		}
+		rows, err := db.ReadDB().Query(`SELECT domain, total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-order'`)
+		if err != nil {
+			t.Fatalf("%s: query domain_stats: %v", name, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var dom string
+			var u, d, c int64
+			if err := rows.Scan(&dom, &u, &d, &c); err != nil {
+				t.Fatalf("%s: scan: %v", name, err)
+			}
+			out.totalsByID[dom] = [3]int64{u, d, c}
+		}
+		return out
+	}
+
+	baseline := runWithOrder("natural", func(in []mihomo.Connection) []mihomo.Connection {
+		cp := make([]mihomo.Connection, len(in))
+		copy(cp, in)
+		return cp
+	})
+	if baseline.tracked != 4 || baseline.evictions != 4 || baseline.resets != 2 || baseline.baselined != 2 {
+		t.Fatalf("unexpected baseline status: %+v", baseline)
+	}
+	// 验证老连接在超限帧中全部先结算准确增量：
+	// old-a: 100/200/1（重入按基线不重复计）；old-b: 100+30+5 / 200+40+5 / 1；
+	// old-c: 单向回退 100+20 / 200+50 / 1；old-d: 双向回退 100+15+5 / 200+25+5 / 2。
+	wantTotals := map[string][3]int64{
+		"old-a.example.com": {100, 200, 1},
+		"old-b.example.com": {135, 245, 1},
+		"old-c.example.com": {120, 250, 1},
+		"old-d.example.com": {120, 230, 2},
+		"new-1.example.com": {10, 20, 1},
+		"new-2.example.com": {10, 20, 1},
+		"new-3.example.com": {10, 20, 1},
+	}
+	for dom, want := range wantTotals {
+		if got := baseline.totalsByID[dom]; got != want {
+			t.Fatalf("domain %s mismatch: got %v, want %v", dom, got, want)
+		}
+	}
+
+	// 新连接置前、逆序、交替排列，重复多轮对抗 Go map 随机遍历，结果必须逐项完全一致。
+	orders := []struct {
+		name string
+		fn   func([]mihomo.Connection) []mihomo.Connection
+	}{
+		{
+			name: "new_first",
+			fn: func(in []mihomo.Connection) []mihomo.Connection {
+				out := make([]mihomo.Connection, 0, len(in))
+				out = append(out, in[4:]...)
+				out = append(out, in[:4]...)
+				return out
+			},
+		},
+		{
+			name: "reversed",
+			fn: func(in []mihomo.Connection) []mihomo.Connection {
+				out := make([]mihomo.Connection, len(in))
+				for i := range in {
+					out[i] = in[len(in)-1-i]
+				}
+				return out
+			},
+		},
+		{
+			name: "interleaved",
+			fn: func(in []mihomo.Connection) []mihomo.Connection {
+				out := make([]mihomo.Connection, 0, len(in))
+				for i := 0; i < 4; i++ {
+					out = append(out, in[4+i], in[i])
+				}
+				return out
+			},
+		},
+	}
+	for round := 0; round < 5; round++ {
+		for _, ord := range orders {
+			got := runWithOrder(fmt.Sprintf("%s#%d", ord.name, round), ord.fn)
+			if got.tracked != baseline.tracked || got.evictions != baseline.evictions ||
+				got.resets != baseline.resets || got.baselined != baseline.baselined {
+				t.Fatalf("%s round %d status diverged: got %+v, want %+v", ord.name, round, got, baseline)
+			}
+			if len(got.totalsByID) != len(baseline.totalsByID) {
+				t.Fatalf("%s round %d domain count diverged: got %d, want %d", ord.name, round, len(got.totalsByID), len(baseline.totalsByID))
+			}
+			for dom, want := range baseline.totalsByID {
+				if got.totalsByID[dom] != want {
+					t.Fatalf("%s round %d domain %s diverged: got %v, want %v", ord.name, round, dom, got.totalsByID[dom], want)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkCollectorProcessSnapshotCapacityOverflow(b *testing.B) {
+	for _, capSize := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("cap_%d_burst_%d", capSize, capSize/2), func(b *testing.B) {
+			ctx := context.Background()
+			db, err := storage.Open(":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			w := writer.New(db, nil)
+			defer w.Close()
+
+			now := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)
+			startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+			col := collector.New(collector.Options{
+				InstanceID:           "inst-bench",
+				Writer:               w,
+				Logger:               quietLogger(),
+				Clock:                func() time.Time { return now },
+				MaxActiveConnections: capSize,
+				FlushMaxBufferSize:   1 << 30,
+			})
+			defer col.Stop(ctx)
+
+			burst := capSize / 2
+			seed := make([]mihomo.Connection, capSize)
+			for i := 0; i < capSize; i++ {
+				seed[i] = mihomo.Connection{
+					ID:       fmt.Sprintf("seed-%05d", i),
+					Start:    startStr,
+					Upload:   100,
+					Download: 200,
+					Metadata: mihomo.ConnectionMetadata{
+						Host:          "bench.example.com",
+						DestinationIP: "203.0.113.10",
+						SourceIP:      "192.168.1.10",
+					},
+				}
+			}
+			col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: seed})
+
+			frame := make([]mihomo.Connection, capSize+burst)
+			copy(frame, seed)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for n := 0; n < b.N; n++ {
+				now = now.Add(time.Second)
+				for i := 0; i < capSize; i++ {
+					frame[i].Upload = int64(100 + n + 1)
+					frame[i].Download = int64(200 + n + 1)
+				}
+				for j := 0; j < burst; j++ {
+					frame[capSize+j] = mihomo.Connection{
+						ID:       fmt.Sprintf("burst-%06d-%05d", n, j),
+						Start:    startStr,
+						Upload:   10,
+						Download: 20,
+						Metadata: mihomo.ConnectionMetadata{
+							Host:          "burst.example.com",
+							DestinationIP: "198.51.100.10",
+							SourceIP:      "192.168.1.20",
+						},
+					}
+				}
+				col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: frame})
+			}
+		})
 	}
 }
 

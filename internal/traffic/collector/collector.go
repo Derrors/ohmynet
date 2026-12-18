@@ -8,9 +8,11 @@
 package collector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,19 +98,20 @@ type Status struct {
 }
 
 type trackedConnection struct {
-	id            string
-	domain        string
-	ip            string
-	chains        []string
-	rule          string
-	rulePayload   string
-	lastUpload    int64
-	lastDownload  int64
-	totalUpload   int64
-	totalDownload int64
-	counted       bool
-	sourceIP      string
-	lastSeenMS    int64
+	id             string
+	domain         string
+	ip             string
+	chains         []string
+	rule           string
+	rulePayload    string
+	lastUpload     int64
+	lastDownload   int64
+	totalUpload    int64
+	totalDownload  int64
+	counted        bool
+	sourceIP       string
+	lastSeenMS     int64
+	lastActivityMS int64
 }
 
 type evictedEntry struct {
@@ -471,71 +474,39 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	c.connMu.Lock()
 	c.lastSnapshotAtMS = nowMS
 
+	// 1. 线性归类本帧连接：区分已跟踪与新增（同帧重复 ID 仅处理首次），避免遍历期间被后续新连接连锁驱逐。
+	existingIndices := make([]int, 0, len(data.Connections))
+	newIndices := make([]int, 0)
 	for i := range data.Connections {
-		conn := &data.Connections[i]
-		if conn.ID == "" {
+		id := data.Connections[i].ID
+		if id == "" {
 			continue
 		}
-		currentIDs[conn.ID] = struct{}{}
-
-		domain := conn.Metadata.Host
-		if domain == "" {
-			domain = conn.Metadata.SniffHost
+		if _, dup := currentIDs[id]; dup {
+			continue
 		}
-		ip := conn.Metadata.DestinationIP
-		sourceIP := conn.Metadata.SourceIP
-		var chains []string
-		if conn.Chains == nil {
-			chains = []string{"DIRECT"}
+		currentIDs[id] = struct{}{}
+		if _, ok := c.activeConnections[id]; ok {
+			existingIndices = append(existingIndices, i)
 		} else {
-			chains = append([]string(nil), conn.Chains...)
+			newIndices = append(newIndices, i)
 		}
-		rule := conn.Rule
-		if rule == "" {
-			rule = "Match"
+	}
+
+	// 2. 先清理本帧已正常关闭的连接（与 neko-master 一致：关闭前最后不足 1 秒的增量自然丢失），
+	//    将「正常关闭」与「超过上限触发的容量驱逐」严格分离。
+	for connID := range c.activeConnections {
+		if _, alive := currentIDs[connID]; !alive {
+			delete(c.activeConnections, connID)
 		}
-		rulePayload := conn.RulePayload
+	}
 
-		existing, ok := c.activeConnections[conn.ID]
-		if !ok {
-			preexisting := IsPreexistingConnection(conn.Start, c.startedAtMS)
-			wasEvicted := c.consumeCapacityEvictedLocked(conn.ID)
-			rebaselined := preexisting || wasEvicted
-			hasInitialTraffic := !rebaselined && (conn.Upload > 0 || conn.Download > 0)
-			if rebaselined {
-				baselinedCount++
-			}
+	// 3. 优先结算本帧仍存在的已跟踪连接增量并刷新其时间戳，保证老连接绝不在计算增量前被提前驱逐。
+	for _, idx := range existingIndices {
+		conn := &data.Connections[idx]
+		existing := c.activeConnections[conn.ID]
 
-			c.enforceMaxActiveConnectionsLocked()
-			c.activeConnections[conn.ID] = &trackedConnection{
-				id:            conn.ID,
-				domain:        domain,
-				ip:            ip,
-				chains:        chains,
-				rule:          rule,
-				rulePayload:   rulePayload,
-				lastUpload:    conn.Upload,
-				lastDownload:  conn.Download,
-				totalUpload:   conn.Upload,
-				totalDownload: conn.Download,
-				// 启动前已产生流量的连接由旧进程计过连接数；容量驱逐后再次出现的连接同样只建立基线避免重复记账；
-				// 启动前完全空闲(0/0)的连接在首次产生流量时再计 1 次连接。
-				counted:    hasInitialTraffic || (rebaselined && (conn.Upload > 0 || conn.Download > 0)),
-				sourceIP:   sourceIP,
-				lastSeenMS: nowMS,
-			}
-
-			if hasInitialTraffic {
-				c.recordDelta(domain, ip, sourceIP, chains, rule, rulePayload, conn.Upload, conn.Download, 1, nowMS)
-				if c.geoLookup != nil && ip != "" {
-					addGeoAgg(geoBatchByIP, ip, conn.Upload, conn.Download, 1)
-				}
-				hasNewTraffic = true
-			}
-			continue
-		}
-
-		// 已跟踪连接：按上行与下行各自计算增量或处理计数器回退；
+		// 按上行与下行各自计算增量或处理计数器回退；
 		// 仅当两方向同时回退时，才视为连接重置并重新计入连接数。
 		upReset := conn.Upload < existing.lastUpload
 		downReset := conn.Download < existing.lastDownload
@@ -557,12 +528,13 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 			existing.counted = false
 		}
 
-		// 即使空闲也刷新 lastUpload/lastDownload/lastSeenMS，防止长连接被误驱逐。
+		// 即使空闲也刷新 lastUpload/lastDownload/lastSeenMS；有实际字节增量时同步推进 lastActivityMS。
 		existing.lastUpload = conn.Upload
 		existing.lastDownload = conn.Download
 		existing.lastSeenMS = nowMS
 
 		if uploadDelta > 0 || downloadDelta > 0 {
+			existing.lastActivityMS = nowMS
 			var connections int64
 			if !existing.counted {
 				connections = 1
@@ -594,12 +566,69 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 		}
 	}
 
-	// 清理已关闭连接（与 neko-master 一致：连接关闭前最后不足 1 秒的增量无法从快照获取，按原语义自然丢失）。
-	for connID := range c.activeConnections {
-		if _, alive := currentIDs[connID]; !alive {
-			delete(c.activeConnections, connID)
+	// 4. 批量接入本帧新增连接（不在循环内逐条扫描全表）。
+	for _, idx := range newIndices {
+		conn := &data.Connections[idx]
+		domain := conn.Metadata.Host
+		if domain == "" {
+			domain = conn.Metadata.SniffHost
+		}
+		ip := conn.Metadata.DestinationIP
+		sourceIP := conn.Metadata.SourceIP
+		var chains []string
+		if conn.Chains == nil {
+			chains = []string{"DIRECT"}
+		} else {
+			chains = append([]string(nil), conn.Chains...)
+		}
+		rule := conn.Rule
+		if rule == "" {
+			rule = "Match"
+		}
+		rulePayload := conn.RulePayload
+
+		preexisting := IsPreexistingConnection(conn.Start, c.startedAtMS)
+		wasEvicted := c.consumeCapacityEvictedLocked(conn.ID)
+		rebaselined := preexisting || wasEvicted
+		hasInitialTraffic := !rebaselined && (conn.Upload > 0 || conn.Download > 0)
+		if rebaselined {
+			baselinedCount++
+		}
+
+		var activityMS int64
+		if conn.Upload > 0 || conn.Download > 0 {
+			activityMS = nowMS
+		}
+		c.activeConnections[conn.ID] = &trackedConnection{
+			id:            conn.ID,
+			domain:        domain,
+			ip:            ip,
+			chains:        chains,
+			rule:          rule,
+			rulePayload:   rulePayload,
+			lastUpload:    conn.Upload,
+			lastDownload:  conn.Download,
+			totalUpload:   conn.Upload,
+			totalDownload: conn.Download,
+			// 启动前已产生流量的连接由旧进程计过连接数；容量驱逐后再次出现的连接同样只建立基线避免重复记账；
+			// 启动前完全空闲(0/0)的连接在首次产生流量时再计 1 次连接。
+			counted:        hasInitialTraffic || (rebaselined && (conn.Upload > 0 || conn.Download > 0)),
+			sourceIP:       sourceIP,
+			lastSeenMS:     nowMS,
+			lastActivityMS: activityMS,
+		}
+
+		if hasInitialTraffic {
+			c.recordDelta(domain, ip, sourceIP, chains, rule, rulePayload, conn.Upload, conn.Download, 1, nowMS)
+			if c.geoLookup != nil && ip != "" {
+				addGeoAgg(geoBatchByIP, ip, conn.Upload, conn.Download, 1)
+			}
+			hasNewTraffic = true
 		}
 	}
+
+	// 5. 若全帧合并后仍超过硬上限，按确定性次序 (lastSeenMS, lastActivityMS, id) 单次批量裁剪至上限。
+	c.pruneActiveConnectionsToCapLocked()
 
 	shouldNotify := false
 	if hasNewTraffic && c.onTrafficUpdate != nil && nowMS-c.lastBroadcastMS > c.broadcastThrottle.Milliseconds() {
@@ -632,25 +661,63 @@ func (c *Collector) ProcessSnapshot(data *mihomo.ConnectionsData) {
 	}
 }
 
-func (c *Collector) enforceMaxActiveConnectionsLocked() {
-	if len(c.activeConnections) < c.maxActiveConnections {
+func (c *Collector) pruneActiveConnectionsToCapLocked() {
+	excess := len(c.activeConnections) - c.maxActiveConnections
+	if excess <= 0 {
 		return
 	}
-	var oldestID string
-	var oldestTS int64
-	first := true
-	for id, conn := range c.activeConnections {
-		if first || conn.lastSeenMS < oldestTS {
-			oldestID = id
-			oldestTS = conn.lastSeenMS
-			first = false
+	type evictCandidate struct {
+		id             string
+		lastSeenMS     int64
+		lastActivityMS int64
+	}
+	compareCandidate := func(a, b evictCandidate) int {
+		if d := cmp.Compare(a.lastSeenMS, b.lastSeenMS); d != 0 {
+			return d
 		}
+		if d := cmp.Compare(a.lastActivityMS, b.lastActivityMS); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.id, b.id)
 	}
-	if oldestID != "" {
-		delete(c.activeConnections, oldestID)
-		c.recordCapacityEvictedLocked(oldestID)
-		c.capacityEvictions.Add(1)
+	// 单条超限时走零分配 O(N) 线性选择；多条超限时单次 O(N log N) 确定性排序后批量裁剪。
+	// 序关系 (lastSeenMS, lastActivityMS, id) 确保保留与驱逐完全不依赖 Go map 遍历顺序或帧内顺序。
+	if excess == 1 {
+		var victim evictCandidate
+		hasVictim := false
+		for id, conn := range c.activeConnections {
+			cand := evictCandidate{
+				id:             id,
+				lastSeenMS:     conn.lastSeenMS,
+				lastActivityMS: conn.lastActivityMS,
+			}
+			if !hasVictim || compareCandidate(cand, victim) < 0 {
+				victim = cand
+				hasVictim = true
+			}
+		}
+		if hasVictim {
+			delete(c.activeConnections, victim.id)
+			c.recordCapacityEvictedLocked(victim.id)
+			c.capacityEvictions.Add(1)
+		}
+		return
 	}
+	candidates := make([]evictCandidate, 0, len(c.activeConnections))
+	for id, conn := range c.activeConnections {
+		candidates = append(candidates, evictCandidate{
+			id:             id,
+			lastSeenMS:     conn.lastSeenMS,
+			lastActivityMS: conn.lastActivityMS,
+		})
+	}
+	slices.SortFunc(candidates, compareCandidate)
+	for i := 0; i < excess; i++ {
+		evictID := candidates[i].id
+		delete(c.activeConnections, evictID)
+		c.recordCapacityEvictedLocked(evictID)
+	}
+	c.capacityEvictions.Add(int64(excess))
 }
 
 func (c *Collector) recordCapacityEvictedLocked(connID string) {
