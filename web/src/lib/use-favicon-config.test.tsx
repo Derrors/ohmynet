@@ -5,6 +5,7 @@ import { trafficApi } from "./traffic-api";
 import type { FaviconConfigView } from "./traffic-types";
 import {
   clearFaviconMemoryCache,
+  FAVICON_FAILURE_TTL_MS,
   fetchFaviconDataURL,
   getFaviconCacheStats,
   useDomainFavicon,
@@ -263,5 +264,137 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       await fetchFaviconDataURL("faviconim", "normal-missing.example.com"),
     ).toBeNull();
     expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("never reuses stale epoch after clearFaviconMemoryCache so in-flight 403 or 200 cannot repopulate caches", async () => {
+    vi.useRealTimers();
+    let resolve403!: (res: Response) => void;
+    let resolve200!: (res: Response) => void;
+    const pending403 = new Promise<Response>((r) => {
+      resolve403 = r;
+    });
+    const pending200 = new Promise<Response>((r) => {
+      resolve200 = r;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes("inflight-403.example.com")) {
+        return pending403;
+      }
+      return pending200;
+    });
+
+    const p403 = fetchFaviconDataURL("faviconim", "inflight-403.example.com");
+    const p200 = fetchFaviconDataURL("faviconim", "inflight-200.example.com");
+
+    // 模拟设置保存清空内存缓存：绝不得把代次重置回旧在途请求的同代号。
+    clearFaviconMemoryCache();
+
+    resolve403(
+      new Response(JSON.stringify({ error: "favicon disabled" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    resolve200(
+      new Response(new Blob(["stale-png"], { type: "image/png" }), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      }),
+    );
+
+    expect(await p403).toBeNull();
+    expect(await p200).toBeNull();
+    expect(getFaviconCacheStats().entries).toBe(0);
+    expect(getFaviconCacheStats().failureEntries).toBe(0);
+  });
+
+  it("preserves pre-existing normal 404 negative cache across pending->resume while clearing pause 403", async () => {
+    let serverConfig: FaviconConfigView = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+    vi.spyOn(trafficApi, "getFaviconConfig").mockImplementation(async () => ({
+      ...serverConfig,
+    }));
+
+    let pausedMode = true;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("pre-pause-404.example.com")) {
+          return new Response("not found", { status: 404 });
+        }
+        if (pausedMode) {
+          return new Response(JSON.stringify({ error: "favicon disabled" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(new Blob(["png-ok"], { type: "image/png" }), {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      });
+
+    // 1. 暂停观测之前已有一条正常 404 负缓存（必须保留至完整 60s TTL）。
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
+    ).toBeNull();
+    expect(getFaviconCacheStats().failureEntries).toBe(1);
+    const callsAfterPre404 = fetchSpy.mock.calls.length;
+
+    // 2. viewer 持有旧已启用配置时，另一域名在暂停期收到 403 负缓存。
+    const { qc } = renderViewerProbe("paused-retry.example.com");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 1);
+    expect(getFaviconCacheStats().failureEntries).toBe(2);
+
+    // 3. 共享配置观测到 pending=true 后 5s 恢复回同一 provider（faviconim）。
+    serverConfig = {
+      enabled: false,
+      provider: "off",
+      cache_clear_pending: true,
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["traffic", "favicon-config"] });
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    pausedMode = false;
+    serverConfig = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    // 暂停期 403 必须被清除并重新抓取（+1 次），而恢复前已存在的正常 404 必须仍在负缓存中且不得重复请求后端。
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 2);
+    expect(getFaviconCacheStats().failureEntries).toBe(1);
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 2);
+
+    // 超过 60s TTL 后正常 404 才允许重新尝试。
+    vi.advanceTimersByTime(FAVICON_FAILURE_TTL_MS + 1_000);
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 3);
   });
 });
