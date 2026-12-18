@@ -22,16 +22,22 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 
 	_ "modernc.org/sqlite" // 复用 PocketBase 已依赖的唯一纯 Go SQLite 驱动（CGO_ENABLED=0）
 )
 
-// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version（v2 新增 4 张入站统计表，不改动 v1 任何表与索引）。
-const CurrentSchemaVersion = 2
+// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version：
+// v2 新增 4 张入站统计表；v3 退役只写不读的 asn_cache、为 rule_proxy_map 增加 last_seen、
+// 将累计统计表与 geoip_cache 时间规整为规范 UTC 并补齐时间清理索引。
+const CurrentSchemaVersion = 3
+
+const geoIPPruneBatchSize = 5000
 
 // DB 封装独立的 traffic.db 读写连接与写序列化保护。
 type DB struct {
 	path    string
+	now     func() time.Time
 	writeMu sync.Mutex
 	writeDB *sql.DB
 	readDB  *sql.DB
@@ -40,6 +46,14 @@ type DB struct {
 // Open 打开或创建独立的 traffic.db，启用 WAL 模式并执行版本化迁移。
 // 当 path 为 ":memory:" 时共享单个内存连接以供单元测试使用。
 func Open(path string) (*DB, error) {
+	return OpenWithClock(path, nil)
+}
+
+// OpenWithClock 使用指定时钟打开或创建独立的 traffic.db（供固定时钟测试验证迁移宽限与缓存写入时间）。
+func OpenWithClock(path string, nowFn func() time.Time) (*DB, error) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	isMemory := path == ":memory:" || strings.HasPrefix(path, "file::memory:")
 	if !isMemory {
 		dir := filepath.Dir(path)
@@ -105,6 +119,7 @@ func Open(path string) (*DB, error) {
 
 	d := &DB{
 		path:    path,
+		now:     nowFn,
 		writeDB: writeDB,
 		readDB:  readDB,
 	}
@@ -113,6 +128,13 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+func (d *DB) currentTime() time.Time {
+	if d != nil && d.now != nil {
+		return d.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Path 返回 traffic.db 文件路径。
@@ -253,6 +275,41 @@ func (d *DB) Close() error {
 	return firstErr
 }
 
+// CumulativeStatTables 列出全部 13 张按 last_seen 适用累计保留期的统计计数表。
+var CumulativeStatTables = []string{
+	"domain_stats",
+	"ip_stats",
+	"proxy_stats",
+	"rule_stats",
+	"country_stats",
+	"device_stats",
+	"device_domain_stats",
+	"device_ip_stats",
+	"domain_proxy_stats",
+	"ip_proxy_stats",
+	"rule_chain_traffic",
+	"rule_domain_traffic",
+	"rule_ip_traffic",
+}
+
+// CumulativeRetentionTables 列出全部 14 张按 last_seen 清理的累计与映射表（13 张累计计数表 + rule_proxy_map 关系表）。
+var CumulativeRetentionTables = []string{
+	"domain_stats",
+	"ip_stats",
+	"proxy_stats",
+	"rule_stats",
+	"country_stats",
+	"device_stats",
+	"device_domain_stats",
+	"device_ip_stats",
+	"domain_proxy_stats",
+	"ip_proxy_stats",
+	"rule_chain_traffic",
+	"rule_domain_traffic",
+	"rule_ip_traffic",
+	"rule_proxy_map",
+}
+
 // AllInstanceTables 列出所有按 instance_id 隔离的流量数据表（用于单事务清理与导入）。
 var AllInstanceTables = []string{
 	"domain_stats",
@@ -388,7 +445,7 @@ func (d *DB) CompleteInstanceCleanup(ctx context.Context, instanceID string, del
 	})
 }
 
-// DeleteInstanceData 在单个事务中清除指定 instance_id 的全部流量统计数据（保留共享 geoip_cache/asn_cache）。
+// DeleteInstanceData 在单个事务中清除指定 instance_id 的全部流量统计数据（保留共享 geoip_cache）。
 func (d *DB) DeleteInstanceData(ctx context.Context, instanceID string) error {
 	if instanceID == "" {
 		return nil
@@ -495,15 +552,58 @@ func (d *DB) GetGeoIPCacheBatch(ctx context.Context, ips []string) (map[string]*
 	return out, nil
 }
 
-// SaveGeoIPCache 实现 geoip.CacheStore：将查询结果持久化至 geoip_cache 与 asn_cache。
+// SaveGeoIPCache 实现 geoip.CacheStore：将单条查询结果写入 geoip_cache（不再双写已退役的 asn_cache）。
 func (d *DB) SaveGeoIPCache(ctx context.Context, ip string, loc *geoip.Location) error {
-	if ip == "" || loc == nil {
+	if strings.TrimSpace(ip) == "" || loc == nil {
 		return nil
 	}
+	return d.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{{
+		IP:        ip,
+		Location:  loc,
+		QueriedAt: d.currentTime(),
+	}})
+}
+
+// SaveGeoIPCacheBatch 实现 geoip.BatchCacheStore：
+// 在单个 SQLite 写事务内按 IP 合并去重并批量落盘至 geoip_cache；
+// 条件更新确保同 IP 的较新有效记录不会被迟到的旧批次覆写。
+func (d *DB) SaveGeoIPCacheBatch(ctx context.Context, entries []geoip.CacheEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	now := d.currentTime()
+	order := make([]string, 0, len(entries))
+	merged := make(map[string]geoip.CacheEntry, len(entries))
+	for _, ent := range entries {
+		ip := strings.TrimSpace(ent.IP)
+		if ip == "" || ent.Location == nil {
+			continue
+		}
+		ts := ent.QueriedAt
+		if ts.IsZero() {
+			ts = now
+		} else {
+			ts = ts.UTC()
+		}
+		if prev, exists := merged[ip]; exists {
+			if ts.Before(prev.QueriedAt) {
+				continue
+			}
+			merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+		} else {
+			order = append(order, ip)
+			merged[ip] = geoip.CacheEntry{IP: ip, Location: ent.Location, QueriedAt: ts}
+		}
+	}
+	if len(order) == 0 {
+		return nil
+	}
+
 	return d.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
+		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name, queried_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(ip) DO UPDATE SET
 				country = excluded.country,
 				country_name = excluded.country_name,
@@ -513,22 +613,139 @@ func (d *DB) SaveGeoIPCache(ctx context.Context, ip string, loc *geoip.Location)
 				as_domain = excluded.as_domain,
 				continent = excluded.continent,
 				continent_name = excluded.continent_name,
-				queried_at = CURRENT_TIMESTAMP
-		`, ip, loc.Country, loc.CountryName, loc.City, loc.ASN, loc.ASName, loc.ASDomain, loc.Continent, loc.ContinentName); err != nil {
-			return err
+				queried_at = excluded.queried_at
+			WHERE geoip_cache.queried_at IS NULL
+			   OR geoip_cache.queried_at < ?
+			   OR geoip_cache.queried_at <= excluded.queried_at
+		`)
+		if err != nil {
+			return fmt.Errorf("prepare geoip_cache batch upsert: %w", err)
 		}
-		if loc.ASN != "" || loc.ASName != "" {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO asn_cache (ip, asn, org, queried_at)
-				VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-				ON CONFLICT(ip) DO UPDATE SET
-					asn = excluded.asn,
-					org = excluded.org,
-					queried_at = CURRENT_TIMESTAMP
-			`, ip, loc.ASN, loc.ASName); err != nil {
-				return err
+		defer stmt.Close()
+
+		for _, ip := range order {
+			ent := merged[ip]
+			loc := ent.Location
+			qTS := normalize.FormatCanonicalUTC(ent.QueriedAt)
+			if _, err := stmt.ExecContext(ctx,
+				ip,
+				loc.Country,
+				loc.CountryName,
+				loc.City,
+				loc.ASN,
+				loc.ASName,
+				loc.ASDomain,
+				loc.Continent,
+				loc.ContinentName,
+				qTS,
+				normalize.CanonicalUTCMin,
+			); err != nil {
+				return fmt.Errorf("upsert geoip_cache %s: %w", ip, err)
 			}
 		}
 		return nil
 	})
+}
+
+// PruneGeoIPCache 实现 geoip.PrunableCacheStore：
+// 分批（每批独立短写事务）清理 geoip_cache，严格遵循「先清过期、再按最旧淘汰超限」顺序；
+// 过期判定严格早于 cutoff（边界时刻保留），容量淘汰按 (queried_at ASC, ip ASC) 确定性平手决断。
+func (d *DB) PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries int) (expiredDeleted int64, evictedDeleted int64, err error) {
+	// 1. 过期优先清理（使用 idx_geoip_cache_queried_at 覆盖索引范围扫描）
+	if !cutoff.IsZero() {
+		cutoffStr := normalize.FormatCanonicalUTC(cutoff.UTC())
+		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return expiredDeleted, evictedDeleted, ctxErr
+			}
+			var deleted int64
+			txErr := d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+				res, execErr := tx.ExecContext(ctx, `
+					DELETE FROM geoip_cache
+					WHERE rowid IN (
+						SELECT rowid FROM geoip_cache
+						WHERE queried_at >= ?
+						  AND queried_at < ?
+						  AND LENGTH(queried_at) = 30
+						  AND SUBSTR(queried_at, 11, 1) = 'T'
+						  AND SUBSTR(queried_at, 20, 1) = '.'
+						  AND SUBSTR(queried_at, 30, 1) = 'Z'
+						LIMIT ?
+					)
+					AND queried_at >= ?
+					AND queried_at < ?
+					AND LENGTH(queried_at) = 30
+					AND SUBSTR(queried_at, 11, 1) = 'T'
+					AND SUBSTR(queried_at, 20, 1) = '.'
+					AND SUBSTR(queried_at, 30, 1) = 'Z'
+				`,
+					normalize.CanonicalUTCMin, cutoffStr, geoIPPruneBatchSize,
+					normalize.CanonicalUTCMin, cutoffStr,
+				)
+				if execErr != nil {
+					return fmt.Errorf("prune expired geoip_cache: %w", execErr)
+				}
+				deleted, _ = res.RowsAffected()
+				return nil
+			})
+			if txErr != nil {
+				return expiredDeleted, evictedDeleted, txErr
+			}
+			expiredDeleted += deleted
+			if deleted < geoIPPruneBatchSize {
+				break
+			}
+		}
+	}
+
+	// 2. 数量上限淘汰（按 queried_at ASC, ip ASC 沿覆盖索引前部小批淘汰，避免临时排序）
+	if maxEntries > 0 {
+		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return expiredDeleted, evictedDeleted, ctxErr
+			}
+			var deleted int64
+			var done bool
+			txErr := d.WithWriteTx(ctx, func(tx *sql.Tx) error {
+				var total int64
+				if scanErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM geoip_cache`).Scan(&total); scanErr != nil {
+					return fmt.Errorf("count geoip_cache: %w", scanErr)
+				}
+				excess := total - int64(maxEntries)
+				if excess <= 0 {
+					done = true
+					return nil
+				}
+				limit := excess
+				if limit > geoIPPruneBatchSize {
+					limit = geoIPPruneBatchSize
+				}
+				res, execErr := tx.ExecContext(ctx, `
+					DELETE FROM geoip_cache
+					WHERE rowid IN (
+						SELECT rowid FROM geoip_cache
+						ORDER BY queried_at ASC, ip ASC
+						LIMIT ?
+					)
+				`, limit)
+				if execErr != nil {
+					return fmt.Errorf("evict excess geoip_cache: %w", execErr)
+				}
+				deleted, _ = res.RowsAffected()
+				if deleted < limit {
+					done = true
+				}
+				return nil
+			})
+			if txErr != nil {
+				return expiredDeleted, evictedDeleted, txErr
+			}
+			evictedDeleted += deleted
+			if done || deleted == 0 {
+				break
+			}
+		}
+	}
+
+	return expiredDeleted, evictedDeleted, nil
 }

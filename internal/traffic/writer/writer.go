@@ -333,7 +333,7 @@ func (w *Writer) DeleteInstanceData(ctx context.Context, instanceID string) erro
 
 func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, updates []TrafficUpdate, commitFn func(commit func() error) error) error {
 	now := w.now().UTC()
-	timestamp := now.Format(time.RFC3339Nano)
+	timestamp := normalize.FormatCanonicalUTC(now)
 
 	type domainAgg struct {
 		domain      string
@@ -764,7 +764,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen,
+					last_seen = CASE WHEN domain_stats.last_seen IS NULL OR domain_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > domain_stats.last_seen THEN excluded.last_seen ELSE domain_stats.last_seen END,
 					rules = CASE WHEN domain_stats.rules IS NULL THEN excluded.rules WHEN LENGTH(domain_stats.rules) > 4000 THEN domain_stats.rules WHEN INSTR(',' || domain_stats.rules || ',', ',' || excluded.rules || ',') > 0 THEN domain_stats.rules ELSE domain_stats.rules || ',' || excluded.rules END,
 					chains = CASE WHEN domain_stats.chains IS NULL THEN excluded.chains WHEN LENGTH(domain_stats.chains) > 4000 THEN domain_stats.chains WHEN INSTR(',' || domain_stats.chains || ',', ',' || excluded.chains || ',') > 0 THEN domain_stats.chains ELSE domain_stats.chains || ',' || excluded.chains END
 			`)
@@ -790,7 +790,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen,
+					last_seen = CASE WHEN ip_stats.last_seen IS NULL OR ip_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > ip_stats.last_seen THEN excluded.last_seen ELSE ip_stats.last_seen END,
 					chains = CASE WHEN ip_stats.chains IS NULL THEN excluded.chains WHEN LENGTH(ip_stats.chains) > 4000 THEN ip_stats.chains WHEN INSTR(',' || ip_stats.chains || ',', ',' || excluded.chains || ',') > 0 THEN ip_stats.chains ELSE ip_stats.chains || ',' || excluded.chains END,
 					rules = CASE WHEN ip_stats.rules IS NULL THEN excluded.rules WHEN LENGTH(ip_stats.rules) > 4000 THEN ip_stats.rules WHEN INSTR(',' || ip_stats.rules || ',', ',' || excluded.rules || ',') > 0 THEN ip_stats.rules ELSE ip_stats.rules || ',' || excluded.rules END
 			`)
@@ -815,7 +815,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN proxy_stats.last_seen IS NULL OR proxy_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > proxy_stats.last_seen THEN excluded.last_seen ELSE proxy_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -839,12 +839,17 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN rule_stats.last_seen IS NULL OR rule_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > rule_stats.last_seen THEN excluded.last_seen ELSE rule_stats.last_seen END
 			`)
 			if err != nil {
 				return err
 			}
-			mapStmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO rule_proxy_map (instance_id, rule, proxy) VALUES (?, ?, ?)`)
+			mapStmt, err := tx.PrepareContext(ctx, `
+				INSERT INTO rule_proxy_map (instance_id, rule, proxy, last_seen)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(instance_id, rule, proxy) DO UPDATE SET
+					last_seen = CASE WHEN rule_proxy_map.last_seen IS NULL OR rule_proxy_map.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > rule_proxy_map.last_seen THEN excluded.last_seen ELSE rule_proxy_map.last_seen END
+			`)
 			if err != nil {
 				_ = ruleStmt.Close()
 				return err
@@ -855,7 +860,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					_ = mapStmt.Close()
 					return err
 				}
-				if _, err := mapStmt.ExecContext(ctx, instanceID, d.rule, d.proxy); err != nil {
+				if _, err := mapStmt.ExecContext(ctx, instanceID, d.rule, d.proxy, timestamp); err != nil {
 					_ = ruleStmt.Close()
 					_ = mapStmt.Close()
 					return err
@@ -896,7 +901,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN rule_chain_traffic.last_seen IS NULL OR rule_chain_traffic.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > rule_chain_traffic.last_seen THEN excluded.last_seen ELSE rule_chain_traffic.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -941,7 +946,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN rule_domain_traffic.last_seen IS NULL OR rule_domain_traffic.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > rule_domain_traffic.last_seen THEN excluded.last_seen ELSE rule_domain_traffic.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -964,7 +969,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN rule_ip_traffic.last_seen IS NULL OR rule_ip_traffic.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > rule_ip_traffic.last_seen THEN excluded.last_seen ELSE rule_ip_traffic.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1031,7 +1036,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN domain_proxy_stats.last_seen IS NULL OR domain_proxy_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > domain_proxy_stats.last_seen THEN excluded.last_seen ELSE domain_proxy_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1054,7 +1059,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN ip_proxy_stats.last_seen IS NULL OR ip_proxy_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > ip_proxy_stats.last_seen THEN excluded.last_seen ELSE ip_proxy_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1098,7 +1103,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN device_stats.last_seen IS NULL OR device_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > device_stats.last_seen THEN excluded.last_seen ELSE device_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1120,7 +1125,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN device_domain_stats.last_seen IS NULL OR device_domain_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > device_domain_stats.last_seen THEN excluded.last_seen ELSE device_domain_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1142,7 +1147,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 					total_upload = total_upload + excluded.total_upload,
 					total_download = total_download + excluded.total_download,
 					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
+					last_seen = CASE WHEN device_ip_stats.last_seen IS NULL OR device_ip_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > device_ip_stats.last_seen THEN excluded.last_seen ELSE device_ip_stats.last_seen END
 			`)
 			if err != nil {
 				return err
@@ -1162,6 +1167,7 @@ func (w *Writer) writeTrafficBatchTx(ctx context.Context, instanceID string, upd
 
 func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, results []CountryUpdate, commitFn func(commit func() error) error) error {
 	now := w.now().UTC()
+	timestamp := normalize.FormatCanonicalUTC(now)
 	type countryBucket struct {
 		timeKey     string
 		country     string
@@ -1253,18 +1259,18 @@ func (w *Writer) writeCountryBatchTx(ctx context.Context, instanceID string, res
 	return w.db.WithWriteTxCommit(ctx, func(tx *sql.Tx) error {
 		cumStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO country_stats (instance_id, country, country_name, continent, total_upload, total_download, total_connections, last_seen)
-			VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(instance_id, country) DO UPDATE SET
 				total_upload = total_upload + excluded.total_upload,
 				total_download = total_download + excluded.total_download,
 				total_connections = total_connections + excluded.total_connections,
-				last_seen = CURRENT_TIMESTAMP
+				last_seen = CASE WHEN country_stats.last_seen IS NULL OR country_stats.last_seen < '0000-01-01T00:00:00.000000000Z' OR excluded.last_seen > country_stats.last_seen THEN excluded.last_seen ELSE country_stats.last_seen END
 		`)
 		if err != nil {
 			return err
 		}
 		for _, item := range cumMap {
-			if _, err := cumStmt.ExecContext(ctx, instanceID, item.country, item.countryName, item.continent, item.upload, item.download, item.connections); err != nil {
+			if _, err := cumStmt.ExecContext(ctx, instanceID, item.country, item.countryName, item.continent, item.upload, item.download, item.connections, timestamp); err != nil {
 				_ = cumStmt.Close()
 				return fmt.Errorf("upsert country_stats: %w", err)
 			}

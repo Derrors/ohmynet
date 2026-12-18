@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/traffic/importer"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	_ "modernc.org/sqlite"
 )
@@ -92,8 +93,11 @@ func TestImportNekoReadOnlyAtomicAndForceGuard(t *testing.T) {
 	if rep.HourlyUpload != 1000 || rep.HourlyDownload != 5000 || rep.HourlyConnections != 3 {
 		t.Fatalf("unexpected hourly totals: %+v", rep)
 	}
-	if rep.TableRows["geoip_cache"] != 1 || rep.TableRows["asn_cache"] != 1 || rep.TableRows["domain_stats"] != 1 {
+	if rep.TableRows["geoip_cache"] != 1 || rep.TableRows["domain_stats"] != 1 {
 		t.Fatalf("unexpected table counts: %+v", rep.TableRows)
+	}
+	if _, hasASNKey := rep.TableRows["asn_cache"]; hasASNKey {
+		t.Fatalf("retired asn_cache must not appear in import report TableRows: %+v", rep.TableRows)
 	}
 	if !strings.Contains(rep.FormatSummary(), "instance_id=inst-import-1") {
 		t.Fatalf("unexpected summary output: %s", rep.FormatSummary())
@@ -284,13 +288,7 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 	// 预置目标库中 203.0.113.10 的更新缓存值（与源库的 Seattle / Example Org 不同）。
 	if _, err := dstDB.WriteDB().Exec(`
 		INSERT INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name, queried_at)
-		VALUES ('203.0.113.10', 'JP', 'Japan', 'Tokyo', 'AS64511', 'Local Newer Org', 'newer.example.com', 'AS', 'Asia', '2026-12-10T00:00:00Z')
-	`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dstDB.WriteDB().Exec(`
-		INSERT INTO asn_cache (ip, asn, org, queried_at)
-		VALUES ('203.0.113.10', 'AS64511', 'Local Newer Org', '2026-12-10T00:00:00Z')
+		VALUES ('203.0.113.10', 'JP', 'Japan', 'Tokyo', 'AS64511', 'Local Newer Org', 'newer.example.com', 'AS', 'Asia', '2026-12-10T00:00:00.000000000Z')
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +309,7 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 	}
 	releaseLock()
 
-	// 2. 释放锁后导入成功，且既有 geoip_cache / asn_cache 未被覆盖。
+	// 2. 释放锁后导入成功，且既有 geoip_cache 未被覆盖。
 	rep, err := importer.ImportNeko(ctx, dstDB, importer.Options{
 		FromPath:   srcPath,
 		BackendID:  1,
@@ -320,16 +318,12 @@ func TestImportNekoPreservesExistingGeoCacheAndRefusesRunningServer(t *testing.T
 	if err != nil {
 		t.Fatalf("ImportNeko after lock release failed: %v", err)
 	}
-	if rep.TableRows["geoip_cache"] != 0 || rep.TableRows["asn_cache"] != 0 {
-		t.Fatalf("expected 0 overwritten cache rows with INSERT OR IGNORE, got geoip=%d asn=%d",
-			rep.TableRows["geoip_cache"], rep.TableRows["asn_cache"])
+	if rep.TableRows["geoip_cache"] != 0 {
+		t.Fatalf("expected 0 overwritten cache rows with INSERT OR IGNORE, got geoip=%d", rep.TableRows["geoip_cache"])
 	}
 
 	var city, asnOrg string
-	if err := dstDB.ReadDB().QueryRow(`SELECT city FROM geoip_cache WHERE ip = '203.0.113.10'`).Scan(&city); err != nil {
-		t.Fatal(err)
-	}
-	if err := dstDB.ReadDB().QueryRow(`SELECT org FROM asn_cache WHERE ip = '203.0.113.10'`).Scan(&asnOrg); err != nil {
+	if err := dstDB.ReadDB().QueryRow(`SELECT city, as_name FROM geoip_cache WHERE ip = '203.0.113.10'`).Scan(&city, &asnOrg); err != nil {
 		t.Fatal(err)
 	}
 	if city != "Tokyo" || asnOrg != "Local Newer Org" {
@@ -440,5 +434,178 @@ func TestImportNekoStatConsistencyRetryExclusiveLockAndDataDirStaging(t *testing
 		if strings.HasPrefix(name, ".import-tmp-") {
 			t.Fatalf("leftover staging dir %q found in target dir after failed import", name)
 		}
+	}
+}
+
+// TestImportNekoASNBackfillWithoutASNTableAndTimestampGrace 验证：
+// 1. 源库含旧 asn_cache 时：仅补齐新导入 geoip_cache 行的缺失 ASN/as_name，不覆盖源库已有值或目标已有缓存，
+//    不为纯 ASN 行制造 geoip_cache 记录，也不计入导入行数；
+// 2. 源库无 asn_cache 时也能正常导入；
+// 3. 源库含旧版无 last_seen 的 rule_proxy_map 与混合格式/NULL/损坏时间：合法时间保留原语义规整为规范 UTC，
+//    缺失/NULL/损坏时间赋予导入时刻宽限，且全部累计/时序流量计数与源库完全一致。
+func TestImportNekoASNBackfillWithoutASNTableAndTimestampGrace(t *testing.T) {
+	ctx := context.Background()
+	importNow := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+	wantGrace := normalize.FormatCanonicalUTC(importNow)
+
+	// 场景 A：源库含 asn_cache、无 last_seen 的 rule_proxy_map 以及混合/缺失/损坏时间
+	srcWithASN := filepath.Join(t.TempDir(), "neko-with-asn.db")
+	rawA, err := sql.Open("sqlite", srcWithASN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE hourly_stats (backend_id INTEGER, hour TEXT, upload INTEGER, download INTEGER, connections INTEGER, PRIMARY KEY (backend_id, hour))`,
+		`CREATE TABLE domain_stats (backend_id INTEGER, domain TEXT, ips TEXT, total_upload INTEGER, total_download INTEGER, total_connections INTEGER, last_seen TEXT, rules TEXT, chains TEXT, PRIMARY KEY (backend_id, domain))`,
+		`CREATE TABLE rule_proxy_map (backend_id INTEGER, rule TEXT, proxy TEXT, PRIMARY KEY (backend_id, rule, proxy))`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT, queried_at TEXT)`,
+		`CREATE TABLE asn_cache (ip TEXT PRIMARY KEY, asn TEXT, org TEXT, queried_at TEXT)`,
+
+		`INSERT INTO hourly_stats VALUES (1, '2026-06-01T10:00:00', 500, 800, 4)`,
+		`INSERT INTO domain_stats VALUES (1, 'space.example.com', '192.0.2.1', 200, 300, 2, '2026-06-01 10:15:30', 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO domain_stats VALUES (1, 'tz.example.com', '192.0.2.2', 100, 200, 1, '2026-06-02T18:00:00+08:00', 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO domain_stats VALUES (1, 'null.example.com', '192.0.2.3', 100, 150, 1, NULL, 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO domain_stats VALUES (1, 'bad.example.com', '192.0.2.4', 100, 150, 1, 'not-a-date', 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO rule_proxy_map VALUES (1, 'Proxy', 'NodeA'), (1, 'Proxy', 'NodeB')`,
+
+		// GeoIP A：缺失 asn/as_name -> 从 asn_cache 回填；queried_at 使用空格格式保留语义
+		`INSERT INTO geoip_cache VALUES ('192.0.2.1', 'US', 'United States', 'Denver', '', '', '', 'NA', 'North America', '2026-05-01 07:00:00')`,
+		`INSERT INTO asn_cache VALUES ('192.0.2.1', 'AS64501', 'Backfill ISP', '2026-06-01 00:00:00')`,
+		// GeoIP B：已有有效 asn/as_name -> 不被 asn_cache 覆写
+		`INSERT INTO geoip_cache VALUES ('192.0.2.2', 'DE', 'Germany', 'Berlin', 'AS64502', 'Keep Source ISP', 'source.example.com', 'EU', 'Europe', '2026-05-02T07:00:00Z')`,
+		`INSERT INTO asn_cache VALUES ('192.0.2.2', 'AS64999', 'Wrong ISP', '2026-06-01 00:00:00')`,
+		// GeoIP C：目标库已存在 -> INSERT OR IGNORE 绝不覆写
+		`INSERT INTO geoip_cache VALUES ('192.0.2.3', 'FR', 'France', 'Paris', '', '', '', 'EU', 'Europe', '2026-05-03 07:00:00')`,
+		`INSERT INTO asn_cache VALUES ('192.0.2.3', 'AS64503', 'Source Ignored ISP', '2026-06-01 00:00:00')`,
+		// 纯 ASN 行（源 geoip_cache 无此 IP）-> 不得导入，不得计数
+		`INSERT INTO asn_cache VALUES ('192.0.2.99', 'AS64599', 'ASN Only ISP', '2026-06-01 00:00:00')`,
+	} {
+		if _, err := rawA.Exec(stmt); err != nil {
+			rawA.Close()
+			t.Fatalf("seed srcWithASN %q: %v", stmt, err)
+		}
+	}
+	_ = rawA.Close()
+
+	dstDB, err := storage.OpenWithClock(filepath.Join(t.TempDir(), "traffic.db"), func() time.Time { return importNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstDB.Close()
+
+	// 预置目标库 192.0.2.3 的现有缓存，确保不被导入覆写
+	if _, err := dstDB.WriteDB().Exec(`
+		INSERT INTO geoip_cache (ip, country, country_name, city, asn, as_name, as_domain, continent, continent_name, queried_at)
+		VALUES ('192.0.2.3', 'JP', 'Japan', 'Osaka', 'AS64588', 'Existing Target ISP', 'target.example.com', 'AS', 'Asia', '2026-12-17T00:00:00.000000000Z')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcWithASN,
+		BackendID:  1,
+		InstanceID: "inst-a",
+		Now:        func() time.Time { return importNow },
+	})
+	if err != nil {
+		t.Fatalf("ImportNeko (with asn_cache) failed: %v", err)
+	}
+	// geoip_cache 只应计入新插入的 2 行（.1 和 .2）；.3 被忽略、.99 纯 ASN 行不被采用也不计数
+	if rep.TableRows["geoip_cache"] != 2 {
+		t.Fatalf("expected geoip_cache imported=2, got %d (report=%+v)", rep.TableRows["geoip_cache"], rep.TableRows)
+	}
+	if rep.TableRows["rule_proxy_map"] != 2 || rep.TableRows["domain_stats"] != 4 || rep.TableRows["hourly_stats"] != 1 {
+		t.Fatalf("unexpected imported table counts: %+v", rep.TableRows)
+	}
+	if rep.TotalRows != 9 || rep.HourlyUpload != 500 || rep.HourlyDownload != 800 || rep.DomainUpload != 500 || rep.DomainDownload != 800 {
+		t.Fatalf("unexpected import totals: %+v", rep)
+	}
+	if _, exists := rep.TableRows["asn_cache"]; exists {
+		t.Fatalf("retired asn_cache must not appear in report")
+	}
+
+	// 验证 geoip_cache 精确语义
+	var c1, asn1, org1, q1 string
+	if err := dstDB.ReadDB().QueryRow(`SELECT country, asn, as_name, CAST(queried_at AS TEXT) FROM geoip_cache WHERE ip='192.0.2.1'`).Scan(&c1, &asn1, &org1, &q1); err != nil {
+		t.Fatal(err)
+	}
+	if c1 != "US" || asn1 != "AS64501" || org1 != "Backfill ISP" || q1 != "2026-05-01T07:00:00.000000000Z" {
+		t.Fatalf("unexpected backfilled geoip row .1: country=%q asn=%q org=%q q=%q", c1, asn1, org1, q1)
+	}
+	var asn2, org2 string
+	if err := dstDB.ReadDB().QueryRow(`SELECT asn, as_name FROM geoip_cache WHERE ip='192.0.2.2'`).Scan(&asn2, &org2); err != nil {
+		t.Fatal(err)
+	}
+	if asn2 != "AS64502" || org2 != "Keep Source ISP" {
+		t.Fatalf("source geoip ASN overwritten by asn_cache: asn=%q org=%q", asn2, org2)
+	}
+	var city3, org3 string
+	if err := dstDB.ReadDB().QueryRow(`SELECT city, as_name FROM geoip_cache WHERE ip='192.0.2.3'`).Scan(&city3, &org3); err != nil {
+		t.Fatal(err)
+	}
+	if city3 != "Osaka" || org3 != "Existing Target ISP" {
+		t.Fatalf("existing target geoip overwritten: city=%q org=%q", city3, org3)
+	}
+	var cnt99 int
+	if err := dstDB.ReadDB().QueryRow(`SELECT COUNT(*) FROM geoip_cache WHERE ip='192.0.2.99'`).Scan(&cnt99); err != nil || cnt99 != 0 {
+		t.Fatalf("ASN-only IP 192.0.2.99 must NOT be inserted into geoip_cache, got %d", cnt99)
+	}
+
+	// 验证混合时间规整与缺失/NULL/损坏/rule_proxy_map 宽限
+	wantDomTS := map[string]string{
+		"space.example.com": "2026-06-01T10:15:30.000000000Z",
+		"tz.example.com":    "2026-06-02T10:00:00.000000000Z",
+		"null.example.com":  wantGrace,
+		"bad.example.com":   wantGrace,
+	}
+	for dom, want := range wantDomTS {
+		var got string
+		if err := dstDB.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM domain_stats WHERE instance_id='inst-a' AND domain=?`, dom).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("imported domain %s last_seen=%q, want %q", dom, got, want)
+		}
+	}
+	for _, proxy := range []string{"NodeA", "NodeB"} {
+		var got string
+		if err := dstDB.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id='inst-a' AND rule='Proxy' AND proxy=?`, proxy).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != wantGrace {
+			t.Fatalf("imported rule_proxy_map %s last_seen=%q, want import grace %q", proxy, got, wantGrace)
+		}
+	}
+
+	// 场景 B：源库完全没有 asn_cache 表时也正常导入
+	srcNoASN := filepath.Join(t.TempDir(), "neko-no-asn.db")
+	rawB, err := sql.Open("sqlite", srcNoASN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE domain_stats (backend_id INTEGER, domain TEXT, ips TEXT, total_upload INTEGER, total_download INTEGER, total_connections INTEGER, last_seen TEXT, rules TEXT, chains TEXT, PRIMARY KEY (backend_id, domain))`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT, queried_at TEXT)`,
+		`INSERT INTO domain_stats VALUES (2, 'noasn.example.com', '198.51.100.1', 42, 84, 1, '2026-07-01T00:00:00Z', 'DIRECT', 'DIRECT')`,
+		`INSERT INTO geoip_cache VALUES ('198.51.100.1', 'SG', 'Singapore', 'Singapore', 'AS64550', 'SG Org', 'sg.example.com', 'AS', 'Asia', '2026-07-01 00:00:00')`,
+	} {
+		if _, err := rawB.Exec(stmt); err != nil {
+			rawB.Close()
+			t.Fatalf("seed srcNoASN %q: %v", stmt, err)
+		}
+	}
+	_ = rawB.Close()
+
+	repB, err := importer.ImportNeko(ctx, dstDB, importer.Options{
+		FromPath:   srcNoASN,
+		BackendID:  2,
+		InstanceID: "inst-b",
+		Now:        func() time.Time { return importNow },
+	})
+	if err != nil {
+		t.Fatalf("ImportNeko (without asn_cache) failed: %v", err)
+	}
+	if repB.TableRows["domain_stats"] != 1 || repB.TableRows["geoip_cache"] != 1 || repB.DomainUpload != 42 || repB.DomainDownload != 84 {
+		t.Fatalf("unexpected import without asn_cache: %+v", repB)
 	}
 }

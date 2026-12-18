@@ -4,7 +4,9 @@ package normalize_test
 
 import (
 	"context"
+	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
@@ -224,4 +226,103 @@ func TestCleanupMisattributedRuleNamesPortedFromNekoMaster(t *testing.T) {
 			t.Fatalf("expected dominant group FallbackGroup, got %q", gotRule)
 		}
 	})
+
+	t.Run("merges rule_proxy_map and rule tables keeping newer valid last_seen across mixed formats", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// 构造误归属规则与目标规则并存的混合时间格式与损坏时间：
+		// - rule_proxy_map (Media Group, HK 01) 已有旧时间，而误归属行有带时区偏移的较新时间 -> 合并后取较新合法时间；
+		// - rule_proxy_map (Media Group, JP 01) 已有较新时间，而误归属行时间为损坏文本 -> 保留目标行合法时间；
+		// - rule_stats 混合 SQLite 空格格式与 RFC3339Nano -> 合并后取较新规范 UTC。
+		seedChainRow(t, db, "RuleSet(OpenAI)", groupChain, 100, 200, 3)
+		_, err = db.WriteDB().Exec(`
+			INSERT INTO rule_stats (instance_id, rule, final_proxy, total_upload, total_download, total_connections, last_seen)
+			VALUES (?, 'RuleSet(OpenAI)', 'HK 01', 100, 200, 3, '2026-06-02 15:00:00'),
+			       (?, 'Media Group', 'HK 01', 10, 20, 1, '2026-06-02T14:00:00Z')
+		`, testInstanceID, testInstanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.WriteDB().Exec(`
+			INSERT INTO rule_proxy_map (instance_id, rule, proxy, last_seen)
+			VALUES (?, 'RuleSet(OpenAI)', 'HK 01', '2026-06-05T20:00:00+08:00'),
+			       (?, 'Media Group', 'HK 01', '2026-06-05 11:00:00'),
+			       (?, 'RuleSet(OpenAI)', 'JP 01', 'not-a-timestamp'),
+			       (?, 'Media Group', 'JP 01', '2026-06-04T09:00:00Z'),
+			       (?, 'RuleSet(OpenAI)', 'SG 01', '2026-06-03 08:30:00')
+		`, testInstanceID, testInstanceID, testInstanceID, testInstanceID, testInstanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := normalize.CleanupMisattributedRuleNames(ctx, db.WriteDB()); err != nil {
+			t.Fatal(err)
+		}
+
+		var ruleTS sql.NullString
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_stats WHERE instance_id=? AND rule='Media Group'`, testInstanceID).Scan(&ruleTS); err != nil {
+			t.Fatal(err)
+		}
+		if ruleTS.String != "2026-06-02T15:00:00.000000000Z" {
+			t.Fatalf("rule_stats merged last_seen = %q, want 2026-06-02T15:00:00.000000000Z", ruleTS.String)
+		}
+
+		wantProxyTS := map[string]string{
+			"HK 01": "2026-06-05T12:00:00.000000000Z", // +08:00 20:00 == UTC 12:00 > UTC 11:00
+			"JP 01": "2026-06-04T09:00:00.000000000Z", // 损坏时间不覆盖已有合法时间
+			"SG 01": "2026-06-03T08:30:00.000000000Z", // 无冲突行规整为规范 UTC
+		}
+		for proxy, want := range wantProxyTS {
+			var got sql.NullString
+			if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id=? AND rule='Media Group' AND proxy=?`, testInstanceID, proxy).Scan(&got); err != nil {
+				t.Fatalf("query rule_proxy_map %s: %v", proxy, err)
+			}
+			if got.String != want {
+				t.Fatalf("rule_proxy_map proxy=%s last_seen=%q, want %q", proxy, got.String, want)
+			}
+		}
+		var leftover int
+		if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM rule_proxy_map WHERE rule='RuleSet(OpenAI)'`).Scan(&leftover); err != nil || leftover != 0 {
+			t.Fatalf("expected 0 leftover misattributed rule_proxy_map rows, got %d (err=%v)", leftover, err)
+		}
+	})
+}
+
+func TestCanonicalUTCTimestampParsingAndOrdering(t *testing.T) {
+	grace := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		raw       string
+		want      string
+		wantGrace bool
+	}{
+		{"2026-06-01 12:30:45", "2026-06-01T12:30:45.000000000Z", false},
+		{"2026-06-01T20:30:45+08:00", "2026-06-01T12:30:45.000000000Z", false},
+		{"2026-06-01T12:30:45Z", "2026-06-01T12:30:45.000000000Z", false},
+		{"2026-06-01T12:30:45.5Z", "2026-06-01T12:30:45.500000000Z", false},
+		{"2026-06-01T12:30:45.000000001Z", "2026-06-01T12:30:45.000000001Z", false},
+		{"", "2026-12-18T12:00:00.000000000Z", true},
+		{"not-a-timestamp", "2026-12-18T12:00:00.000000000Z", true},
+	}
+	for _, tc := range cases {
+		got, usedGrace := normalize.NormalizeTimestampOrGrace(tc.raw, grace)
+		if got != tc.want || usedGrace != tc.wantGrace {
+			t.Errorf("NormalizeTimestampOrGrace(%q) = (%q, %v), want (%q, %v)", tc.raw, got, usedGrace, tc.want, tc.wantGrace)
+		}
+		if !normalize.IsCanonicalUTC(got) {
+			t.Errorf("result %q is not canonical UTC", got)
+		}
+	}
+
+	// 验证纳秒级字典序严格单调（避免无补零 RFC3339Nano 中 'Z' > '.' 导致的比较错误）。
+	t0 := normalize.FormatCanonicalUTC(time.Date(2026, 6, 1, 12, 30, 45, 0, time.UTC))
+	t1 := normalize.FormatCanonicalUTC(time.Date(2026, 6, 1, 12, 30, 45, 1, time.UTC))
+	t5 := normalize.FormatCanonicalUTC(time.Date(2026, 6, 1, 12, 30, 45, 500_000_000, time.UTC))
+	if !(t0 < t1 && t1 < t5) {
+		t.Fatalf("canonical UTC strings not strictly ordered: %q < %q < %q", t0, t1, t5)
+	}
 }

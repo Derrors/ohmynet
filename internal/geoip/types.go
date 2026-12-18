@@ -147,10 +147,28 @@ type Status struct {
 	AutoDownload     bool     `json:"auto_download"`
 }
 
+// CacheEntry 表示一条带写入时间戳的 GeoIP 持久缓存条目（用于按 IP 合并后的批量落盘）。
+type CacheEntry struct {
+	IP        string
+	Location  *Location
+	QueriedAt time.Time
+}
+
 // CacheStore 定义 GeoIP 与 ASN 持久化缓存接口（由 traffic.db 实现，解耦包依赖）。
 type CacheStore interface {
 	GetGeoIPCache(ctx context.Context, ip string) (*Location, error)
 	SaveGeoIPCache(ctx context.Context, ip string, loc *Location) error
+}
+
+// BatchCacheStore 为可选扩展接口：支持按批单事务写入 GeoIP 持久缓存。
+type BatchCacheStore interface {
+	CacheStore
+	SaveGeoIPCacheBatch(ctx context.Context, entries []CacheEntry) error
+}
+
+// PrunableCacheStore 为可选扩展接口：支持按年龄与条目上限分批清理 GeoIP 持久缓存。
+type PrunableCacheStore interface {
+	PruneGeoIPCache(ctx context.Context, cutoff time.Time, maxEntries int) (expiredDeleted int64, evictedDeleted int64, err error)
 }
 
 // SecretResolver 按需从密钥库解析 MaxMind License Key（不直接查 secrets 表）。

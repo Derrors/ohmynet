@@ -240,7 +240,7 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 		tsMS = time.Now().UTC().UnixMilli()
 	}
 	t := time.UnixMilli(tsMS).UTC()
-	iso := t.Format(time.RFC3339Nano)
+	iso := normalize.FormatCanonicalUTC(t)
 	minuteSec := t.Truncate(time.Minute).Unix()
 
 	chains := normalize.NormalizeChains(meta.Chains)
@@ -506,7 +506,7 @@ func (s *Store) RecordCountryTraffic(instanceID string, loc *geoip.Location, upl
 	if continent == "" {
 		continent = "Unknown"
 	}
-	iso := time.UnixMilli(tsMS).UTC().Format(time.RFC3339Nano)
+	iso := normalize.FormatCanonicalUTC(time.UnixMilli(tsMS))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

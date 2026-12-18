@@ -460,7 +460,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		defaultMMDBDir = filepath.Join(cfg.DataRootDir, defaultMMDBSubdir)
 	}
 
-	db, err := storage.Open(dbPath)
+	db, err := storage.OpenWithClock(dbPath, clock)
 	if err != nil {
 		return nil, fmt.Errorf("open traffic.db: %w", err)
 	}

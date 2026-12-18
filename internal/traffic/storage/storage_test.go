@@ -3,12 +3,15 @@ package storage_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Derrors/ohmynet/internal/geoip"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 )
 
@@ -54,7 +57,7 @@ func TestTrafficDBWALSchemaVersionAndGeoCache(t *testing.T) {
 		}
 	}
 
-	// 3. 验证 geoip_cache 与 asn_cache 读写和批量查询
+	// 3. 验证 geoip_cache 读写和批量查询，且已退役的 asn_cache 不再存在
 	ctx := context.Background()
 	loc := &geoip.Location{
 		Country:       "US",
@@ -77,9 +80,9 @@ func TestTrafficDBWALSchemaVersionAndGeoCache(t *testing.T) {
 	if err != nil || len(batch) != 1 || batch["8.8.8.8"].ASName != "Google LLC" {
 		t.Fatalf("unexpected batch cache: %+v err=%v", batch, err)
 	}
-	var asnOrg string
-	if err := db.ReadDB().QueryRow(`SELECT org FROM asn_cache WHERE ip = '8.8.8.8'`).Scan(&asnOrg); err != nil || asnOrg != "Google LLC" {
-		t.Fatalf("expected asn_cache populated, got %q err=%v", asnOrg, err)
+	var retiredName string
+	if err := db.ReadDB().QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='asn_cache'`).Scan(&retiredName); err == nil {
+		t.Fatalf("retired table asn_cache must NOT exist in traffic.db")
 	}
 
 	// 4. 关闭后重开应幂等通过迁移且数据保留
@@ -204,12 +207,12 @@ func TestSchemaV1ToV2UpgradePreservesExistingDataAndRejectsNewerSchema(t *testin
 
 	db, err := storage.Open(dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v1 -> v2 failed: %v", err)
+		t.Fatalf("upgrade v1 -> v%d failed: %v", storage.CurrentSchemaVersion, err)
 	}
 	ver, err := db.SchemaVersion()
-	if err != nil || ver != 2 {
+	if err != nil || ver != storage.CurrentSchemaVersion {
 		db.Close()
-		t.Fatalf("upgraded schema version = %d (err=%v), want 2", ver, err)
+		t.Fatalf("upgraded schema version = %d (err=%v), want %d", ver, err, storage.CurrentSchemaVersion)
 	}
 
 	var metaVal string
@@ -237,15 +240,16 @@ func TestSchemaV1ToV2UpgradePreservesExistingDataAndRejectsNewerSchema(t *testin
 		}
 	}
 
-	if _, err := db.WriteDB().Exec(`PRAGMA user_version = 3`); err != nil {
+	futureVer := storage.CurrentSchemaVersion + 1
+	if _, err := db.WriteDB().Exec(fmt.Sprintf(`PRAGMA user_version = %d`, futureVer)); err != nil {
 		db.Close()
-		t.Fatalf("set user_version=3: %v", err)
+		t.Fatalf("set user_version=%d: %v", futureVer, err)
 	}
 	_ = db.Close()
 
 	if dbFuture, err := storage.Open(dbPath); err == nil {
 		_ = dbFuture.Close()
-		t.Fatalf("expected storage.Open to reject newer schema version 3")
+		t.Fatalf("expected storage.Open to reject newer schema version %d", futureVer)
 	}
 }
 
@@ -358,4 +362,262 @@ func TestTrafficDBIncrementalAutoVacuumAndOptimizedIndexes(t *testing.T) {
 			t.Errorf("retention query on %s did not use %s: plan=%s", tc.table, tc.wantIdx, joined)
 		}
 	}
+}
+
+// TestSchemaV2ToV3UpgradeASNRetirementGraceAndGeoIPBatchPrune 验证：
+// 1. 完整 v2 数据库升级到 v3 后：asn_cache 退役删除，仅对已有 geoip_cache 缺字段行回填非空 ASN/as_name，
+//    不覆盖既有有效值、不刷新 queried_at、不为纯 ASN 行虚构 geoip_cache；
+// 2. rule_proxy_map 新增 last_seen 并获得一次性迁移宽限；13 张累计表与 geoip_cache 保留旧合法时间语义
+//    （兼容 SQLite 空格格式、RFC3339Nano、带时区偏移），NULL/空/损坏时间获得一次性宽限且重复打开不延长；
+// 3. 迁移不顺便按年龄删行，全部累计与时序数值不变；
+// 4. SaveGeoIPCacheBatch 单事务合并去重且不让旧批覆写较新有效值；PruneGeoIPCache 先清严格早于截止点的过期行，
+//    再按 (queried_at ASC, ip ASC) 确定性淘汰超限条目；所有清理谓词均走对应索引而非全表 SCAN。
+func TestSchemaV2ToV3UpgradeASNRetirementGraceAndGeoIPBatchPrune(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "traffic-v2-full.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw v2 db: %v", err)
+	}
+	v2DDL := []string{
+		`CREATE TABLE traffic_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`CREATE TABLE domain_stats (instance_id TEXT NOT NULL, domain TEXT NOT NULL, ips TEXT, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, rules TEXT, chains TEXT, PRIMARY KEY (instance_id, domain));`,
+		`CREATE TABLE ip_stats (instance_id TEXT NOT NULL, ip TEXT NOT NULL, domains TEXT, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, asn TEXT, geoip TEXT, chains TEXT, rules TEXT, PRIMARY KEY (instance_id, ip));`,
+		`CREATE TABLE proxy_stats (instance_id TEXT NOT NULL, chain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, chain));`,
+		`CREATE TABLE rule_stats (instance_id TEXT NOT NULL, rule TEXT NOT NULL, final_proxy TEXT, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, rule));`,
+		`CREATE TABLE rule_proxy_map (instance_id TEXT NOT NULL, rule TEXT NOT NULL, proxy TEXT NOT NULL, PRIMARY KEY (instance_id, rule, proxy));`,
+		`CREATE TABLE asn_cache (ip TEXT PRIMARY KEY, asn TEXT, org TEXT, queried_at DATETIME DEFAULT CURRENT_TIMESTAMP);`,
+		`CREATE TABLE geoip_cache (ip TEXT PRIMARY KEY, country TEXT, country_name TEXT, city TEXT, asn TEXT, as_name TEXT, as_domain TEXT, continent TEXT, continent_name TEXT, queried_at DATETIME DEFAULT CURRENT_TIMESTAMP);`,
+		`CREATE TABLE country_stats (instance_id TEXT NOT NULL, country TEXT NOT NULL, country_name TEXT, continent TEXT, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, country));`,
+		`CREATE TABLE device_stats (instance_id TEXT NOT NULL, source_ip TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, source_ip));`,
+		`CREATE TABLE device_domain_stats (instance_id TEXT NOT NULL, source_ip TEXT NOT NULL, domain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, source_ip, domain));`,
+		`CREATE TABLE device_ip_stats (instance_id TEXT NOT NULL, source_ip TEXT NOT NULL, ip TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, source_ip, ip));`,
+		`CREATE TABLE hourly_stats (instance_id TEXT NOT NULL, hour TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, hour));`,
+		`CREATE TABLE minute_stats (instance_id TEXT NOT NULL, minute TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, minute));`,
+		`CREATE TABLE minute_dim_stats (instance_id TEXT NOT NULL, minute TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', chain TEXT NOT NULL, rule TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, minute, domain, ip, source_ip, chain, rule));`,
+		`CREATE TABLE minute_country_stats (instance_id TEXT NOT NULL, minute TEXT NOT NULL, country TEXT NOT NULL, country_name TEXT, continent TEXT, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, minute, country));`,
+		`CREATE TABLE hourly_dim_stats (instance_id TEXT NOT NULL, hour TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', chain TEXT NOT NULL, rule TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, hour, domain, ip, source_ip, chain, rule));`,
+		`CREATE TABLE hourly_country_stats (instance_id TEXT NOT NULL, hour TEXT NOT NULL, country TEXT NOT NULL, country_name TEXT, continent TEXT, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, hour, country));`,
+		`CREATE TABLE domain_proxy_stats (instance_id TEXT NOT NULL, domain TEXT NOT NULL, chain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, domain, chain));`,
+		`CREATE TABLE ip_proxy_stats (instance_id TEXT NOT NULL, ip TEXT NOT NULL, chain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, domains TEXT, PRIMARY KEY (instance_id, ip, chain));`,
+		`CREATE TABLE rule_chain_traffic (instance_id TEXT NOT NULL, rule TEXT NOT NULL, chain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, rule, chain));`,
+		`CREATE TABLE rule_domain_traffic (instance_id TEXT NOT NULL, rule TEXT NOT NULL, domain TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, rule, domain));`,
+		`CREATE TABLE rule_ip_traffic (instance_id TEXT NOT NULL, rule TEXT NOT NULL, ip TEXT NOT NULL, total_upload INTEGER DEFAULT 0, total_download INTEGER DEFAULT 0, total_connections INTEGER DEFAULT 0, last_seen DATETIME, PRIMARY KEY (instance_id, rule, ip));`,
+		`CREATE TABLE inbound_route_minute_stats (route_id TEXT NOT NULL, exposure_id TEXT NOT NULL, listener_type TEXT NOT NULL, minute TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, status_2xx INTEGER NOT NULL DEFAULT 0, status_3xx INTEGER NOT NULL DEFAULT 0, status_4xx INTEGER NOT NULL DEFAULT 0, status_5xx INTEGER NOT NULL DEFAULT 0, ws_upgrades INTEGER NOT NULL DEFAULT 0, ws_bytes_in INTEGER NOT NULL DEFAULT 0, ws_bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (route_id, exposure_id, listener_type, minute));`,
+		`CREATE TABLE inbound_route_hourly_stats (route_id TEXT NOT NULL, exposure_id TEXT NOT NULL, listener_type TEXT NOT NULL, hour TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, status_2xx INTEGER NOT NULL DEFAULT 0, status_3xx INTEGER NOT NULL DEFAULT 0, status_4xx INTEGER NOT NULL DEFAULT 0, status_5xx INTEGER NOT NULL DEFAULT 0, ws_upgrades INTEGER NOT NULL DEFAULT 0, ws_bytes_in INTEGER NOT NULL DEFAULT 0, ws_bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (route_id, exposure_id, listener_type, hour));`,
+		`CREATE TABLE inbound_tunnel_minute_stats (server_id TEXT NOT NULL, proxy_name TEXT NOT NULL, proxy_type TEXT NOT NULL, minute TEXT NOT NULL, conns INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (server_id, proxy_name, proxy_type, minute));`,
+		`CREATE TABLE inbound_tunnel_hourly_stats (server_id TEXT NOT NULL, proxy_name TEXT NOT NULL, proxy_type TEXT NOT NULL, hour TEXT NOT NULL, conns INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (server_id, proxy_name, proxy_type, hour));`,
+
+		// 种子数据：包含混合时间格式、极旧时间（迁移期间不应被删除）、NULL、空串、损坏时间及 3 种 asn_cache 情况
+		`INSERT INTO traffic_meta VALUES ('sentinel', 'keep-me');`,
+		`INSERT INTO minute_stats VALUES ('inst-1', '2025-01-01T00:00:00', 111, 222, 3);`,
+		`INSERT INTO hourly_stats VALUES ('inst-1', '2025-01-01T00:00:00', 333, 444, 5);`,
+		`INSERT INTO domain_stats VALUES ('inst-1', 'space.example.com', '192.0.2.1', 100, 200, 2, '2025-02-01 12:30:45', 'Proxy', 'NodeA > Proxy');`,
+		`INSERT INTO domain_stats VALUES ('inst-1', 'tz.example.com', '192.0.2.2', 10, 20, 1, '2026-06-01T20:30:45+08:00', 'Proxy', 'NodeA > Proxy');`,
+		`INSERT INTO domain_stats VALUES ('inst-1', 'null.example.com', '192.0.2.3', 5, 6, 1, NULL, 'Proxy', 'NodeA > Proxy');`,
+		`INSERT INTO domain_stats VALUES ('inst-1', 'corrupt.example.com', '192.0.2.4', 7, 8, 1, 'corrupt-ts', 'Proxy', 'NodeA > Proxy');`,
+		`INSERT INTO country_stats VALUES ('inst-1', 'US', 'United States', 'NA', 1000, 2000, 10, '2025-03-04 05:06:07');`,
+		`INSERT INTO rule_proxy_map VALUES ('inst-1', 'Proxy', 'NodeA'), ('inst-1', 'Proxy', 'NodeB');`,
+		// GeoIP 情况 1：缺 asn/as_name，由 asn_cache 回填，queried_at 保持不变（规整为规范 UTC）
+		`INSERT INTO geoip_cache VALUES ('192.0.2.10', 'US', 'United States', 'Austin', '', '', '', 'NA', 'North America', '2026-05-01 08:00:00');`,
+		`INSERT INTO asn_cache VALUES ('192.0.2.10', 'AS64510', 'Backfilled Org', '2026-06-01 09:00:00');`,
+		// GeoIP 情况 2：已有有效 asn/as_name，绝不被 asn_cache 覆盖，queried_at 不刷新
+		`INSERT INTO geoip_cache VALUES ('192.0.2.20', 'JP', 'Japan', 'Tokyo', 'AS64520', 'Existing Org', 'existing.example.com', 'AS', 'Asia', '2026-05-02T08:00:00+08:00');`,
+		`INSERT INTO asn_cache VALUES ('192.0.2.20', 'AS64999', 'Stale ASN Org', '2026-06-02 09:00:00');`,
+		// GeoIP 情况 3：纯 ASN 行（无 geoip_cache 行），不得虚构 geoip_cache 记录
+		`INSERT INTO asn_cache VALUES ('192.0.2.30', 'AS64530', 'ASN Only Org', '2026-06-03 09:00:00');`,
+		`PRAGMA user_version = 2;`,
+	}
+	for _, stmt := range v2DDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			rawDB.Close()
+			t.Fatalf("seed v2 stmt %q: %v", stmt, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migTime := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	wantGrace := normalize.FormatCanonicalUTC(migTime)
+
+	db, err := storage.OpenWithClock(dbPath, func() time.Time { return migTime })
+	if err != nil {
+		t.Fatalf("upgrade v2 -> v3 failed: %v", err)
+	}
+	ver, err := db.SchemaVersion()
+	if err != nil || ver != storage.CurrentSchemaVersion {
+		db.Close()
+		t.Fatalf("schema version = %d (err=%v), want %d", ver, err, storage.CurrentSchemaVersion)
+	}
+
+	// 1. asn_cache 已退役；geoip_cache 精确回填缺字段且不覆盖已有值、不刷新 queried_at、不虚构纯 ASN 行
+	var asnTbl string
+	if err := db.ReadDB().QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='asn_cache'`).Scan(&asnTbl); err == nil {
+		db.Close()
+		t.Fatal("asn_cache must be dropped in v3")
+	}
+	var geoCount int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM geoip_cache`).Scan(&geoCount); err != nil || geoCount != 2 {
+		db.Close()
+		t.Fatalf("expected exactly 2 geoip_cache rows (no fabricated ASN-only row), got %d (err=%v)", geoCount, err)
+	}
+	var asn1, org1, q1 string
+	if err := db.ReadDB().QueryRow(`SELECT asn, as_name, CAST(queried_at AS TEXT) FROM geoip_cache WHERE ip='192.0.2.10'`).Scan(&asn1, &org1, &q1); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if asn1 != "AS64510" || org1 != "Backfilled Org" || q1 != "2026-05-01T08:00:00.000000000Z" {
+		db.Close()
+		t.Fatalf("unexpected backfilled geoip row: asn=%q org=%q queried_at=%q", asn1, org1, q1)
+	}
+	var asn2, org2, q2 string
+	if err := db.ReadDB().QueryRow(`SELECT asn, as_name, CAST(queried_at AS TEXT) FROM geoip_cache WHERE ip='192.0.2.20'`).Scan(&asn2, &org2, &q2); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if asn2 != "AS64520" || org2 != "Existing Org" || q2 != "2026-05-02T00:00:00.000000000Z" {
+		db.Close()
+		t.Fatalf("existing geoip row was altered: asn=%q org=%q queried_at=%q", asn2, org2, q2)
+	}
+
+	// 2. 验证混合时间规整语义、极旧行未被迁移删除、NULL/损坏/rule_proxy_map 获得一次性宽限
+	wantDomTS := map[string]string{
+		"space.example.com":   "2025-02-01T12:30:45.000000000Z",
+		"tz.example.com":      "2026-06-01T12:30:45.000000000Z",
+		"null.example.com":    wantGrace,
+		"corrupt.example.com": wantGrace,
+	}
+	for dom, want := range wantDomTS {
+		var got string
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM domain_stats WHERE instance_id='inst-1' AND domain=?`, dom).Scan(&got); err != nil {
+			db.Close()
+			t.Fatalf("query domain_stats %s: %v", dom, err)
+		}
+		if got != want {
+			db.Close()
+			t.Fatalf("domain %s last_seen = %q, want %q", dom, got, want)
+		}
+	}
+	var countryTS string
+	if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM country_stats WHERE instance_id='inst-1' AND country='US'`).Scan(&countryTS); err != nil || countryTS != "2025-03-04T05:06:07.000000000Z" {
+		db.Close()
+		t.Fatalf("country_stats last_seen = %q (err=%v)", countryTS, err)
+	}
+	for _, proxy := range []string{"NodeA", "NodeB"} {
+		var rpmTS string
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id='inst-1' AND rule='Proxy' AND proxy=?`, proxy).Scan(&rpmTS); err != nil || rpmTS != wantGrace {
+			db.Close()
+			t.Fatalf("rule_proxy_map %s last_seen = %q (err=%v), want grace %q", proxy, rpmTS, err, wantGrace)
+		}
+	}
+	// 验证累计/时序数值丝毫未变
+	var mUp, hUp, dUp int64
+	_ = db.ReadDB().QueryRow(`SELECT upload FROM minute_stats WHERE instance_id='inst-1'`).Scan(&mUp)
+	_ = db.ReadDB().QueryRow(`SELECT upload FROM hourly_stats WHERE instance_id='inst-1'`).Scan(&hUp)
+	_ = db.ReadDB().QueryRow(`SELECT total_upload FROM domain_stats WHERE instance_id='inst-1' AND domain='space.example.com'`).Scan(&dUp)
+	if mUp != 111 || hUp != 333 || dUp != 100 {
+		db.Close()
+		t.Fatalf("traffic totals changed across v3 migration: minute=%d hourly=%d domain=%d", mUp, hUp, dUp)
+	}
+
+	// 3. 20 天后重复打开不得延长首次迁移赋予的宽限时间
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenTime := migTime.AddDate(0, 0, 20)
+	db2, err := storage.OpenWithClock(dbPath, func() time.Time { return reopenTime })
+	if err != nil {
+		t.Fatalf("reopen v3 db failed: %v", err)
+	}
+	defer db2.Close()
+
+	var afterReopenGrace string
+	if err := db2.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id='inst-1' AND rule='Proxy' AND proxy='NodeA'`).Scan(&afterReopenGrace); err != nil {
+		t.Fatal(err)
+	}
+	if afterReopenGrace != wantGrace {
+		t.Fatalf("reopen extended grace timestamp! got %q, want original %q", afterReopenGrace, wantGrace)
+	}
+
+	// 4. 验证全部 14 张累计/关系表及 geoip_cache 清理查询计划走索引而非全表 SCAN
+	for _, tbl := range storage.CumulativeRetentionTables {
+		wantIdx := "idx_" + tbl + "_last_seen"
+		q := fmt.Sprintf(`EXPLAIN QUERY PLAN SELECT rowid FROM %s WHERE last_seen >= '%s' AND last_seen < '2026-09-01T00:00:00.000000000Z' AND LENGTH(last_seen) = 30 AND SUBSTR(last_seen, 11, 1) = 'T' AND SUBSTR(last_seen, 20, 1) = '.' AND SUBSTR(last_seen, 30, 1) = 'Z' LIMIT 5000`, tbl, normalize.CanonicalUTCMin)
+		plan := explainQueryPlan(t, db2.ReadDB(), q)
+		if !strings.Contains(plan, wantIdx) || strings.Contains(plan, "SCAN "+tbl) {
+			t.Errorf("cumulative retention query on %s must use %s without table scan: %s", tbl, wantIdx, plan)
+		}
+	}
+	geoAgePlan := explainQueryPlan(t, db2.ReadDB(), fmt.Sprintf(`EXPLAIN QUERY PLAN SELECT rowid FROM geoip_cache WHERE queried_at >= '%s' AND queried_at < '2026-09-01T00:00:00.000000000Z' AND LENGTH(queried_at) = 30 AND SUBSTR(queried_at, 11, 1) = 'T' AND SUBSTR(queried_at, 20, 1) = '.' AND SUBSTR(queried_at, 30, 1) = 'Z' LIMIT 5000`, normalize.CanonicalUTCMin))
+	if !strings.Contains(geoAgePlan, "idx_geoip_cache_queried_at") {
+		t.Errorf("geoip_cache age prune query must use idx_geoip_cache_queried_at: %s", geoAgePlan)
+	}
+	geoCapPlan := explainQueryPlan(t, db2.ReadDB(), `EXPLAIN QUERY PLAN SELECT rowid FROM geoip_cache ORDER BY queried_at ASC, ip ASC LIMIT 100`)
+	if !strings.Contains(geoCapPlan, "idx_geoip_cache_queried_at") || strings.Contains(geoCapPlan, "TEMP B-TREE") {
+		t.Errorf("geoip_cache cap eviction query must use covering index without TEMP B-TREE: %s", geoCapPlan)
+	}
+
+	// 5. 验证 SaveGeoIPCacheBatch 合并去重 + 迟到旧批不覆盖较新结果 + PruneGeoIPCache 过期优先与确定性平手淘汰
+	tNew := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tOld := tNew.Add(-40 * 24 * time.Hour)
+	tCutoff := tNew.Add(-30 * 24 * time.Hour)
+	if err := db2.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: "198.51.100.1", Location: &geoip.Location{Country: "US", City: "OldCity"}, QueriedAt: tNew.Add(-time.Hour)},
+		{IP: "198.51.100.1", Location: &geoip.Location{Country: "US", City: "NewCity"}, QueriedAt: tNew},
+		{IP: "198.51.100.2", Location: &geoip.Location{Country: "DE", City: "Expired"}, QueriedAt: tOld},
+		{IP: "198.51.100.3", Location: &geoip.Location{Country: "GB", City: "Boundary"}, QueriedAt: tCutoff},
+		{IP: "198.51.100.4", Location: &geoip.Location{Country: "FR", City: "TieB"}, QueriedAt: tCutoff.Add(time.Hour)},
+		{IP: "198.51.100.5", Location: &geoip.Location{Country: "FR", City: "TieA"}, QueriedAt: tCutoff.Add(time.Hour)},
+	}); err != nil {
+		t.Fatalf("SaveGeoIPCacheBatch: %v", err)
+	}
+	// 迟到的旧批次不得覆写 198.51.100.1 的较新结果
+	if err := db2.SaveGeoIPCacheBatch(ctx, []geoip.CacheEntry{
+		{IP: "198.51.100.1", Location: &geoip.Location{Country: "XX", City: "StaleOverwrite"}, QueriedAt: tNew.Add(-10 * time.Minute)},
+	}); err != nil {
+		t.Fatalf("SaveGeoIPCacheBatch stale: %v", err)
+	}
+	got1, err := db2.GetGeoIPCache(ctx, "198.51.100.1")
+	if err != nil || got1 == nil || got1.City != "NewCity" {
+		t.Fatalf("stale batch overwrote newer geoip entry! got=%+v err=%v", got1, err)
+	}
+
+	// 当前 geoip_cache 有 7 行：2 行 2026-05-01/02 + 198.51.100.2 (40d old) 共 3 行严格早于 tCutoff；
+	// 198.51.100.3 (正好在 tCutoff)、198.51.100.4 & .5 (同时间 tCutoff+1h)、198.51.100.1 (tNew) 共 4 行未过期。
+	// 设置 maxEntries=2：先清 3 条过期，再按 (queried_at ASC, ip ASC) 淘汰 198.51.100.3（最早）和 198.51.100.4（平手 ip 更小），保留 .5 和 .1！
+	expDel, evictDel, err := db2.PruneGeoIPCache(ctx, tCutoff, 2)
+	if err != nil {
+		t.Fatalf("PruneGeoIPCache: %v", err)
+	}
+	if expDel != 3 || evictDel != 2 {
+		t.Fatalf("PruneGeoIPCache = (expired=%d, evicted=%d), want (3, 2)", expDel, evictDel)
+	}
+	rem, err := db2.GetGeoIPCacheBatch(ctx, []string{"198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4", "198.51.100.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rem) != 2 || rem["198.51.100.1"] == nil || rem["198.51.100.5"] == nil {
+		t.Fatalf("unexpected remaining geoip_cache entries after prune: %+v", rem)
+	}
+}
+
+func explainQueryPlan(t *testing.T, db *sql.DB, query string) string {
+	t.Helper()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatalf("EXPLAIN %q: %v", query, err)
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, detail)
+	}
+	return strings.Join(parts, " | ")
 }

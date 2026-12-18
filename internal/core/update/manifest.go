@@ -34,7 +34,7 @@ const (
 	// MaxInflatedArchiveBytes 为解包后总字节数上限（512 MiB，防 gzip/tar 炸弹）。
 	MaxInflatedArchiveBytes int64 = 512 * 1024 * 1024
 	// CurrentTrafficDBSchema 为当前构建支持的 traffic.db PRAGMA user_version。
-	CurrentTrafficDBSchema = 2
+	CurrentTrafficDBSchema = 3
 	// CurrentPBMigration 为当前构建包含的最新 PocketBase 迁移文件数字前缀。
 	CurrentPBMigration = "1700000021"
 	// DefaultUserAgent 为更新出站请求使用的通用 User-Agent（不携带本机隐私信息）。
