@@ -560,6 +560,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		collectors:           make(map[string]*collector.Collector),
 		commitStates:         make(map[string]*instanceCommitState),
 	}
+	svc.favicon.SetProvider(initialSettings.FaviconProvider)
 	svc.ws = newWSServer(svc)
 
 	if cfg.Mihomo != nil {
@@ -840,12 +841,12 @@ func (s *Service) GetFaviconConfig() FaviconConfigView {
 }
 
 // FetchFavicon 按当前配置代理拉取指定域名的网站图标；关闭时直接返回 ErrFaviconDisabled。
+// 通过空 provider 交由 faviconProxy 在单锁内原子绑定当前生效配置与 clearGen，避免关闭竞态回写旧文件。
 func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResult, error) {
-	cfg := s.GetFaviconConfig()
-	if !cfg.Enabled || s.favicon == nil {
+	if s.favicon == nil {
 		return nil, ErrFaviconDisabled
 	}
-	return s.favicon.Fetch(ctx, cfg.Provider, domain)
+	return s.favicon.Fetch(ctx, "", domain)
 }
 
 // GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码）。
@@ -927,8 +928,14 @@ func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in
 	s.settings = norm
 	s.settingsMu.Unlock()
 
-	if norm.FaviconProvider == FaviconProviderOff && s.favicon != nil {
-		s.favicon.ClearCache()
+	if s.favicon != nil {
+		s.favicon.SetProvider(norm.FaviconProvider)
+		if norm.FaviconProvider == FaviconProviderOff {
+			if clearErr := s.favicon.ClearCache(); clearErr != nil {
+				s.logger.Warn("favicon cache clear incomplete; pending clear barrier stays active until filesystem recovers",
+					"error", clearErr)
+			}
+		}
 	}
 
 	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))

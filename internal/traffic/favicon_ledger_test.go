@@ -267,7 +267,7 @@ func TestFaviconLedgerMidWriteFailureLeftoverOrphansAndRestartRecovery(t *testin
 	if files2 != 4 { // keep-a + after-restart = 2 pairs = 4 files
 		t.Fatalf("expected 4 valid files after restart recovery, got %d", files2)
 	}
-	if cached, ok := p2.readDiskCache(FaviconProviderFaviconIM, "keep-a.example.com"); !ok || cached == nil {
+	if cached, ok := p2.readDiskCache(FaviconProviderFaviconIM, "keep-a.example.com", p2.clearGen.Load()); !ok || cached == nil {
 		t.Fatal("expected pre-restart valid entry keep-a to survive recovery")
 	}
 }
@@ -314,7 +314,7 @@ func TestFaviconLedgerParallelReadAndReverifyBeforeExpireDelete(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		go func() {
 			defer wg.Done()
-			res, ok := p.readDiskCache(FaviconProviderFaviconIM, "parallel.example.com")
+			res, ok := p.readDiskCache(FaviconProviderFaviconIM, "parallel.example.com", p.clearGen.Load())
 			if !ok || res == nil || len(res.Data) != len(testValidPNG) {
 				t.Errorf("parallel readDiskCache failed: ok=%v res=%+v", ok, res)
 			}
@@ -333,7 +333,7 @@ func TestFaviconLedgerParallelReadAndReverifyBeforeExpireDelete(t *testing.T) {
 		}
 	}
 
-	res, ok := p.readDiskCache(FaviconProviderFaviconIM, "parallel.example.com")
+	res, ok := p.readDiskCache(FaviconProviderFaviconIM, "parallel.example.com", p.clearGen.Load())
 	if !ok || res == nil || len(res.Data) != len(refreshedPNG) {
 		t.Fatalf("expected re-verified fresh favicon after concurrent replace, got ok=%v res=%+v", ok, res)
 	}
@@ -488,10 +488,10 @@ func TestFaviconLedgerRecoversAfterDirectoryReadError(t *testing.T) {
 	if filesAfter != 2 || bytesAfter > 170 {
 		t.Fatalf("after recovery expected 2 files <= 170B, got files=%d bytes=%d", filesAfter, bytesAfter)
 	}
-	if _, ok := p2.readDiskCache(FaviconProviderFaviconIM, "existing.example.com"); ok {
+	if _, ok := p2.readDiskCache(FaviconProviderFaviconIM, "existing.example.com", p2.clearGen.Load()); ok {
 		t.Fatal("expected older existing.example.com to be evicted once ledger recovered")
 	}
-	if _, ok := p2.readDiskCache(FaviconProviderFaviconIM, "recovered.example.com"); !ok {
+	if _, ok := p2.readDiskCache(FaviconProviderFaviconIM, "recovered.example.com", p2.clearGen.Load()); !ok {
 		t.Fatal("expected recovered.example.com to be cached")
 	}
 }
@@ -549,16 +549,19 @@ func TestFaviconLedgerHandlesRemoveFailureAndPartialClear(t *testing.T) {
 		t.Fatal("expected observable ledgerRemoveFailures > 0")
 	}
 
-	// 2. ClearCache 期间删除失败：绝不将残留文件的目录标记为 ledgerLoaded=true。
-	p.ClearCache()
+	// 2. ClearCache 期间删除失败：返回错误，保留 clearPending=true，绝不将残留文件的目录标记为 ledgerLoaded=true。
+	if err := p.ClearCache(); err == nil {
+		t.Fatal("expected ClearCache to return error when file removal fails")
+	}
 	p.diskMu.RLock()
 	loadedAfterPartialClear := p.ledgerLoaded
+	pendingAfterPartialClear := p.clearPending
 	p.diskMu.RUnlock()
-	if loadedAfterPartialClear {
-		t.Fatal("ClearCache must NOT mark ledgerLoaded=true when file removal failed")
+	if loadedAfterPartialClear || !pendingAfterPartialClear {
+		t.Fatalf("ClearCache failure must keep ledgerLoaded=false and clearPending=true, got loaded=%v pending=%v", loadedAfterPartialClear, pendingAfterPartialClear)
 	}
 
-	// 3. 恢复删除能力后写入新项：自动重扫残留文件并淘汰收敛至 <= 170B。
+	// 3. 恢复删除能力后写入新项：先彻底清除遗留旧文件与待清理标记，再写入 third.example.com（绝不恢复旧缓存）。
 	failRemove.Store(false)
 	advance(time.Minute)
 	p.writeDiskCache(FaviconProviderFaviconIM, "third.example.com", testValidPNG, "image/png", p.clearGen.Load())
@@ -567,7 +570,13 @@ func TestFaviconLedgerHandlesRemoveFailureAndPartialClear(t *testing.T) {
 	if files != 2 || bytesOnDisk > 170 {
 		t.Fatalf("expected ledger recovery to converge disk to 2 files <= 170B, got files=%d bytes=%d", files, bytesOnDisk)
 	}
-	if _, ok := p.readDiskCache(FaviconProviderFaviconIM, "third.example.com"); !ok {
+	if _, ok := p.readDiskCache(FaviconProviderFaviconIM, "first.example.com", p.clearGen.Load()); ok {
+		t.Fatal("old first.example.com must not survive failed ClearCache after recovery")
+	}
+	if _, ok := p.readDiskCache(FaviconProviderFaviconIM, "second.example.com", p.clearGen.Load()); ok {
+		t.Fatal("old second.example.com must not survive failed ClearCache after recovery")
+	}
+	if _, ok := p.readDiskCache(FaviconProviderFaviconIM, "third.example.com", p.clearGen.Load()); !ok {
 		t.Fatal("expected third.example.com retained after recovery")
 	}
 }
@@ -652,6 +661,333 @@ func TestFaviconClearCacheBlocksStaleFailureCooldownWithBarrier(t *testing.T) {
 	if got := upstreamHits.Load(); got != 2 {
 		t.Fatalf("expected 2 upstream requests, got %d", got)
 	}
+}
+
+// TestFaviconFailedClearDoesNotServeOrRestoreOldCacheAndPersistsAcrossRestart 验证：
+//  1. ClearCache 期间目录枚举失败时，返回错误并写入 .clear-pending；故障未解除前旧缓存绝不命中；
+//  2. 目录恢复后即使先写入其他域名，也会先彻底删除旧缓存并清理标记（绝不降级成普通账本重建并承认遗留文件）；
+//  3. 若清理失败后进程重启（重开同目录新实例），新实例识别持久化 .clear-pending 标记，
+//     既不会把旧缓存当作有效命中，也会在恢复后完成清理而不是采纳旧文件。
+func TestFaviconFailedClearDoesNotServeOrRestoreOldCacheAndPersistsAcrossRestart(t *testing.T) {
+	t.Run("failed_clear_dir_enum_blocks_old_reads_and_purges_on_next_write", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:      cacheDir,
+			NetMgr:        netMgr,
+			CacheTTL:      time.Hour,
+			MaxCacheBytes: 10 * 1024, // 远大于两对文件，证明不是靠容量淘汰而是靠待清理机制删除旧文件
+		})
+		defer p.Stop()
+
+		p.writeDiskCache(FaviconProviderFaviconIM, "old-private.example.com", testValidPNG, "image/png", p.clearGen.Load())
+		if _, ok := p.readDiskCache(FaviconProviderFaviconIM, "old-private.example.com", p.clearGen.Load()); !ok {
+			t.Fatal("expected initial cache hit")
+		}
+
+		// 注入目录枚举失败，触发 ClearCache 失败。
+		var failReadDir atomic.Bool
+		failReadDir.Store(true)
+		p.readDirFn = func(dir string) ([]os.DirEntry, error) {
+			if failReadDir.Load() {
+				return nil, errors.New("simulated EACCES on cache dir")
+			}
+			return os.ReadDir(dir)
+		}
+		if err := p.ClearCache(); err == nil {
+			t.Fatal("expected ClearCache error on readDir failure")
+		}
+		// 故障仍在期间读取旧域名：绝不得命中旧缓存。
+		if res, ok := p.readDiskCache(FaviconProviderFaviconIM, "old-private.example.com", p.clearGen.Load()); ok || res != nil {
+			t.Fatalf("old cache hit while clearPending still active: %+v", res)
+		}
+
+		// 目录恢复后先写入另一不同域名：必须先完成彻底清理，再仅写入新域名。
+		failReadDir.Store(false)
+		p.writeDiskCache(FaviconProviderFaviconIM, "other-new.example.com", testValidPNG, "image/png", p.clearGen.Load())
+
+		// 旧域名必须已彻底删除且未恢复进账本，磁盘仅剩 other-new.example.com 一对文件且无 .clear-pending。
+		if res, ok := p.readDiskCache(FaviconProviderFaviconIM, "old-private.example.com", p.clearGen.Load()); ok || res != nil {
+			t.Fatalf("old cache restored after failed clear recovery: %+v", res)
+		}
+		if res, ok := p.readDiskCache(FaviconProviderFaviconIM, "other-new.example.com", p.clearGen.Load()); !ok || res == nil {
+			t.Fatal("expected other-new.example.com cached cleanly")
+		}
+		if _, statErr := os.Stat(filepath.Join(cacheDir, faviconClearMarkerName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected .clear-pending marker removed after recovery, statErr=%v", statErr)
+		}
+		files, _ := assertLedgerMatchesDisk(t, p)
+		if files != 2 {
+			t.Fatalf("expected exactly 2 files (only new domain) after pending clear recovery, got %d", files)
+		}
+	})
+
+	t.Run("failed_clear_persists_marker_across_restart", func(t *testing.T) {
+		for _, mode := range []string{"read_first_after_restart", "write_first_after_restart"} {
+			t.Run(mode, func(t *testing.T) {
+				cacheDir := filepath.Join(t.TempDir(), "favicons")
+				netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+				p1 := newFaviconProxy(FaviconProxyOptions{
+					CacheDir:      cacheDir,
+					NetMgr:        netMgr,
+					CacheTTL:      time.Hour,
+					MaxCacheBytes: 10 * 1024,
+				})
+				p1.writeDiskCache(FaviconProviderFaviconIM, "pre-restart.example.com", testValidPNG, "image/png", p1.clearGen.Load())
+
+				p1.removeFileFn = func(string) error { return errors.New("simulated EBUSY unlink") }
+				if err := p1.ClearCache(); err == nil {
+					t.Fatal("expected ClearCache error on unlink failure")
+				}
+				p1.Stop()
+
+				// 重开新实例：.clear-pending 仍在磁盘上，不得将旧文件当有效缓存或重启后误以为清空成功。
+				p2 := newFaviconProxy(FaviconProxyOptions{
+					CacheDir:      cacheDir,
+					NetMgr:        netMgr,
+					CacheTTL:      time.Hour,
+					MaxCacheBytes: 10 * 1024,
+				})
+				defer p2.Stop()
+
+				if mode == "read_first_after_restart" {
+					if res, ok := p2.readDiskCache(FaviconProviderFaviconIM, "pre-restart.example.com", p2.clearGen.Load()); ok || res != nil {
+						t.Fatalf("restarted instance served pre-clear cache: %+v", res)
+					}
+					files, bytesOnDisk := assertLedgerMatchesDisk(t, p2)
+					if files != 0 || bytesOnDisk != 0 {
+						t.Fatalf("expected restarted read to purge leftover files, got files=%d bytes=%d", files, bytesOnDisk)
+					}
+				} else {
+					p2.writeDiskCache(FaviconProviderFaviconIM, "post-restart.example.com", testValidPNG, "image/png", p2.clearGen.Load())
+					if res, ok := p2.readDiskCache(FaviconProviderFaviconIM, "pre-restart.example.com", p2.clearGen.Load()); ok || res != nil {
+						t.Fatalf("restarted instance restored pre-clear cache on write: %+v", res)
+					}
+					files, _ := assertLedgerMatchesDisk(t, p2)
+					if files != 2 {
+						t.Fatalf("expected only post-restart.example.com (2 files), got %d", files)
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths 使用确定性固定屏障分别覆盖：
+//  1. 读盘路径屏障：请求停在 readDiskCache 期间发生 ClearCache -> 不得认领新代次、不发起上游抓取、磁盘保持 0 文件；
+//  2. 单飞登记屏障：请求停在读盘 miss 之后、登记单飞之前发生 ClearCache -> 不得加入新代次单飞或回写旧结果；
+//  3. 上游抓取屏障：旧请求停在上游期间发生 ClearCache，新请求必须启动独立新代次抓取而不被旧请求污染。
+func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
+	t.Run("clear_while_disk_lookup_pending_rejects_old_publication", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:        cacheDir,
+			NetMgr:          netMgr,
+			CacheTTL:        time.Hour,
+			MaxCacheBytes:   10 * 1024,
+			MaxReqPerMinute: 100,
+			FaviconIMBase:   srv.URL,
+		})
+		defer p.Stop()
+
+		// 先确保 clearMarkerChecked 已就绪（写后清一次），再在目标域名的 readDiskCache 读 .meta 时暂停。
+		if err := p.ClearCache(); err != nil {
+			t.Fatal(err)
+		}
+		targetStem := faviconCacheStem(FaviconProviderFaviconIM, "lookup-race.example.com")
+		lookupEntered := make(chan struct{})
+		releaseLookup := make(chan struct{})
+		var enteredOnce sync.Once
+		p.readFileFn = func(path string) ([]byte, error) {
+			if strings.Contains(path, targetStem+".meta") {
+				enteredOnce.Do(func() { close(lookupEntered) })
+				<-releaseLookup
+			}
+			return os.ReadFile(path)
+		}
+
+		fetchErrCh := make(chan error, 1)
+		go func() {
+			_, err := p.Fetch(context.Background(), FaviconProviderFaviconIM, "lookup-race.example.com")
+			fetchErrCh <- err
+		}()
+
+		select {
+		case <-lookupEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for disk lookup barrier")
+		}
+
+		// 在读盘持 RLock 暂停期间，并发触发 ClearCache（通过 afterClearFailedHook 确认 clearGen 已递增并推进到 diskMu 前）。
+		clearGenBumped := make(chan struct{})
+		p.afterClearFailedHook = func() {
+			close(clearGenBumped)
+		}
+		clearErrCh := make(chan error, 1)
+		go func() {
+			clearErrCh <- p.ClearCache()
+		}()
+		select {
+		case <-clearGenBumped:
+		case <-time.After(2 * time.Second):
+			close(releaseLookup)
+			t.Fatal("timed out waiting for ClearCache to advance clearGen during disk lookup")
+		}
+
+		// 放行读盘（释放 RLock 并返回 miss），等待 ClearCache 与旧请求均完成：
+		// 旧请求必须发现 clearGen 变更而立即拒绝，绝不发上游也不写盘！
+		close(releaseLookup)
+		if cErr := <-clearErrCh; cErr != nil {
+			t.Fatalf("ClearCache during disk lookup: %v", cErr)
+		}
+		err := <-fetchErrCh
+		if !errors.Is(err, ErrFaviconDisabled) {
+			t.Fatalf("expected ErrFaviconDisabled for request invalidated during disk lookup, got %v", err)
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Fatalf("invalidated lookup request must not call upstream, got %d hits", got)
+		}
+		files, bytesOnDisk := assertLedgerMatchesDisk(t, p)
+		if files != 0 || bytesOnDisk != 0 {
+			t.Fatalf("invalidated lookup request published cache files after ClearCache: files=%d bytes=%d", files, bytesOnDisk)
+		}
+	})
+
+	t.Run("clear_between_disk_miss_and_singleflight_register_blocks_joining_new_gen", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testValidPNG)
+		}))
+		defer srv.Close()
+
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:        cacheDir,
+			NetMgr:          netMgr,
+			CacheTTL:        time.Hour,
+			MaxCacheBytes:   10 * 1024,
+			MaxReqPerMinute: 100,
+			FaviconIMBase:   srv.URL,
+		})
+		defer p.Stop()
+
+		missEntered := make(chan struct{})
+		releaseMiss := make(chan struct{})
+		var pauseFirst atomic.Bool
+		pauseFirst.Store(true)
+		p.afterDiskMissHook = func() {
+			if pauseFirst.CompareAndSwap(true, false) {
+				close(missEntered)
+				<-releaseMiss
+			}
+		}
+
+		req1ErrCh := make(chan error, 1)
+		go func() {
+			_, err := p.Fetch(context.Background(), FaviconProviderFaviconIM, "reg-race.example.com")
+			req1ErrCh <- err
+		}()
+		<-missEntered
+
+		if err := p.ClearCache(); err != nil {
+			close(releaseMiss)
+			t.Fatalf("ClearCache during register barrier: %v", err)
+		}
+
+		// 新代次请求独立拉取并成功落盘。
+		res2, err2 := p.Fetch(context.Background(), FaviconProviderFaviconIM, "reg-race.example.com")
+		if err2 != nil || res2 == nil {
+			close(releaseMiss)
+			t.Fatalf("post-clear Fetch failed: res=%+v err=%v", res2, err2)
+		}
+
+		// 放行旧请求：绝不加入新代、不扣配额、直接返回 ErrFaviconDisabled。
+		close(releaseMiss)
+		if err1 := <-req1ErrCh; !errors.Is(err1, ErrFaviconDisabled) {
+			t.Fatalf("expected ErrFaviconDisabled for pre-clear request at registration barrier, got %v", err1)
+		}
+		if got := upstreamHits.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 upstream hit (from post-clear req2 only), got %d", got)
+		}
+		files, _ := assertLedgerMatchesDisk(t, p)
+		if files != 2 {
+			t.Fatalf("expected 2 files from post-clear req2, got %d", files)
+		}
+	})
+
+	t.Run("post_clear_request_does_not_join_pre_clear_upstream_inflight", func(t *testing.T) {
+		oldPNG := testValidPNG
+		newPNG := append(append([]byte(nil), testValidPNG...), 0x01)
+		req1InUpstream := make(chan struct{})
+		releaseReq1 := make(chan struct{})
+		var hits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := hits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			if n == 1 {
+				close(req1InUpstream)
+				<-releaseReq1
+				_, _ = w.Write(oldPNG)
+				return
+			}
+			_, _ = w.Write(newPNG)
+		}))
+		defer srv.Close()
+
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:        cacheDir,
+			NetMgr:          netMgr,
+			CacheTTL:        time.Hour,
+			MaxCacheBytes:   10 * 1024,
+			MaxReqPerMinute: 100,
+			FaviconIMBase:   srv.URL,
+		})
+		defer p.Stop()
+
+		req1Done := make(chan error, 1)
+		go func() {
+			_, err := p.Fetch(context.Background(), FaviconProviderFaviconIM, "upstream-split.example.com")
+			req1Done <- err
+		}()
+		<-req1InUpstream
+
+		if err := p.ClearCache(); err != nil {
+			close(releaseReq1)
+			t.Fatalf("ClearCache: %v", err)
+		}
+
+		// ClearCache 之后的新请求必须立即启动独立新代抓取拿到 newPNG，不得等待或复用旧代 req1。
+		res2, err2 := p.Fetch(context.Background(), FaviconProviderFaviconIM, "upstream-split.example.com")
+		if err2 != nil || res2 == nil || len(res2.Data) != len(newPNG) {
+			close(releaseReq1)
+			t.Fatalf("expected fresh post-clear fetch returning newPNG, got res=%+v err=%v", res2, err2)
+		}
+
+		// 放行旧 req1：不得覆盖磁盘上的 newPNG。
+		close(releaseReq1)
+		if err1 := <-req1Done; err1 != nil {
+			t.Fatalf("req1 error: %v", err1)
+		}
+		cached, ok := p.readDiskCache(FaviconProviderFaviconIM, "upstream-split.example.com", p.clearGen.Load())
+		if !ok || cached == nil || len(cached.Data) != len(newPNG) {
+			t.Fatalf("stale pre-clear req1 overwrote post-clear disk cache: ok=%v res=%+v", ok, cached)
+		}
+	})
 }
 
 func BenchmarkFaviconLedgerSteadyStateWrite(b *testing.B) {
