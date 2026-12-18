@@ -161,16 +161,9 @@ func (s *Service) ImportInstanceConfig(ctx context.Context, actor, ip, instanceI
 		if srcCol, err := txApp.FindCollectionByNameOrId(collections.CollectionProxySources); err == nil {
 			var oldSrcs []*core.Record
 			if err := txApp.RecordQuery(srcCol).Where(dbx.HashExp{"instance": inst.ID}).All(&oldSrcs); err == nil {
-				if snapCol, sErr := txApp.FindCollectionByNameOrId(collections.CollectionProxySnapshots); sErr == nil {
-					for _, osr := range oldSrcs {
-						var oldSnaps []*core.Record
-						if err := txApp.RecordQuery(snapCol).Where(dbx.HashExp{"source": osr.Id}).All(&oldSnaps); err == nil {
-							for _, sn := range oldSnaps {
-								if err := txApp.Delete(sn); err != nil {
-									return err
-								}
-							}
-						}
+				for _, osr := range oldSrcs {
+					if err := s.deleteAllSnapshotsForSource(txApp, osr.Id, true); err != nil {
+						return err
 					}
 				}
 				for _, osr := range oldSrcs {

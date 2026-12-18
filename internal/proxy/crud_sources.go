@@ -121,9 +121,16 @@ func (s *Service) ListSources(ctx context.Context, instanceID string) ([]SourceD
 	if err != nil {
 		return nil, err
 	}
+	snapIDs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		if sid := strings.TrimSpace(r.GetString("last_success_snapshot")); sid != "" {
+			snapIDs = append(snapIDs, sid)
+		}
+	}
+	nodeCounts := s.loadSnapshotNodeCounts(s.app.DB(), snapIDs)
 	out := make([]SourceDTO, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, s.recordToSourceDTO(r))
+		out = append(out, s.recordToSourceDTOWithNodeCount(r, nodeCounts[strings.TrimSpace(r.GetString("last_success_snapshot"))]))
 	}
 	return out, nil
 }
@@ -222,7 +229,17 @@ func (s *Service) CreateSource(ctx context.Context, actor, ip, instanceID string
 }
 
 func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, in SourceInput) (*SourceDTO, error) {
-	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
+	sourceID = strings.TrimSpace(sourceID)
+	rec, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	instID := rec.GetString("instance")
+	lock := s.instanceLock(instID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	rec, err = s.app.FindRecordById(collections.CollectionProxySources, sourceID)
 	if err != nil {
 		return nil, ErrNotFound
 	}
@@ -323,28 +340,39 @@ func (s *Service) UpdateSource(ctx context.Context, actor, ip, sourceID string, 
 }
 
 func (s *Service) DeleteSource(ctx context.Context, actor, ip, sourceID string) error {
-	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
+	sourceID = strings.TrimSpace(sourceID)
+	rec, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID)
 	if err != nil {
 		return ErrNotFound
 	}
 	instID := rec.GetString("instance")
-	name := rec.GetString("name")
-	if col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
-		var snaps []*core.Record
-		if err := s.app.RecordQuery(col).Where(dbx.HashExp{"source": rec.Id}).All(&snaps); err == nil {
-			for _, sn := range snaps {
-				_ = s.app.Delete(sn)
-			}
+	lock := s.instanceLock(instID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	var name string
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		txRec, findErr := txApp.FindRecordById(collections.CollectionProxySources, sourceID)
+		if findErr != nil {
+			return ErrNotFound
 		}
+		name = txRec.GetString("name")
+		if delErr := s.deleteAllSnapshotsForSource(txApp, txRec.Id, true); delErr != nil {
+			return fmt.Errorf("delete proxy snapshots: %w", delErr)
+		}
+		if delErr := txApp.Delete(txRec); delErr != nil {
+			return fmt.Errorf("delete proxy source: %w", delErr)
+		}
+		return nil
+	}); txErr != nil {
+		return txErr
 	}
-	if err := s.app.Delete(rec); err != nil {
-		return fmt.Errorf("delete proxy source: %w", err)
-	}
+
 	s.markInstanceModelChanged(instID)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.delete",
-		Target: rec.Id,
+		Target: sourceID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{"instance_id": instID, "name": name},
 		IP:     ip,
@@ -353,33 +381,26 @@ func (s *Service) DeleteSource(ctx context.Context, actor, ip, sourceID string) 
 }
 
 func (s *Service) ListSourceSnapshots(_ context.Context, sourceID string) ([]SnapshotDTO, error) {
-	if _, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID)); err != nil {
+	sourceID = strings.TrimSpace(sourceID)
+	if _, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID); err != nil {
 		return nil, ErrNotFound
 	}
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
-	if err != nil {
+	var rows []proxySnapshotListRow
+	if err := proxySnapshotListQuery(s.app.DB(), sourceID, proxySnapshotListLimit).All(&rows); err != nil {
 		return nil, err
 	}
-	var recs []*core.Record
-	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"source": strings.TrimSpace(sourceID)}).
-		OrderBy("fetched_at DESC", "created DESC").
-		Limit(50).
-		All(&recs); err != nil {
-		return nil, err
-	}
-	out := make([]SnapshotDTO, 0, len(recs))
-	for _, r := range recs {
+	out := make([]SnapshotDTO, 0, len(rows))
+	for _, r := range rows {
 		out = append(out, SnapshotDTO{
-			ID:            r.Id,
-			Source:        r.GetString("source"),
-			FetchedAt:     r.GetString("fetched_at"),
-			Status:        r.GetString("status"),
-			SHA256:        r.GetString("sha256"),
-			NodeCount:     r.GetInt("node_count"),
-			ParseWarnings: decodeJSONField[[]string](r, "parse_warnings"),
-			Error:         r.GetString("error"),
-			Created:       r.GetString("created"),
+			ID:            r.ID,
+			Source:        r.Source,
+			FetchedAt:     r.FetchedAt,
+			Status:        r.Status,
+			SHA256:        r.SHA256,
+			NodeCount:     r.NodeCount,
+			ParseWarnings: parseSnapshotWarningsJSON(r.ParseWarnings),
+			Error:         r.Error,
+			Created:       r.Created,
 		})
 	}
 	return out, nil
@@ -732,12 +753,11 @@ func (s *Service) loadLatestSnapshotNodes(ctx context.Context, srcRec *core.Reco
 }
 
 func (s *Service) recordToSourceDTO(r *core.Record) SourceDTO {
-	nodeCount := 0
-	if snapID := strings.TrimSpace(r.GetString("last_success_snapshot")); snapID != "" {
-		if snRec, err := s.app.FindRecordById(collections.CollectionProxySnapshots, snapID); err == nil {
-			nodeCount = snRec.GetInt("node_count")
-		}
-	}
+	nodeCount := s.loadSnapshotNodeCount(s.app.DB(), r.GetString("last_success_snapshot"))
+	return s.recordToSourceDTOWithNodeCount(r, nodeCount)
+}
+
+func (s *Service) recordToSourceDTOWithNodeCount(r *core.Record, nodeCount int) SourceDTO {
 	interval := r.GetInt("refresh_interval_sec")
 	if interval <= 0 {
 		interval = DefaultRefreshIntervalSec

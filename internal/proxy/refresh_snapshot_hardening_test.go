@@ -1,0 +1,883 @@
+package proxy_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Derrors/ohmynet/internal/core/collections"
+	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/proxy"
+
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+)
+
+func countSourceSnapshots(t *testing.T, app core.App, sourceID string) int {
+	t.Helper()
+	var n int
+	if err := app.DB().Select("COUNT(*)").
+		From(collections.CollectionProxySnapshots).
+		Where(dbx.HashExp{"source": sourceID}).
+		Row(&n); err != nil {
+		t.Fatalf("count snapshots for %s: %v", sourceID, err)
+	}
+	return n
+}
+
+func countProxyAuditActions(t *testing.T, app core.App, targetID string, actions ...string) int {
+	t.Helper()
+	vals := make([]any, 0, len(actions))
+	for _, a := range actions {
+		vals = append(vals, a)
+	}
+	var n int
+	if err := app.DB().Select("COUNT(*)").
+		From(collections.CollectionAuditLogs).
+		Where(dbx.And(dbx.HashExp{"target": targetID}, dbx.In("action", vals...))).
+		Row(&n); err != nil {
+		t.Fatalf("count audit logs: %v", err)
+	}
+	return n
+}
+
+func TestRefreshSourceDoesNotHoldInstanceLockDuringSlowFetch(t *testing.T) {
+	t.Parallel()
+
+	fetchEntered := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var enterOnce sync.Once
+	var body atomic.Value
+	body.Store(buildFixtureNodesYAML(4, ""))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			enterOnce.Do(func() { close(fetchEntered) })
+			<-releaseFetch
+		}
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	defer srv.Close()
+
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	ids := setupFullAutoApplyHarness(t, h, map[string]string{
+		"subSlow":  srv.URL + "/fast-init",
+		"subOther": srv.URL + "/other",
+	})
+	ctx := context.Background()
+
+	// 将 subSlow 切换至 /slow 屏障 URL，并准备变更内容（4 -> 5 节点，满足自动应用条件）。
+	slowURL := srv.URL + "/slow"
+	if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", ids["subSlow"], proxy.SourceInput{
+		Name:         "subSlow",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          &slowURL,
+		AllowPrivate: boolPtr(true),
+	}); err != nil {
+		t.Fatalf("UpdateSource slow url: %v", err)
+	}
+	body.Store(buildFixtureNodesYAML(5, "-v2"))
+
+	refreshDone := make(chan struct {
+		res *proxy.RefreshResult
+		err error
+	}, 1)
+	go func() {
+		res, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", ids["subSlow"])
+		refreshDone <- struct {
+			res *proxy.RefreshResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	select {
+	case <-fetchEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow fetch to enter barrier")
+	}
+
+	// 下载阻塞期间，同实例的预览、设置变更与其他来源更新必须立即完成，不得被实例锁阻塞。
+	opDone := make(chan error, 1)
+	go func() {
+		if _, err := h.svc.PreviewApply(ctx, h.instanceID); err != nil {
+			opDone <- fmt.Errorf("PreviewApply blocked/failed: %w", err)
+			return
+		}
+		autoOff := false
+		if _, err := h.svc.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.InstanceSettingsInput{
+			AutoApplySubscriptions: &autoOff,
+		}); err != nil {
+			opDone <- fmt.Errorf("ApplyInstanceSettings blocked/failed: %w", err)
+			return
+		}
+		if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", ids["subOther"], proxy.SourceInput{
+			Name:         "subOther",
+			Kind:         proxy.SourceKindSubscription,
+			NamePrefix:   "Other-",
+			AllowPrivate: boolPtr(true),
+		}); err != nil {
+			opDone <- fmt.Errorf("UpdateSource other blocked/failed: %w", err)
+			return
+		}
+		opDone <- nil
+	}()
+
+	select {
+	case err := <-opDone:
+		if err != nil {
+			close(releaseFetch)
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseFetch)
+		t.Fatal("same-instance operations blocked while subscription fetch was in progress")
+	}
+
+	// 放行慢下载：提交阶段必须采用最新设置（auto_apply_subscriptions=false），不触发自动应用。
+	applyBefore := h.bridge.applyCount
+	close(releaseFetch)
+	select {
+	case r := <-refreshDone:
+		if r.err != nil {
+			t.Fatalf("RefreshSource failed: %v", r.err)
+		}
+		if r.res == nil || r.res.Status != proxy.SnapshotStatusOK || r.res.NodeCount != 5 {
+			t.Fatalf("unexpected refresh result: %+v", r.res)
+		}
+		if r.res.AutoApply == nil || r.res.AutoApply.Enabled || r.res.AutoApply.Applied {
+			t.Fatalf("expected auto-apply to observe latest disabled setting, got %+v", r.res.AutoApply)
+		}
+		if h.bridge.applyCount != applyBefore {
+			t.Fatalf("auto-apply executed despite disabled setting during fetch: before=%d after=%d", applyBefore, h.bridge.applyCount)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RefreshSource completion")
+	}
+}
+
+func TestRefreshSourceRejectsStaleResultsOnSourceMutationSecretUpdateAndDelete(t *testing.T) {
+	t.Parallel()
+
+	type caseSpec struct {
+		name           string
+		fetchStatus    int
+		mutate         func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, newURL string)
+		wantErr        error
+		expectDeleted  bool
+		failStreakSeed int
+	}
+
+	cases := []caseSpec{
+		{
+			name:        "source_filter_changed_on_success",
+			fetchStatus: http.StatusOK,
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, _ string) {
+				if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", src.ID, proxy.SourceInput{
+					Name:         src.Name,
+					Kind:         src.Kind,
+					Filter:       "N-1",
+					AllowPrivate: boolPtr(true),
+				}); err != nil {
+					t.Fatalf("UpdateSource filter: %v", err)
+				}
+			},
+			wantErr: proxy.ErrConflict,
+		},
+		{
+			name:           "source_filter_changed_on_failure",
+			fetchStatus:    http.StatusInternalServerError,
+			failStreakSeed: 2, // 若错误写入失败将恰好触发第 3 次失败通知，验证零副作用
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, _ string) {
+				if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", src.ID, proxy.SourceInput{
+					Name:         src.Name,
+					Kind:         src.Kind,
+					NamePrefix:   "Changed-",
+					AllowPrivate: boolPtr(true),
+				}); err != nil {
+					t.Fatalf("UpdateSource name_prefix: %v", err)
+				}
+			},
+			wantErr: proxy.ErrConflict,
+		},
+		{
+			name:        "url_secret_updated_in_place_same_id_on_success",
+			fetchStatus: http.StatusOK,
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, newURL string) {
+				// 保持 url_secret ID 完全不变，仅原地替换密钥值。
+				val := newURL + "?rotated=1"
+				if _, err := h.secretSvc.Update(ctx, "admin1", "192.0.2.1", src.URLSecret, secret.UpdateInput{
+					Value: &val,
+				}); err != nil {
+					t.Fatalf("in-place secret update: %v", err)
+				}
+			},
+			wantErr: proxy.ErrConflict,
+		},
+		{
+			name:           "headers_secret_updated_in_place_same_id_on_failure",
+			fetchStatus:    http.StatusInternalServerError,
+			failStreakSeed: 2,
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, _ string) {
+				val := `{"X-Test":"rotated-header"}`
+				if _, err := h.secretSvc.Update(ctx, "admin1", "192.0.2.1", src.HeadersSecret, secret.UpdateInput{
+					Value: &val,
+				}); err != nil {
+					t.Fatalf("in-place headers secret update: %v", err)
+				}
+			},
+			wantErr: proxy.ErrConflict,
+		},
+		{
+			name:          "source_deleted_on_success",
+			fetchStatus:   http.StatusOK,
+			expectDeleted: true,
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, _ string) {
+				if err := h.svc.DeleteSource(ctx, "admin1", "192.0.2.1", src.ID); err != nil {
+					t.Fatalf("DeleteSource: %v", err)
+				}
+			},
+			wantErr: proxy.ErrNotFound,
+		},
+		{
+			name:           "source_deleted_on_failure",
+			fetchStatus:    http.StatusInternalServerError,
+			failStreakSeed: 2,
+			expectDeleted:  true,
+			mutate: func(t *testing.T, ctx context.Context, h *testProxyHarness, src *proxy.SourceDTO, _ string) {
+				if err := h.svc.DeleteSource(ctx, "admin1", "192.0.2.1", src.ID); err != nil {
+					t.Fatalf("DeleteSource: %v", err)
+				}
+			},
+			wantErr: proxy.ErrNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			var blockNext atomic.Bool
+			fetchEntered := make(chan struct{})
+			releaseFetch := make(chan struct{})
+			var enterOnce sync.Once
+			var statusCode atomic.Int32
+			statusCode.Store(http.StatusOK)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if blockNext.Load() {
+					enterOnce.Do(func() { close(fetchEntered) })
+					<-releaseFetch
+				}
+				code := int(statusCode.Load())
+				if code != http.StatusOK {
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte("upstream error"))
+					return
+				}
+				_, _ = w.Write([]byte(buildFixtureNodesYAML(3, "")))
+			}))
+			defer srv.Close()
+
+			h := newTestProxyHarness(t, autoApplyBaseCfg)
+			src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+				Name:         "stale-sub",
+				Kind:         proxy.SourceKindSubscription,
+				URL:          strPtr(srv.URL + "/sub"),
+				Headers:      map[string]any{"X-Test": "initial"},
+				AllowPrivate: boolPtr(true),
+			})
+			if err != nil {
+				t.Fatalf("CreateSource: %v", err)
+			}
+
+			// 先建立一份初始成功快照；如需测试失败恢复/通知副作用，再预置连续失败次数。
+			initRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+			if err != nil || initRes.Status != proxy.SnapshotStatusOK {
+				t.Fatalf("initial RefreshSource: res=%+v err=%v", initRes, err)
+			}
+			if tc.failStreakSeed > 0 {
+				rec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Set("consecutive_failures", tc.failStreakSeed)
+				if err := h.app.Save(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			snapCountBefore := countSourceSnapshots(t, h.app, src.ID)
+			auditCountBefore := countProxyAuditActions(t, h.app, src.ID, "proxy.source.refresh", "proxy.source.fetch_recovered")
+			notifyBefore := h.notifier.Count()
+			applyBefore := h.bridge.applyCount
+
+			statusCode.Store(int32(tc.fetchStatus))
+			blockNext.Store(true)
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, rErr := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+				errCh <- rErr
+			}()
+
+			select {
+			case <-fetchEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for fetch barrier")
+			}
+
+			tc.mutate(t, ctx, h, src, srv.URL+"/sub-new")
+			close(releaseFetch)
+
+			select {
+			case gotErr := <-errCh:
+				if !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, gotErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for RefreshSource")
+			}
+
+			if tc.expectDeleted {
+				if got := countSourceSnapshots(t, h.app, src.ID); got != 0 {
+					t.Fatalf("deleted source must have 0 orphan snapshots, got %d", got)
+				}
+			} else {
+				if got := countSourceSnapshots(t, h.app, src.ID); got != snapCountBefore {
+					t.Fatalf("stale refresh wrote snapshot: before=%d after=%d", snapCountBefore, got)
+				}
+				rec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rec.GetString("last_success_snapshot") != initRes.SnapshotID {
+					t.Fatalf("last_success_snapshot changed: got %q, want %q", rec.GetString("last_success_snapshot"), initRes.SnapshotID)
+				}
+				if rec.GetInt("consecutive_failures") != tc.failStreakSeed {
+					t.Fatalf("consecutive_failures changed: got %d, want %d", rec.GetInt("consecutive_failures"), tc.failStreakSeed)
+				}
+			}
+
+			if got := countProxyAuditActions(t, h.app, src.ID, "proxy.source.refresh", "proxy.source.fetch_recovered"); got != auditCountBefore {
+				t.Fatalf("stale refresh emitted audit events: before=%d after=%d", auditCountBefore, got)
+			}
+			if h.notifier.Count() != notifyBefore {
+				t.Fatalf("stale refresh triggered notification: before=%d after=%d", notifyBefore, h.notifier.Count())
+			}
+			if h.bridge.applyCount != applyBefore {
+				t.Fatalf("stale refresh triggered auto-apply: before=%d after=%d", applyBefore, h.bridge.applyCount)
+			}
+		})
+	}
+}
+
+func TestRefreshSourceSameSourceConcurrentCallsSerializeDeterministically(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var reqSeq atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := reqSeq.Add(1)
+		if n == 1 {
+			close(firstEntered)
+			<-releaseFirst
+			_, _ = w.Write([]byte(buildFixtureNodesYAML(3, "-v1")))
+			return
+		}
+		_, _ = w.Write([]byte(buildFixtureNodesYAML(5, "-v2")))
+	}))
+	defer srv.Close()
+
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "serial-sub",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(srv.URL + "/sub"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type refreshOut struct {
+		res *proxy.RefreshResult
+		err error
+	}
+	ch1 := make(chan refreshOut, 1)
+	go func() {
+		res, rErr := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+		ch1 <- refreshOut{res: res, err: rErr}
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first refresh")
+	}
+
+	// 启动第二个同源并发刷新（模拟定时任务与手工刷新撞车），同时再启动一个会被取消的等待者验证 ctx 取消不被卡死。
+	ch2 := make(chan refreshOut, 1)
+	go func() {
+		res, rErr := h.svc.RefreshSource(ctx, "system:proxy", "127.0.0.1", src.ID)
+		ch2 <- refreshOut{res: res, err: rErr}
+	}()
+
+	cancelCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+	_, cancelErr := h.svc.RefreshSource(cancelCtx, "admin2", "192.0.2.2", src.ID)
+	if !errors.Is(cancelErr, context.DeadlineExceeded) {
+		close(releaseFirst)
+		t.Fatalf("expected waiting refresh to respect context deadline, got %v", cancelErr)
+	}
+
+	// 在第一个请求仍暂停期间，服务端仅收到 1 次请求，证明同源刷新被严格串行化。
+	if got := reqSeq.Load(); got != 1 {
+		close(releaseFirst)
+		t.Fatalf("expected second same-source refresh to wait for first, got %d upstream fetches", got)
+	}
+
+	close(releaseFirst)
+
+	out1 := <-ch1
+	out2 := <-ch2
+	if out1.err != nil || out1.res == nil || out1.res.NodeCount != 3 {
+		t.Fatalf("first refresh unexpected result: res=%+v err=%v", out1.res, out1.err)
+	}
+	if out2.err != nil || out2.res == nil || out2.res.NodeCount != 5 {
+		t.Fatalf("second refresh unexpected result: res=%+v err=%v", out2.res, out2.err)
+	}
+	// 最终来源指针必须稳定指向第二次更新的 5 节点快照，绝不被第一次旧结果反超覆写。
+	rec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.GetString("last_success_snapshot") != out2.res.SnapshotID {
+		t.Fatalf("final last_success_snapshot mismatch: got %q, want %q", rec.GetString("last_success_snapshot"), out2.res.SnapshotID)
+	}
+}
+
+func TestRefreshSourceAtomicCommitRollbackOnSecondPersistFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, failUpstream := range []bool{false, true} {
+		failUpstream := failUpstream
+		name := "success_path_rolls_back_snapshot"
+		if failUpstream {
+			name = "failure_path_rolls_back_failed_snapshot"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var statusCode atomic.Int32
+			statusCode.Store(http.StatusOK)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if statusCode.Load() != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = w.Write([]byte(buildFixtureNodesYAML(4, "-tx")))
+			}))
+			defer srv.Close()
+
+			h := newTestProxyHarness(t, autoApplyBaseCfg)
+			src, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+				Name:         "tx-sub",
+				Kind:         proxy.SourceKindSubscription,
+				URL:          strPtr(srv.URL + "/sub"),
+				AllowPrivate: boolPtr(true),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			initRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 预置 2 次失败：若失败路径半提交或泄漏副作用，将错误推进到 3 次并触发通知。
+			rec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.Set("consecutive_failures", 2)
+			if err := h.app.Save(rec); err != nil {
+				t.Fatal(err)
+			}
+
+			snapCountBefore := countSourceSnapshots(t, h.app, src.ID)
+			auditBefore := countProxyAuditActions(t, h.app, src.ID, "proxy.source.refresh", "proxy.source.fetch_recovered")
+			notifyBefore := h.notifier.Count()
+
+			// 注入第二步（保存 proxy_sources）失败。
+			var injectOnce atomic.Bool
+			injectOnce.Store(true)
+			h.app.OnRecordUpdate(collections.CollectionProxySources).BindFunc(func(e *core.RecordEvent) error {
+				if e.Record.Id == src.ID && injectOnce.CompareAndSwap(true, false) {
+					return errors.New("injected source update failure")
+				}
+				return e.Next()
+			})
+
+			if failUpstream {
+				statusCode.Store(http.StatusBadGateway)
+			}
+			_, rErr := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", src.ID)
+			if rErr == nil || !strings.Contains(rErr.Error(), "injected source update failure") {
+				t.Fatalf("expected injected persistence error, got %v", rErr)
+			}
+
+			// 事务回滚：快照表、来源记录、审计和通知均不得产生半提交或副作用。
+			if got := countSourceSnapshots(t, h.app, src.ID); got != snapCountBefore {
+				t.Fatalf("snapshot insert was not rolled back: before=%d after=%d", snapCountBefore, got)
+			}
+			afterRec, err := h.app.FindRecordById(collections.CollectionProxySources, src.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if afterRec.GetString("last_success_snapshot") != initRes.SnapshotID || afterRec.GetInt("consecutive_failures") != 2 {
+				t.Fatalf("source record mutated on rollback: snap=%q failures=%d", afterRec.GetString("last_success_snapshot"), afterRec.GetInt("consecutive_failures"))
+			}
+			if got := countProxyAuditActions(t, h.app, src.ID, "proxy.source.refresh", "proxy.source.fetch_recovered"); got != auditBefore {
+				t.Fatalf("rolled-back refresh emitted audit events: before=%d after=%d", auditBefore, got)
+			}
+			if h.notifier.Count() != notifyBefore {
+				t.Fatalf("rolled-back refresh emitted notification: before=%d after=%d", notifyBefore, h.notifier.Count())
+			}
+		})
+	}
+}
+
+func TestProxySnapshotMetadataQueriesOmitEncryptedBodyAndEnforceRetention(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(buildFixtureNodesYAML(6, "-fresh")))
+	}))
+	defer srv.Close()
+
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	baseNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	h.nowMu.Lock()
+	h.curTime = baseNow
+	h.nowMu.Unlock()
+
+	srcA, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "srcA",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(srv.URL + "/a"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcB, err := h.svc.CreateSource(ctx, "admin1", "192.0.2.1", h.instanceID, proxy.SourceInput{
+		Name:         "srcB",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          strPtr(srv.URL + "/b"),
+		AllowPrivate: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapCol, err := h.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertSnap := func(id, sourceID, status string, fetchedAt time.Time, nodeCount int) {
+		t.Helper()
+		rec := core.NewRecord(snapCol)
+		rec.Id = id
+		rec.Set("source", sourceID)
+		rec.Set("fetched_at", fetchedAt.UTC().Format(time.RFC3339))
+		rec.Set("status", status)
+		rec.Set("content", "ENCRYPTED-BODY-SENTINEL-"+strings.Repeat("x", 2048))
+		rec.Set("nonce", "nonce-sentinel")
+		rec.Set("key_version", 1)
+		rec.Set("sha256", "sha-"+id)
+		rec.Set("node_count", nodeCount)
+		rec.Set("parse_warnings", []string{"warn-" + id})
+		if status == proxy.SnapshotStatusFailed {
+			rec.Set("error", "err-"+id)
+		}
+		if err := h.app.Save(rec); err != nil {
+			t.Fatalf("insert snapshot %s: %v", id, err)
+		}
+	}
+
+	// srcA: 构造 12 份成功快照（含两条同 fetched_at 测试确定性排序）+ 42 份非过期失败快照 + 边界/过期失败快照。
+	// 将较旧的 snap01pinned001 设为 last_success_snapshot，验证清理绝不让指针悬空。
+	const (
+		idPinned     = "snap01pinned001"
+		idDrop02     = "snap02drop00001"
+		idDrop03     = "snap03drop00001"
+		idTieA       = "snap11tieaaaaaa"
+		idTieZ       = "snap12tiezzzzzz"
+		idFailBefore = "snapfailbef0001"
+		idFailExact  = "snapfailext0001"
+		idFailAfter  = "snapfailaft0001"
+		idBOk        = "snapb01ok000001"
+		idBFail      = "snapb02fail0001"
+	)
+	tiedTime := baseNow.Add(-2 * time.Hour)
+	insertSnap(idPinned, srcA.ID, proxy.SnapshotStatusOK, baseNow.Add(-20*time.Hour), 11)
+	insertSnap(idDrop02, srcA.ID, proxy.SnapshotStatusOK, baseNow.Add(-19*time.Hour), 12)
+	insertSnap(idDrop03, srcA.ID, proxy.SnapshotStatusOK, baseNow.Add(-18*time.Hour), 13)
+	for i := 4; i <= 10; i++ {
+		insertSnap(fmt.Sprintf("snap%02dokkeep001", i), srcA.ID, proxy.SnapshotStatusOK, baseNow.Add(-time.Duration(16-i)*time.Hour), i)
+	}
+	insertSnap(idTieA, srcA.ID, proxy.SnapshotStatusOK, tiedTime, 21)
+	insertSnap(idTieZ, srcA.ID, proxy.SnapshotStatusOK, tiedTime, 22)
+
+	cutoff := baseNow.Add(-proxy.FailedSnapshotRetention)
+	insertSnap(idFailBefore, srcA.ID, proxy.SnapshotStatusFailed, cutoff.Add(-time.Second), 0)
+	insertSnap(idFailExact, srcA.ID, proxy.SnapshotStatusFailed, cutoff, 0)
+	insertSnap(idFailAfter, srcA.ID, proxy.SnapshotStatusFailed, cutoff.Add(time.Second), 0)
+	for i := 1; i <= 42; i++ {
+		insertSnap(fmt.Sprintf("snapfailrec%04d", i), srcA.ID, proxy.SnapshotStatusFailed, baseNow.Add(-time.Duration(i)*time.Minute), 0)
+	}
+	// 使两条同 fetched_at 成功快照的 created 也一致，验证 id DESC 确定性平手裁决。
+	if _, err := h.app.DB().NewQuery("UPDATE proxy_snapshots SET created = {:c} WHERE id IN ({:a}, {:z})").
+		Bind(dbx.Params{"c": "2026-12-18 10:00:00.000Z", "a": idTieA, "z": idTieZ}).Execute(); err != nil {
+		t.Fatalf("normalize tied created: %v", err)
+	}
+
+	// srcB: 独立来源的旧快照与失败快照，验证对 srcA 的保留清理绝不波及 srcB。
+	insertSnap(idBOk, srcB.ID, proxy.SnapshotStatusOK, baseNow.Add(-24*time.Hour), 7)
+	insertSnap(idBFail, srcB.ID, proxy.SnapshotStatusFailed, cutoff.Add(-48*time.Hour), 0)
+
+	// 将 srcA.last_success_snapshot 指向较旧的 idPinned，并验证先在失败刷新时触发保留清理不会令其悬空。
+	srcARec, err := h.app.FindRecordById(collections.CollectionProxySources, srcA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcARec.Set("last_success_snapshot", idPinned)
+	if err := h.app.Save(srcARec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 捕获数据库引擎实际执行的全部 proxy_snapshots SELECT 语句，直接证明元数据/列表/清理/删除路径绝不读取正文列。
+	var sqlMu sync.Mutex
+	var executedSnapSQLs []string
+	hookDB := func(b dbx.Builder) func() {
+		db, ok := b.(*dbx.DB)
+		if !ok || db == nil {
+			return func() {}
+		}
+		prev := db.QueryLogFunc
+		db.QueryLogFunc = func(qCtx context.Context, d time.Duration, q string, rows *sql.Rows, qErr error) {
+			if strings.Contains(strings.ToLower(q), "proxy_snapshots") {
+				sqlMu.Lock()
+				executedSnapSQLs = append(executedSnapSQLs, q)
+				sqlMu.Unlock()
+			}
+			if prev != nil {
+				prev(qCtx, d, q, rows, qErr)
+			}
+		}
+		return func() { db.QueryLogFunc = prev }
+	}
+	restoreC := hookDB(h.app.ConcurrentDB())
+	restoreNC := hookDB(h.app.NonconcurrentDB())
+
+	// 1. ListSources 仅批量查询 node_count，不读正文。
+	sources, err := h.svc.ListSources(ctx, h.instanceID)
+	if err != nil {
+		t.Fatalf("ListSources: %v", err)
+	}
+	foundA := false
+	for _, s := range sources {
+		if s.ID == srcA.ID {
+			foundA = true
+			if s.NodeCount != 11 {
+				t.Fatalf("expected srcA NodeCount=11 from minimal query, got %d", s.NodeCount)
+			}
+		}
+	}
+	if !foundA {
+		t.Fatal("srcA missing from ListSources")
+	}
+
+	// 2. ListSourceSnapshots 硬上限 50，且按 (fetched_at DESC, created DESC, id DESC) 确定性排序。
+	listed, err := h.svc.ListSourceSnapshots(ctx, srcA.ID)
+	if err != nil {
+		t.Fatalf("ListSourceSnapshots: %v", err)
+	}
+	if len(listed) != 50 {
+		t.Fatalf("expected ListSourceSnapshots cap 50, got %d", len(listed))
+	}
+	posTieZ, posTieA := -1, -1
+	for i := 0; i < len(listed); i++ {
+		if listed[i].ID == idTieZ {
+			posTieZ = i
+		}
+		if listed[i].ID == idTieA {
+			posTieA = i
+		}
+	}
+	if posTieZ < 0 || posTieA < 0 || posTieZ >= posTieA {
+		t.Fatalf("expected deterministic id DESC tie-break (%s before %s), got posZ=%d posA=%d", idTieZ, idTieA, posTieZ, posTieA)
+	}
+	for i := 1; i < len(listed); i++ {
+		prev, cur := listed[i-1], listed[i]
+		if prev.FetchedAt < cur.FetchedAt ||
+			(prev.FetchedAt == cur.FetchedAt && prev.Created < cur.Created) ||
+			(prev.FetchedAt == cur.FetchedAt && prev.Created == cur.Created && prev.ID < cur.ID) {
+			t.Fatalf("ListSourceSnapshots out of deterministic order at %d: prev=%+v cur=%+v", i, prev, cur)
+		}
+	}
+
+	// 3. 触发一次失败刷新（不覆盖 last_success_snapshot），验证：
+	//    - srcA 仅保留 10 份成功快照，且较旧的 idPinned 受保护不悬空；
+	//    - idFailBefore（严格早于 7 天）被删除，idFailExact 与 idFailAfter 保留；
+	//    - srcB 的两条快照丝毫不受影响。
+	h.app.OnRecordDelete(collections.CollectionProxySnapshots).BindFunc(func(e *core.RecordEvent) error {
+		return e.Next()
+	})
+	var delHookCount atomic.Int32
+	h.app.OnRecordAfterDeleteSuccess(collections.CollectionProxySnapshots).BindFunc(func(e *core.RecordEvent) error {
+		delHookCount.Add(1)
+		return e.Next()
+	})
+
+	// 临时指向返回 503 的测试上游触发正常业务失败路径。
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	badURL := badSrv.URL + "/down"
+	if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", srcA.ID, proxy.SourceInput{
+		Name:         "srcA",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          &badURL,
+		AllowPrivate: boolPtr(true),
+	}); err != nil {
+		badSrv.Close()
+		t.Fatal(err)
+	}
+	failRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", srcA.ID)
+	badSrv.Close()
+	if err != nil || failRes.Status != proxy.SnapshotStatusFailed {
+		t.Fatalf("expected failed refresh result, got res=%+v err=%v", failRes, err)
+	}
+
+	// 检查 srcA 成功快照总数精确为 10，且 idPinned 仍存在、idDrop02 与 idDrop03 已清理。
+	var okIDs []struct {
+		ID string `db:"id"`
+	}
+	if err := h.app.DB().Select("id").From(collections.CollectionProxySnapshots).
+		Where(dbx.HashExp{"source": srcA.ID, "status": proxy.SnapshotStatusOK}).All(&okIDs); err != nil {
+		t.Fatal(err)
+	}
+	if len(okIDs) != proxy.MaxSuccessSnapshotsPerSrc {
+		t.Fatalf("expected exactly %d OK snapshots for srcA, got %d (%+v)", proxy.MaxSuccessSnapshotsPerSrc, len(okIDs), okIDs)
+	}
+	okSet := map[string]bool{}
+	for _, r := range okIDs {
+		okSet[r.ID] = true
+	}
+	if !okSet[idPinned] {
+		t.Fatalf("pinned last_success_snapshot %s was pruned and left dangling: %+v", idPinned, okSet)
+	}
+	if okSet[idDrop02] || okSet[idDrop03] {
+		t.Fatalf("expected oldest unpinned OK snapshots dropped, remaining=%+v", okSet)
+	}
+
+	// 检查失败快照 7 天严格边界。
+	snapExists := func(id string) bool {
+		var c int
+		_ = h.app.DB().Select("COUNT(*)").From(collections.CollectionProxySnapshots).Where(dbx.HashExp{"id": id}).Row(&c)
+		return c > 0
+	}
+	if snapExists(idFailBefore) {
+		t.Fatal("failed snapshot strictly older than 7d must be pruned")
+	}
+	if !snapExists(idFailExact) {
+		t.Fatal("failed snapshot at exact 7d cutoff boundary must be retained")
+	}
+	if !snapExists(idFailAfter) {
+		t.Fatal("failed snapshot newer than 7d cutoff must be retained")
+	}
+	// 检查 srcB 未受 srcA 清理影响。
+	if !snapExists(idBOk) || !snapExists(idBFail) {
+		t.Fatal("srcA retention must not delete srcB snapshots")
+	}
+
+	// 4. 再进行一次成功刷新（指向正常上游）并验证 DeleteSource 对 srcB 的分批删除与删除钩子触发。
+	goodURL := srv.URL + "/a"
+	if _, err := h.svc.UpdateSource(ctx, "admin1", "192.0.2.1", srcA.ID, proxy.SourceInput{
+		Name:         "srcA",
+		Kind:         proxy.SourceKindSubscription,
+		URL:          &goodURL,
+		AllowPrivate: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advanceTime(time.Minute)
+	okRes, err := h.svc.RefreshSource(ctx, "admin1", "192.0.2.1", srcA.ID)
+	if err != nil || okRes.Status != proxy.SnapshotStatusOK || okRes.NodeCount != 6 {
+		t.Fatalf("expected successful refresh with 6 nodes, got res=%+v err=%v", okRes, err)
+	}
+	if err := h.svc.DeleteSource(ctx, "admin1", "192.0.2.1", srcB.ID); err != nil {
+		t.Fatalf("DeleteSource srcB: %v", err)
+	}
+	if countSourceSnapshots(t, h.app, srcB.ID) != 0 {
+		t.Fatalf("expected all srcB snapshots deleted")
+	}
+	if delHookCount.Load() < 5 {
+		t.Fatalf("expected PocketBase delete hooks to execute for pruned/deleted snapshots, got %d", delHookCount.Load())
+	}
+
+	// 停止 SQL 记录，校验此前所有元数据/列表/刷新/清理/删除查询绝未选中 content/nonce/key_version 或通配符 *。
+	restoreC()
+	restoreNC()
+
+	sqlMu.Lock()
+	captured := append([]string(nil), executedSnapSQLs...)
+	sqlMu.Unlock()
+
+	selectCount := 0
+	for _, q := range captured {
+		low := strings.ToLower(q)
+		if !strings.HasPrefix(strings.TrimSpace(low), "select") {
+			continue
+		}
+		// 跳过测试辅助函数自己发的 SELECT COUNT(*)。
+		if strings.Contains(low, "select count(*)") {
+			continue
+		}
+		selectCount++
+		for _, forbidden := range []string{"content", "nonce", "key_version", "select *"} {
+			if strings.Contains(low, forbidden) {
+				t.Fatalf("metadata/list/retention/delete path selected forbidden column %q in SQL: %s", forbidden, q)
+			}
+		}
+	}
+	if selectCount == 0 {
+		t.Fatal("expected executed SELECT queries against proxy_snapshots to be captured")
+	}
+
+	// 5. 真正需要导出节点（ListSourceNodes）时仍能按 ID 解密读取正文并返回准确节点。
+	nodes, err := h.svc.ListSourceNodes(ctx, srcA.ID)
+	if err != nil {
+		t.Fatalf("ListSourceNodes: %v", err)
+	}
+	if len(nodes) != 6 {
+		t.Fatalf("expected 6 decrypted nodes from ListSourceNodes, got %d", len(nodes))
+	}
+}
