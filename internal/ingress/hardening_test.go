@@ -1961,6 +1961,145 @@ func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *tes
 		lim.releaseGlobal(sW1, k3)
 		lim.releaseGlobal(sW2, k4)
 	})
+
+	t.Run("shared_slot_reenqueue_preserves_fifo_order", func(t *testing.T) {
+		lim := newConnLimiter(2, 10)
+		defer lim.close()
+		k1 := connSourceKeys{primary: "192.0.2.61"}
+		kX := connSourceKeys{primary: "192.0.2.62"}
+		k3 := connSourceKeys{primary: "192.0.2.63"}
+		k4 := connSourceKeys{primary: "192.0.2.64"}
+		kSteal := connSourceKeys{primary: "192.0.2.65"}
+
+		s1, ok, err := lim.acquireGlobalWithSource(k1, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire c1: ok=%v err=%v", ok, err)
+		}
+		sX, ok, err := lim.acquireGlobalWithSource(kX, nil, time.Time{})
+		if !ok || err != nil {
+			t.Fatalf("acquire cX: ok=%v err=%v", ok, err)
+		}
+		c1 := newControllableIdleConn(s1, net.ErrClosed)
+		lim.onConnState(c1, http.StateIdle)
+
+		firstWait := make(chan struct{})
+		resumeFirst := make(chan struct{})
+		var resumeOnce sync.Once
+		unblockFirst := func() { resumeOnce.Do(func() { close(resumeFirst) }) }
+		var waitCalls atomic.Int32
+		lim.mu.Lock()
+		lim.beforeWaitSelect = func() {
+			if waitCalls.Add(1) == 1 {
+				close(firstWait)
+				<-resumeFirst
+			}
+		}
+		lim.mu.Unlock()
+
+		type res struct {
+			slot *connSlot
+			ok   bool
+			err  error
+		}
+		w1Done := make(chan res, 1)
+		w2Done := make(chan res, 1)
+		w1Drained, w2Drained, w2Started := false, false, false
+		defer func() {
+			unblockFirst()
+			lim.close()
+			if !w1Drained {
+				<-w1Done
+			}
+			if w2Started && !w2Drained {
+				<-w2Done
+			}
+		}()
+
+		// 1. 首位等待者驱逐 c1 并停在首次等待屏障处（队列：[first(s1)]，s1.evictorCount=1，s1.evictorElem=first）。
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k3, nil, time.Now().Add(2*time.Second))
+			w1Done <- res{slot: slot, ok: ok, err: err}
+		}()
+		select {
+		case <-firstWait:
+		case r := <-w1Done:
+			w1Drained = true
+			t.Fatalf("first waiter returned unexpectedly before wait barrier: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first waiter to enqueue")
+		}
+
+		// 2. 模拟 c1 在归还前重新进入空闲，由第二个等待者也选中同一未归还名额 s1 并排在其后（队列：[first(s1), second(s1)]）。
+		lim.onConnState(c1, http.StateIdle)
+		w2Started = true
+		go func() {
+			slot, ok, err := lim.acquireGlobalWithSource(k4, nil, time.Now().Add(2*time.Second))
+			w2Done <- res{slot: slot, ok: ok, err: err}
+		}()
+		waitForConnLimiterState(t, lim, "both waiters queued on shared slot s1", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 2 && s1.evictorCount == 2
+		})
+
+		// 3. 无关连接 sX 归还按 FIFO 唤醒并出队首位等待者（s1.evictorElem 清空、s1.evictorCount 降为 1），
+		//    名额随即被新请求占走；放行首位等待者后其重新排到队尾，队列变为 [second(s1), first(s1)]。
+		lim.releaseGlobal(sX, kX)
+		sSteal, ok, err := lim.acquireGlobalWithSource(kSteal, nil, time.Now().Add(time.Second))
+		if !ok || err != nil {
+			t.Fatalf("steal unrelated slot: ok=%v err=%v", ok, err)
+		}
+		unblockFirst()
+		waitForConnLimiterState(t, lim, "first waiter re-enqueued behind second waiter on s1", func(l *connLimiter) bool {
+			return l.waitQueue.Len() == 2 && s1.evictorCount == 2
+		})
+
+		lim.mu.Lock()
+		indexedElem := s1.evictorElem
+		lim.mu.Unlock()
+		if indexedElem != nil {
+			t.Fatal("re-enqueuing behind an earlier same-slot waiter must leave evictorElem nil to preserve FIFO scan")
+		}
+
+		// 4. 归还 s1：因队列次序为 [second, first]，必须优先唤醒更早留在队列中的第二个等待者。
+		lim.releaseGlobal(s1, k1)
+		var sW2 *connSlot
+		select {
+		case r := <-w2Done:
+			w2Drained = true
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected earlier queued second waiter to acquire s1 first, got %+v", r)
+			}
+			sW2 = r.slot
+		case r := <-w1Done:
+			w1Drained = true
+			t.Fatalf("re-enqueued tail waiter jumped ahead of earlier same-slot waiter: %+v", r)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for earlier same-slot waiter after s1 release")
+		}
+
+		// 5. 再归还抢占名额：队尾重新入队的等待者随后获得名额，队列与索引彻底归零。
+		lim.releaseGlobal(sSteal, kSteal)
+		var sW1 *connSlot
+		select {
+		case r := <-w1Done:
+			w1Drained = true
+			if !r.ok || r.err != nil || r.slot == nil {
+				t.Fatalf("expected re-enqueued waiter to acquire slot second, got %+v", r)
+			}
+			sW1 = r.slot
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for re-enqueued waiter after second release")
+		}
+
+		lim.mu.Lock()
+		qLen, cnt, elem := lim.waitQueue.Len(), s1.evictorCount, s1.evictorElem
+		lim.mu.Unlock()
+		if qLen != 0 || cnt != 0 || elem != nil || lim.waiters.Load() != 0 {
+			t.Fatalf("unexpected final state after shared-slot wakeup: queue=%d count=%d elem=%v waiters=%d",
+				qLen, cnt, elem, lim.waiters.Load())
+		}
+		lim.releaseGlobal(sW1, k3)
+		lim.releaseGlobal(sW2, k4)
+	})
 }
 
 func waitForConnLimiterState(t *testing.T, lim *connLimiter, desc string, pred func(*connLimiter) bool) {

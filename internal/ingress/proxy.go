@@ -157,10 +157,12 @@ func sourceKeysFromAddr(addr net.Addr) connSourceKeys {
 func (l *connLimiter) pushWaiterLocked(waiter *connWaiter) *list.Element {
 	elem := l.waitQueue.PushBack(waiter)
 	if waiter.evicted != nil {
-		waiter.evicted.evictorCount++
-		if waiter.evicted.evictorElem == nil {
+		// 仅在 0->1 时建立首节点索引：若 evictorCount > 0 且 evictorElem 为空，
+		// 说明队列前部仍有更早的同槽等待者，不得把新入队的尾部元素写入索引以免颠倒同槽 FIFO 次序。
+		if waiter.evicted.evictorCount == 0 {
 			waiter.evicted.evictorElem = elem
 		}
+		waiter.evicted.evictorCount++
 	}
 	return elem
 }
