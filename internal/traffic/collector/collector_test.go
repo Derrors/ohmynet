@@ -3882,3 +3882,142 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		})
 	})
 }
+
+func TestCollectorOverflowPrioritizesRememberedDifferentStartIdentity(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	seedOverflow := func(t *testing.T, instID string) (*collector.Collector, *realtime.Store) {
+		t.Helper()
+		rtStore := realtime.NewStore(60, quietLogger())
+		col := collector.New(collector.Options{
+			InstanceID:           instID,
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		t.Cleanup(func() { col.Stop(ctx) })
+
+		// Frame 1 (cap=1, 3 条连接):
+		// 按确定性淘汰序，conn-a (12:00:10) 超出有界驱逐记忆被遗忘（触发 overflowDegraded, overflowMaxStart=12:00:10），
+		// conn-b (12:00:20) 留存在有界驱逐记忆中，conn-c (12:00:30) 留在活跃表。初始合计 300/0/3。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-a", Start: baseNow.Add(10 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "192.0.2.1"}},
+				{ID: "conn-b", Start: baseNow.Add(20 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+				{ID: "conn-c", Start: baseNow.Add(30 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "192.0.2.3"}},
+			},
+		})
+		if st := col.Status(); !st.OverflowDegraded {
+			t.Fatalf("expected OverflowDegraded=true after seeding 3 conns with cap=1, got %+v", st)
+		}
+		if su, sd, sc := rtStore.SummaryDelta(instID); su != 300 || sd != 0 || sc != 3 {
+			t.Fatalf("seed SummaryDelta = %d/%d/%d, want 300/0/3", su, sd, sc)
+		}
+		return col, rtStore
+	}
+
+	t.Run("remembered_different_start_counts_even_when_earlier_than_overflow_high_watermark", func(t *testing.T) {
+		col, rtStore := seedOverflow(t, "inst-ov-diff-start")
+		// 模拟校时回拨后，有界记忆中的 conn-b 以与旧值（12:00:20）不同的可信 Start（12:00:05 >= startedAtMS，
+		// 但 <= overflowMaxStart=12:00:10）作为新连接重入并携带 40 字节：身份已确证为新连接，必须计入 340/0/4。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: baseNow.Add(5 * time.Second).Format(time.RFC3339Nano), Upload: 40, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta("inst-ov-diff-start"); su != 340 || sd != 0 || sc != 4 {
+			t.Fatalf("remembered different-Start reentry under overflow SummaryDelta = %d/%d/%d, want 340/0/4", su, sd, sc)
+		}
+		if got := col.Status().OverflowBaselined; got != 0 {
+			t.Fatalf("confirmed different-Start reentry should not increment OverflowBaselined, got %d", got)
+		}
+	})
+
+	t.Run("remembered_different_start_before_collector_startup_still_respects_preexisting", func(t *testing.T) {
+		col, rtStore := seedOverflow(t, "inst-ov-diff-preexisting")
+		// 新样本 Start 明显早于采集器启动时刻（超出启动宽限期）：虽确证为不同连接，仍应遵循既有 preexisting 启动前基线规则（不计 40/0 与新连接）。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-b", Start: baseNow.Add(-5 * time.Minute).Format(time.RFC3339Nano), Upload: 40, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta("inst-ov-diff-preexisting"); su != 300 || sd != 0 || sc != 3 {
+			t.Fatalf("preexisting different-Start reentry SummaryDelta = %d/%d/%d, want 300/0/3", su, sd, sc)
+		}
+	})
+
+	t.Run("forgotten_and_startless_connections_remain_conservatively_baselined_under_overflow", func(t *testing.T) {
+		col, rtStore := seedOverflow(t, "inst-ov-unknown")
+		// 已遗忘的 conn-a（Start <= overflowMaxStart）与无 Start 的未知连接 conn-d 均仍按超限降级保守建基线。
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "conn-a", Start: baseNow.Add(5 * time.Second).Format(time.RFC3339Nano), Upload: 40, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "192.0.2.1"}},
+				{ID: "conn-d", Start: "", Upload: 50, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "d.example.com", DestinationIP: "192.0.2.4"}},
+			},
+		})
+		if su, sd, sc := rtStore.SummaryDelta("inst-ov-unknown"); su != 300 || sd != 0 || sc != 3 {
+			t.Fatalf("forgotten/startless reentry under overflow SummaryDelta = %d/%d/%d, want conservative 300/0/3", su, sd, sc)
+		}
+		if got := col.Status().OverflowBaselined; got != 2 {
+			t.Fatalf("expected OverflowBaselined=2 for forgotten+startless conns, got %d", got)
+		}
+	})
+
+	t.Run("remembered_same_start_under_overflow_preserves_single_and_dual_reset", func(t *testing.T) {
+		for _, dual := range []bool{false, true} {
+			name := "single_reset"
+			if dual {
+				name = "dual_reset"
+			}
+			t.Run(name, func(t *testing.T) {
+				instID := "inst-ov-same-" + name
+				rtStore := realtime.NewStore(60, quietLogger())
+				col := collector.New(collector.Options{
+					InstanceID:           instID,
+					Writer:               &hookCommitWriter{},
+					Realtime:             rtStore,
+					Logger:               quietLogger(),
+					Clock:                func() time.Time { return baseNow },
+					MaxActiveConnections: 1,
+				})
+				defer col.Stop(ctx)
+
+				bStart := baseNow.Add(20 * time.Second).Format(time.RFC3339Nano)
+				var bInitDown int64
+				if dual {
+					bInitDown = 50
+				}
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Start: baseNow.Add(10 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "a.example.com", DestinationIP: "192.0.2.1"}},
+						{ID: "conn-b", Start: bStart, Upload: 100, Download: bInitDown, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+						{ID: "conn-c", Start: baseNow.Add(30 * time.Second).Format(time.RFC3339Nano), Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "c.example.com", DestinationIP: "192.0.2.3"}},
+					},
+				})
+
+				// 同 Start 重入并复位至 20/10（或 20/0）：单向复位不增连接数，双向复位增 1 连接数。
+				var nextDown int64
+				if dual {
+					nextDown = 10
+				}
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-b", Start: bStart, Upload: 20, Download: nextDown, Metadata: mihomo.ConnectionMetadata{Host: "b.example.com", DestinationIP: "192.0.2.2"}},
+					},
+				})
+				wantDown := bInitDown + nextDown
+				wantConns := int64(3)
+				if dual {
+					wantConns = 4
+				}
+				if su, sd, sc := rtStore.SummaryDelta(instID); su != 320 || sd != wantDown || sc != wantConns {
+					t.Fatalf("same-Start %s under overflow SummaryDelta = %d/%d/%d, want 320/%d/%d",
+						name, su, sd, sc, wantDown, wantConns)
+				}
+			})
+		}
+	})
+}

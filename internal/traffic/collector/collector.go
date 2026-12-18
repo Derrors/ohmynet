@@ -710,10 +710,10 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 		evictedContinuous := nextConsumed && noGap
 		bothHaveStart := wasEvicted && evictedPrev.hasStartMS && hasStartMS
 		bothLackStart := wasEvicted && !evictedPrev.hasStartMS && !hasStartMS
+		evictedDiffStart := bothHaveStart && evictedPrev.startMS != startMS
 		evictedSameConn := wasEvicted && ((bothHaveStart && evictedPrev.startMS == startMS) ||
 			(bothLackStart && evictedContinuous))
-		evictedAmbiguous := wasEvicted && !evictedSameConn && nextConsumed &&
-			!(bothHaveStart && evictedPrev.startMS != startMS)
+		evictedAmbiguous := wasEvicted && !evictedSameConn && nextConsumed && !evictedDiffStart
 
 		if evictedSameConn {
 			upReset := conn.Upload < evictedPrev.lastUpload
@@ -745,9 +745,10 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 				baselinedCount++
 			}
 		} else {
-			if !preexisting && !evictedAmbiguous && inOverflowAtFrameStart {
-				// 超限降级期间，仅当所有被遗忘连接均具备合法启动时间且本连接启动时间严格更晚时，
-				// 才可确认其为真正新连接；否则按基线建档而不重复全量累计。
+			if !preexisting && !evictedAmbiguous && !evictedDiffStart && inOverflowAtFrameStart {
+				// 超限降级期间，仅对确实未知的连接按高水位猜测降级：若已命中驱逐记忆且双方均具备不同可信 Start
+				// （evictedDiffStart），则身份已确证为新连接，不再被超限高水位压成未知基线（启动前仍受 preexisting 约束）；
+				// 否则仅当所有被遗忘连接均具备合法启动时间且本连接启动时间严格更晚时才确认新连接。
 				if !(overflowAllHaveStart && hasStartMS && startMS > overflowMaxStart) {
 					overflowBaseline = true
 				}
