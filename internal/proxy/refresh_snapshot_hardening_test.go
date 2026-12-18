@@ -19,6 +19,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/proxy"
 
 	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
@@ -1546,4 +1547,171 @@ func TestRefreshSourceCommitBoundaryAtomicSecretCheckAndErrorSemantics(t *testin
 			})
 		}
 	})
+}
+
+type hookFindSourceApp struct {
+	core.App
+	onFindRecordById func(collectionNameOrId any, recordId string) (*core.Record, error, bool)
+}
+
+func (a *hookFindSourceApp) FindRecordById(collectionNameOrId any, recordId string, optFilters ...func(q *dbx.SelectQuery) error) (*core.Record, error) {
+	if a.onFindRecordById != nil {
+		if rec, err, handled := a.onFindRecordById(collectionNameOrId, recordId); handled {
+			return rec, err
+		}
+	}
+	return a.App.FindRecordById(collectionNameOrId, recordId, optFilters...)
+}
+
+// TestRefreshSourceInitialLoadDistinguishesDBErrorFromMissing 验证订阅刷新首次读取来源记录时：
+//   - 仅在确认无记录（sql.ErrNoRows）时映射为 ErrNotFound / HTTP 404；
+//   - 数据库临时查询故障必须保留原始错误诊断链且不得误判为 404，不得执行抓取、快照、失败累加或部署，
+//     且日志与响应中不得泄露敏感凭据。
+func TestRefreshSourceInitialLoadDistinguishesDBErrorFromMissing(t *testing.T) {
+	ctx := context.Background()
+	var fetchHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetchHits.Add(1)
+		_, _ = w.Write([]byte(buildFixtureNodesYAML(2, "-init-load")))
+	}))
+	defer srv.Close()
+
+	h := newTestProxyHarness(t, autoApplyBaseCfg)
+	const secretToken = "init-load-secret-token-9988"
+	ids := setupFullAutoApplyHarness(t, h, map[string]string{
+		"initLoadSrc": srv.URL + "/sub?token=" + secretToken,
+	})
+	srcID := ids["initLoadSrc"]
+
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syntheticDBErr := errors.New("synthetic sqlite busy on initial source read")
+	var injectErr atomic.Pointer[error]
+	wrappedApp := &hookFindSourceApp{
+		App: h.app,
+		onFindRecordById: func(collectionNameOrId any, recordId string) (*core.Record, error, bool) {
+			if col, ok := collectionNameOrId.(string); ok && col == collections.CollectionProxySources && recordId == srcID {
+				if errPtr := injectErr.Load(); errPtr != nil && *errPtr != nil {
+					return nil, *errPtr, true
+				}
+			}
+			return nil, nil, false
+		},
+	}
+
+	svc, err := proxy.NewService(proxy.ServiceConfig{
+		App:             wrappedApp,
+		MasterKey:       mk,
+		NetMgr:          newFakeProxyTestNetMgr(),
+		Secrets:         h.secretSvc,
+		Audit:           h.auditSvc,
+		MihomoInstances: newTestMihomoService(t, h.app),
+		MihomoConfig:    h.bridge,
+		UserLookup:      func(string) (string, bool, error) { return "", true, nil },
+		Notifier:        h.notifier,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 构建带真实鉴权的 HTTP 路由，同步验证服务层错误分类与 HTTP 状态码（404 vs 500）。
+	usersCol, err := h.app.FindCollectionByNameOrId(collections.CollectionUsers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminRec := core.NewRecord(usersCol)
+	adminRec.SetEmail("init-load-admin@example.com")
+	adminRec.SetPassword("StrongPass123!")
+	adminRec.Set("role", "admin")
+	if err := h.app.Save(adminRec); err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := adminRec.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := apis.NewRouter(h.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.RegisterRoutes(&core.ServeEvent{App: h.app, Router: router})
+	mux, err := router.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 真实缺失来源 -> ErrNotFound / HTTP 404，零抓取。
+	fetchBefore := fetchHits.Load()
+	if _, err := svc.RefreshSource(ctx, "admin1", "192.0.2.1", "nonexistent-source-id"); !errors.Is(err, proxy.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for truly missing source, got %v", err)
+	}
+	req404 := httptest.NewRequest(http.MethodPost, "/api/proxy/sources/nonexistent-source-id/refresh", nil)
+	req404.Header.Set("Authorization", "Bearer "+adminTok)
+	rec404 := httptest.NewRecorder()
+	mux.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 for truly missing source, got %d body=%s", rec404.Code, rec404.Body.String())
+	}
+	if fetchHits.Load() != fetchBefore {
+		t.Fatalf("missing source must not fetch upstream")
+	}
+
+	// 2. 首次来源读取遭遇合成 DB 查询错误 -> 保留原始错误且绝非 ErrNotFound，HTTP 返回 500，无抓取/快照/失败计数/部署副作用，且不泄露敏感值。
+	snapBefore := countSourceSnapshots(t, h.app, srcID)
+	applyBefore := h.bridge.applyCount
+	notifyBefore := h.notifier.Count()
+	recBefore, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	injectErr.Store(&syntheticDBErr)
+	defer injectErr.Store(nil)
+
+	res, rErr := svc.RefreshSource(ctx, "admin1", "192.0.2.1", srcID)
+	if res != nil {
+		t.Fatalf("expected nil RefreshResult on initial DB read error, got %+v", res)
+	}
+	if !errors.Is(rErr, syntheticDBErr) {
+		t.Fatalf("expected original DB read error wrapped, got %v", rErr)
+	}
+	if errors.Is(rErr, proxy.ErrNotFound) {
+		t.Fatalf("initial DB read error must not be mapped to ErrNotFound: %v", rErr)
+	}
+	if strings.Contains(rErr.Error(), secretToken) || strings.Contains(h.logBuf.String(), secretToken) {
+		t.Fatalf("sensitive token leaked in error or logs")
+	}
+
+	req500 := httptest.NewRequest(http.MethodPost, "/api/proxy/sources/"+srcID+"/refresh", nil)
+	req500.Header.Set("Authorization", "Bearer "+adminTok)
+	rec500 := httptest.NewRecorder()
+	mux.ServeHTTP(rec500, req500)
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 for initial DB read error, got %d body=%s", rec500.Code, rec500.Body.String())
+	}
+	if strings.Contains(rec500.Body.String(), secretToken) || strings.Contains(rec500.Body.String(), syntheticDBErr.Error()) {
+		t.Fatalf("HTTP 500 body leaked internal error or secret: %s", rec500.Body.String())
+	}
+
+	if fetchHits.Load() != fetchBefore {
+		t.Fatalf("initial DB read error must not call fetcher: before=%d after=%d", fetchBefore, fetchHits.Load())
+	}
+	if got := countSourceSnapshots(t, h.app, srcID); got != snapBefore {
+		t.Fatalf("initial DB read error must not create snapshot: before=%d after=%d", snapBefore, got)
+	}
+	recAfter, err := h.app.FindRecordById(collections.CollectionProxySources, srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAfter.GetInt("consecutive_failures") != recBefore.GetInt("consecutive_failures") ||
+		recAfter.GetString("last_error") != recBefore.GetString("last_error") ||
+		recAfter.GetString("last_success_snapshot") != recBefore.GetString("last_success_snapshot") {
+		t.Fatalf("initial DB read error mutated source state")
+	}
+	if h.bridge.applyCount != applyBefore || h.notifier.Count() != notifyBefore {
+		t.Fatalf("initial DB read error triggered deploy or notify side effects")
+	}
 }

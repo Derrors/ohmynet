@@ -200,7 +200,10 @@ func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string)
 	// 阶段 1：短读来源配置与解密输入（不占实例锁）。
 	srcRec, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID)
 	if err != nil {
-		return nil, ErrNotFound
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("load proxy source %q: %w", sourceID, err)
 	}
 	if kind := srcRec.GetString("kind"); kind != SourceKindSubscription {
 		return nil, fmt.Errorf("%w: only subscription sources can be fetched (kind=%q)", ErrInvalidInput, kind)
