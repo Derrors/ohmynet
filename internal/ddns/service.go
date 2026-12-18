@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,11 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
+// IPSourceResolver 定义 DDNS 解析 IP 来源的最小接口（生产实现为 *ipsource.Resolver，测试可替换为假实现）。
+type IPSourceResolver interface {
+	Resolve(ctx context.Context, cfg ipsource.Config) (netip.Addr, error)
+}
+
 // ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循 docs/design.md §9 模块边界。
 type ProviderRefChecker func(ctx context.Context, providerID string) ([]RefRecord, error)
 
@@ -42,7 +48,7 @@ type ServiceConfig struct {
 	Audit                    audit.Recorder
 	Reconciler               *reconcile.Executor
 	Registry                 *provider.Registry
-	IPResolver               *ipsource.Resolver
+	IPResolver               IPSourceResolver
 	Logger                   *slog.Logger
 	PlanTTL                  time.Duration
 	SyncInterval             time.Duration
@@ -58,7 +64,7 @@ type Service struct {
 	audit                    audit.Recorder
 	reconciler               *reconcile.Executor
 	registry                 *provider.Registry
-	ipResolver               *ipsource.Resolver
+	ipResolver               IPSourceResolver
 	logger                   *slog.Logger
 	plans                    *planStore
 	syncInterval             time.Duration

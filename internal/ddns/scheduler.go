@@ -1,10 +1,12 @@
 package ddns
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -19,6 +21,75 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
+type scheduledResolveKey struct {
+	kind       string
+	family     int
+	paramsJSON string
+	normalized bool
+}
+
+type scheduledResolveResult struct {
+	ip  netip.Addr
+	err error
+}
+
+// scheduledResolveCache 仅存活于单次 RunScheduledSync 调用内，
+// 共享同一轮中完全等价的未变更 IP 来源解析结果（含成功与普通失败），绝不跨轮或跨手工操作复用。
+type scheduledResolveCache struct {
+	entries map[scheduledResolveKey]scheduledResolveResult
+}
+
+func newScheduledResolveCache() *scheduledResolveCache {
+	return &scheduledResolveCache{
+		entries: make(map[scheduledResolveKey]scheduledResolveResult),
+	}
+}
+
+func makeScheduledResolveKey(cfg ipsource.Config) scheduledResolveKey {
+	kind := strings.ToLower(strings.TrimSpace(cfg.Kind))
+	rawParams := cfg.Params
+	if len(strings.TrimSpace(string(rawParams))) == 0 {
+		rawParams = json.RawMessage(`{}`)
+	}
+	if normParams, err := ipsource.ValidateConfig(kind, cfg.Family, rawParams); err == nil {
+		return scheduledResolveKey{
+			kind:       kind,
+			family:     cfg.Family,
+			paramsJSON: string(normParams),
+			normalized: true,
+		}
+	}
+	var compact bytes.Buffer
+	rawKey := strings.TrimSpace(string(rawParams))
+	if json.Compact(&compact, []byte(rawKey)) == nil {
+		rawKey = compact.String()
+	}
+	return scheduledResolveKey{
+		kind:       kind,
+		family:     cfg.Family,
+		paramsJSON: rawKey,
+		normalized: false,
+	}
+}
+
+func (s *Service) resolveIPSource(ctx context.Context, srcCfg ipsource.Config, cache *scheduledResolveCache) (netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return netip.Addr{}, err
+	}
+	if cache == nil {
+		return s.ipResolver.Resolve(ctx, srcCfg)
+	}
+	key := makeScheduledResolveKey(srcCfg)
+	if cached, ok := cache.entries[key]; ok {
+		return cached.ip, cached.err
+	}
+	ip, err := s.ipResolver.Resolve(ctx, srcCfg)
+	if err == nil || (ctx.Err() == nil && !errors.Is(err, context.Canceled)) {
+		cache.entries[key] = scheduledResolveResult{ip: ip, err: err}
+	}
+	return ip, err
+}
+
 // SyncRecord 手动立即同步单条已有记录（与 Apply 和定时同步共用记录锁）。
 // 拒绝手动同步 owned_by 非空的记录（定时调度器 RunScheduledSync 仍可按 IP 来源刷新）。
 func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*SyncResponse, error) {
@@ -29,10 +100,11 @@ func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*
 	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
 		return nil, fmt.Errorf("%w: dns record is managed by %q and cannot be manually synced", ErrOwnedByReadOnly, owner)
 	}
-	return s.syncSingleRecord(ctx, rec, actor, ip, true)
+	return s.syncSingleRecord(ctx, rec, actor, ip, true, nil)
 }
 
 // RunScheduledSync 执行一轮定时巡检：仅处理已启用且不在退避冷却中的记录，只在 IP 变化时更新远端。
+// 单轮内对相同有效配置的 IP 来源共享解析结果，下一轮以及手工 SyncRecord / Preview 均独立重新解析。
 func (s *Service) RunScheduledSync(ctx context.Context) error {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionDNSRecords)
 	if err != nil {
@@ -43,6 +115,7 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 		return err
 	}
 
+	roundCache := newScheduledResolveCache()
 	now := s.now().UTC()
 	for _, r := range recs {
 		if ctx.Err() != nil {
@@ -53,7 +126,10 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, err := s.syncSingleRecord(ctx, r, audit.SystemActor(ModuleName), "", false); err != nil {
+		if _, err := s.syncSingleRecord(ctx, r, audit.SystemActor(ModuleName), "", false, roundCache); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			s.logger.Warn("scheduled ddns sync failed",
 				"record_id", r.Id,
 				"name", r.GetString("name"),
@@ -64,7 +140,7 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record, actor, ip string, forceCheckRemote bool) (*SyncResponse, error) {
+func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record, actor, ip string, forceCheckRemote bool, resolveCache *scheduledResolveCache) (*SyncResponse, error) {
 	// 加锁后必须重新加载记录并核对锁键：若记录在加锁前被改名/改区/改类型/换服务商，
 	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁。
 	cur := initialRec
@@ -142,8 +218,11 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		Params: json.RawMessage(srcRec.GetString("params")),
 	}
 
-	resolvedIP, err := s.ipResolver.Resolve(ctx, srcCfg)
+	resolvedIP, err := s.resolveIPSource(ctx, srcCfg, resolveCache)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		s.markSyncFailure(ctx, rec, actor, ip, err)
 		return nil, err
 	}
