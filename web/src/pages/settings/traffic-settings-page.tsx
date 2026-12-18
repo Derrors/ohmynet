@@ -19,8 +19,8 @@ import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import {
-  clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
+  syncFaviconConfigFromSettings,
 } from "@/lib/use-favicon";
 import { formatTimestamp } from "@/lib/utils";
 import type {
@@ -188,20 +188,12 @@ export function TrafficSettingsPage() {
         "traffic",
         "settings",
       ]);
-      const prevProvider = prevSettings?.favicon_provider || "off";
-      const nextProvider = updated.favicon_provider || "off";
-      const shouldResetFaviconCache =
-        prevProvider !== nextProvider ||
-        nextProvider === "off" ||
-        Boolean(prevSettings?.favicon_cache_clear_pending) ||
-        Boolean(updated.favicon_cache_clear_pending);
 
       queryClient.setQueryData(["traffic", "settings"], updated);
-      // 仅当网站图标服务商实际变化、切为关闭或涉及待清理/暂停状态切换时清空前端内存缓存与递增代次；
-      // 修改保留天数/GeoIP 等无关设置且维持同一稳定启用服务商时，不无谓作废同 provider 的在途图标请求。
-      if (shouldResetFaviconCache) {
-        clearFaviconMemoryCache();
-      }
+      // 形成一致的客户端发布边界：仅当服务商切换、停用或 pending 状态变化时，
+      // 先向 FAVICON_CONFIG_QUERY_KEY 同步发布可靠生效配置，再推进代次与绕过陈旧浏览器缓存；
+      // 同稳定启用服务商下修改保留天数/GeoIP 等无关设置时不作废在途图标请求。
+      syncFaviconConfigFromSettings(queryClient, prevSettings, updated);
       void queryClient.invalidateQueries({ queryKey: ["traffic", "settings"] });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       void queryClient.invalidateQueries({

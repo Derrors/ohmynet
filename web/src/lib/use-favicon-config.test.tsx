@@ -534,4 +534,69 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(getFaviconCacheStats().entries).toBe(1);
     expect(getFaviconCacheStats().failureEntries).toBe(0);
   });
+
+  it("clears displayed old icon immediately on epoch change while refetch is pending and uses reload only once per invalidated domain", async () => {
+    vi.useRealTimers();
+    vi.spyOn(trafficApi, "getFaviconConfig").mockResolvedValue({
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const seenCacheModes: Array<RequestCache | undefined> = [];
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((_input, init) => {
+        seenCacheModes.push(init?.cache);
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      });
+
+    renderViewerProbe("epoch-clear-state.example.com");
+
+    // 1. 首次加载并显示第一代图片。
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+    const firstUrl = `data:image/png;base64,${btoa("gen1-png")}`;
+    const secondUrl = `data:image/png;base64,${btoa("gen2-png")}`;
+    resolvers[0](
+      new Response("gen1-png", {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toBe(firstUrl);
+    });
+
+    // 2. 清空缓存推进 epoch，且新请求保持挂起：页面必须立即清空旧图（"none"），不得在慢响应期间残留旧图，且本次重拉携带 cache: "reload"。
+    act(() => {
+      clearFaviconMemoryCache();
+    });
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId("domain-url").textContent).toBe("none");
+    expect(seenCacheModes[1]).toBe("reload");
+
+    // 3. 放行新代响应后显示新图。
+    resolvers[1](
+      new Response("gen2-png", {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toBe(secondUrl);
+    });
+
+    // 4. 同一代次同一服务商下若 JS LRU 命中则零 fetch；若同代内该域名已被 reload 刷新过，后续未跨代请求恢复默认浏览器缓存策略（不重复强制 reload）。
+    expect(
+      await fetchFaviconDataURL("faviconim", "epoch-clear-state.example.com"),
+    ).toBe(secondUrl);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
 });

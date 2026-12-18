@@ -29,10 +29,16 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
   });
 
   it("evicts least-recently-used entries when exceeding FAVICON_MEMORY_MAX_ENTRIES", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      return makeImageResponse(`png-bytes-${url}`);
-    });
+    const cacheModesByUrl = new Map<string, Array<RequestCache | undefined>>();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const list = cacheModesByUrl.get(url) ?? [];
+        list.push(init?.cache);
+        cacheModesByUrl.set(url, list);
+        return makeImageResponse(`png-bytes-${url}`);
+      });
 
     // Fill cache to exact capacity
     for (let i = 0; i < FAVICON_MEMORY_MAX_ENTRIES; i++) {
@@ -56,9 +62,12 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     await fetchFaviconDataURL("faviconim", "d0.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 1);
 
-    // d1 was evicted (triggers a new fetch)
+    // d1 was evicted (triggers a new fetch, reusing normal browser HTTP cache without redundant reload)
     await fetchFaviconDataURL("faviconim", "d1.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 2);
+    expect(
+      cacheModesByUrl.get("/api/traffic/favicon?domain=d1.example.com"),
+    ).toEqual(["reload", undefined]);
   });
 
   it("never caches 429 or 5xx responses and retries immediately on next call", async () => {
