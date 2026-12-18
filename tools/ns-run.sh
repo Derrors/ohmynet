@@ -18,15 +18,21 @@
 # - 嵌套深度契约：仅接受显式字面量深度 0、1、2（最多 2 层嵌套 / 共 3 层，拒绝非约定字符串或超限深度），
 #   非法或超限深度在创建命名空间、调用 sudo 或启动任何负载前即退出码 2 拒绝；
 #   受支持的嵌套层通过仅属主可访问（0700）的会话目录（NS_RUN_SESSION_DIR）中按祖先令牌直接寻址的
-#   0700 子目录（a.<token>/）写入有界非秘密完成标记（不扫描无关兄弟，流式枚举超限时返回 unknown 而非无后代，
+#   0700 子目录（a.<token>/）独占创建有界 0600 非秘密完成标记并保留专用 O_CLOEXEC 回执描述符
+#   （不扫描无关兄弟，流式枚举超限时返回 unknown 而非无后代，
 #   且协调目录或元数据无法初始化/校验时在启动负载前明确失败，绝不静默降级），
 #   外层结合内核 PR_SET_CHILD_SUBREAPER 与 waitpid(-1)==ECHILD 原子等待整棵作业树结束；
-# - 单调取消状态贯穿探测、启动、等待、TX 校验与退出清理（清理完成后再裁定最终退出状态）；
-#   正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环（启动负载前先验证内核子进程枚举能力可用）；
-#   每次发信号严格依据当前活跃所有权（先确定所有已覆盖归属组并各发一次，再仅向未被覆盖的自有 PID 单发，
-#   已回收组长绝不复用旧缓存组号，同组普通成员绝不收到重复信号），
-#   给予 2s 协作宽限期（如检测到更深层受支持子 runner 正在收尾或目录扫描超限，则等待完成或安全兜底上限），
-#   超时后仅对归属本次作业的活跃目标升级 SIGKILL 并回收到 ECHILD，再校验最终 d0 TX 计数；
+# - 区分取消信号「送达」「本地消费」与「逐祖先回执」：
+#   - 本地消费：单调取消状态贯穿探测、启动、等待、TX 校验与退出清理（清理完成后再裁定最终退出状态），
+#     同一取消请求在单个 runner 实例内只消费一次，重复送达绝不触发二次清理；
+#   - 逐祖先回执：嵌套子 runner 消费取消后，通过本次独占创建的专用描述符并核验对象身份，
+#     向每个祖先的标记分别发布回执（遇瞬时错误仅在剩余兜底窗口内重试未成功的祖先，永久错误或对象失效停止重试）；
+#   - 信号送达与所有权回收：正常与异常收尾共用同一以 ECHILD 为终点的所有权回收循环（启动负载前先验证内核子进程枚举能力可用）；
+#     单轮发信号严格依据当前活跃所有权（先确定所有已覆盖归属组各送达一次，再仅向未被覆盖的自有 PID 单发送达，
+#     已回收组长绝不复用旧缓存组号，失败送达不计入已送达），
+#     给予 2s 协作宽限期（如检测到更深层受支持子 runner 已发布回执、已被接管为直接子进程或目录扫描超限，
+#     则在安全兜底上限内保留有界协作窗口；若回执晚于首轮组播送达，接管后可补发一次定向送达并由内层幂等消费一次），
+#     超时后仅对归属本次作业的活跃目标升级 SIGKILL 并回收到 ECHILD，再校验最终 d0 TX 计数；
 # - 默认/本机模式仅使用无特权用户与网络命名空间（unshare -rn），绝不探测或调用 sudo，失败即退出；
 # - 仅当显式设置 OHMYNET_NS_RUN_ALLOW_SUDO=1（专用于无特权 userns 受限的 CI Runner）时，
 #   才允许使用 sudo -n 以最小可信环境创建隔离网络命名空间，并在配置完成后通过 setpriv
@@ -303,14 +309,39 @@ def create_ancestor_dir(session_dir, owner_token, expected_uid):
     return os.path.join(session_dir, name)
 
 
-def create_descendant_markers(session_dir, prev_ancestors, expected_uid):
+def cleanup_descendant_markers(marker_records):
+    for rec in marker_records:
+        fd = rec.get("fd", -1)
+        if fd >= 0:
+            rec["fd"] = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        path = rec.get("path", "")
+        if not path:
+            continue
+        dev = rec.get("dev")
+        ino = rec.get("ino")
+        if dev is not None and ino is not None:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_dev != dev or st.st_ino != ino:
+                continue
+        remove_file_quiet(path)
+
+
+def create_descendant_markers(session_dir, prev_ancestors, expected_uid, self_pid=None):
     if not prev_ancestors:
         return []
     sfd = open_validated_dir_fd(session_dir, expected_uid)
     if sfd < 0:
         raise OSError(errno.EACCES, "session directory failed ownership/mode validation", session_dir)
     created = []
-    marker_name = f"r.{os.getpid()}.{MY_TOKEN}"
+    marker_pid = os.getpid() if self_pid is None else int(self_pid)
+    marker_name = f"r.{marker_pid}.{MY_TOKEN}"
     old_umask = os.umask(0o077)
     try:
         for anc in prev_ancestors:
@@ -321,52 +352,96 @@ def create_descendant_markers(session_dir, prev_ancestors, expected_uid):
                 payload = (anc + "\n").encode("ascii")
                 fd = os.open(
                     marker_name,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                     0o600,
                     dir_fd=afd,
                 )
-                # 独占创建成功即纳入回滚清单，确保后续 write_all 失败时也能清理本文件且绝不误删既有文件。
-                created.append(os.path.join(session_dir, f"a.{anc}", marker_name))
-                try:
-                    write_all(fd, payload)
-                finally:
-                    os.close(fd)
+                rec = {
+                    "ancestor": anc,
+                    "path": os.path.join(session_dir, f"a.{anc}", marker_name),
+                    "fd": fd,
+                    "dev": None,
+                    "ino": None,
+                    "acked": False,
+                    "terminal": False,
+                }
+                # 独占创建成功即纳入回滚清单，确保后续 fstat/write_all 失败时也能关闭专用描述符并清理本文件，绝不误删既有文件。
+                created.append(rec)
+                st = os.fstat(fd)
+                rec["dev"] = st.st_dev
+                rec["ino"] = st.st_ino
+                write_all(fd, payload)
             finally:
                 os.close(afd)
         return created
     except BaseException:
-        for path in created:
-            remove_file_quiet(path)
+        cleanup_descendant_markers(created)
         raise
     finally:
         os.umask(old_umask)
         os.close(sfd)
 
 
-def acknowledge_descendant_markers(marker_paths, expected_uid):
-    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    for path in marker_paths:
-        try:
-            fd = os.open(path, flags)
-        except OSError:
+def acknowledge_descendant_markers(marker_records, expected_uid):
+    # 通过本次独占创建时保留的专用 O_CLOEXEC 描述符并核验对象身份逐祖先发布回执：
+    # 仅对瞬时失败的祖先保留待重试状态并返回 False；已成功或不可恢复终态的祖先不再重发。
+    all_settled = True
+    for rec in marker_records:
+        if rec.get("acked") or rec.get("terminal"):
+            continue
+        fd = rec.get("fd", -1)
+        if fd < 0:
+            rec["terminal"] = True
             continue
         try:
             st = os.fstat(fd)
-            if (
-                not stat.S_ISREG(st.st_mode)
-                or st.st_uid != expected_uid
-                or (st.st_mode & 0o077) != 0
-                or st.st_size + 4 > MAX_MARKER_BYTES
-            ):
+        except OSError as exc:
+            if exc.errno in TRANSIENT_OPEN_ERRNOS:
+                all_settled = False
                 continue
-            write_all(fd, b"ack\n")
-        except OSError:
-            continue
-        finally:
+            rec["terminal"] = True
+            rec["fd"] = -1
             try:
                 os.close(fd)
             except OSError:
                 pass
+            continue
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != expected_uid
+            or (st.st_mode & 0o077) != 0
+            or st.st_nlink == 0
+            or st.st_dev != rec.get("dev")
+            or st.st_ino != rec.get("ino")
+            or st.st_size + 4 > MAX_MARKER_BYTES
+        ):
+            rec["terminal"] = True
+            rec["fd"] = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            continue
+        try:
+            write_all(fd, b"ack\n")
+        except OSError as exc:
+            if exc.errno in TRANSIENT_OPEN_ERRNOS:
+                all_settled = False
+                continue
+            rec["terminal"] = True
+            rec["fd"] = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            continue
+        rec["acked"] = True
+        rec["fd"] = -1
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return all_settled
 
 
 def remove_file_quiet(path):
@@ -770,6 +845,22 @@ def _normalize_deeper_result(res):
     return res, {}
 
 
+def make_reap_state():
+    return {
+        "leader_reaped": False,
+        "leader_rc": 0,
+        "cancel_forwarded": False,
+        "cancel_consumed": False,
+        "cancel_ack_done": False,
+        "cancel_first_seen": None,
+        "grace_start": None,
+        "kill_sent": False,
+        "broadcast_pgids": set(),
+        "broadcast_pids": set(),
+        "directed_delivered": set(),
+    }
+
+
 def reap_subreaper_tree(
     pid,
     grace_sec,
@@ -782,18 +873,7 @@ def reap_subreaper_tree(
     cancel_ack_fn=None,
 ):
     if state is None:
-        state = {
-            "leader_reaped": False,
-            "leader_rc": 0,
-            "cancel_forwarded": False,
-            "cancel_acked": False,
-            "cancel_first_seen": None,
-            "grace_start": None,
-            "kill_sent": False,
-            "broadcast_pgids": set(),
-            "broadcast_pids": set(),
-            "directed_delivered": set(),
-        }
+        state = make_reap_state()
 
     while True:
         # 1. 先完整收取所有已退出的直接子进程与内核重挂载的后代；仅在 ECHILD 时整棵子树完全结束。
@@ -821,9 +901,24 @@ def reap_subreaper_tree(
             allow_retry = forced_sig != 0
             if state["cancel_first_seen"] is None:
                 state["cancel_first_seen"] = now
-            if forced_sig == 0 and cancel_ack_fn is not None and not state["cancel_acked"]:
-                state["cancel_acked"] = True
-                cancel_ack_fn()
+            # 区分「本地单调消费一次」与「逐祖先发布回执完成」：
+            # 重复送达不触发二次清理；若部分祖先回执遇瞬时错误，仅在剩余兜底窗口内重试未成功祖先。
+            if forced_sig == 0 and not state["cancel_consumed"]:
+                state["cancel_consumed"] = True
+
+            within_backstop = (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
+            ack_retry_pending = False
+            if (
+                forced_sig == 0
+                and cancel_ack_fn is not None
+                and not state["cancel_ack_done"]
+                and within_backstop
+            ):
+                ack_res = cancel_ack_fn()
+                if ack_res is None or bool(ack_res):
+                    state["cancel_ack_done"] = True
+                else:
+                    ack_retry_pending = True
 
             fresh_direct_pids = set()
             if not state["cancel_forwarded"]:
@@ -843,9 +938,8 @@ def reap_subreaper_tree(
             hold_grace_for_deeper = False
             if forced_sig == 0:
                 deeper_state, active_instances = _normalize_deeper_result(deeper_check())
-                within_backstop = (now - state["cancel_first_seen"]) < NESTED_BACKSTOP_SEC
-                # 仅把本轮首播中确实已作为直接子进程被触达且已登记的实例记入已投递；
-                # 绝不依据组号历史推断孙进程或新加入成员是否已收到取消。
+                # 仅把本轮首播中确实已作为直接子进程被触达且已登记的实例记入已送达；
+                # 绝不依据组号历史推断孙进程或新加入成员是否已收到取消送达。
                 if fresh_direct_pids and active_instances:
                     for inst in active_instances:
                         if inst[0] in fresh_direct_pids:
@@ -861,8 +955,9 @@ def reap_subreaper_tree(
                             owned_instances.add(inst)
                             if not is_acked:
                                 unacked_owned.add(inst)
-                    # 仅对已取得直接子进程所有权且尚未确认消费取消的登记实例定向投递，
-                    # 失败投递（如 EPERM）绝不计入已送达。
+                    # 仅对已取得直接子进程所有权且尚未看到回执的登记实例定向补发送达；
+                    # 若内层已在首轮组播收到取消但回执尚未落盘，此补发由内层单调幂等消费一次，不触发二次清理；
+                    # 失败送达（如 EPERM/ESRCH）绝不计入已送达。
                     if within_backstop and unacked_owned:
                         notify_registered_nested_runners(
                             eff_sig,
@@ -872,15 +967,15 @@ def reap_subreaper_tree(
                             live_children=live_children,
                         )
 
-                # 仅当暂不可读（unknown）、存在已确认收尾的登记实例（acked）或已接管为直接子进程（owned）时
-                # 暂停 SIGKILL 宽限计时；未确认取消且尚未接管的孙进程不得让无响应外层组长拖满 8s 兜底。
+                # 仅当暂不可读（unknown）、存在已发布回执的登记实例（acked）或已接管为直接子进程（owned）时
+                # 暂停 SIGKILL 宽限计时；未回执且尚未接管的孙进程不得让无响应外层组长拖满 8s 兜底。
                 hold_grace_for_deeper = within_backstop and (
                     deeper_state == "unknown" or any_acked or bool(owned_instances)
                 )
 
             if hold_grace_for_deeper:
                 state["grace_start"] = None
-                timeout = 0.05
+                timeout = 0.02 if ack_retry_pending else 0.05
             else:
                 if state["grace_start"] is None:
                     state["grace_start"] = now
@@ -895,7 +990,7 @@ def reap_subreaper_tree(
                     )
                     state["kill_sent"] = True
                     timeout = 0.02
-                elif not state["cancel_forwarded"]:
+                elif not state["cancel_forwarded"] or ack_retry_pending:
                     timeout = min(0.02, max(0.005, grace_sec - elapsed))
                 else:
                     timeout = min(0.05, max(0.005, grace_sec - elapsed))
@@ -946,18 +1041,7 @@ def supervise_one(
         return 128 + cancel_sig
 
     pid = backend.spawn(cmd, child_env, quiet_io)
-    state = {
-        "leader_reaped": False,
-        "leader_rc": 0,
-        "cancel_forwarded": False,
-        "cancel_acked": False,
-        "cancel_first_seen": None,
-        "grace_start": None,
-        "kill_sent": False,
-        "broadcast_pgids": set(),
-        "broadcast_pids": set(),
-        "directed_delivered": set(),
-    }
+    state = make_reap_state()
 
     try:
         poller = backend.make_poller(sig_r) if sig_r >= 0 else None
@@ -1027,7 +1111,7 @@ def run_inner_mode(argv, supervise_fn=None):
     session_dir = ""
     own_session_dir = False
     my_anc_dir = ""
-    marker_paths = []
+    marker_records = []
     cleaned = False
 
     def cleanup():
@@ -1035,8 +1119,7 @@ def run_inner_mode(argv, supervise_fn=None):
         if cleaned:
             return
         cleaned = True
-        for path in marker_paths:
-            remove_file_quiet(path)
+        cleanup_descendant_markers(marker_records)
         if my_anc_dir:
             shutil.rmtree(my_anc_dir, ignore_errors=True)
         if own_session_dir and session_dir:
@@ -1062,7 +1145,7 @@ def run_inner_mode(argv, supervise_fn=None):
                     prev_anc_list = parse_ancestors(raw_anc, cur_depth)
                     session_dir = cand
                 my_anc_dir = create_ancestor_dir(session_dir, MY_TOKEN, owner_uid)
-                marker_paths = create_descendant_markers(session_dir, prev_anc_list, owner_uid)
+                marker_records = create_descendant_markers(session_dir, prev_anc_list, owner_uid)
             except (OSError, ValueError) as exc:
                 sys.stderr.write(f"ERROR: failed to initialize userns coordination state: {exc}; refusing to run\n")
                 return finalize_outcome(2, False, cleanup)
@@ -1110,7 +1193,7 @@ def run_inner_mode(argv, supervise_fn=None):
 
         drain_wakeup()
         if cancel_sig == 0:
-            if supervise_fn is supervise_one and marker_paths:
+            if supervise_fn is supervise_one and marker_records:
                 rc = supervise_fn(
                     child_cmd,
                     child_env,
@@ -1118,7 +1201,7 @@ def run_inner_mode(argv, supervise_fn=None):
                     session_dir,
                     owner_token,
                     owner_uid,
-                    cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_paths, owner_uid),
+                    cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_records, owner_uid),
                 )
             else:
                 rc = supervise_fn(child_cmd, child_env, GRACE_SEC, session_dir, owner_token, owner_uid)
@@ -1178,7 +1261,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
     session_dir = ""
     own_session_dir = False
     my_anc_dir = ""
-    marker_paths = []
+    marker_records = []
     cleaned = False
 
     def cleanup():
@@ -1186,8 +1269,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
         if cleaned:
             return
         cleaned = True
-        for path in marker_paths:
-            remove_file_quiet(path)
+        cleanup_descendant_markers(marker_records)
         if my_anc_dir:
             shutil.rmtree(my_anc_dir, ignore_errors=True)
         if env_dir:
@@ -1238,7 +1320,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
                     return finalize_outcome(128 + cancel_sig, False, cleanup)
 
             my_anc_dir = create_ancestor_dir(session_dir, MY_TOKEN, uid)
-            marker_paths = create_descendant_markers(session_dir, prev_anc_list, uid)
+            marker_records = create_descendant_markers(session_dir, prev_anc_list, uid)
         except (OSError, ValueError) as exc:
             sys.stderr.write(f"ERROR: failed to initialize rootns coordination state: {exc}; refusing to run\n")
             return finalize_outcome(2, False, cleanup)
@@ -1286,7 +1368,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
         ])
         sudo_cmd.extend(cmd)
 
-        if supervise_fn is supervise_one and marker_paths:
+        if supervise_fn is supervise_one and marker_records:
             rc = supervise_fn(
                 sudo_cmd,
                 os.environ.copy(),
@@ -1294,7 +1376,7 @@ def run_rootns_outer(argv, supervise_fn=None, mkdtemp_fn=None, enable_subreaper_
                 session_dir,
                 MY_TOKEN,
                 uid,
-                cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_paths, uid),
+                cancel_ack_fn=lambda: acknowledge_descendant_markers(marker_records, uid),
             )
         else:
             rc = supervise_fn(sudo_cmd, os.environ.copy(), ROOTNS_WRAPPER_GRACE_SEC, session_dir, MY_TOKEN, uid)

@@ -3256,14 +3256,161 @@ try:
 
     afd = os.open(anc_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        # 基线正向：同一活跃 ppid、普通文件、0600、有效长度 -> 未确认态 False，ack 后转为 True。
+        # 基线正向：通过生产 create_descendant_markers 独占创建并持有专用描述符（以活跃 ppid 代表子进程 PID，避免同进程自检跳过 os.getpid()）-> 未回执态 False，ack 后转为 True 并关闭描述符。
+        self_inst = (ppid, mod.MY_TOKEN)
+        self_recs = mod.create_descendant_markers(sess_dir, [tok], uid, self_pid=ppid)
+        try:
+            assert len(self_recs) == 1 and self_recs[0]["fd"] >= 0
+            assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {self_inst: False})
+            assert mod.acknowledge_descendant_markers(self_recs, uid) is True
+            assert self_recs[0]["acked"] is True and self_recs[0]["fd"] == -1
+            assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {self_inst: True})
+        finally:
+            mod.cleanup_descendant_markers(self_recs)
+        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("none", {})
+
+        # 4b. 两个祖先回执有限模型（自有临时文件 + 假时钟，无系统信号）：
+        #   - 瞬时写失败：本地消费一次、祖先一立刻落盘且不重复写、祖先二遇 EAGAIN 在剩余窗口内重试成功后止步，重试不触发二次转发；
+        #   - 永久写失败（EROFS）：祖先二进入 terminal 并关闭描述符，不再无限重试；
+        #   - 替换同路径同属主 0600 文件：专用描述符因 st_nlink==0 拒写，替换文件内容与存在性完全不受影响。
+        anc1_tok = f"{os.getpid()}-1111aaaa"
+        anc2_tok = f"{os.getpid()}-2222bbbb"
+        anc1_dir = mod.create_ancestor_dir(sess_dir, anc1_tok, uid)
+        anc2_dir = mod.create_ancestor_dir(sess_dir, anc2_tok, uid)
+        try:
+            # 4b-1: 两个祖先，祖先二首次写回执遇合成 EAGAIN，随后恢复。
+            import signal
+            mod_ack = load_mod(sys.argv[1])
+            mod_ack.sig_r = 99
+            recs_retry = mod_ack.create_descendant_markers(sess_dir, [anc1_tok, anc2_tok], uid, self_pid=ppid)
+            try:
+                inst_ack = (ppid, mod_ack.MY_TOKEN)
+                fd1, fd2 = recs_retry[0]["fd"], recs_retry[1]["fd"]
+                orig_write_all_ack = mod_ack.write_all
+                write_counts = {fd1: 0, fd2: 0}
+                def flaky_write_all(fd, data):
+                    import errno as _e
+                    write_counts[fd] = write_counts.get(fd, 0) + 1
+                    if fd == fd2 and write_counts[fd] == 1:
+                        raise OSError(_e.EAGAIN, "synthetic transient ack write error")
+                    return orig_write_all_ack(fd, data)
+                mod_ack.write_all = flaky_write_all
+
+                class FakeAckBackend:
+                    def __init__(self):
+                        self.now = 0.0
+                        self.live = {610: 610}
+                        self.zombies = []
+                        self.calls = []
+                        self.poll_steps = 0
+                        self.snapshots = []
+                    def get_my_pgid(self): return 10
+                    def getpgid(self, p): return self.live[p]
+                    def killpg(self, pg, sig): self.calls.append(("killpg", pg, sig))
+                    def kill(self, p, sig): self.calls.append(("kill", p, sig))
+                    def list_direct_children(self): return list(self.live.keys())
+                    def verify_children_enumeration(self): pass
+                    def monotonic(self): return self.now
+                    def sleep(self, sec): self.now += sec
+                    def make_poller(self, fd): return object()
+                    def poll(self, poller, timeout_sec):
+                        self.poll_steps += 1
+                        assert self.poll_steps < 20, "ack retry step budget exceeded"
+                        a1 = mod_ack.inspect_descendant_runners(sess_dir, anc1_tok, uid)[1].get(inst_ack, False)
+                        a2 = mod_ack.inspect_descendant_runners(sess_dir, anc2_tok, uid)[1].get(inst_ack, False)
+                        self.snapshots.append((ack_state["cancel_consumed"], ack_state["cancel_ack_done"], a1, a2, len(self.calls), ack_fn_calls["n"]))
+                        self.now += 0.05
+                        if self.poll_steps >= 3 and 610 in self.live:
+                            del self.live[610]
+                            self.zombies.append((610, signal.SIGTERM))
+                    def waitpid_nohang(self):
+                        if self.zombies:
+                            return self.zombies.pop(0)
+                        if not self.live:
+                            raise ChildProcessError()
+                        return (0, 0)
+
+                fb_ack = FakeAckBackend()
+                ack_fn_calls = {"n": 0}
+                def ack_fn():
+                    ack_fn_calls["n"] += 1
+                    return mod_ack.acknowledge_descendant_markers(recs_retry, uid)
+                ack_state = {
+                    "leader_reaped": False,
+                    "leader_rc": 0,
+                    "cancel_forwarded": False,
+                    "cancel_consumed": False,
+                    "cancel_ack_done": False,
+                    "cancel_first_seen": None,
+                    "grace_start": None,
+                    "kill_sent": False,
+                    "broadcast_pgids": set(),
+                    "broadcast_pids": set(),
+                    "directed_delivered": set(),
+                }
+                mod_ack.cancel_sig = signal.SIGTERM
+                mod_ack.reap_subreaper_tree(
+                    610, 2.0, fb_ack, lambda: ("none", {}), lambda: False,
+                    poller=object(), forced_sig=0, state=ack_state, cancel_ack_fn=ack_fn,
+                )
+                # 第 1 拍：本地已消费，祖先一已回执，祖先二待重试；第 2 拍：重试仅写祖先二并收敛；第 3 拍不再调用 ack_fn。
+                assert fb_ack.snapshots[0] == (True, False, True, False, 1, 1), f"tick1 snapshot={fb_ack.snapshots}"
+                assert fb_ack.snapshots[1] == (True, True, True, True, 1, 2), f"tick2 snapshot={fb_ack.snapshots}"
+                assert fb_ack.snapshots[2] == (True, True, True, True, 1, 2), f"tick3 snapshot={fb_ack.snapshots}"
+                assert write_counts[fd1] == 1 and write_counts[fd2] == 2, f"unexpected write counts={write_counts}"
+                assert open(recs_retry[0]["path"]).read() == anc1_tok + "\nack\n"
+                assert open(recs_retry[1]["path"]).read() == anc2_tok + "\nack\n"
+                assert fb_ack.calls == [("killpg", 610, signal.SIGTERM)], f"retry must not re-signal child: {fb_ack.calls}"
+                assert recs_retry[0]["fd"] == -1 and recs_retry[1]["fd"] == -1
+            finally:
+                mod_ack.cleanup_descendant_markers(recs_retry)
+
+            # 4b-2: 两个祖先，祖先二遇永久错误（EROFS）应停止重试，不无限循环。
+            mod_perm = load_mod(sys.argv[1])
+            recs_perm = mod_perm.create_descendant_markers(sess_dir, [anc1_tok, anc2_tok], uid)
+            try:
+                pfd2 = recs_perm[1]["fd"]
+                orig_write_all_perm = mod_perm.write_all
+                def erofs_write_all(fd, data):
+                    import errno as _e
+                    if fd == pfd2:
+                        raise OSError(_e.EROFS, "synthetic read-only fs")
+                    return orig_write_all_perm(fd, data)
+                mod_perm.write_all = erofs_write_all
+                assert mod_perm.acknowledge_descendant_markers(recs_perm, uid) is True
+                assert recs_perm[0]["acked"] is True and recs_perm[0]["fd"] == -1
+                assert recs_perm[1]["acked"] is False and recs_perm[1]["terminal"] is True and recs_perm[1]["fd"] == -1
+            finally:
+                mod_perm.cleanup_descendant_markers(recs_perm)
+
+            # 4b-3: 同路径被替换为同属主 0600 普通文件时，回执不得写入替换文件，清理也不得误删替换文件。
+            mod_swap = load_mod(sys.argv[1])
+            recs_swap = mod_swap.create_descendant_markers(sess_dir, [anc1_tok], uid)
+            swap_path = recs_swap[0]["path"]
+            try:
+                os.unlink(swap_path)
+                with open(swap_path, "w") as f:
+                    f.write("foreign-same-uid-marker\n")
+                os.chmod(swap_path, 0o600)
+                assert mod_swap.acknowledge_descendant_markers(recs_swap, uid) is True
+                assert recs_swap[0]["acked"] is False and recs_swap[0]["terminal"] is True and recs_swap[0]["fd"] == -1
+                assert open(swap_path).read() == "foreign-same-uid-marker\n", "ack must never write to replaced file"
+                mod_swap.cleanup_descendant_markers(recs_swap)
+                assert os.path.exists(swap_path) and open(swap_path).read() == "foreign-same-uid-marker\n", "cleanup must not unlink replaced file"
+            finally:
+                mod_swap.cleanup_descendant_markers(recs_swap)
+                if os.path.exists(swap_path):
+                    os.unlink(swap_path)
+        finally:
+            shutil.rmtree(anc1_dir, ignore_errors=True)
+            shutil.rmtree(anc2_dir, ignore_errors=True)
+
+        # 基线正向：构造静态未回执标记，检验非法附加行/权限/大小/FIFO/符号链接单项负例。
         with open(marker_path, "w") as f:
             f.write(tok + "\n")
         os.chmod(marker_path, 0o600)
         assert mod.read_validated_regular_in_dir_checked(afd, marker_name, uid, mod.MAX_MARKER_BYTES) == ((tok + "\n").encode(), False)
         assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: False})
-        mod.acknowledge_descendant_markers([marker_path], uid)
-        assert mod.inspect_descendant_runners(sess_dir, tok, uid) == ("active", {marker_inst: True})
 
         # 恢复未 ack 基线，检验非法附加行被拒绝。
         with open(marker_path, "w") as f:
@@ -3811,10 +3958,13 @@ assert pk_eperm.attempts.get((501, signal.SIGTERM), 0) == 2, f"case8c expected 2
 assert pk_eperm.delivered.get((501, signal.SIGTERM), 0) == 1, f"case8c expected 1 delivered TERM: {pk_eperm.events}"
 assert pk_eperm.delivered.get((501, signal.SIGKILL), 0) == 0, f"case8c cooperative 501 got SIGKILL: {pk_eperm.events}"
 
-# Case 9: 广播覆盖非直接后代 vs 广播后新加入成员的对称正反对照：
-#   9a) 孙进程 501 在首轮 killpg(500, TERM) 广播时已在组 500 中 -> 组播已送达并被 501 确认消费（acked=True），
-#       随后 500 退出移交 501 后外层绝不重复发 kill(501, TERM)，501 累计收到恰好 1 次 TERM；
-#   9b) 新登记 501 在首轮广播后才出现在旧组号 500 中（acked=False）-> 移交后外层补发 1 次 kill(501, TERM)，累计收到恰好 1 次 TERM。
+# Case 9: 区分取消信号「送达」「本地消费」与「回执」的三时序有限模型对照（纯假时钟 + 自有临时文件，无系统信号）：
+#   9a) 孙进程 501 同在组 500 中且回执在接管观测前已可见 -> 外层仅送达 group，不补发 direct，无提前 SIGKILL；
+#   9b) 真实双监督器联调（信号送达先于回执落盘）：501 同在组 500 中收到首轮组播送达，但回执尚未落盘即被外层接管 ->
+#       外层按预期补发一次 direct（送达序列为 group, direct）且保持协作窗口不提前 SIGKILL；
+#       内层通过真实 _on_signal + reap_subreaper_tree + acknowledge_descendant_markers 对重复送达只消费一次、
+#       仅向子负载转发 1 次 TERM、仅落盘 1 次回执、仅清理 1 次，最终正常协作退出；
+#   9c) 新登记 501 在首轮广播后才出现在旧组号 500 中（未收到组播，回执 False）-> 移交后外层补发 direct 送达，501 消费一次并退出。
 for grandchild_present_at_broadcast in (True, False):
     mod = load_mod(sys.argv[1])
     mod.sig_r = 99
@@ -3854,7 +4004,7 @@ for grandchild_present_at_broadcast in (True, False):
                 self._record(p, sig)
             if pgid == 500 and sig == signal.SIGTERM and 500 in self.live:
                 if self.present_at_broadcast:
-                    # 组播同样送达当时同在组 500 中的非直接孙进程 501，501 幂等消费并标记 acked=True。
+                    # 仅模拟“回执已先于外层下一次观测落盘”的同步时序分支（异步时序由下方 Case 9b 独立检验）。
                     self._record(501, sig)
                     self.nested_acked = True
                     self.inner_term_ticks = 1
@@ -3896,15 +4046,190 @@ for grandchild_present_at_broadcast in (True, False):
         return ("active", {(501, TOK_501): bg.nested_acked}) if bg.nested_active else ("none", {})
     rc9 = mod.supervise_one(["true"], {}, 1.0, "", "", 1000, backend=bg, deeper_check=deeper_9, wakeup_drain=drain_9)
     assert rc9 == 128 + signal.SIGTERM, f"case9(present={grandchild_present_at_broadcast}) rc={rc9}"
-    assert bg.delivered == {(500, signal.SIGTERM): 1, (501, signal.SIGTERM): 1}, (
-        f"case9(present={grandchild_present_at_broadcast}) expected exactly 1 TERM to 501, got {bg.delivered} calls={bg.calls}"
-    )
+    assert bg.delivered.get((501, signal.SIGKILL), 0) == 0, f"case9 unexpected SIGKILL: {bg.delivered}"
     if grandchild_present_at_broadcast:
-        assert bg.calls == [("killpg", 500, signal.SIGTERM)], f"case9a must not re-kill acked grandchild: {bg.calls}"
+        assert bg.calls == [("killpg", 500, signal.SIGTERM)], f"case9a sync-ack must not re-kill acked grandchild: {bg.calls}"
     else:
-        assert bg.calls == [("killpg", 500, signal.SIGTERM), ("kill", 501, signal.SIGTERM)], f"case9b calls={bg.calls}"
+        assert bg.calls == [("killpg", 500, signal.SIGTERM), ("kill", 501, signal.SIGTERM)], f"case9c late-join calls={bg.calls}"
 
-# Case 9c: 实例身份去重按 (pid, token) 区分，而非仅靠整数 PID；且已通过首轮组播覆盖的直接子进程实例不会重复发。
+# Case 9b: 信号送达先于回执落盘（真实外层/内层双监督器 + 自有临时标记文件 + 假时钟，无系统信号）：
+# 验证外层在未见到回执时可补发 direct（送达为 group, direct）且绝不提前 SIGKILL；
+# 内层只消费一次、子负载仅收到 1 次 TERM、回执仅落盘 1 次、清理仅执行 1 次。
+import os as _os9b
+import shutil as _shutil9b
+import tempfile as _tempfile9b
+mod_outer = load_mod(sys.argv[1])
+mod_inner = load_mod(sys.argv[1])
+mod_outer.sig_r = 99
+mod_inner.sig_r = 99
+uid_9b = _os9b.getuid()
+sess_9b = _tempfile9b.mkdtemp(prefix="ohmynet-ns-run-case9b.")
+try:
+    _os9b.chmod(sess_9b, 0o700)
+    outer_tok_9b = f"{_os9b.getpid()}-9b9b9b9b"
+    mod_outer.create_ancestor_dir(sess_9b, outer_tok_9b, uid_9b)
+    inner_pid_9b = 501
+    inner_recs_9b = mod_inner.create_descendant_markers(sess_9b, [outer_tok_9b], uid_9b, self_pid=inner_pid_9b)
+    inner_inst_9b = (inner_pid_9b, mod_inner.MY_TOKEN)
+    inner_delivery_kinds = []
+    inner_child_calls = []
+    inner_cleanup_calls = {"n": 0}
+    inner_state_9b = {
+        "leader_reaped": False,
+        "leader_rc": 0,
+        "cancel_forwarded": False,
+        "cancel_consumed": False,
+        "cancel_ack_done": False,
+        "cancel_first_seen": None,
+        "grace_start": None,
+        "kill_sent": False,
+        "broadcast_pgids": set(),
+        "broadcast_pids": set(),
+        "directed_delivered": set(),
+    }
+
+    class InnerAsyncBackend:
+        def __init__(self):
+            self.now = 0.0
+            self.live = {650: 650}
+            self.zombies = []
+            self.polls = 0
+        def get_my_pgid(self): return 20
+        def getpgid(self, p): return self.live[p]
+        def killpg(self, pg, sig): inner_child_calls.append(("killpg", pg, sig))
+        def kill(self, p, sig): inner_child_calls.append(("kill", p, sig))
+        def list_direct_children(self): return list(self.live.keys())
+        def verify_children_enumeration(self): pass
+        def monotonic(self): return self.now
+        def sleep(self, sec): self.now += sec
+        def make_poller(self, fd): return object()
+        def poll(self, poller, timeout_sec):
+            self.polls += 1
+            self.now += 0.5
+            # 第 1 拍内层已消费取消并发布回执，此时即便再收到额外重复送达也不得触发二次转发或二次回执。
+            if self.polls == 1:
+                mod_inner._on_signal(signal.SIGTERM, None)
+                inner_delivery_kinds.append("extra_dup")
+                raise StopIteration("yield_to_outer")
+            # 第 2 拍子负载完成协作退出。
+            if 650 in self.live:
+                del self.live[650]
+                self.zombies.append((650, signal.SIGTERM))
+        def waitpid_nohang(self):
+            if self.zombies:
+                return self.zombies.pop(0)
+            if not self.live:
+                raise ChildProcessError()
+            return (0, 0)
+
+    inner_be = InnerAsyncBackend()
+    inner_done = {"done": False}
+    inner_marker_content_before_cleanup = {"text": ""}
+    def step_inner():
+        if inner_done["done"]:
+            return
+        try:
+            mod_inner.reap_subreaper_tree(
+                650, 2.0, inner_be, lambda: ("none", {}), lambda: False,
+                poller=object(), forced_sig=0, state=inner_state_9b,
+                cancel_ack_fn=lambda: mod_inner.acknowledge_descendant_markers(inner_recs_9b, uid_9b),
+            )
+            inner_done["done"] = True
+            inner_marker_content_before_cleanup["text"] = open(inner_recs_9b[0]["path"]).read()
+            inner_cleanup_calls["n"] += 1
+            mod_inner.cleanup_descendant_markers(inner_recs_9b)
+        except StopIteration:
+            pass
+
+    class OuterAsyncBackend:
+        def __init__(self):
+            self.now = 0.0
+            self.live = {500: 500}
+            self.zombies = []
+            self.calls = []
+            self.steps = 0
+            self.outer_observed_acked = False
+        def get_my_pgid(self): return 10
+        def getpgid(self, p):
+            if p not in self.live:
+                raise ProcessLookupError(p)
+            return self.live[p]
+        def kill(self, p, sig):
+            self.calls.append(("kill", p, sig))
+            if p not in self.live:
+                raise ProcessLookupError(p)
+            if p == inner_pid_9b and sig == signal.SIGTERM:
+                inner_delivery_kinds.append("direct")
+                mod_inner._on_signal(signal.SIGTERM, None)
+        def killpg(self, pg, sig):
+            self.calls.append(("killpg", pg, sig))
+            if pg == 500 and sig == signal.SIGTERM and 500 in self.live:
+                # 组播先送达同组孙进程，但内层尚未运行到发布回执的时刻；父进程 500 退出并将孙进程移交外层。
+                inner_delivery_kinds.append("group")
+                mod_inner._on_signal(signal.SIGTERM, None)
+                del self.live[500]
+                self.zombies.append((500, signal.SIGTERM))
+                self.live[inner_pid_9b] = 500
+        def list_direct_children(self): return list(self.live.keys())
+        def verify_children_enumeration(self): pass
+        def monotonic(self): return self.now
+        def sleep(self, sec): self.now += sec
+        def make_poller(self, fd): return object()
+        def poll(self, poller, timeout_sec):
+            self.steps += 1
+            assert self.steps < 20, "case9b step budget exceeded"
+            self.now += 0.5
+            # 第 1 拍结束前外层已广播组播并按未回执态补发 direct；此时推进内层运行并落盘回执。
+            if self.steps == 1:
+                step_inner()
+            elif self.steps == 2:
+                # 外层在第 2 拍开头已读到内层落盘回执并继续宽限后，再推进内层完成协作退出。
+                step_inner()
+                if inner_done["done"] and inner_pid_9b in self.live:
+                    del self.live[inner_pid_9b]
+                    self.zombies.append((inner_pid_9b, signal.SIGTERM))
+        def spawn(self, cmd, env, quiet_io): return 500
+        def waitpid_nohang(self):
+            if self.zombies:
+                return self.zombies.pop(0)
+            if not self.live:
+                raise ChildProcessError()
+            return (0, 0)
+
+    outer_be = OuterAsyncBackend()
+    d9b = {"n": 0}
+    def drain_9b():
+        d9b["n"] += 1
+        if d9b["n"] == 3:
+            mod_outer.cancel_sig = signal.SIGTERM
+        return False
+    def deeper_9b():
+        res = mod_outer.inspect_descendant_runners(
+            sess_9b, outer_tok_9b, uid_9b,
+            pid_active_fn=lambda p: "active" if (p == inner_pid_9b and not inner_done["done"]) else "inactive",
+        )
+        if res[1].get(inner_inst_9b) is True:
+            outer_be.outer_observed_acked = True
+        return res
+
+    rc9b = mod_outer.supervise_one(["true"], {}, 1.0, sess_9b, outer_tok_9b, uid_9b, backend=outer_be, deeper_check=deeper_9b, wakeup_drain=drain_9b)
+    assert rc9b == 128 + signal.SIGTERM, f"case9b rc={rc9b}"
+    assert inner_delivery_kinds == ["group", "direct", "extra_dup"], f"case9b delivery sequence={inner_delivery_kinds}"
+    assert outer_be.calls == [("killpg", 500, signal.SIGTERM), ("kill", inner_pid_9b, signal.SIGTERM)], f"case9b outer calls={outer_be.calls}"
+    assert all(sig != signal.SIGKILL for _, _, sig in outer_be.calls), f"case9b early SIGKILL: {outer_be.calls}"
+    assert outer_be.outer_observed_acked is True, "case9b expected outer to observe inner ack on subsequent tick"
+    assert inner_state_9b["cancel_consumed"] is True and inner_state_9b["cancel_ack_done"] is True
+    assert inner_marker_content_before_cleanup["text"] == outer_tok_9b + "\nack\n", (
+        f"case9b marker must have exactly one ack line, got {inner_marker_content_before_cleanup['text']!r}"
+    )
+    assert inner_recs_9b[0]["fd"] == -1
+    assert inner_child_calls == [("killpg", 650, signal.SIGTERM)], f"case9b inner must forward cancel only once: {inner_child_calls}"
+    assert inner_cleanup_calls["n"] == 1, f"case9b inner cleanup count={inner_cleanup_calls}"
+finally:
+    mod_inner.cleanup_descendant_markers(inner_recs_9b)
+    _shutil9b.rmtree(sess_9b, ignore_errors=True)
+
+# Case 9d: 实例身份去重按 (pid, token) 区分，而非仅靠整数 PID；且已通过首轮组播覆盖的直接子进程实例不会重复发。
 mod = load_mod(sys.argv[1])
 b9c = FakeBackend()
 b9c.direct_children = [503]
