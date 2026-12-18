@@ -1514,3 +1514,225 @@ func TestCollectorRebaselineDoesNotEvictGrowingConnection(t *testing.T) {
 		})
 	}
 }
+
+// TestCollectorReadmittedGrowingConnectionAfterFirstFrameTieAndCounterRegressions 验证：
+//  1. cap=1 首帧两条连接同时非零并平手驱逐低序 ID 后，被逐连接在后续帧持续增长时能基于有界驱逐记忆的
+//     上次计数确认真实增量并抢回活跃槽位（两种 ID 顺序与两种切片顺序均精确得到 500/250/1，对照组 100/50/1）；
+//  2. 初次 0/0 被逐（未计连接数）的连接带流量重入时正确补计 1 次连接；
+//  3. 已知被逐连接重入时的单向/双向计数器回退与老连接语义完全一致；
+//  4. 身份不可确认（启动时间缺失不匹配）时保持保守基线不重复累计。
+func TestCollectorReadmittedGrowingConnectionAfterFirstFrameTieAndCounterRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("first_frame_tie_eviction_growing_readmission_both_orders", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			growID      string
+			idleID      string
+			reverseList bool
+		}{
+			{name: "grow_lower_lex_natural", growID: "a-grow", idleID: "z-idle", reverseList: false},
+			{name: "grow_lower_lex_reversed", growID: "a-grow", idleID: "z-idle", reverseList: true},
+			{name: "grow_higher_lex_natural", growID: "z-grow", idleID: "a-idle", reverseList: false},
+			{name: "grow_higher_lex_reversed", growID: "z-grow", idleID: "a-idle", reverseList: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := storage.Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				w := writer.New(db, nil)
+				defer w.Close()
+
+				now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+				col := collector.New(collector.Options{
+					InstanceID:           "inst-tie",
+					Writer:               w,
+					Logger:               quietLogger(),
+					Clock:                func() time.Time { return now },
+					MaxActiveConnections: 1,
+				})
+				defer col.Stop(ctx)
+
+				startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+				for step := int64(1); step <= 5; step++ {
+					now = now.Add(time.Second)
+					conns := []mihomo.Connection{
+						{ID: tc.growID, Start: startStr, Upload: step * 100, Download: step * 50, Metadata: mihomo.ConnectionMetadata{Host: "grow.example.com", DestinationIP: "203.0.113.21"}},
+						{ID: tc.idleID, Start: startStr, Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "idle.example.com", DestinationIP: "203.0.113.22"}},
+					}
+					if tc.reverseList {
+						conns[0], conns[1] = conns[1], conns[0]
+					}
+					col.ProcessSnapshot(&mihomo.ConnectionsData{Connections: conns})
+				}
+				col.FlushNow(ctx)
+
+				var gUp, gDown, gConns int64
+				if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-tie' AND domain='grow.example.com'`).Scan(&gUp, &gDown, &gConns); err != nil {
+					t.Fatal(err)
+				}
+				if gUp != 500 || gDown != 250 || gConns != 1 {
+					t.Fatalf("expected growing connection 500/250/1 after tie eviction, got %d/%d/%d", gUp, gDown, gConns)
+				}
+
+				var iUp, iDown, iConns int64
+				if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-tie' AND domain='idle.example.com'`).Scan(&iUp, &iDown, &iConns); err != nil {
+					t.Fatal(err)
+				}
+				if iUp != 100 || iDown != 50 || iConns != 1 {
+					t.Fatalf("expected idle control connection 100/50/1, got %d/%d/%d", iUp, iDown, iConns)
+				}
+			})
+		}
+	})
+
+	t.Run("zero_byte_evicted_readmission_counts_connection_once", func(t *testing.T) {
+		db, err := storage.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, nil)
+		defer w.Close()
+
+		now := time.Date(2026, 12, 19, 1, 10, 0, 0, time.UTC)
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-zero",
+			Writer:               w,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return now },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+		// Frame 1: a-zero 为 0/0（counted=false），z-active 为 10/10 -> a-zero 被逐入记忆。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "a-zero", Start: startStr, Upload: 0, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "zero.example.com", DestinationIP: "203.0.113.31"}},
+				{ID: "z-active", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "act.example.com", DestinationIP: "203.0.113.32"}},
+			},
+		})
+		// Frame 2: a-zero 带 80/40 重入，z-active 空闲 -> a-zero 补计 80/40/1 并取得活跃槽位。
+		now = now.Add(time.Second)
+		col.ProcessSnapshot(&mihomo.ConnectionsData{
+			Connections: []mihomo.Connection{
+				{ID: "a-zero", Start: startStr, Upload: 80, Download: 40, Metadata: mihomo.ConnectionMetadata{Host: "zero.example.com", DestinationIP: "203.0.113.31"}},
+				{ID: "z-active", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "act.example.com", DestinationIP: "203.0.113.32"}},
+			},
+		})
+		col.FlushNow(ctx)
+
+		var up, down, conns int64
+		if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-zero' AND domain='zero.example.com'`).Scan(&up, &down, &conns); err != nil {
+			t.Fatal(err)
+		}
+		if up != 80 || down != 40 || conns != 1 {
+			t.Fatalf("expected zero-byte evicted readmission 80/40/1, got %d/%d/%d", up, down, conns)
+		}
+	})
+
+	t.Run("evicted_readmission_single_and_dual_counter_regressions_and_ambiguous_start", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			secondStart string
+			secondUp    int64
+			secondDown  int64
+			wantUp      int64
+			wantDown    int64
+			wantConns   int64
+			wantResets  int64
+		}{
+			{
+				name:        "single_direction_rollback",
+				secondStart: "SAME",
+				secondUp:    30,
+				secondDown:  250,
+				wantUp:      130,
+				wantDown:    250,
+				wantConns:   1,
+				wantResets:  1,
+			},
+			{
+				name:        "dual_direction_rollback",
+				secondStart: "SAME",
+				secondUp:    30,
+				secondDown:  40,
+				wantUp:      130,
+				wantDown:    240,
+				wantConns:   2,
+				wantResets:  1,
+			},
+			{
+				name:        "ambiguous_missing_start_rebaselines_conservatively",
+				secondStart: "",
+				secondUp:    500,
+				secondDown:  600,
+				wantUp:      100,
+				wantDown:    200,
+				wantConns:   1,
+				wantResets:  0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := storage.Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				w := writer.New(db, nil)
+				defer w.Close()
+
+				now := time.Date(2026, 12, 19, 1, 20, 0, 0, time.UTC)
+				col := collector.New(collector.Options{
+					InstanceID:           "inst-reg",
+					Writer:               w,
+					Logger:               quietLogger(),
+					Clock:                func() time.Time { return now },
+					MaxActiveConnections: 1,
+				})
+				defer col.Stop(ctx)
+
+				startStr := now.Add(time.Second).Format(time.RFC3339Nano)
+				// Frame 1: a-target (100/200) 与 z-keep (10/10) 平手，a-target 被逐入有界记忆。
+				now = now.Add(time.Second)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "a-target", Start: startStr, Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "target.example.com", DestinationIP: "203.0.113.41"}},
+						{ID: "z-keep", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.42"}},
+					},
+				})
+				// Frame 2: a-target 重入触发对应场景。
+				now = now.Add(time.Second)
+				s2 := tc.secondStart
+				if s2 == "SAME" {
+					s2 = startStr
+				}
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "a-target", Start: s2, Upload: tc.secondUp, Download: tc.secondDown, Metadata: mihomo.ConnectionMetadata{Host: "target.example.com", DestinationIP: "203.0.113.41"}},
+						{ID: "z-keep", Start: startStr, Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "keep.example.com", DestinationIP: "203.0.113.42"}},
+					},
+				})
+				col.FlushNow(ctx)
+
+				var up, down, conns int64
+				if err := db.ReadDB().QueryRow(`SELECT total_upload, total_download, total_connections FROM domain_stats WHERE instance_id='inst-reg' AND domain='target.example.com'`).Scan(&up, &down, &conns); err != nil {
+					t.Fatal(err)
+				}
+				if up != tc.wantUp || down != tc.wantDown || conns != tc.wantConns {
+					t.Fatalf("%s: got %d/%d/%d, want %d/%d/%d", tc.name, up, down, conns, tc.wantUp, tc.wantDown, tc.wantConns)
+				}
+				if st := col.Status(); st.CounterResets != tc.wantResets {
+					t.Fatalf("%s: got counter_resets=%d, want %d", tc.name, st.CounterResets, tc.wantResets)
+				}
+			})
+		}
+	})
+}
