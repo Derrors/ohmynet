@@ -88,7 +88,7 @@ func (s *Service) resolveApplyStrategyAndPrecheck(
 		}
 	}
 
-	// 二次校验 hostname 与 dns_provider zone 归属（§2.2 / A1）
+	// 二次校验 hostname 与 dns_provider zone 归属
 	if s.ddns == nil {
 		return nil, fmt.Errorf("%w: ddns manager unavailable", ErrPrecheckFailed)
 	}
@@ -113,7 +113,7 @@ func (s *Service) resolveApplyStrategyAndPrecheck(
 		out.frpPublicIPv6 = strings.TrimSpace(expRec.GetString("frp_public_ipv6"))
 	}
 
-	// 1. 解析实际策略并校验策略前提（§4.2 / §5.2 / M6b D3–D10）
+	// 1. 解析实际策略并校验策略前提与安全约束
 	switch strategy {
 	case StrategyAuto:
 		autoRes, aErr := s.resolveAutoStrategy(ctx, expRec, frpInfo)
@@ -193,7 +193,7 @@ func (s *Service) resolvePortForwardStrategy(
 	if s.portMappings == nil || s.ingress == nil {
 		return fmt.Errorf("%w: port_mapping or ingress module unavailable", ErrPrecheckFailed)
 	}
-	// D5：由 ingress 只读查询接受局域网 IPv4 的 direct 监听端口，绝不在 exposure 里解析 ingress 设置。
+	// 由 ingress 只读查询接受局域网 IPv4 的 direct 监听端口，绝不在 exposure 里解析 ingress 设置。
 	v4Ports, allDirectPorts, dErr := s.ingress.DirectIPv4ListenPorts(ctx, "")
 	if dErr != nil {
 		return fmt.Errorf("%w: inspect ingress direct listen ports: %v", ErrPrecheckFailed, dErr)
@@ -212,12 +212,12 @@ func (s *Service) resolvePortForwardStrategy(
 	if pfExternalPort == 0 {
 		pfExternalPort = pfInternalPort
 	}
-	// D6 / D7 / D8：Plan 阶段执行全局开关 + 门槛 G (a–d) + 冲突检查。
+	// Plan 阶段执行全局开关 + 门槛 G (a–d) + 冲突检查。
 	pmRes, pmErr := s.portMappings.PlanPortMapping(ctx, owner, pfExternalPort, pfInternalPort)
 	if pmErr != nil {
 		return pmErr
 	}
-	// D5 精检：结合物理网卡局域网 IPv4 复核所选内部端口是否真正接受该 IPv4 入站连接。
+	// 精检：结合物理网卡局域网 IPv4 复核所选内部端口是否真正接受该 IPv4 入站连接。
 	acceptsActual, aErr := s.ingress.DirectPortAcceptsIPv4(ctx, pfInternalPort, pmRes.InternalClient)
 	if aErr != nil {
 		return fmt.Errorf("%w: check ingress direct IPv4 port: %v", ErrPrecheckFailed, aErr)
@@ -277,7 +277,7 @@ func (s *Service) buildDesiredApplyResources(
 	svcPort := svcRec.GetInt("port")
 	svcSkipVerify := svcRec.GetBool("upstream_tls_skip_verify")
 
-	// 2a. ACME 证书（仅 tls_mode=acme 需要，D6：优先复用）
+	// 2a. ACME 证书（仅 tls_mode=acme 需要，优先复用现有有效证书）
 	certPlan, err := s.resolveDesiredCert(ctx, owner, hostname, tlsMode, expRec.GetString("acme_account"), dnsProviderID)
 	if err != nil {
 		return nil, err
@@ -334,7 +334,7 @@ func (s *Service) buildDesiredApplyResources(
 		}
 	}
 
-	// 2d. DDNS 记录（§5.1）
+	// 2d. DDNS 记录
 	desiredDNS, err := s.resolveDesiredDNS(ctx, expRec, st.resolvedStrategy, dnsProviderID, st.dnsZone, st.provType, hostname, dnsTTL, dnsProxied, st.frpPublicIPv4, st.frpPublicIPv6)
 	if err != nil {
 		return nil, err
@@ -362,7 +362,7 @@ func (s *Service) resolveDesiredCert(ctx context.Context, owner, hostname, tlsMo
 	if s.acme == nil {
 		return desiredCertPlan{}, fmt.Errorf("%w: acme manager unavailable", ErrPrecheckFailed)
 	}
-	// D6：优先查找覆盖 hostname 的有效证书（精确匹配优先于单层通配，任何所有者均算）
+	// 优先查找覆盖 hostname 的有效证书（精确匹配优先于单层通配，任何所有者均算）
 	covering, err := s.acme.FindCoveringCertificate(ctx, hostname)
 	if err != nil {
 		return desiredCertPlan{}, fmt.Errorf("find covering certificate: %w", err)
@@ -375,7 +375,7 @@ func (s *Service) resolveDesiredCert(ctx context.Context, owner, hostname, tlsMo
 		}, nil
 	}
 
-	// 需要新签证书：校验 acme_account 和 dns_provider 可用（§4.2）
+	// 需要新签证书：校验 acme_account 和 dns_provider 可用
 	accID := strings.TrimSpace(accountID)
 	if accID == "" {
 		return desiredCertPlan{}, fmt.Errorf("%w: tls_mode=acme requires acme_account when no existing valid certificate covers %q", ErrPrecheckFailed, hostname)
@@ -492,7 +492,7 @@ func (s *Service) resolveDesiredDNS(
 			return nil, err
 		}
 	case StrategyPortForward:
-		// M6b D11：port_forward 只建单条 A 记录，来源为 ipsource.KindUPnPWAN（由 DDNS 跟随路由器公网 WAN 地址）。
+		// port_forward 只建单条 A 记录，来源为 ipsource.KindUPnPWAN（由 DDNS 跟随路由器公网 WAN 地址）。
 		spec := ddns.OwnedRecordSpec{
 			ProviderID: providerID,
 			Zone:       zone,

@@ -32,7 +32,7 @@ const SAMPLE_DEVICES: DeviceDTO[] = [
   },
 ];
 
-describe("device-ip normalization and frontend merging (M2b §4)", () => {
+describe("device-ip normalization and frontend merging", () => {
   it("normalizes IPv4, compressed/expanded IPv6, uppercase IPv6, and IPv4-mapped IPv6", () => {
     expect(normalizeIP("192.0.2.20")).toBe("192.0.2.20");
     expect(normalizeIP("2001:0db8:0000:0000:0000:0000:0000:0001")).toBe(
@@ -96,7 +96,7 @@ describe("device-ip normalization and frontend merging (M2b §4)", () => {
     expect(matchesDeviceSearch("198.51.100.9", "198.51.100", map)).toBe(true);
   });
 
-  it("strips %zone in normalizeIP while rejecting %zone in isValidIP, and keeps first device on duplicate IP (S7)", () => {
+  it("strips %zone in normalizeIP while rejecting %zone in isValidIP, and keeps first device on duplicate IP", () => {
     // normalizeIP strips %zone for lookup tolerance, while isValidIP strictly rejects zone IDs
     expect(normalizeIP("fe80::1%eth0")).toBe("fe80::1");
     expect(normalizeIP("[FE80:0000::0001%en0]")).toBe("fe80::1");
@@ -123,7 +123,7 @@ describe("device-ip normalization and frontend merging (M2b §4)", () => {
     warnSpy.mockRestore();
   });
 
-  it("includes discovered_ips in IP-to-device lookup while keeping manual ips authoritative (M5 §2)", () => {
+  it("includes discovered_ips in IP-to-device lookup while keeping manual ips authoritative", () => {
     const map = buildDeviceIPMap([
       ...SAMPLE_DEVICES,
       {

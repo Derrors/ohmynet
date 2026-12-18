@@ -24,7 +24,7 @@ ohmynet 的出站流量统计（M2a）与 neko-master 相同，通过订阅 miho
 ### 1.1 方法与前置核验
 
 - **受测 mihomo 版本**：通过只读 `GET /version` 确认为 **`v1.19.34`**（`meta: true`）。核查上游源码 `hub/route/connections.go` 确认该版本原生支持 `/connections?interval=<ms>`（默认 `1000`，无下限拦截，按指定毫秒周期推送快照）。
-- **实验工具**：独立只读工具 `tools/collect-bench/`（入库，不打入镜像），不监听端口；通过方法白名单（仅 `GET`）与路径白名单（仅 `/version`、`/connections`、`/traffic`）硬性禁止任何写操作；凭据仅经环境变量 `MIHOMO_SECRET` 传入，不落盘、不写日志。
+- **实验工具**：独立只读工具 `tools/collect-bench/`（评估结项后已归档至 Git 标签 `archive/eval-tools`，不再保留于主干；生产 500 ms 采样与采集逻辑位于 `internal/traffic/`），不监听端口；通过方法白名单（仅 `GET`）与路径白名单（仅 `/version`、`/connections`、`/traffic`）硬性禁止任何写操作；凭据仅经环境变量 `MIHOMO_SECRET` 传入，不落盘、不写日志。如需复现，可执行 `git checkout archive/eval-tools -- tools/collect-bench` 或使用 `git worktree add /tmp/ohmynet-eval archive/eval-tools` 后运行。
 - **采集口径与匿名化**：直接复用生产 `internal/traffic/collector.Collector` 的增量、启动前旧连接基线、计数器回退和驱逐语义，但在进入 collector 前剥离所有域名、IP、进程名和设备字段，原始数据（仅存 `.local/stages/M6d/data/`，不入库）只记录分钟级数值计数和连接寿命分组。
 - **真值与对照归一**：
   - **真值**：`/connections` 快照中的全局 `uploadTotal` / `downloadTotal` 分钟差值，并以 `/traffic` WebSocket 每秒速率积分做交叉核对（三档总差值偏差均 `< 0.01%`）。
@@ -169,7 +169,7 @@ ohmynet 的出站流量统计（M2a）与 neko-master 相同，通过订阅 miho
 
 ### 4.1 可行性与原型验证
 
-原型与基准测试代码位于 `tools/inbound-bench/`（纯工具包，零生产代码改动），验证了两个入站采集点：
+原型与基准测试代码原位于 `tools/inbound-bench/`（评估结项后已归档至 Git 标签 `archive/eval-tools`，不再保留于主干；生产入站计数与采样实现已落位于 `internal/traffic`、`internal/ingress`、`internal/tunnel`），验证了两个入站采集点：
 
 #### (1) `ingress` 反向代理层（按 Exposure × 监听类型统计）
 
@@ -194,10 +194,12 @@ ohmynet 的出站流量统计（M2a）与 neko-master 相同，通过订阅 miho
 
 ### 4.2 基准测试结果（可复现）
 
-复现命令（Go `CGO_ENABLED=0`，5 轮取中位数）：
+复现命令（从归档标签 `archive/eval-tools` 检出至独立工作树，Go `CGO_ENABLED=0`，5 轮取中位数）：
 
 ```bash
-CGO_ENABLED=0 go test -run='^$' -bench=. -benchmem -count=5 ./tools/inbound-bench/...
+git worktree add /tmp/ohmynet-eval archive/eval-tools
+(cd /tmp/ohmynet-eval && CGO_ENABLED=0 go test -run='^$' -bench=. -benchmem -count=5 ./tools/inbound-bench/...)
+git worktree remove /tmp/ohmynet-eval
 ```
 
 | 基准项 | 基准中位数耗时 | 计数包装中位数耗时 | 相对延迟变化 | 吞吐变化（中位数） | 分配开销变化 |

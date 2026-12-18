@@ -21,7 +21,7 @@ func init() {
 	m.Register(upM2aBackfillSecretKinds, downM2aBackfillSecretKinds)
 }
 
-// upM2aBackfillSecretKinds 按现有引用关系为历史密钥补写 kind，确保升级到 S7/R2 作用域隔离后存量数据兼容：
+// upM2aBackfillSecretKinds 按现有引用关系为历史密钥补写 kind，确保升级到作用域隔离后存量数据兼容：
 //   - 被 mihomo_instances.secret 引用的写成 "mihomo"；
 //   - 被 GeoIP 设置（_params[ohmynet.traffic.settings].geoip_maxmind_license_secret）引用的写成 "maxmind"（已是 "geoip" 则保留）；
 //   - 被 dns_providers.credential 引用的保留原非空值，空值写成该 provider 的 type（fake 或多类型冲突写成 "generic"）；

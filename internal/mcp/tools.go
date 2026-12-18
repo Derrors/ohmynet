@@ -58,7 +58,7 @@ func (s *Service) registerAllTools() {
 			descriptor: ToolDescriptor{
 				Name:        "get_link_status",
 				Category:    CategoryLink,
-				Description: "Get current M6a link probe statuses, recent window loss/latency percentiles, composite diagnosis conclusion and rule number, and stored frpc status. Read-only; does not send probes.",
+				Description: "Get current link probe statuses, recent window loss/latency percentiles, composite diagnosis conclusion and rule number, and stored frpc status. Read-only; does not send probes.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 				Annotations: readOnlyAnnotations(),
 			},
@@ -197,7 +197,7 @@ func (s *Service) registerAllTools() {
 	}
 }
 
-// toolsForToken 返回指定已认证 token 类别白名单内可见的工具列表（D2/D6）。
+// toolsForToken 返回指定已认证 token 类别白名单内可见的工具列表。
 func (s *Service) toolsForToken(tok *authenticatedToken) []ToolDescriptor {
 	out := make([]ToolDescriptor, 0, len(s.tools))
 	for _, t := range s.tools {

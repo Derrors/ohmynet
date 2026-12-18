@@ -414,7 +414,7 @@ export function ProxyFormDialog({
             </div>
           )}
 
-          {/* Client Plugin (Q1 whitelist) */}
+          {/* Client Plugin (whitelist) */}
           <div className="rounded-lg border border-border/60 p-3 space-y-3">
             <div className="space-y-1.5">
               <Label>{t("tunnel.pluginType")}</Label>
@@ -538,7 +538,7 @@ export function ProxyFormDialog({
             )}
           </div>
 
-          {/* Q3 #4 security warning */}
+          {/* Header credential security warning */}
           <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{t("tunnel.q3HeaderCredentialWarning")}</span>

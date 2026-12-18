@@ -11,7 +11,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
-// TestDirectPortAcceptsIPv4AndAdminPort 验证 M6b D5 / D3：
+// TestDirectPortAcceptsIPv4AndAdminPort 验证：
 // 仅监听具体 IPv6 地址或回环地址的 direct 端口不可被 NAS 局域网 IPv4 访问；
 // 通配地址（:port / 0.0.0.0:port / [::]:port）与匹配的 LAN IPv4 地址返回 true。
 func TestDirectPortAcceptsIPv4AndAdminPort(t *testing.T) {

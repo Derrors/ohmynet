@@ -237,7 +237,7 @@ func setupMCPTestEnv(t *testing.T, readers mcp.Readers, maxBytes int) *mcpTestEn
 	return env
 }
 
-// TestMCPTokenLifecycleAuthAndCategoryFiltering 覆盖 §7 #1：
+// TestMCPTokenLifecycleAuthAndCategoryFiltering 覆盖：
 // 熵与格式、哈希存储、明文仅返回一次、确认勾选必填、停用/撤销/过期立即 401、类别过滤（tools/list 与 call 两处）、RBAC。
 func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 	env := setupMCPTestEnv(t, mcp.Readers{
@@ -249,7 +249,7 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 		Audit:       &stubAuditReader{logs: []map[string]any{}},
 	}, 0)
 
-	// 1. 注册表检查：共 15 个工具（含 M7 get_inbound_traffic），全部带 readOnlyHint=true, destructiveHint=false（D3a）
+	// 1. 注册表检查：共 15 个工具（含 get_inbound_traffic），全部带 readOnlyHint=true, destructiveHint=false
 	reg := env.mcpSvc.RegisteredTools()
 	if len(reg) != 15 {
 		t.Fatalf("expected 15 registered MCP tools, got %d", len(reg))
@@ -266,7 +266,7 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 		}
 	}
 
-	// 2. 查看者无权管理 MCP token（403）；D10 未勾选 acknowledge_data_sharing 返回 400
+	// 2. 查看者无权管理 MCP token（403）；未勾选 acknowledge_data_sharing 返回 400
 	if rec := env.doJSON(http.MethodGet, "/api/mcp/tokens", env.viewerTok, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer list tokens = %d, want 403", rec.Code)
 	}
@@ -317,7 +317,7 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 		t.Fatalf("list tokens must never leak plaintext token or token_hash: %s", listRec.Body.String())
 	}
 
-	// 5. D2：管理员会话访问 /api/mcp/v1/* 必须 401；MCP token 访问管理接口必须 401
+	// 5. 管理员会话访问 /api/mcp/v1/* 必须 401；MCP token 访问管理接口必须 401
 	if rec := env.doJSON(http.MethodGet, "/api/mcp/v1/tools", env.adminTok, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("admin JWT on /api/mcp/v1/tools = %d, want 401", rec.Code)
 	}
@@ -374,14 +374,14 @@ func TestMCPTokenLifecycleAuthAndCategoryFiltering(t *testing.T) {
 	}
 }
 
-// TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit 覆盖 §7 #4/#5/#6：
+// TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit 覆盖：
 // - 第 61 次调用返回 429；
 // - 超过上限的响应被裁剪并标注 truncated=true 与 truncation_hint；
 // - 参数越界（limit > 500、时间跨度 > 31 天、非法枚举、未知字段）返回 400；
-// - 敏感字段/URL 凭据/token 明文被脱敏（D9）；
-// - 每次调用写入 mcp.tool_call 审计且不含返回内容；认证失败按同 IP 1 分钟去重（D8）。
+// - 敏感字段/URL 凭据/token 明文被脱敏；
+// - 每次调用写入 mcp.tool_call 审计且不含返回内容；认证失败按同 IP 1 分钟去重。
 func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
-	// 构造超大列表（触发 256 KiB 裁剪）与敏感泄露诱饵（验证 D9 脱敏）
+	// 构造超大列表（触发 256 KiB 裁剪）与敏感泄露诱饵（验证响应脱敏）
 	bigItems := make([]map[string]any, 0, 300)
 	for i := 0; i < 300; i++ {
 		bigItems = append(bigItems, map[string]any{
@@ -411,7 +411,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
 	tok := created.PlaintextToken
 
-	// 1. D7 256 KiB 截断 + D9 脱敏验证
+	// 1. 256 KiB 截断与脱敏验证
 	bigRec := env.doJSON(http.MethodPost, "/api/mcp/v1/tools/list_devices/call", tok, map[string]any{"limit": 300})
 	if bigRec.Code != http.StatusOK {
 		t.Fatalf("list_devices big = %d %s", bigRec.Code, bigRec.Body.String())
@@ -422,7 +422,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 	bodyStr := bigRec.Body.String()
 	for _, secret := range []string{"ONT-SUPER-SECRET-PASSWORD", "SUBSECRET999", "JWTSECRET8888", "toppass", "Q999", "omn_sub_LEAKEDTOKEN123456"} {
 		if strings.Contains(bodyStr, secret) {
-			t.Fatalf("D9 redaction failed: leaked %q in response", secret)
+			t.Fatalf("redaction failed: leaked %q in response", secret)
 		}
 	}
 	var parsed map[string]any
@@ -434,7 +434,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 		t.Fatalf("expected non-empty truncation_hint")
 	}
 
-	// 2. D7 参数越界返回 400
+	// 2. 参数越界返回 400
 	badCases := []struct {
 		tool string
 		body map[string]any
@@ -457,7 +457,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 		}
 	}
 
-	// 3. D7 限流：60 次/分钟，第 61 次返回 429（前面已经调用了 1 + 7 = 8 次）
+	// 3. 限流：60 次/分钟，第 61 次返回 429（前面已经调用了 1 + 7 = 8 次）
 	for i := 8; i < 60; i++ {
 		rec := env.doJSON(http.MethodPost, "/api/mcp/v1/tools/get_network_profile/call", tok, map[string]any{})
 		if rec.Code != http.StatusOK {
@@ -469,7 +469,7 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 		t.Fatalf("61st call = %d, want 429: %s", rec61.Code, rec61.Body.String())
 	}
 
-	// 4. D8 审计验证：mcp.tool_call 不包含响应体数据；认证失败按同 IP 1 分钟去重
+	// 4. 审计验证：mcp.tool_call 不包含响应体数据；认证失败按同 IP 1 分钟去重
 	for i := 0; i < 5; i++ {
 		if r := env.doJSON(http.MethodGet, "/api/mcp/v1/tools", "omn_mcp_invalid_token_1234567890", nil); r.Code != http.StatusUnauthorized {
 			t.Fatalf("invalid token = %d, want 401", r.Code)
@@ -510,12 +510,12 @@ func TestMCPRateLimitSizeTruncationParamBoundsRedactionAndAudit(t *testing.T) {
 		}
 		rawDetail, _ := json.Marshal(entry.Detail)
 		if strings.Contains(string(rawDetail), "Device-AAAA") || strings.Contains(string(rawDetail), tok) {
-			t.Fatalf("D8 violation: audit detail must not contain response content or plaintext token: %s", string(rawDetail))
+			t.Fatalf("audit detail must not contain response content or plaintext token: %s", string(rawDetail))
 		}
 	}
 }
 
-// TestMCPGetInboundTrafficValidationAndCategoryGating 验证 M7 D7：
+// TestMCPGetInboundTrafficValidationAndCategoryGating 验证：
 // get_inbound_traffic 归入 traffic 类别，严格校验 scope、limit <= 500 与时间窗口 <= 31 天。
 func TestMCPGetInboundTrafficValidationAndCategoryGating(t *testing.T) {
 	env := setupMCPTestEnv(t, mcp.Readers{

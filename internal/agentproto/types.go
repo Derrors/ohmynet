@@ -13,25 +13,25 @@ const (
 	PathTokenConfirm = "/v1/token/confirm"
 	PathTokenRevoke  = "/v1/token/revoke"
 
-	// 通用协议限制（M3c §2.4 / §4.1）。
+	// 通用协议限制。
 	MaxRequestBodyBytes = 64 << 10 // 64 KiB
 	MaxProbeTargets     = 16
 	MaxProbeTimeoutSec  = 5
 	DefaultProbeTimeout = 3
 
-	// FRPSInternalServerName 为 agent 为内嵌 frps 签发的自签 CA/服务端证书固定 SAN（M3c Q1）。
+	// FRPSInternalServerName 为 agent 为内嵌 frps 签发的自签 CA/服务端证书固定 SAN。
 	FRPSInternalServerName = "ohmynet-frps.internal"
 
-	// NonceLinePrefix 为候选端口检查时 ohmynet 临时监听回写的单行前缀（§4.2）。
+	// NonceLinePrefix 为候选端口检查时 ohmynet 临时监听回写的单行前缀。
 	NonceLinePrefix = "OHMYNET-NONCE "
 
-	// 探测模式常量（§4.1）。
+	// 探测模式常量。
 	ProbeModeTCP      = "tcp"
 	ProbeModeTLS      = "tls"
 	ProbeModeNonce    = "nonce"
 	ProbeModeFRPSPort = "frps_port"
 
-	// 探测结果状态常量（§4.1、M3c review-1 M3）。
+	// 探测结果状态常量。
 	ProbeStatusOpen          = "open"
 	ProbeStatusRefused       = "refused"
 	ProbeStatusTimeout       = "timeout"
@@ -139,10 +139,10 @@ type FRPSStatusResponse struct {
 	ProxyTypeCounts  map[string]int64  `json:"proxy_type_counts,omitempty"`
 	ActiveTCPPorts   []int             `json:"active_tcp_ports,omitempty"`
 	Proxies          []FRPSProxyStatus `json:"proxies"`
-	MetricsScopeNote string            `json:"metrics_scope_note"` // Q2 #4 口径说明
+	MetricsScopeNote string            `json:"metrics_scope_note"` // 指标口径说明
 }
 
-// ProbeTarget 描述单条入站可达性探测目标（§4.1）。
+// ProbeTarget 描述单条入站可达性探测目标。
 type ProbeTarget struct {
 	IP         string `json:"ip,omitempty"`
 	Port       int    `json:"port"`
@@ -167,8 +167,8 @@ type ProbeResult struct {
 	CertSHA256    string `json:"cert_sha256,omitempty"`    // tls 模式：对端叶子证书 SHA-256 指纹
 	TLSVersion    string `json:"tls_version,omitempty"`    // tls 模式：协商的 TLS 版本
 	TLSNegotiated string `json:"tls_negotiated,omitempty"` // tls 模式：ALPN / cipher suite
-	Nonce         string `json:"nonce,omitempty"`          // nonce 模式：仅前缀匹配时返回读取到的随机 nonce（M6）
-	NonceMatched  *bool  `json:"nonce_matched,omitempty"`  // nonce 模式：前缀是否匹配（M6）
+	Nonce         string `json:"nonce,omitempty"`          // nonce 模式：仅前缀匹配时返回读取到的随机 nonce
+	NonceMatched  *bool  `json:"nonce_matched,omitempty"`  // nonce 模式：前缀是否匹配
 }
 
 // ProbeResponse 为 POST /v1/probe 响应体。
@@ -176,7 +176,7 @@ type ProbeResponse struct {
 	Results []ProbeResult `json:"results"`
 }
 
-// TokenRotateResponse 为 POST /v1/token/rotate 响应体（Q4 #3：新 token 为待确认态，10 分钟有效）。
+// TokenRotateResponse 为 POST /v1/token/rotate 响应体（新 token 为待确认态，10 分钟有效）。
 type TokenRotateResponse struct {
 	Token     string `json:"token"`
 	ExpiresAt string `json:"expires_at"`

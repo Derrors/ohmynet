@@ -56,7 +56,7 @@ func (s *Service) handleCreate(e *core.RequestEvent) error {
 	}
 	// system_owner 仅允许系统内部路径写入，绝不经 HTTP API 设置。
 	in.SystemOwner = ""
-	// R4 / S2：系统托管密钥（tls_key / acme_account）禁止经 HTTP API 手动新建，仅允许 ACME 等内部模块通过 Service 创建。
+	// 系统托管密钥（tls_key / acme_account）禁止经 HTTP API 手动新建，仅允许 ACME 等内部模块通过 Service 创建。
 	if IsSystemManagedKind(in.Kind) {
 		return e.JSON(http.StatusForbidden, map[string]any{
 			"code":    http.StatusForbidden,

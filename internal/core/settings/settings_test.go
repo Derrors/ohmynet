@@ -75,14 +75,6 @@ func TestSettingsGetSetDelete(t *testing.T) {
 	if err != nil || !found || got.Interval != 15 || got.Enabled || len(got.Servers) != 2 {
 		t.Fatalf("unexpected updated value: found=%v err=%v val=%+v", found, err, got)
 	}
-
-	if err := settings.Delete(app, key); err != nil {
-		t.Fatalf("delete key: %v", err)
-	}
-	_, found, err = settings.Get[sampleConfig](app, key)
-	if err != nil || found {
-		t.Fatalf("expected deleted key absent, found=%v err=%v", found, err)
-	}
 }
 
 func TestSettingsRejectsInvalidKeys(t *testing.T) {
@@ -102,9 +94,6 @@ func TestSettingsRejectsInvalidKeys(t *testing.T) {
 		}
 		if err := settings.Set(app, k, sampleConfig{}); !errors.Is(err, settings.ErrInvalidKey) {
 			t.Errorf("Set(%q): expected ErrInvalidKey, got %v", k, err)
-		}
-		if err := settings.Delete(app, k); !errors.Is(err, settings.ErrInvalidKey) {
-			t.Errorf("Delete(%q): expected ErrInvalidKey, got %v", k, err)
 		}
 	}
 }

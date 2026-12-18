@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -380,9 +381,12 @@ func TestPlanDriftReturns409AndHTTPRoutesWork(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 
 	// 创建两个管理员账号以验证操作者校验与 HTTP 路由。
-	env.authSvc.SetSetupToken("setup-tok", "test")
+	setupTok, _, setupTokErr := env.authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	admin1, _, err := env.authSvc.Setup(ctx, "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok",
+		Token:    setupTok,
 		Email:    "admin1@example.com",
 		Password: "AdminPass12345!",
 		Name:     "Admin One",

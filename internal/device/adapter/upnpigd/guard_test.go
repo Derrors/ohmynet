@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// TestSingleProductionIGDLocatorASTGuard 验证 M6b §3 #2 守卫：
+// TestSingleProductionIGDLocatorASTGuard 验证 IGD 定位逻辑单一来源守卫：
 //  1. 生产代码（cmd/、internal/ 中除 *_test.go 与 igdmock 外）中仅 NetdiagIGDLocator 实现 IGDLocator；
 //  2. NewNetdiagIGDLocator / NetdiagIGDLocator 仅允许在 internal/core/server/ 中构造，且全生产代码至多一处；
 //  3. 严禁在生产配置/设置结构体中暴露用户手工填写 IGD 地址或 controlURL 的 JSON 字段。
@@ -28,7 +28,7 @@ func TestSingleProductionIGDLocatorASTGuard(t *testing.T) {
 			}
 			if d.IsDir() {
 				rel, _ := filepath.Rel(repoRoot, path)
-				if filepath.ToSlash(rel) == "internal/device/adapter/upnpigd/igdmock" {
+				if filepath.ToSlash(rel) == "internal/testutil/igdmock" {
 					return filepath.SkipDir
 				}
 				return nil
@@ -73,7 +73,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 			if !isLocatorDef && node.Recv != nil && node.Name.Name == "Locate" && node.Type.Results != nil {
 				if returnsGatewayEndpoint(node.Type.Results) {
 					pos := fset.Position(node.Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: alternative production IGDLocator implementation is forbidden (M6b §3 #2)", relSlash, pos.Line))
+					violations = append(violations, fmt.Sprintf("%s:%d: alternative production IGDLocator implementation is forbidden", relSlash, pos.Line))
 				}
 			}
 		case *ast.CallExpr:
@@ -83,7 +83,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					loc := fmt.Sprintf("%s:%d", relSlash, pos.Line)
 					*constructs = append(*constructs, loc)
 					if !isServerPkg {
-						violations = append(violations, fmt.Sprintf("%s: IGDLocator constructor must only be called in internal/core/server/ (M6b §3 #2)", loc))
+						violations = append(violations, fmt.Sprintf("%s: IGDLocator constructor must only be called in internal/core/server/", loc))
 					}
 				}
 			}
@@ -94,7 +94,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					loc := fmt.Sprintf("%s:%d", relSlash, pos.Line)
 					*constructs = append(*constructs, loc)
 					if !isServerPkg {
-						violations = append(violations, fmt.Sprintf("%s: NetdiagIGDLocator composite literal must only be constructed in internal/core/server/ (M6b §3 #2)", loc))
+						violations = append(violations, fmt.Sprintf("%s: NetdiagIGDLocator composite literal must only be constructed in internal/core/server/", loc))
 					}
 				}
 			}
@@ -113,7 +113,7 @@ func inspectIGDLocatorFile(fset *token.FileSet, fileAST *ast.File, relSlash stri
 					for _, badKey := range []string{`json:"control_url`, `json:"igd_url`, `json:"igd_control_url`, `json:"igd_location_url`} {
 						if strings.Contains(tag, badKey) {
 							pos := fset.Position(f.Pos())
-							violations = append(violations, fmt.Sprintf("%s:%d: manual IGD URL/control_url field %s is forbidden (M6b §3 #2)", relSlash, pos.Line, badKey))
+							violations = append(violations, fmt.Sprintf("%s:%d: manual IGD URL/control_url field %s is forbidden", relSlash, pos.Line, badKey))
 						}
 					}
 				}
@@ -147,9 +147,9 @@ func isIdentOrSel(expr ast.Expr, name string) bool {
 	return false
 }
 
-// TestNoDirectSOAPConstructionOutsideUPnPIGDGuard 验证 M6b §3 #6 守卫：
+// TestNoDirectSOAPConstructionOutsideUPnPIGDGuard 验证 UPnP SOAP 写动作隔离守卫：
 // upnpigd 之外的生产代码（排除只读 internal/upnp/upnp.go 与 internal/netdiag/upnp.go）不得直接构造 SOAP 写请求或端口映射 SOAP 头/信封；
-// 且只读 UPnP 文件本身也不得包含任何 D2 端口映射动作名称。
+// 且只读 UPnP 文件本身也不得包含任何端口映射写动作名称。
 func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 
@@ -160,7 +160,8 @@ func TestNoDirectSOAPConstructionOutsideUPnPIGDGuard(t *testing.T) {
 			}
 			if d.IsDir() {
 				rel, _ := filepath.Rel(repoRoot, path)
-				if filepath.ToSlash(rel) == "internal/device/adapter/upnpigd" {
+				relSlash := filepath.ToSlash(rel)
+				if relSlash == "internal/device/adapter/upnpigd" || relSlash == "internal/testutil/igdmock" {
 					return filepath.SkipDir
 				}
 				return nil
@@ -217,13 +218,13 @@ func inspectForDirectSOAPConstruction(fset *token.FileSet, fileAST *ast.File, re
 		pos := fset.Position(lit.Pos())
 		for _, tok := range portMapLiterals {
 			if strings.Contains(val, tok) {
-				violations = append(violations, fmt.Sprintf("%s:%d: port-mapping SOAP literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))
+				violations = append(violations, fmt.Sprintf("%s:%d: port-mapping SOAP literal %q is forbidden outside internal/device/adapter/upnpigd", relSlash, pos.Line, tok))
 			}
 		}
 		if !isReadOnlyUPnP {
 			for _, tok := range soapConstructionLiterals {
 				if strings.Contains(val, tok) {
-					violations = append(violations, fmt.Sprintf("%s:%d: direct UPnP SOAP construction literal %q is forbidden outside internal/device/adapter/upnpigd (M6b §3 #6)", relSlash, pos.Line, tok))
+					violations = append(violations, fmt.Sprintf("%s:%d: direct UPnP SOAP construction literal %q is forbidden outside internal/device/adapter/upnpigd", relSlash, pos.Line, tok))
 				}
 			}
 		}

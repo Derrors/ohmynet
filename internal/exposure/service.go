@@ -128,7 +128,7 @@ type Service struct {
 	expLocksMu sync.Mutex
 	expLocks   map[string]*sync.Mutex
 
-	// svcRefMu 防止 DeleteService 与 CreateExposure/UpdateExposure 并发产生悬空 service 引用（M3d S2）。
+	// svcRefMu 防止 DeleteService 与 CreateExposure/UpdateExposure 并发产生悬空 service 引用。
 	// 锁序：始终在 expLocks 之后获取，DeleteService 不获取 expLocks，无死锁环。
 	svcRefMu sync.RWMutex
 
@@ -139,7 +139,7 @@ type Service struct {
 
 	jobsMu                      sync.Mutex
 	activeJobs                  map[string]string // exposureID -> jobID
-	serviceChangedWhileApplying map[string]bool   // exposureID -> true if Service modified during active Apply (A4)
+	serviceChangedWhileApplying map[string]bool   // exposureID -> true if Service modified during active Apply
 	jobWG                       sync.WaitGroup
 
 	orphansMu  sync.RWMutex
@@ -251,14 +251,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// SetOnOwnDomainsChanged 注册自有域名集合变化回调（用于失效 traffic 模块缓存，M3d §3）。
+// SetOnOwnDomainsChanged 注册自有域名集合变化回调（用于失效 traffic 模块缓存）。
 func (s *Service) SetOnOwnDomainsChanged(fn func()) {
 	s.hookMu.Lock()
 	s.onOwnDomainsChange = fn
 	s.hookMu.Unlock()
 }
 
-// PortForwardAvailability 返回 port_forward 策略基于只读画像与全局开关的可用性评估（零 SOAP 请求，M6b §4）。
+// PortForwardAvailability 返回 port_forward 策略基于只读画像与全局开关的可用性评估（零 SOAP 请求）。
 func (s *Service) PortForwardAvailability(ctx context.Context) device.PortForwardAvailability {
 	if s.portMappings == nil {
 		return device.PortForwardAvailability{
@@ -300,23 +300,6 @@ func (s *Service) currentLifecycleCtx() context.Context {
 		return context.Background()
 	}
 	return ctx
-}
-
-// SetStartupRecoveryTimeout 设置启动恢复阶段单个 Exposure 的拆除超时上限（主要供测试注入短超时）。
-func (s *Service) SetStartupRecoveryTimeout(d time.Duration) {
-	if d <= 0 {
-		return
-	}
-	s.lifecycleMu.Lock()
-	s.startupRecoveryTimeout = d
-	s.lifecycleMu.Unlock()
-}
-
-// SetStartupRecoveryContextFactoryForTest 注入启动恢复阶段单个 Exposure 超时上下文构造函数（仅供测试确定性触发超时）。
-func (s *Service) SetStartupRecoveryContextFactoryForTest(fn func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc)) {
-	s.lifecycleMu.Lock()
-	s.startupRecoveryCtxFactory = fn
-	s.lifecycleMu.Unlock()
 }
 
 func (s *Service) newStartupRecoveryExpContext(parent context.Context) (context.Context, context.CancelFunc) {
@@ -438,7 +421,7 @@ func (s *Service) Stop() {
 	}
 }
 
-// EnabledHostnames 实现 traffic.OwnDomainSource：仅返回已生效（最近一次成功 Apply 写入）的小写域名集合（M3d §3 / M5）。
+// EnabledHostnames 实现 traffic.OwnDomainSource：仅返回已生效（最近一次成功 Apply 写入）的小写域名集合。
 // 未 Apply 的草稿或已修改但尚未重新 Apply 的期望域名不会提前混入集合，确保自有服务标注与真实运行路径一致。
 func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
@@ -468,7 +451,7 @@ func (s *Service) EnabledHostnames(_ context.Context) (map[string]struct{}, erro
 }
 
 // OnMihomoInstanceChanged 监听 mihomo 实例变更钩子：
-// 当实例 manage_config=true 时，将所有已启用且开启 mihomo_link 的 Exposure 已生效域名条目同步到该实例（M3d §3 / M5）。
+// 当实例 manage_config=true 时，将所有已启用且开启 mihomo_link 的 Exposure 已生效域名条目同步到该实例。
 func (s *Service) OnMihomoInstanceChanged(dto mihomo.InstanceDTO) {
 	if s.mihomoManaged == nil || !dto.ManageConfig {
 		return
@@ -533,7 +516,7 @@ func (s *Service) CheckDNSProviderReferences(_ context.Context, providerID strin
 	return out, nil
 }
 
-// CheckIPSourceReferences 返回通过 ipv6_ip_source 引用指定 ip_source 的 Exposure 列表（M3d A2）。
+// CheckIPSourceReferences 返回通过 ipv6_ip_source 引用指定 ip_source 的 Exposure 列表。
 func (s *Service) CheckIPSourceReferences(_ context.Context, sourceID string) ([]ddns.RefRecord, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {

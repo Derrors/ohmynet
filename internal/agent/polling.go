@@ -19,7 +19,7 @@ import (
 	"ganigeorgiev.com/pocketbase/dbx"
 )
 
-// Start 校验必需依赖后启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环（§5.3）。
+// Start 校验必需依赖后启动每分钟状态巡检与每 10 分钟地址解析/TUN 排除同步循环。
 func (s *Service) Start(ctx context.Context) error {
 	if err := s.ValidateRequiredDeps(); err != nil {
 		return err
@@ -55,7 +55,7 @@ func (s *Service) Stop() {
 	s.schedRunner.Stop()
 }
 
-// OnMihomoInstanceChanged 在 mihomo 实例新建或 manage_config 变更时补齐/清理 agent:<id> TUN 排除条目（D7）。
+// OnMihomoInstanceChanged 在 mihomo 实例新建或 manage_config 变更时补齐/清理 agent:<id> TUN 排除条目。
 func (s *Service) OnMihomoInstanceChanged(ctx context.Context) {
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
@@ -92,7 +92,7 @@ func (s *Service) PollAllAgents(ctx context.Context) {
 }
 
 // PollAgent 拉取单个 agent 的 /v1/info 与 /v1/frps/status，区分 online/offline/fingerprint_mismatch/auth_failed，
-// 并在 frps CA 证书变更时自动更新、写审计并联动热重载关联 frpc（Q1 #4）。
+// 并在 frps CA 证书变更时自动更新、写审计并联动热重载关联 frpc。
 func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, error) {
 	unlock := s.lockAgent(agentID)
 	defer unlock()
@@ -133,7 +133,7 @@ func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, err
 		cols["last_frps_status"] = mustJSON(frpsStatus)
 	}
 
-	// Q1 #4：检测 agent 的 frps CA 证书变化。
+	// 检测 agent 的 frps CA 证书变化。
 	caChanged := false
 	newCA := strings.TrimSpace(info.FRPSCACertPEM)
 	oldCA := strings.TrimSpace(rec.GetString("frps_ca_cert_pem"))
@@ -175,7 +175,7 @@ func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, err
 	return &dto, nil
 }
 
-// RefreshAllAgentDNS 每 10 分钟重新解析所有启用 agent 的地址并更新 TUN 排除（§5.3、D7）。
+// RefreshAllAgentDNS 每 10 分钟重新解析所有启用 agent 的地址并更新 TUN 排除。
 func (s *Service) RefreshAllAgentDNS(ctx context.Context) {
 	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
 	if err != nil {
@@ -193,7 +193,7 @@ func (s *Service) RefreshAllAgentDNS(ctx context.Context) {
 	s.reconcileOrphanTUNExcludeOwners(ctx)
 }
 
-// RefreshAgentDNS 解析单个 agent 的主机地址（netx 拒绝 fake-ip）并同步 agent:<id> TUN 排除条目（D7）。
+// RefreshAgentDNS 解析单个 agent 的主机地址（netx 拒绝 fake-ip）并同步 agent:<id> TUN 排除条目。
 func (s *Service) RefreshAgentDNS(ctx context.Context, agentID string) error {
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
@@ -247,10 +247,6 @@ func (s *Service) RefreshAgentDNS(ctx context.Context, agentID string) error {
 	return nil
 }
 
-// ResolveLinkedServerConfig 实现供 tunnel 模块读取的关联配置接口（design §9、Q1 #3、§7 #8）：
-// 始终读取「已成功 Apply 到 agent」的 applied_config 与 applied_auth_token，
-// 确保尚未 Apply 或 Apply 失败的期望配置绝不会提前切入关联的 frp_server。
-
 // ListProbeAgents 返回可用于 netdiag 入站探测的已启用 agent 摘要列表。
 func (s *Service) ListProbeAgents(_ context.Context) ([]ProbeAgentSummary, error) {
 	recs, err := s.app.FindAllRecords(collections.CollectionAgents)
@@ -276,7 +272,7 @@ func (s *Service) ListProbeAgents(_ context.Context) ([]ProbeAgentSummary, error
 	return out, nil
 }
 
-// ProbeTargets 通过指定 agent 执行入站可达性探测（供 netdiag 模块调用，§4.2）。
+// ProbeTargets 通过指定 agent 执行入站可达性探测（供 netdiag 模块调用）。
 func (s *Service) ProbeTargets(ctx context.Context, agentID string, targets []agentproto.ProbeTarget) (*agentproto.ProbeResponse, error) {
 	unlock := s.lockAgent(agentID)
 	defer unlock()
@@ -298,12 +294,6 @@ func (s *Service) ProbeTargets(ctx context.Context, agentID string, targets []ag
 	}
 	return resp, nil
 }
-
-// resolveActiveTokenWithRecoveryLocked 实现 Q4 #3 挂起待确认 token 的自动恢复逻辑：
-// 若存在 pending_token，先用 pending_token 尝试调 POST /v1/token/confirm：
-// - 确认成功 -> 切换为正式 token，删除旧 token；
-// - agent 返回 ErrPendingTokenInvalid（超时/已失效）-> 丢弃 pending_token，继续用旧 token；
-// - 网络暂时不可达 -> 保留 pending_token 以便下次继续重试，返回错误。
 
 func (s *Service) syncAgentTUNExclude(ctx context.Context, agentID, name, rawURL string, enabled bool, ips []string) {
 	if s.mihomoManaged == nil {

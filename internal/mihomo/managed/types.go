@@ -1,4 +1,4 @@
-// Package managed 实现 mihomo 配置文件的声明式托管块管理（M3a §2）：
+// Package managed 实现 mihomo 配置文件的声明式托管块管理：
 // 基于 yaml.v3 Node 定位并在原始字节上仅增删带 # ohmynet:managed 标记的行，
 // 配合 Reconciler、加密快照、受限写客户端与写后校验完成安全重载与回滚。
 package managed
@@ -48,13 +48,13 @@ var (
 	ErrVerifyFailed = errors.New("post-reload verification failed")
 	// ErrManualRollbackRequired 表示回滚时发现文件在写入后又被外部修改，需要人工使用加密快照恢复。
 	ErrManualRollbackRequired = errors.New("manual rollback required")
-	// ErrEditInvariantViolation 表示写回前不变量校验未通过（非托管字节或非托管列表顺序发生变化），已中止写入（B1）。
+	// ErrEditInvariantViolation 表示写回前不变量校验未通过（非托管字节或非托管列表顺序发生变化），已中止写入。
 	ErrEditInvariantViolation = errors.New("managed config edit invariant check failed")
 	// ErrDependencyMissing 表示必需的跨模块依赖尚未通过装配注入。
 	ErrDependencyMissing = errors.New("mihomo managed required dependency not configured")
 )
 
-// 结构化告警码与漂移码（M13：由前端按当前语言环境翻译，后端不再输出写死中文）。
+// 结构化告警码与漂移码（由前端按当前语言环境翻译，后端不再输出写死中文）。
 const (
 	WarnReloadTunInterrupt       = "mihomo.reload_tun_interrupt"
 	WarnStoreSelectedDisabled    = "mihomo.store_selected_disabled"
@@ -138,7 +138,7 @@ type ManagedItem struct {
 	Line     int    `json:"line"`
 }
 
-// DriftItem 表示配置文件与数据库对比发现的单条漂移项（使用结构化 code + params 由前端翻译，M13）。
+// DriftItem 表示配置文件与数据库对比发现的单条漂移项（使用结构化 code + params 由前端按语言环境翻译）。
 type DriftItem struct {
 	Type     string         `json:"type"` // missing_in_file | modified_externally | orphan_in_file
 	Section  string         `json:"section"`
@@ -198,7 +198,7 @@ type ApplyRequest struct {
 	PlanID string `json:"plan_id"`
 }
 
-// ValidateAndNormalizeEntry 校验并规范化托管条目的 kind 和 value（M3a §2.1）。
+// ValidateAndNormalizeEntry 校验并规范化托管条目的 kind 和 value。
 func ValidateAndNormalizeEntry(kind, rawValue string) (string, string, error) {
 	k := strings.ToLower(strings.TrimSpace(kind))
 	v := strings.TrimSpace(rawValue)

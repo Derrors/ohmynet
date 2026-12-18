@@ -21,11 +21,6 @@ type RouteOptions struct {
 	AllowedOrigins []string
 }
 
-// RegisterRoutes 使用默认选项（不启用 CORS）注册健康检查增强、核心业务路由与嵌入式 SPA 静态资源。
-func RegisterRoutes(se *core.ServeEvent, svcs *Services, webFS fs.FS) {
-	RegisterRoutesWithOptions(se, svcs, webFS, RouteOptions{})
-}
-
 // RegisterRoutesWithOptions 注册路由并根据选项配置 CORS：
 // 先卸载 PocketBase apis.Serve 默认绑定的通配 CORS 中间件，仅在显式配置非空 AllowedOrigins 时启用 CORS。
 func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS, opts RouteOptions) {
@@ -108,7 +103,7 @@ func cleanOrigins(raw []string) []string {
 }
 
 // spaHandler 提供前端静态文件与 SPA 路由回退，同时显式排除 /api/* 与 /_/* 避免被回退覆盖，
-// 并对所有 HTML 响应附加严格 Content-Security-Policy 头（M2b §3.3）。
+// 并对所有 HTML 响应附加严格 Content-Security-Policy 头。
 func spaHandler(webFS fs.FS) func(*core.RequestEvent) error {
 	staticHandler := apis.Static(webFS, true)
 	return func(e *core.RequestEvent) error {

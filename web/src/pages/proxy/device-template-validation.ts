@@ -39,7 +39,7 @@ export interface TemplateValidationIssue {
 }
 
 /**
- * 模板编辑器的前端即时校验（与后端 §3.2 & M8 规则保持一致，后端仍做最终强校验）。
+ * 模板编辑器的前端即时校验（与后端模板校验规则保持一致，后端仍做最终强校验）。
  */
 export function validateDeviceTemplateClient(
   template: string,

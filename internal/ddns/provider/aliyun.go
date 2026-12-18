@@ -300,7 +300,7 @@ func (p *AliyunProvider) ValidateCredential(ctx context.Context) error {
 	return nil
 }
 
-// ListZones 调用 DescribeDomains 列出当前阿里云账号下托管的全部域名 Zone（分页查询，M3d A1）。
+// ListZones 调用 DescribeDomains 列出当前阿里云账号下托管的全部域名 Zone（分页查询）。
 func (p *AliyunProvider) ListZones(ctx context.Context) ([]string, error) {
 	type domainItem struct {
 		DomainName string `json:"DomainName"`
@@ -394,7 +394,7 @@ func (p *AliyunProvider) Upsert(ctx context.Context, rec Record) (Record, error)
 	}
 	ttl := rec.TTL
 	if ttl < 600 {
-		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒
 	}
 	recType := strings.ToUpper(strings.TrimSpace(rec.Type))
 	val := strings.TrimSpace(rec.Value)
@@ -464,7 +464,7 @@ func (p *AliyunProvider) AddTXT(ctx context.Context, zone, fqdn, value string, t
 		return fmt.Errorf("aliyun AddTXT: value is required")
 	}
 	if ttl < 600 {
-		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒（M8）
+		ttl = 600 // 阿里云免费版最低 TTL 为 600 秒
 	}
 	var resp aliyunRecordIDResp
 	err = p.doAction(ctx, "AddDomainRecord", map[string]string{

@@ -32,7 +32,7 @@ func (m *mutableUPnPClient) ExternalIPv4(_ context.Context) (netip.Addr, error) 
 	return netip.ParseAddr(m.ip)
 }
 
-// TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic 验证 M6b D11：
+// TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic 验证：
 // owned A 记录支持 ipsource.KindUPnPWAN，公网地址可正常同步，退化为私网/CGNAT 地址时拒绝更新记录并写入 last_error。
 func TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic(t *testing.T) {
 	ctx := context.Background()

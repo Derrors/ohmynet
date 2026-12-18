@@ -168,7 +168,7 @@ const SAMPLE_PREVIEW_WITH_OVERWRITE: PlanPreviewDTO = {
   ],
 };
 
-describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Traffic own_service", () => {
+describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Traffic own_service", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -216,7 +216,7 @@ describe("M3d Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, an
     expect(retryBtn).toBeInTheDocument();
     expect(screen.getByText("controller unreachable")).toBeInTheDocument();
 
-    // Trigger Retry Mihomo Sync (M3)
+    // Trigger Retry Mihomo Sync
     await user.click(retryBtn);
     await waitFor(() => {
       expect(retrySpy).toHaveBeenCalledWith("exp1");

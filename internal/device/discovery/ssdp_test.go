@@ -3,6 +3,7 @@ package discovery_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/netx"
 )
 
-// TestValidateSSDPLocationStrict 覆盖 M5 §7 #3 安全校验矩阵。
+// TestValidateSSDPLocationStrict 覆盖 SSDP LOCATION 安全校验矩阵。
 func TestValidateSSDPLocationStrict(t *testing.T) {
 	sender := netip.MustParseAddr("192.168.1.40")
 	validCases := []string{
@@ -52,7 +53,7 @@ func TestValidateSSDPLocationStrict(t *testing.T) {
 	}
 }
 
-// TestSSDPFetchRedirectOversizeMalformedAndCache 覆盖 M5 §7 #3：
+// TestSSDPFetchRedirectOversizeMalformedAndCache 覆盖：
 // 重定向拒绝、>64 KiB 响应体拒绝、畸形 XML 安全处理、1 小时缓存生效。
 func TestSSDPFetchRedirectOversizeMalformedAndCache(t *testing.T) {
 	var okHits atomic.Int32
@@ -196,19 +197,19 @@ func TestSSDPDiscoverRejectsUntrustedLocations(t *testing.T) {
 	}
 }
 
-// TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel 覆盖 S1（SSDP friendlyName 控制字符过滤）、
-// M13（每轮总预算）与 S2（ctx 取消立刻退出）。
+// TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel 验证 SSDP friendlyName 控制字符过滤、
+// 每轮总预算上限与 ctx 取消立刻退出。
 func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
-	// 1. S1：friendlyName 中的 C0（\n/\t）、DEL（0x7F）与 C1（U+0085/U+009B）控制字符必须被过滤
+	// 1. friendlyName 中的 C0（\n/\t）、DEL（0x7F）与 C1（U+0085/U+009B）控制字符必须被过滤
 	desc, err := discovery.ParseSSDPDeviceXML([]byte("<root><device><friendlyName>TV\n\t\x7f\u0085\u009bRoom</friendlyName><modelName>M1</modelName></device></root>"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.ContainsAny(desc.FriendlyName, "\n\t\x7f\u0085\u009b") || desc.FriendlyName != "TVRoom" {
-		t.Fatalf("S1: SSDP friendlyName still contains control chars: %q", desc.FriendlyName)
+		t.Fatalf("SSDP friendlyName still contains control chars: %q", desc.FriendlyName)
 	}
 
-	// 2. S2：ctx 取消立即唤醒 ReadFrom
+	// 2. ctx 取消立即唤醒 ReadFrom
 	sys := &fakeSysNet{
 		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
 		routes: []netx.RouteInfo{{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")}},
@@ -228,7 +229,7 @@ func TestSSDPControlCharSanitizationFetchBudgetAndCtxCancel(t *testing.T) {
 	start := time.Now()
 	_, _, _ = cli.Discover(ctx, "", time.Now())
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
-		t.Fatalf("S2: SSDP Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
+		t.Fatalf("SSDP Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
 	}
 }
 
@@ -518,5 +519,83 @@ func TestSSDPDiscoverPreservesTwoValidPacketsBeforeNonTimeoutReadError(t *testin
 	}
 	if obs[0].IP != "192.168.1.21" || obs[1].IP != "192.168.1.22" {
 		t.Fatalf("expected observations for 192.168.1.21 and 192.168.1.22, got %+v", obs)
+	}
+}
+
+func newLANSysNetFixture() *fakeSysNet {
+	return &fakeSysNet{
+		links: []netx.LinkInfo{
+			{Index: 2, Name: "eth0", Type: "device", IsUp: true, HardwareAddr: "00:00:5e:00:53:01"},
+		},
+		routes: []netx.RouteInfo{
+			{Table: netx.RouteTableMain, Family: netx.FamilyV4, IsDefault: true, LinkIndex: 2, LinkName: "eth0", Gw: netip.MustParseAddr("192.168.1.1")},
+		},
+		addrs: []netx.IPAddrInfo{
+			{LinkIndex: 2, LinkName: "eth0", IP: netip.MustParseAddr("192.168.1.2"), PrefixLen: 24},
+		},
+	}
+}
+
+// 失败的 LOCATION（超大、畸形、超时）应写入负缓存，避免每轮重复发起 GET。
+func TestSSDPFailedFetchIsNegativelyCached(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("<root><device><friendlyName>" + strings.Repeat("A", 70*1024) + "</friendlyName></device></root>"))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	cli := discovery.NewSSDPClient(netx.NewManager(netx.Config{}), discovery.SSDPOptions{
+		Clock:             func() time.Time { return now },
+		HTTPClientFactory: func(netip.Addr) *http.Client { return srv.Client() },
+	})
+	u, _ := url.Parse(srv.URL + "/big.xml")
+	src := netip.MustParseAddr("192.168.1.2")
+	_, _, _ = cli.FetchDescription(context.Background(), u, src, now)
+	_, _, _ = cli.FetchDescription(context.Background(), u, src, now.Add(5*time.Minute))
+	if hits.Load() != 1 {
+		t.Fatalf("failed LOCATION re-fetched within cache TTL: hits=%d (no negative cache)", hits.Load())
+	}
+}
+
+// 同一发送方在一轮里宣告多个不同 LOCATION 时，应受每来源上限约束。
+func TestSSDPPerSenderLocationFanoutBounded(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`<root><device><friendlyName>X</friendlyName></device></root>`))
+	}))
+	defer srv.Close()
+	srvAddr := strings.TrimPrefix(srv.URL, "http://")
+
+	var incoming []fakePacket
+	const n = 60
+	for i := 0; i < n; i++ {
+		incoming = append(incoming, fakePacket{
+			data: []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:80/d%d.xml\r\nSERVER: X/1\r\n\r\n", i)),
+			from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: 1900},
+		})
+	}
+	conn := &fakePacketConn{local: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50000}, incoming: incoming}
+	netMgr := netx.NewManager(netx.Config{Sys: newLANSysNetFixture()})
+	cli := discovery.NewSSDPClient(netMgr, discovery.SSDPOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+		HTTPClientFactory: func(netip.Addr) *http.Client {
+			return &http.Client{Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, srvAddr)
+				},
+			}}
+		},
+	})
+	_, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() > 4 {
+		t.Fatalf("one LAN sender triggered %d description GETs in a single round (worst case %d x 3s serial)", hits.Load(), hits.Load())
 	}
 }

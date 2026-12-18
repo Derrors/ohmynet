@@ -34,7 +34,7 @@ type DeployedArtifact struct {
 }
 
 // ExtractDeployedArtifactFromFiles 从已部署的 config.yaml 与 ohmynet-providers/*.yaml 文件提取
-// 仅含 5 个接管键（不含 NAS 非接管键）、分离出的托管 rule_direct 与 provider 文件内容的 DeployedArtifact（D4 / A3）。
+// 仅含 5 个接管键（不含 NAS 非接管键）、分离出的托管 rule_direct 与 provider 文件内容的 DeployedArtifact。
 func ExtractDeployedArtifactFromFiles(
 	configBytes []byte,
 	providerFiles map[string][]byte,
@@ -185,7 +185,7 @@ func cloneYAMLNodeNoComments(n *yaml.Node) *yaml.Node {
 }
 
 // collectDeployedUserInfos 仅在 Apply / 补建时刻收集当前生效的订阅来源流量信息并随已部署记录一并归档，
-// 后续设备订阅下发不再读取 proxy_sources / proxy_snapshots 表（A3）。
+// 后续设备订阅下发不再读取 proxy_sources / proxy_snapshots 表。
 func (s *Service) collectDeployedUserInfos(instanceID string, providerFiles map[string][]byte) []UserInfo {
 	if len(providerFiles) == 0 {
 		return nil
@@ -211,14 +211,14 @@ func (s *Service) collectDeployedUserInfos(instanceID string, providerFiles map[
 	return out
 }
 
-// SetBeforeSaveDeployedHookForTest 仅供内部并发交错测试在写入已部署记录前注入时序控制钩子（M3）。
+// SetBeforeSaveDeployedHookForTest 仅供内部并发交错测试在写入已部署记录前注入时序控制钩子。
 func (s *Service) SetBeforeSaveDeployedHookForTest(fn func(instanceID string)) {
 	s.beforeSaveDeployedHook = fn
 }
 
 func (s *Service) saveDeployedArtifactLocked(ctx context.Context, actor, ip, instanceID, mode string, configBytes []byte, providerFiles map[string][]byte) (*DeployedArtifact, error) {
 	recordSaveFailure := func(cause error) error {
-		// M2：保存失败（含 M3 并发哈希移动）时必须清空旧的 deployed_ref 并删除旧密钥，
+		// 保存失败（含并发哈希推进冲突）时必须清空旧的 deployed_ref 并删除旧密钥，
 		// 使后续 /sub 拉取在磁盘哈希一致时能够触发哈希补建，而非永久下发旧内容。
 		s.clearDeployedArtifactRefLocked(ctx, actor, ip, instanceID)
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
@@ -381,7 +381,7 @@ func (s *Service) cleanupDeployedArtifactSecrets(ctx context.Context, actor, ip,
 	return errors.Join(errs...)
 }
 
-// LoadOrBackfillDeployedArtifact 加载实例的加密已部署记录（A3）：
+// LoadOrBackfillDeployedArtifact 加载实例的加密已部署记录：
 //   - 若已存在 deployed_ref：从密钥库解密返回，并检测磁盘 config.yaml 是否存在外部漂移；
 //   - 若缺失 deployed_ref（例如旧版升级的实例）：若当前磁盘 config.yaml 哈希等于 last_apply_sha256，
 //     从现有文件补建加密记录并写审计（proxy.deployed_artifact.backfill）；否则返回 ErrDeployedArtifactMissing。

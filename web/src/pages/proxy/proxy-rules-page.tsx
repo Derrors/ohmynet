@@ -301,7 +301,7 @@ export function ProxyRulesPage() {
 
   return (
     <div className="space-y-6">
-      {/* 1. 只读托管直连规则（由其他模块/M3a/M3d 管理） */}
+      {/* 1. 只读托管直连规则（由暴露编排、隧道等模块管理） */}
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">

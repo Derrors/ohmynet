@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// SnapshotBundle 表示加密存入 snapshots 集合的 M4a 多文件快照包（A4 #2）。
-// 保持对 M3a 纯文本 config.yaml 快照的完全向后兼容：解码时若非合法的 v1 Bundle JSON，
+// SnapshotBundle 表示加密存入 snapshots 集合的代理多文件快照包。
+// 保持对单文件纯文本 config.yaml 快照的完全向后兼容：解码时若非合法的 v1 Bundle JSON，
 // 自动视为纯文本 config.yaml 快照且 ProviderFiles 为 nil。
 type SnapshotBundle struct {
 	Version       int               `json:"ohmynet_snapshot_bundle_version"`
@@ -15,7 +15,7 @@ type SnapshotBundle struct {
 	ManagedFiles  []string          `json:"managed_files,omitempty"`
 }
 
-// EncodeSnapshotBundleWithManaged 将 config.yaml、provider 文件及受 ohmynet 管理的 provider 文件清单编码为 Bundle（M9）。
+// EncodeSnapshotBundleWithManaged 将 config.yaml、provider 文件及受 ohmynet 管理的 provider 文件清单编码为 Bundle。
 func EncodeSnapshotBundleWithManaged(configYAML []byte, providerFiles map[string][]byte, managedFiles []string) (string, error) {
 	pf := make(map[string]string, len(providerFiles))
 	for k, v := range providerFiles {
@@ -38,7 +38,7 @@ func EncodeSnapshotBundleWithManaged(configYAML []byte, providerFiles map[string
 	return string(raw), nil
 }
 
-// DecodeSnapshotBundle 解码快照正文：返回是否为 M4a Bundle；若是 M3a 纯文本快照则自动封装进 ConfigYAML。
+// DecodeSnapshotBundle 解码快照正文：返回是否为多文件 Bundle；若是单文件纯文本快照则自动封装进 ConfigYAML。
 func DecodeSnapshotBundle(raw string) (*SnapshotBundle, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, `"ohmynet_snapshot_bundle_version"`) {

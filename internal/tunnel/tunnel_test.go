@@ -50,9 +50,10 @@ type tunnelTestEnv struct {
 	tunnelSvc   *tunnel.Service
 	netMgr      *netx.Manager
 
-	dnsMu   sync.Mutex
-	dnsMap  map[string][]netip.Addr
-	dnsErrs map[string]error
+	dnsMu      sync.Mutex
+	dnsMap     map[string][]netip.Addr
+	dnsErrs    map[string]error
+	dnsEntered atomic.Pointer[chan struct{}]
 }
 
 type noopProxyStateBridge struct{}
@@ -156,6 +157,9 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 			if ip, err := netip.ParseAddr(host); err == nil {
 				return []netip.Addr{ip.Unmap()}, nil
 			}
+			if chPtr := env.dnsEntered.Swap(nil); chPtr != nil {
+				close(*chPtr)
+			}
 			env.dnsMu.Lock()
 			defer env.dnsMu.Unlock()
 			if err, hasErr := env.dnsErrs[host]; hasErr {
@@ -177,8 +181,8 @@ func setupTunnelTestEnv(t *testing.T) *tunnelTestEnv {
 		OnInstanceChanged: tunSvc.OnMihomoInstanceChanged,
 		OnAfterDelete:     managedSvc.OnAfterDeleteInstance,
 	})
-	secSvc.RegisterRefChecker(mihomoSvc.FindSecretReferences)
-	secSvc.RegisterRefChecker(tunSvc.FindSecretReferences)
+	secSvc.RegisterRefCheckerForTest(mihomoSvc.FindSecretReferences)
+	secSvc.RegisterRefCheckerForTest(tunSvc.FindSecretReferences)
 
 	return env
 }
@@ -248,8 +252,8 @@ func (e *tunnelTestEnv) createMihomoInstance(t *testing.T, name string, manageCo
 
 func boolPtr(v bool) *bool { return &v }
 
-// TestQ1RestrictionsAndLocalTargetLiteralValidation 覆盖 M3b Q1 全部运行期禁用项与本地目标地址校验。
-func TestQ1RestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
+// TestRuntimeRestrictionsAndLocalTargetLiteralValidation 覆盖运行期禁用项与本地目标地址校验。
+func TestRuntimeRestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -321,8 +325,8 @@ func TestQ1RestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
 	}
 }
 
-// TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup 验证 M3b Q3 全部要求。
-func TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.T) {
+// TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup 验证明文密钥拒绝、引用检查与级联清理。
+func TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 	const sentinel = "Q3-SUPER-SECRET-SENTINEL-998877"
@@ -468,8 +472,8 @@ func TestQ3PlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testin
 	}
 }
 
-// TestQ4AndSection5TUNExcludeSyncLifecycle 覆盖 M3b §5 与 Q4 全部联动要求。
-func TestQ4AndSection5TUNExcludeSyncLifecycle(t *testing.T) {
+// TestTUNExcludeSyncLifecycle 覆盖隧道服务器与 mihomo TUN 排除条目的全生命周期联动。
+func TestTUNExcludeSyncLifecycle(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -835,19 +839,19 @@ func startMinimalLoopbackFRPS(t *testing.T, bindAddr string, bindPort int, token
 	return nil
 }
 
-// TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude 验证 M3b §8 #3 与 §3 #4：
+// TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude 验证：
 // 运行中的 frpc 解析目标从 127.0.0.10 变为 127.0.0.11 后，
 // RefreshAllServers 自动更新 mihomo TUN 排除条目，并重启这一路 frpc 连到新的 frps 实例。
 func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
-	// 分配一个在 127.0.0.10 与 127.0.0.11 都空闲的端口
+	// 分配一个在 127.0.0.10 与 127.0.0.11 都空闲的端口（有限次重试，耗尽报错而非静默跳过）
 	var port int
-	for attempt := 0; attempt < 10; attempt++ {
+	for attempt := 0; attempt < 32; attempt++ {
 		ln, err := net.Listen("tcp", "127.0.0.10:0")
 		if err != nil {
-			t.Skipf("loopback alias 127.0.0.10 unavailable: %v", err)
+			t.Fatalf("loopback alias 127.0.0.10 unavailable: %v", err)
 		}
 		cand := ln.Addr().(*net.TCPAddr).Port
 		_ = ln.Close()
@@ -859,7 +863,7 @@ func TestResolvedIPChangeRestartsRunningFRPCAndUpdatesTUNExclude(t *testing.T) {
 		}
 	}
 	if port == 0 {
-		t.Skip("unable to allocate shared free port on 127.0.0.10 and 127.0.0.11")
+		t.Fatalf("unable to allocate shared free port on 127.0.0.10 and 127.0.0.11 after 32 attempts")
 	}
 
 	const tok = "dns-switch-tok"
@@ -932,12 +936,12 @@ func countManagedOwnerEntries(t *testing.T, env *tunnelTestEnv, instID, owner st
 	return n
 }
 
-// TestQ5TLSCAValidationAndInsecureAudit 回归 review-1 B1 / Q5：
+// TestTLSCAValidationAndInsecureAudit 验证：
 //   - TLS 开启但无 CA 且 tls_insecure_skip_verify=false 时拒绝启动并写明 last_error；
 //   - 同时填写 CA 与 tls_insecure_skip_verify=true 时，保存返回提示（以 CA 校验为准）；
 //   - 开启或关闭 tls_insecure_skip_verify 均记录 tunnel.server.tls_insecure_changed 审计日志；
-//   - API 校验拒绝插件 LocalAddr 大小写变体域名（M1）。
-func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
+//   - API 校验拒绝插件 LocalAddr 大小写变体域名。
+func TestTLSCAValidationAndInsecureAudit(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -956,11 +960,11 @@ func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
 	}
 	publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 	if _, err := env.tunnelSvc.StartServer(ctx, "admin", "127.0.0.1", srv.ID); !errors.Is(err, frpengine.ErrTLSCAUnverified) {
-		t.Fatalf("Q5: expected ErrTLSCAUnverified on StartServer, got %v", err)
+		t.Fatalf("expected ErrTLSCAUnverified on StartServer, got %v", err)
 	}
 	afterStart, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 	if !strings.Contains(afterStart.LastError, "未提供 frps CA") || afterStart.Status != "error" {
-		t.Fatalf("Q5: expected error status and explicit last_error, got status=%q last_error=%q", afterStart.Status, afterStart.LastError)
+		t.Fatalf("expected error status and explicit last_error, got status=%q last_error=%q", afterStart.Status, afterStart.LastError)
 	}
 
 	// 2. 开启 tls_insecure_skip_verify=true（无 CA）-> TLSUnverified=true 且记录审计；再关闭同样记录审计
@@ -986,7 +990,7 @@ func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
 		t.Fatalf("update with CA + insecure: %v", err)
 	}
 	if updBoth.TLSUnverified || len(updBoth.Warnings) == 0 {
-		t.Fatalf("Q5 #3: expected TLSUnverified=false and warning when CA + insecure both set, got unverified=%v warnings=%v", updBoth.TLSUnverified, updBoth.Warnings)
+		t.Fatalf("expected TLSUnverified=false and warning when CA + insecure both set, got unverified=%v warnings=%v", updBoth.TLSUnverified, updBoth.Warnings)
 	}
 	// 关闭 tls_insecure_skip_verify -> 记录第二次变更审计
 	if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
@@ -999,30 +1003,30 @@ func TestQ5TLSCAValidationAndInsecureAudit(t *testing.T) {
 	}
 	logs, err := env.auditSvc.Query(ctx, audit.QueryFilter{Action: "tunnel.server.tls_insecure_changed", Page: 1, PerPage: 10})
 	if err != nil || len(logs.Items) != 2 {
-		t.Fatalf("Q5 #2/#6: expected 2 tls_insecure_changed audit records (on + off), got %d err=%v", len(logs.Items), err)
+		t.Fatalf("expected 2 tls_insecure_changed audit records (on + off), got %d err=%v", len(logs.Items), err)
 	}
 
-	// 3. M1：API 校验必须拒绝 plugin.LocalAddr 大小写变体域名及冲突重复键
+	// 3. API 校验必须拒绝 plugin.LocalAddr 大小写变体域名及冲突重复键
 	if _, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
 		Name: "case-bypass", ProxyType: "http", CustomDomains: []string{"a.example.test"},
 		Plugin: map[string]any{"type": "http2https", "LocalAddr": "internal.example.com:443"},
 	}); err == nil {
-		t.Fatalf("M1: expected API CreateProxy to reject plugin.LocalAddr domain")
+		t.Fatalf("expected API CreateProxy to reject plugin.LocalAddr domain")
 	}
 	if _, err := env.tunnelSvc.CreateProxy(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ProxyInput{
 		Name: "case-dup", ProxyType: "http", CustomDomains: []string{"b.example.test"},
 		Plugin: map[string]any{"type": "http2https", "localAddr": "127.0.0.1:443", "LocalAddr": "127.0.0.1:8443"},
 	}); err == nil {
-		t.Fatalf("M1: expected API CreateProxy to reject duplicate colliding plugin keys")
+		t.Fatalf("expected API CreateProxy to reject duplicate colliding plugin keys")
 	}
 }
 
-// TestConcurrentRefreshPreservesUserEditsAndDeletedServer 回归 review-1 B2、B3、S2、S4：
-//   - 解析阻塞期间用户修改 server_port 不得被定时刷新覆写（B2）；
-//   - 解析阻塞期间用户禁用 server 不得被还原或重写托管条目（B2）；
-//   - 解析阻塞期间用户删除 server 不得复活记录或残留永久删不掉的 frp_server:<id> 托管条目（B3）；
-//   - 关停取消上下文时不得把 context canceled 写入 last_error（S2）；
-//   - RefreshAllServers / OnMihomoInstanceChanged 兜底清理孤儿 frp_server:* 托管条目（B3/S4）。
+// TestConcurrentRefreshPreservesUserEditsAndDeletedServer 回归：
+//   - 解析阻塞期间用户修改 server_port 不得被定时刷新覆写；
+//   - 解析阻塞期间用户禁用 server 不得被还原或重写托管条目；
+//   - 解析阻塞期间用户删除 server 不得复活记录或残留永久删不掉的 frp_server:<id> 托管条目；
+//   - 关停取消上下文时不得把 context canceled 写入 last_error；
+//   - RefreshAllServers / OnMihomoInstanceChanged 兜底清理孤儿 frp_server:* 托管条目。
 func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 	t.Run("refresh preserves concurrent port edit", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
@@ -1034,10 +1038,17 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, tunnel.ServerInput{
 			Name: "edge", ServerAddr: "frps.example.test", ServerPort: 7443, AuthMethod: "none",
 		}); err != nil {
@@ -1062,11 +1073,18 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		in.Enabled = boolPtr(false)
 		if _, err := env.tunnelSvc.UpdateServer(ctx, "admin", "127.0.0.1", srv.ID, in); err != nil {
 			env.dnsMu.Unlock()
@@ -1094,11 +1112,18 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		}
 		publishTunnelChanges(t, env.tunnelSvc, srv.ID)
 		owner := "frp_server:" + srv.ID
+		entered := make(chan struct{})
+		env.dnsEntered.Store(&entered)
 		env.dnsMu.Lock()
 		env.dnsMap["frps.example.test"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 		done := make(chan struct{})
 		go func() { env.tunnelSvc.RefreshAllServers(ctx); close(done) }()
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			env.dnsMu.Unlock()
+			t.Fatal("timed out waiting for RefreshAllServers to reach DNS resolver")
+		}
 		if err := env.tunnelSvc.DeleteServer(ctx, "admin", "127.0.0.1", srv.ID); err != nil {
 			env.dnsMu.Unlock()
 			t.Fatal(err)
@@ -1118,7 +1143,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		inst, _ := env.createMihomoInstance(t, "m1", true, false)
-		// 人工注入一条孤儿 frp_server:ghost 托管条目，验证 RefreshAllServers 兜底清理（B3/S4）
+		// 人工注入一条孤儿 frp_server:ghost 托管条目，验证 RefreshAllServers 兜底清理
 		if _, err := env.managedSvc.OwnerSync(ctx, "system:tunnel", "frp_server:ghostorphan123", []managed.OwnerEntrySpec{
 			{Kind: managed.KindRouteExclude, Value: "198.51.100.250/32", Note: "ghost"},
 		}); err != nil {
@@ -1129,10 +1154,10 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		}
 		env.tunnelSvc.RefreshAllServers(ctx)
 		if n := countManagedOwnerEntries(t, env, inst.ID, "frp_server:ghostorphan123"); n != 0 {
-			t.Fatalf("B3: expected orphan owner cleaned up, still has %d", n)
+			t.Fatalf("expected orphan owner cleaned up, still has %d", n)
 		}
 
-		// S2：取消上下文时不把 context canceled 写进 last_error
+		// 取消上下文时不把 context canceled 写进 last_error
 		srv, err := env.tunnelSvc.CreateServer(ctx, "admin", "127.0.0.1", tunnel.ServerInput{
 			Name: "cancel-srv", ServerAddr: "frps.example.test", ServerPort: 7000, AuthMethod: "none",
 		})
@@ -1144,16 +1169,16 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 		_, _ = env.tunnelSvc.ResolveServer(cancelCtx, "admin", "127.0.0.1", srv.ID)
 		got, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 		if strings.Contains(strings.ToLower(got.LastError), "context canceled") {
-			t.Fatalf("S2: canceled context polluted last_error: %q", got.LastError)
+			t.Fatalf("canceled context polluted last_error: %q", got.LastError)
 		}
 	})
 }
 
-// TestReenableAfterResolveFailureAndSharedIPHandoff 回归 review-1 M4、M5：
-//   - M4：禁用 -> 重新启用时解析失败 -> DNS 恢复且 IP 未变 -> 定时刷新必须补回 TUN 排除条目；
-//   - M5：A、B 共享同一 IP（条目由 A 持有），A 改地址后，共享 IP 必须自动交接给 B。
+// TestReenableAfterResolveFailureAndSharedIPHandoff 回归：
+//   - 禁用 -> 重新启用时解析失败 -> DNS 恢复且 IP 未变 -> 定时刷新必须补回 TUN 排除条目；
+//   - A、B 共享同一 IP（条目由 A 持有），A 改地址后，共享 IP 必须自动交接给 B。
 func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
-	t.Run("M4 re-enable after DNS failure recovers TUN exclude on periodic refresh", func(t *testing.T) {
+	t.Run("re-enable after DNS failure recovers TUN exclude on periodic refresh", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		inst, _ := env.createMihomoInstance(t, "m1", true, false)
@@ -1189,7 +1214,7 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 		}
 	})
 
-	t.Run("M5 address change hands off shared IP to sibling server", func(t *testing.T) {
+	t.Run("address change hands off shared IP to sibling server", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		inst, _ := env.createMihomoInstance(t, "m1", true, false)
@@ -1220,7 +1245,7 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 	})
 }
 
-// TestUpdateServerProxyPreservesRuntimeCols verifies M3b review-2 §2 #1:
+// TestUpdateServerProxyPreservesRuntimeCols verifies:
 // UpdateServer and UpdateProxy only update config columns so concurrent OnServerState / OnProxiesObserved
 // runtime updates are never clobbered back to stale values.
 func TestUpdateServerProxyPreservesRuntimeCols(t *testing.T) {

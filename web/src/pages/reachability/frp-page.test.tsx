@@ -62,7 +62,7 @@ describe("FRPPage", () => {
     await i18n.changeLanguage("zh");
   });
 
-  it("renders TUN banners, server resolved/bound IPs, proxies, and Q3 warning in proxy dialog", async () => {
+  it("renders TUN banners, server resolved/bound IPs, proxies, and credential warning in proxy dialog", async () => {
     mockAdminAuth();
     vi.spyOn(api, "listSecrets").mockResolvedValue({
       items: [
@@ -156,19 +156,19 @@ describe("FRPPage", () => {
 
     renderFRPPage();
 
-    // §5 TUN banners
+    // TUN exclude banners
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /未启用 mihomo 托管/,
     );
     expect(screen.getByRole("status")).toHaveTextContent(/有待应用的变更/);
 
-    // Server resolved IP & bound source IP + proxy row + Q5 unverified cert warning in list & detail
+    // Server resolved IP & bound source IP + proxy row + unverified cert warning in list & detail
     expect(await screen.findByText("198.51.100.10")).toBeInTheDocument();
     expect(screen.getByText("192.0.2.10")).toBeInTheDocument();
     expect(screen.getAllByText(/未校验 frps 证书/).length).toBeGreaterThanOrEqual(2);
     expect(await screen.findByText("web-app")).toBeInTheDocument();
 
-    // Open Add Proxy dialog and check Q3 header-credential warning + Q1 notes
+    // Open Add Proxy dialog and check header-credential warning + client plugin notes
     fireEvent.click(screen.getByRole("button", { name: /新增代理/ }));
     expect(
       await screen.findByText(/请勿在自定义请求头（requestHeaders）/),

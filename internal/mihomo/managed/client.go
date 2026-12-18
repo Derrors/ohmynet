@@ -21,7 +21,7 @@ const (
 	maxControllerRespBytes     = 16 * 1024 * 1024
 )
 
-// ConfigClient 是仅限托管块模块使用的受限 mihomo controller 写客户端（M3a §2.5 / D2 / C4）。
+// ConfigClient 是仅限托管块模块使用的受限 mihomo controller 写客户端。
 // 严格限制在以下白名单内：
 //   - PUT /configs（可选 ?force=true）
 //   - PUT /proxies/{name}
@@ -42,7 +42,7 @@ func newConfigClient(netMgr *netx.Manager) *ConfigClient {
 	return &ConfigClient{netMgr: netMgr}
 }
 
-// setRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误正文中的 URL 与凭据，M4b review-1 B1）。
+// setRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误正文中的 URL 与凭据）。
 func (c *ConfigClient) setRedactKey(key []byte) {
 	if len(key) == 0 {
 		c.redactKey = nil
@@ -66,7 +66,7 @@ type RuleInfo struct {
 	Proxy   string `json:"proxy"`
 }
 
-// ProxyProviderInfo 表示 GET /providers/proxies 返回的单个 provider 摘要（仅用于写后节点数校验，M4a §5 #3）。
+// ProxyProviderInfo 表示 GET /providers/proxies 返回的单个 provider 摘要（仅用于写后节点数校验）。
 type ProxyProviderInfo struct {
 	Name        string      `json:"name"`
 	Type        string      `json:"type"`
@@ -108,7 +108,7 @@ func checkAllowedEndpoint(method, rawPath string) error {
 	return fmt.Errorf("%w: %s %s is not in config client whitelist", ErrWriteMethodForbidden, m, rawPath)
 }
 
-// DoJSON 执行经过严格方法与路径白名单校验的 controller 请求（M4b B1：使用 url.URL 构造并对最终 req.URL 二次校验）。
+// DoJSON 执行经过严格方法与路径白名单校验的 controller 请求（使用 url.URL 构造并对最终 req.URL 二次校验）。
 // 所有出站流量经由 netx 发起，禁用重定向，凭据仅通过 Authorization: Bearer 头传递。
 func (c *ConfigClient) DoJSON(ctx context.Context, method, controllerURL, path, secret string, reqBody any, out any) error {
 	if err := checkAllowedEndpoint(method, path); err != nil {
@@ -132,7 +132,7 @@ func (c *ConfigClient) DoJSON(ctx context.Context, method, controllerURL, path, 
 	if err != nil {
 		return fmt.Errorf("build controller request: %w", err)
 	}
-	// B1：发请求前对最终 req.URL 再执行一次白名单校验（方法、去掉 base 前缀后的路径与 query）。
+	// 发请求前对最终 req.URL 再执行一次白名单校验（方法、去掉 base 前缀后的路径与 query）。
 	finalRel, finalQuery, ok := mihomo.ExtractRelativeEndpoint(req.URL, baseEscPrefix)
 	if !ok {
 		return fmt.Errorf("%w: invalid final controller request URL", ErrWriteMethodForbidden)
@@ -213,7 +213,7 @@ func (c *ConfigClient) GetRules(ctx context.Context, controllerURL, secret strin
 	return resp.Rules, nil
 }
 
-// GetProxyProviders 调用 GET /providers/proxies 获取当前加载的 proxy-providers 及其节点数（供 M4a §5 #3 写后校验使用）。
+// GetProxyProviders 调用 GET /providers/proxies 获取当前加载的 proxy-providers 及其节点数（供写后校验使用）。
 func (c *ConfigClient) GetProxyProviders(ctx context.Context, controllerURL, secret string) (map[string]ProxyProviderInfo, error) {
 	var resp struct {
 		Providers map[string]ProxyProviderInfo `json:"providers"`

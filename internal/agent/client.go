@@ -23,7 +23,7 @@ const (
 	maxAgentResponseBytes   = 256 << 10 // 256 KiB
 )
 
-// Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端（D5）。
+// Client 封装通过 netx 绑定物理网卡 + TLS 1.3 SPKI 公钥固定访问 ohmynet-agent 的客户端。
 type Client struct {
 	netMgr        *netx.Manager
 	resolveHostFn func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -34,16 +34,7 @@ func NewClient(netMgr *netx.Manager) *Client {
 	return &Client{netMgr: netMgr}
 }
 
-// SetResolveHostFunc 注入自定义主机解析函数，透传给底层 netx.HTTPClientOptions.ResolveHost，
-// 使配对、轮询、下发配置与吊销令牌等全部 HTTP 请求在测试中完全隔离、不触发真实 DNS 查询。
-func (c *Client) SetResolveHostFunc(fn func(ctx context.Context, host string) ([]netip.Addr, error)) {
-	if c == nil {
-		return
-	}
-	c.resolveHostFn = fn
-}
-
-// newPinnedHTTPClient 为 internal/agent 包内唯一构造 *http.Client 的入口（由 AST 守卫强制，D5）：
+// newPinnedHTTPClient 为 internal/agent 包内唯一构造 *http.Client 的入口（由 AST 守卫强制）：
 // 全部出站均经 netx.Manager.NewHTTPClient（自建 DNS 拒绝 fake-ip + 绑定物理源地址 + 禁用代理），
 // 并在 TLS 1.3 握手阶段执行 SPKI SHA-256 固定校验（指纹不符时立即断连，绝不发送配对码或 token）。
 func (c *Client) newPinnedHTTPClient(spkiSHA256 string, timeout time.Duration) (*http.Client, error) {
@@ -71,7 +62,7 @@ func (c *Client) newPinnedHTTPClient(spkiSHA256 string, timeout time.Duration) (
 		Timeout:               timeout,
 		DisableRedirect:       true,
 		TLSMinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify:    true, // 仅与 VerifyPeerCertificate SPKI 固定配对使用（§3 #2）
+		InsecureSkipVerify:    true, // 仅与 VerifyPeerCertificate SPKI 固定配对使用
 		VerifyPeerCertificate: verifier,
 		ResolveHost:           resolveHost,
 	}), nil

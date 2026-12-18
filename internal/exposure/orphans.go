@@ -21,7 +21,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// ScanOrphans 只读扫描所有跨模块中 owned_by=exposure:<id> 但对应 Exposure 已不存在的孤儿对象（M3d §3 / §9 #12）。
+// ScanOrphans 只读扫描所有跨模块中 owned_by=exposure:<id> 但对应 Exposure 已不存在的孤儿对象。
 // 严格只读，绝不自动删除任何对象（尤其绝不自动删除 DNS 记录），仅记录并供前端触发预览清理 Plan。
 func (s *Service) ScanOrphans(ctx context.Context) (*OrphanSummaryDTO, error) {
 	validOwners, err := s.loadAllValidExposureOwners()
@@ -163,7 +163,7 @@ func (s *Service) GetOrphans(ctx context.Context) (*OrphanSummaryDTO, error) {
 	return s.ScanOrphans(ctx)
 }
 
-// PreviewOrphanCleanupPlan 为孤儿受管对象生成待确认清理 Plan（仅生成 Plan，绝不自动删除，M3d §3 / §9 #12）。
+// PreviewOrphanCleanupPlan 为孤儿受管对象生成待确认清理 Plan（仅生成 Plan，绝不自动删除）。
 // ownerFilter 为空时纳入全部孤儿对象，非空时仅清理指定 owner（如 "exposure:<id>"）。
 func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilter string) (*OrphanPlanPreviewDTO, error) {
 	validOwners, err := s.loadAllValidExposureOwners()
@@ -387,7 +387,7 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 	}, nil
 }
 
-// ApplyOrphanCleanupPlan 在管理员确认后执行孤儿清理 Plan（M3d §3）。
+// ApplyOrphanCleanupPlan 在管理员确认后执行孤儿清理 Plan。
 func (s *Service) ApplyOrphanCleanupPlan(ctx context.Context, actor, ip, planID string) (*reconcile.Result, error) {
 	cleanPlanID := strings.TrimSpace(planID)
 	pending, consumeErr := s.orphanPlans.ConsumeIf(cleanPlanID, "", func(p *pendingOrphanPlan) error {

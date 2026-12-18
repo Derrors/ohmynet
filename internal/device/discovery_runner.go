@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	// activeQueryMinInterval 强制执行 M5 D5：mDNS 与 SSDP 主动查询合计每分钟最多 1 次。
+	// activeQueryMinInterval 强制执行主动查询频率上限：mDNS 与 SSDP 主动查询合计每分钟最多 1 次。
 	activeQueryMinInterval = 60 * time.Second
 	defaultTrafficWindow   = 10 * time.Minute
 )
 
-// ErrDiscoveryDisabled 表示设备发现总开关处于关闭状态（M5 C3）。
+// ErrDiscoveryDisabled 表示设备发现总开关处于关闭状态。
 var ErrDiscoveryDisabled = errors.New("device discovery is disabled")
 
 // SourceRunStats 表示单个发现来源单轮运行的脱敏统计计数。
@@ -45,7 +45,7 @@ type DiscoveryRunnerDeps struct {
 	Traffic   func(ctx context.Context, window time.Duration, now time.Time) ([]ObservationInput, error)
 }
 
-// DiscoveryRunSummary 记录单轮发现的脱敏汇总统计（不含任何 MAC 或 IP 明细，M5 §3.2 / §8 #1）。
+// DiscoveryRunSummary 记录单轮发现的脱敏汇总统计（不含任何 MAC 或 IP 明细）。
 type DiscoveryRunSummary struct {
 	RunAt                   string         `json:"run_at"`
 	DurationMS              int64          `json:"duration_ms"`
@@ -148,7 +148,7 @@ func (s *Service) discoveryLoop(ctx context.Context) {
 	for {
 		st := s.GetDiscoverySettings()
 		if !st.Enabled {
-			// 总开关关闭时绝不执行任何查询，仅等待停止或设置变更信号（M5 C3）。
+			// 总开关关闭时绝不执行任何查询，仅等待停止或设置变更信号。
 			select {
 			case <-ctx.Done():
 				return
@@ -162,7 +162,7 @@ func (s *Service) discoveryLoop(ctx context.Context) {
 			interval = time.Duration(minNeighborIntervalSec) * time.Second
 		}
 
-		// 立即跑一轮（主动查询仍受 ActiveIntervalSec 与 D5 每分钟上限约束）
+		// 立即跑一轮（主动查询仍受 ActiveIntervalSec 与每分钟上限约束）
 		_, _ = s.RunDiscoveryTick(ctx, false)
 
 		timer := time.NewTimer(interval)
@@ -178,7 +178,7 @@ func (s *Service) discoveryLoop(ctx context.Context) {
 	}
 }
 
-// RunDiscoveryNow 由管理员手动触发一轮发现（要求总开关已开启；主动查询依然严格受 D5 每分钟 1 次上限约束）。
+// RunDiscoveryNow 由管理员手动触发一轮发现（要求总开关已开启；主动查询依然严格受每分钟 1 次上限约束）。
 func (s *Service) RunDiscoveryNow(ctx context.Context, actor, ip string) (*DiscoveryRunSummary, error) {
 	st := s.GetDiscoverySettings()
 	if !st.Enabled {
@@ -205,9 +205,9 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, actor, ip string) (*Disco
 }
 
 // RunDiscoveryTick 执行单实例保护的一轮设备发现：
-//   - 总开关关闭时立即返回（不发任何报文，M5 §7 #5 / C3）；
-//   - 单实例互斥，避免重叠执行（M5 §3.2）；
-//   - 主动查询（mDNS + SSDP）合并计频，任何情况下每分钟最多 1 次（M5 D5）；
+//   - 总开关关闭时立即返回（不发任何报文）；
+//   - 单实例互斥，避免重叠执行；
+//   - 主动查询（mDNS + SSDP）合并计频，任何情况下每分钟最多 1 次；
 //   - 单个来源失败不影响其余来源；每轮仅输出 1 条不含 MAC/IP 的汇总 debug 日志。
 func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*DiscoveryRunSummary, error) {
 	st := s.GetDiscoverySettings()
@@ -363,7 +363,7 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	s.discState.totalRejectedSSDP += int64(sum.SSDPStats.RejectedLocations)
 	s.discState.mu.Unlock()
 
-	// §3.2：每轮仅输出一条汇总 debug 日志，严禁含任何 MAC 或 IP 明细。
+	// 每轮仅输出一条汇总 debug 日志，严禁含任何 MAC 或 IP 明细。
 	s.logger.Debug("device discovery round completed",
 		"duration_ms", sum.DurationMS,
 		"active_queried", sum.ActiveQueried,

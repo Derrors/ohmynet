@@ -88,7 +88,7 @@ export interface AuditPage {
   items: AuditEntry[];
 }
 
-// ---------- M1 netdiag types ----------
+// ---------- netdiag types ----------
 
 export interface EchoResult {
   source: string;
@@ -404,7 +404,7 @@ export interface LinkRunResult {
   status?: LinkStatusResponse;
 }
 
-// ---------- M1 ddns types ----------
+// ---------- ddns types ----------
 
 export interface DDNSMeta {
   fake_provider_enabled: boolean;

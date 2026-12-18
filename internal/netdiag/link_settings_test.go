@@ -3,6 +3,7 @@ package netdiag_test
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,7 +26,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 		t.Fatal("DefaultSettings().Link must be non-nil")
 	}
 	if def.Link.Enabled {
-		t.Fatal("link probe must be disabled by default (D12)")
+		t.Fatal("link probe must be disabled by default")
 	}
 	if def.Link.ProxyURL != "" {
 		t.Fatalf("default proxy_url must be empty, got %q", def.Link.ProxyURL)
@@ -37,7 +38,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 		t.Fatal("default link.notify must be true")
 	}
 
-	// 合法与非法 LinkSettings 校验（A3 #2：禁止 localhost / 非回环 / userinfo / path / query / fragment）
+	// 合法与非法 LinkSettings 校验（禁止 localhost / 非回环 / userinfo / path / query / fragment）
 	validCases := []netdiag.LinkSettings{
 		{Enabled: false, ProxyURL: "", WindowRounds: 6, Notify: true},
 		{Enabled: true, ProxyURL: "http://127.0.0.1:7890", WindowRounds: 3, Notify: false},
@@ -131,11 +132,14 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 		t.Fatalf("UpdateSettings without link should preserve existing Link settings, got %+v", saved.Link)
 	}
 
-	// 验证 HTTP GET /api/netdiag/settings 对非管理员隐藏 link.proxy_url（A3 #2），且管理员可见。
+	// 验证 HTTP GET /api/netdiag/settings 对非管理员隐藏 link.proxy_url，且管理员可见。
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	adminRes, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",
@@ -201,7 +205,7 @@ func TestLinkSettingsDefaultsValidationAndBackwardCompat(t *testing.T) {
 	}
 	viewerCfg := getSettings(viewerToken)
 	if viewerCfg.Link == nil || viewerCfg.Link.ProxyURL != "" {
-		t.Fatalf("viewer must NOT see link.proxy_url (A3 #2), got %+v", viewerCfg.Link)
+		t.Fatalf("viewer must NOT see link.proxy_url, got %+v", viewerCfg.Link)
 	}
 
 	// 验证审计日志不记录 proxy_url 明文（包括端口号）。

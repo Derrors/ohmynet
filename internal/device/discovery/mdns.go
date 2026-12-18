@@ -34,7 +34,7 @@ const (
 	maxMDNSNameLen = 255
 	maxMDNSJumps   = 16
 
-	// DefaultMDNSCollectWindow 为一次性 mDNS 查询的响应收集窗口（M5 §3.1 #2：2–3 秒）。
+	// DefaultMDNSCollectWindow 为一次性 mDNS 查询的响应收集窗口（2–3 秒）。
 	DefaultMDNSCollectWindow = 2500 * time.Millisecond
 	// DefaultMDNSMaxPacketBytes 为单条 mDNS UDP 报文读取上限（防止畸形大包耗尽内存）。
 	DefaultMDNSMaxPacketBytes = 4096
@@ -43,7 +43,7 @@ const (
 	maxMDNSRecordsPerPacket = 128
 )
 
-// DefaultMDNSServiceTypes 列出 M5 §3.1 #2 一次性 mDNS 查询使用的服务类型清单（同步记录在 report 中）。
+// DefaultMDNSServiceTypes 列出一次性 mDNS 查询使用的服务类型清单。
 var DefaultMDNSServiceTypes = []string{
 	"_services._dns-sd._udp.local.",
 	"_device-info._tcp.local.",
@@ -270,7 +270,7 @@ func (c *MDNSClient) queryFamily(
 		dst = &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: mdnsPort, Zone: egress.Interface}
 	}
 	defer func() { _ = conn.Close() }()
-	// S2：ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
+	// ctx 取消时立即关闭 UDP socket，解除 ReadFrom 阻塞使 Stop 立刻返回。
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
@@ -330,7 +330,7 @@ func (c *MDNSClient) queryFamily(
 		}
 		stats.PacketsReceived++
 
-		// M14（RFC 6762 §11）：只接受来源 IP 位于出口网卡 IPv4 前缀或 IPv6 链路本地/本链路前缀内的应答，非本链路应答一律丢弃。
+		// 按 RFC 6762 §11 同链路限制：只接受来源 IP 位于出口网卡 IPv4 前缀或 IPv6 链路本地/本链路前缀内的应答，非本链路应答一律丢弃。
 		var senderAddr netip.Addr
 		if ua, ok := raddr.(*net.UDPAddr); ok && ua != nil {
 			if addr, aOK := netip.AddrFromSlice(ua.IP); aOK {
@@ -624,7 +624,7 @@ func decodeDNSName(pkt []byte, offset int) (string, int, error) {
 	return strings.Join(labels, "."), nextOff, nil
 }
 
-// isOnLinkMDNSSender 按 RFC 6762 §11 与 M14 校验 mDNS 应答来源是否位于出口网卡本链路前缀内：
+// isOnLinkMDNSSender 按 RFC 6762 §11 校验 mDNS 应答来源是否位于出口网卡本链路前缀内：
 //   - IPv4：必须落入出口网卡任一 IPv4 前缀内；
 //   - IPv6：必须是链路本地（fe80::/10）或落入出口网卡任一 IPv6 前缀内。
 func isOnLinkMDNSSender(sender netip.Addr, egress *netx.EgressInfo) bool {
@@ -702,7 +702,7 @@ func mergeMDNSPacket(perIP map[string]*mdnsHostAggregate, msg *ParsedMDNSMessage
 			if !ok || isLL {
 				continue
 			}
-			// M14：A/AAAA 记录只接受与应答来源 IP 相同的地址，防止局域网内伪造他机或网关的主机名归属。
+			// 同源防伪造：A/AAAA 记录只接受与应答来源 IP 相同的地址，防止局域网内伪造他机或网关的主机名归属。
 			rrAddr, err := netip.ParseAddr(ipNorm)
 			if err != nil || rrAddr.Unmap() != senderAddr {
 				continue

@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	// ManagedProvidersDirName 是托管 provider 文件在 config_path 同级目录下的固定子目录名（M4a §5 #4）。
+	// ManagedProvidersDirName 是托管 provider 文件在 config_path 同级目录下的固定子目录名。
 	ManagedProvidersDirName = "ohmynet-providers"
 )
 
@@ -123,7 +123,7 @@ func ProviderDirForConfig(fs FileSystem, configPath string) (string, error) {
 	return provDir, nil
 }
 
-// ValidateProviderTargetPath 严格校验 provider 目标文件位于 <config_dir>/ohmynet-providers/ 内且无路径逃逸与符号链接（§5 #4）。
+// ValidateProviderTargetPath 严格校验 provider 目标文件位于 <config_dir>/ohmynet-providers/ 内且无路径逃逸与符号链接。
 func ValidateProviderTargetPath(fs FileSystem, configPath, filename string) (providerDir string, fullPath string, err error) {
 	if err := ValidateProviderFilename(filename); err != nil {
 		return "", "", err
@@ -285,7 +285,7 @@ func HashAllManagedProviderFiles(fs FileSystem, configPath string) (map[string]s
 }
 
 // ListUnknownProviderDirFiles 列出 <config_dir>/ohmynet-providers/ 中不在 knownManaged 集合内的文件（含非标准命名），
-// 供预览告警提示用户「目录中存在未知文件，ohmynet 不会删除它们」（M9）。
+// 供预览告警提示用户「目录中存在未知文件，ohmynet 不会删除它们」。
 func ListUnknownProviderDirFiles(fs FileSystem, configPath string, knownManaged map[string]bool) ([]string, error) {
 	provDir, err := ProviderDirForConfig(fs, configPath)
 	if err != nil {
@@ -332,7 +332,7 @@ func atomicWriteFilePreserveMode(path string, data []byte, mode os.FileMode, uid
 		return err
 	}
 	if hasOwner {
-		// S11: 尽力保留原文件属主（非 root 环境下忽略 EPERM）
+		// 尽力保留原文件属主（非 root 环境下忽略 EPERM）
 		_ = tmp.Chown(uid, gid)
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -368,7 +368,7 @@ func readRegularConfigFile(path string) ([]byte, os.FileInfo, error) {
 	if cleaned == "" {
 		return nil, nil, fmt.Errorf("%w: config_path is empty", ErrInvalidInput)
 	}
-	// S11: 使用 Lstat 明确拒绝符号链接，防止原子 rename 破坏符号链接或跨目录篡改
+	// 使用 Lstat 明确拒绝符号链接，防止原子 rename 破坏符号链接或跨目录篡改
 	info, err := os.Lstat(cleaned)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: stat config_path %q: %v", ErrInvalidInput, cleaned, err)

@@ -23,12 +23,12 @@ const (
 	connectionsFallbackTimeout  = 5 * time.Second
 	defaultDialTimeout          = 10 * time.Second
 	maxVersionBodyBytes         = 64 * 1024
-	maxConnectionsFallbackBytes = 16 * 1024 * 1024 // A1：连接快照 HTTP 回退上限 16 MiB，超限报错不截断
+	maxConnectionsFallbackBytes = 16 * 1024 * 1024 // 连接快照 HTTP 回退上限 16 MiB，超限报错不截断
 	maxGatewayBodyBytes         = 16 * 1024 * 1024 // 兼容包含数千规则与数百代理节点的 controller JSON 响应
 	maxWSMessageReadBytes       = 32 * 1024 * 1024 // 兼容数千并发连接的大型 /connections 帧
 )
 
-// allowedControllerMethods 显式白名单：M2a 阶段仅允许对 mihomo controller 发起只读 GET 请求，
+// allowedControllerMethods 显式白名单：只读客户端仅允许对 mihomo controller 发起 GET 请求，
 // 任何写方法（POST/PUT/PATCH/DELETE）一律拒绝。
 var allowedControllerMethods = map[string]bool{
 	http.MethodGet: true,
@@ -49,7 +49,7 @@ func NewReadOnlyClient(netMgr *netx.Manager) *ReadOnlyClient {
 	return &ReadOnlyClient{netMgr: netMgr}
 }
 
-// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器非 2xx 错误响应中的 URL 与凭据，M4b review-1 B1）。
+// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器非 2xx 错误响应中的 URL 与凭据）。
 func (c *ReadOnlyClient) SetRedactKey(key []byte) {
 	if len(key) == 0 {
 		c.redactKey = nil
@@ -58,7 +58,7 @@ func (c *ReadOnlyClient) SetRedactKey(key []byte) {
 	c.redactKey = append([]byte(nil), key...)
 }
 
-// allowedReadOnlyPaths 定义只读客户端允许请求的端点白名单（仅 GET、无 query，M4b B1）。
+// allowedReadOnlyPaths 定义只读客户端允许请求的端点白名单（仅 GET、无 query）。
 var allowedReadOnlyPaths = map[string]bool{
 	"/version":           true,
 	"/connections":       true,
@@ -67,11 +67,11 @@ var allowedReadOnlyPaths = map[string]bool{
 	"/providers/proxies": true,
 }
 
-// ValidateControllerURL 规范化并校验 mihomo controller 地址（M4b B1）：
+// ValidateControllerURL 规范化并校验 mihomo controller 地址：
 //   - 仅允许 http/https，必须含非空 hostname，禁止控制字符；
 //   - 禁止内嵌 userinfo，禁止任何 query（含单独的 `?`）与 fragment（含单独的 `#`）；
 //   - 允许带反向代理路径前缀，规范化后去除尾部 `/`；
-//   - 错误文案固定，绝不回显原始 controller 地址（S4）。
+//   - 错误文案固定，绝不回显原始 controller 地址。
 func ValidateControllerURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -117,7 +117,7 @@ func ValidateControllerURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-// BuildControllerRequestURL 使用 url.URL 结构化拼接 controller 基址与端点路径/查询串（M4b B1），
+// BuildControllerRequestURL 使用 url.URL 结构化拼接 controller 基址与端点路径/查询串，
 // 禁止字符串拼接，并返回去除尾部斜杠的 baseEscPrefix 供发请求前对最终 req.URL 做二次白名单校验。
 func BuildControllerRequestURL(controllerURL, endpointPathWithQuery string) (target *url.URL, baseEscPrefix string, err error) {
 	baseStr, err := ValidateControllerURL(controllerURL)
@@ -156,7 +156,7 @@ func BuildControllerRequestURL(controllerURL, endpointPathWithQuery string) (tar
 	return &out, baseEsc, nil
 }
 
-// ExtractRelativeEndpoint 从最终构造的 req.URL 中去除 controller 路径前缀，返回转义路径与查询串供二次白名单校验（M4b B1）。
+// ExtractRelativeEndpoint 从最终构造的 req.URL 中去除 controller 路径前缀，返回转义路径与查询串供二次白名单校验。
 func ExtractRelativeEndpoint(u *url.URL, baseEscPrefix string) (relEscPath string, rawQuery string, ok bool) {
 	if u == nil || u.Fragment != "" || u.ForceQuery {
 		return "", "", false
@@ -182,7 +182,7 @@ func checkReadOnlyEndpoint(method, relEscPath, rawQuery string) error {
 		return fmt.Errorf("%w: method %q is not in read-only whitelist", ErrWriteMethodForbidden, upperMethod)
 	}
 	if rawQuery != "" {
-		// M7 D1：仅放行 GET /connections?interval=500 这一种组合，其余 query 一律拒绝。
+		// 仅放行 GET /connections?interval=500 这一种组合，其余 query 一律拒绝。
 		if !(upperMethod == http.MethodGet && relEscPath == "/connections" && rawQuery == "interval=500") {
 			return fmt.Errorf("%w: read-only endpoint %q forbids query string", ErrWriteMethodForbidden, relEscPath)
 		}
@@ -235,7 +235,7 @@ func (c *ReadOnlyClient) DoReadOnlyJSONWithLimit(ctx context.Context, method, co
 	if err != nil {
 		return fmt.Errorf("%w: failed to build controller request", ErrInvalidInput)
 	}
-	// 发请求前对最终 req.URL 再次校验白名单（B1）。
+	// 发请求前对最终 req.URL 再次校验白名单。
 	finalRel, finalQuery, finalOK := ExtractRelativeEndpoint(req.URL, baseEscPrefix)
 	if !finalOK {
 		return fmt.Errorf("%w: invalid final controller request URL", ErrWriteMethodForbidden)
@@ -292,7 +292,7 @@ func (c *ReadOnlyClient) TestVersion(ctx context.Context, controllerURL, secret 
 	return &info, nil
 }
 
-// GetConnections 只读调用 GET /connections 获取当前活动连接快照（M4b A1 回退通道）：
+// GetConnections 只读调用 GET /connections 获取当前活动连接快照（HTTP 回退通道）：
 // 超时 5 秒、响应体上限 16 MiB（超限报错不截断），不另开 WebSocket。
 func (c *ReadOnlyClient) GetConnections(ctx context.Context, controllerURL, secret string) (*ConnectionsData, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, connectionsFallbackTimeout)
@@ -358,7 +358,7 @@ func (c *ReadOnlyClient) DialConnectionsWithInterval(ctx context.Context, contro
 
 	httpClient := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
 		Timeout:              defaultDialTimeout,
-		DisableRedirect:      true, // M4：禁止跟随重定向，避免 Authorization: Bearer 头被转发到其他端口或降级到 HTTP
+		DisableRedirect:      true, // 禁止跟随重定向，避免 Authorization: Bearer 头被转发到其他端口或降级到 HTTP
 		DisableClientTimeout: true, // WS 长连接不能设置整体 http.Client.Timeout
 	})
 	dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)

@@ -147,7 +147,7 @@ func TestDeviceSubTemplateValidationForbiddenKeysAndAnchors(t *testing.T) {
 	if _, err := proxy.ValidateDeviceSubTemplate(proxy.DefaultDeviceSubTemplate); err != nil {
 		t.Fatalf("DefaultDeviceSubTemplate invalid: %v", err)
 	}
-	// 允许 tun / dns / sniffer（手机客户端常见键，§3.2）
+	// 允许 tun / dns / sniffer（手机客户端常见键）
 	validMobile := `mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -165,7 +165,7 @@ dns:
 		t.Fatalf("valid mobile template rejected: %v", err)
 	}
 
-	// §6 #7：每个禁止键（含大小写与下划线变体）全部拒绝
+	// 每个禁止键（含大小写与下划线变体）全部拒绝
 	forbiddenCases := []struct {
 		name string
 		yaml string
@@ -208,7 +208,7 @@ dns:
 	}
 }
 
-func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T) {
+func TestCompileDeviceSubscriptionPruningPoliciesAndDeterminism(t *testing.T) {
 	art, ctrlSecret := buildRichTestArtifact(t)
 
 	// 1. 默认编译（include_upstream_urls=false）
@@ -220,7 +220,7 @@ func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T
 	if err != nil {
 		t.Fatalf("CompileDeviceSubscription default: %v", err)
 	}
-	// 确定性验证：两次编译输出逐字节相同（§3.3 #4）
+	// 确定性验证：两次编译输出逐字节相同
 	out2, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
 		Artifact:            art,
 		Format:              proxy.DeviceSubFormatProfile,
@@ -235,10 +235,10 @@ func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T
 
 	text := string(out1.YAML)
 
-	// D4：NAS 非接管键与 controller secret 哨兵绝不出现，节点 NAS 绑定字段已剥离
+	// NAS 非接管键与 controller secret 哨兵绝不出现，节点 NAS 绑定字段已剥离
 	for _, forbidden := range []string{ctrlSecret, "external-controller", "192.0.2.53", "interface-name", "routing-mark", "UPSTREAM_SECRET_TOK", "RP_QUERY_SECRET", "RP_HEADER_SECRET"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("LEAK/D4/D5 violation: output contains forbidden token %q:\n%s", forbidden, text)
+			t.Fatalf("leak/isolation violation: output contains forbidden token %q:\n%s", forbidden, text)
 		}
 	}
 
@@ -298,7 +298,7 @@ func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T
 		}
 	}
 
-	// 验证告警覆盖 D5 与空组补 DIRECT
+	// 验证告警覆盖上游 URL 省略与空组补 DIRECT
 	warnCodes := map[string]bool{}
 	for _, w := range out1.Warnings {
 		warnCodes[w.Code] = true
@@ -326,7 +326,7 @@ func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T
 		t.Fatalf("NAS controller secret must NEVER appear even when include_upstream_urls=true")
 	}
 
-	// 3. include_groups 裁剪 + exclude_rules_with_policies（A3 #1：区分大小写、只作用于用户规则、托管 rule_direct 永不删除、无 MATCH 告警）
+	// 3. include_groups 裁剪 + exclude_rules_with_policies（区分大小写、只作用于用户规则、托管 rule_direct 永不删除、无 MATCH 告警）
 	outPruned, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
 		Artifact:                 art,
 		Format:                   proxy.DeviceSubFormatProfile,
@@ -371,7 +371,7 @@ func TestCompileDeviceSubscriptionD4D5PruningPoliciesAndDeterminism(t *testing.T
 		t.Fatalf("expected no_match_rule_remaining warning when MATCH rule is excluded, got %+v", outPruned.Warnings)
 	}
 
-	// 4. mihomo_provider 格式（A3 #3）：仅输出 proxies，忽略 include_groups / exclude_rules_with_policies；无内联节点时输出 proxies: [] 并告警
+	// 4. mihomo_provider 格式：仅输出 proxies，忽略 include_groups / exclude_rules_with_policies；无内联节点时输出 proxies: [] 并告警
 	outProv, err := proxy.CompileDeviceSubscription(proxy.DeviceSubCompileInput{
 		Artifact:                 art,
 		Format:                   proxy.DeviceSubFormatProvider,
@@ -432,7 +432,7 @@ func TestAggregateSubscriptionUserInfo(t *testing.T) {
 	if hdr, ok := proxy.AggregateSubscriptionUserInfo(nil); ok || hdr != "" {
 		t.Fatalf("expected empty userinfo -> false, got %q %v", hdr, ok)
 	}
-	// 多来源：取最早到期时间 + 最小剩余流量（§3.4 / §6 #9）
+	// 多来源：取最早到期时间 + 最小剩余流量
 	hdr, ok := proxy.AggregateSubscriptionUserInfo([]proxy.UserInfo{
 		{Upload: 100, Download: 200, Total: 10000, Expire: 1900000000},   // rem=9700, earliest expire
 		{Upload: 4000, Download: 5500, Total: 10000, Expire: 2050000000}, // rem=500 (smallest)
@@ -451,7 +451,7 @@ func TestSubRateLimiterBoundedKeysAndInvalidInput(t *testing.T) {
 	t.Parallel()
 	h := newConsoleTestHarness(t)
 
-	// 发送 4500 个不同局域网来源 IP 的失败请求，验证限速器键数严格受上限 4096 约束（§6 #9）
+	// 发送 4500 个不同局域网来源 IP 的失败请求，验证限速器键数严格受上限 4096 约束
 	for i := 0; i < 4500; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/sub/unknown-token", nil)
 		req.RemoteAddr = fmt.Sprintf("10.%d.%d.%d:12345", (i/62500)%250, (i/250)%250, (i%250)+1)

@@ -25,10 +25,11 @@ import (
 	"unicode"
 
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 
 func TestLoopbackDialGuardInterceptsSystemDNSAndMulticastSockets(t *testing.T) {
-	stats, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	stats, restore := netxguard.InstallLoopbackOnlyDialGuardForTest()
 	defer restore()
 
 	ctx := context.Background()
@@ -128,7 +129,10 @@ func TestNoForTestFunctionCallsInNonTestCodeASTGuard(t *testing.T) {
 				return pErr
 			}
 			rel, _ := filepath.Rel(root, path)
-			violations = append(violations, inspectNoForTestCalls(fset, rel, f)...)
+			relSlash := filepath.ToSlash(rel)
+			relDir := filepath.ToSlash(filepath.Dir(relSlash))
+			allowInForTestFunc := relDir == "internal/testutil" || strings.HasPrefix(relDir, "internal/testutil/")
+			violations = append(violations, inspectNoForTestCalls(fset, relSlash, f, allowInForTestFunc)...)
 			return nil
 		})
 		if walkErr != nil {
@@ -153,8 +157,8 @@ func prod() { SetOutboundDialGuardForTest(nil) }`,
 		{
 			name: "qualified_call_to_fortest_func",
 			src: `package p
-import "netx"
-func prod() { netx.InstallLoopbackOnlyDialGuardForTest() }`,
+import "netxguard"
+func prod() { netxguard.InstallLoopbackOnlyDialGuardForTest() }`,
 		},
 		{
 			name: "method_call_to_fortest_hook",
@@ -172,6 +176,11 @@ func prod() any { return netx.SetOutboundDialGuardForTest }`,
 			src: `package p
 var _ = SetOutboundDialGuardForTest(nil)`,
 		},
+		{
+			name: "prod_fortest_calling_another_fortest_rejected_outside_testutil",
+			src: `package p
+func WrapperForTest() { SetOutboundDialGuardForTest(nil) }`,
+		},
 	}
 
 	for _, tc := range badCases {
@@ -181,25 +190,36 @@ var _ = SetOutboundDialGuardForTest(nil)`,
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			vs := inspectNoForTestCalls(fset, tc.name+".go", f)
+			vs := inspectNoForTestCalls(fset, tc.name+".go", f, false)
 			if len(vs) == 0 {
 				t.Fatalf("expected AST guard violation for %s, got none", tc.name)
 			}
 		})
 	}
 
-	okSrc := `package p
+	okProdSrc := `package p
 type cfg struct { allowLoopbackForTest bool }
 func prod(c cfg) bool { return c.allowLoopbackForTest }
-func InstallLoopbackOnlyDialGuardForTest() { SetOutboundDialGuardForTest(nil) }
+func SetHookForTest(fn func()) { _ = fn }
 `
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "ok.go", okSrc, 0)
+	f, err := parser.ParseFile(fset, "ok.go", okProdSrc, 0)
 	if err != nil {
 		t.Fatalf("parse ok: %v", err)
 	}
-	if vs := inspectNoForTestCalls(fset, "ok.go", f); len(vs) != 0 {
-		t.Fatalf("unexpected violations on allowed code: %v", vs)
+	if vs := inspectNoForTestCalls(fset, "ok.go", f, false); len(vs) != 0 {
+		t.Fatalf("unexpected violations on allowed prod code: %v", vs)
+	}
+
+	okTestutilSrc := `package netxguard
+func InstallLoopbackOnlyDialGuardForTest() { SetOutboundDialGuardForTest(nil) }
+`
+	f2, err := parser.ParseFile(fset, "netxguard.go", okTestutilSrc, 0)
+	if err != nil {
+		t.Fatalf("parse ok testutil: %v", err)
+	}
+	if vs := inspectNoForTestCalls(fset, "internal/testutil/netxguard/netxguard.go", f2, true); len(vs) != 0 {
+		t.Fatalf("unexpected violations on allowed testutil code: %v", vs)
 	}
 }
 
@@ -220,7 +240,7 @@ func findRepoRootFromNetx() (string, error) {
 	}
 }
 
-func inspectNoForTestCalls(fset *token.FileSet, relPath string, f *ast.File) []string {
+func inspectNoForTestCalls(fset *token.FileSet, relPath string, f *ast.File, allowInForTestFunc bool) []string {
 	var violations []string
 	var checkNode func(node ast.Node, inForTestFunc bool)
 	checkNode = func(node ast.Node, inForTestFunc bool) {
@@ -229,7 +249,7 @@ func inspectNoForTestCalls(fset *token.FileSet, relPath string, f *ast.File) []s
 		}
 		switch n := node.(type) {
 		case *ast.FuncDecl:
-			childInForTest := n.Name != nil && strings.HasSuffix(n.Name.Name, "ForTest")
+			childInForTest := allowInForTestFunc && n.Name != nil && strings.HasSuffix(n.Name.Name, "ForTest")
 			if n.Body != nil {
 				checkNode(n.Body, childInForTest)
 			}
@@ -394,7 +414,7 @@ func TestRunWithLoopbackDialGuardForTestPublicAPI(t *testing.T) {
 	defer restoreOuter()
 
 	// 1) 无外发拨号且 m.Run 返回 0 → 返回 0，且返回后恢复外层守卫。
-	code := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
+	code := netxguard.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
 		if ips, err := netx.NewManager(netx.Config{
 			OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
 			DNSUpstreams:     []string{"127.0.0.1:1"},
@@ -414,7 +434,7 @@ func TestRunWithLoopbackDialGuardForTestPublicAPI(t *testing.T) {
 	}
 
 	// 2) m.Run 内部发起非回环 DNS 拨号（即使 m.Run 返回 0）→ 必须被拦截并返回非 0。
-	codeBlocked := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
+	codeBlocked := netxguard.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int {
 		r := netx.NewResolver([]string{"203.0.113.53:53"}, netip.MustParseAddr("192.168.1.10"), netip.Addr{}, time.Second, nil)
 		_, err := r.LookupIP(context.Background(), "example.com", netx.FamilyV4)
 		if err == nil || !strings.Contains(err.Error(), "blocked by test guard") {
@@ -427,7 +447,7 @@ func TestRunWithLoopbackDialGuardForTestPublicAPI(t *testing.T) {
 	}
 
 	// 3) 无外发拨号但 m.Run 返回非 0 → 原样透传失败退出码。
-	if got := netx.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int { return 7 }), "synthetic/dial-guard-self-test"); got != 7 {
+	if got := netxguard.RunWithLoopbackDialGuardForTest(testRunnerFunc(func() int { return 7 }), "synthetic/dial-guard-self-test"); got != 7 {
 		t.Fatalf("expected exit code 7 propagated, got %d", got)
 	}
 }
@@ -437,7 +457,7 @@ func TestRunWithLoopbackDialGuardForTestPublicAPI(t *testing.T) {
 // NewManager、NewResolver、NewSystemHTTPClient 及任意间接默认回退路径），确保每个受测包都包含
 // 无构建标签约束的唯一 TestMain，且函数体严格为单行统一入口：
 //
-//	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "<pkg>"))
+//	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "<pkg>"))
 //
 // 前提与防护边界说明：
 //   - `go list` 默认不附加 `-tags`，因此仅在特定自定义构建标签（如 `//go:build integration`）下
@@ -495,7 +515,7 @@ func TestAllNetxLinkedTestPackagesInstallLoopbackDialGuard(t *testing.T) {
 		}
 	}
 	if len(violations) > 0 {
-		t.Fatalf("all test binaries linking %s (direct or transitive) must call os.Exit(netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")) in TestMain:\n%s",
+		t.Fatalf("all test binaries linking %s (direct or transitive) must call os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")) in TestMain:\n%s",
 			netxImportPath, strings.Join(violations, "\n"))
 	}
 }
@@ -676,11 +696,11 @@ func TestMain(m *testing.M) {
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
 	_ = m.Run()
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
 }
 `,
 				},
@@ -693,10 +713,10 @@ func TestMain(m *testing.M) {
 					"loopback_guard_test.go": `package foo_test
 import (
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	_ = netx.RunWithLoopbackDialGuardForTest(m, "internal/foo")
+	_ = netxguard.RunWithLoopbackDialGuardForTest(m, "internal/foo")
 }
 `,
 				},
@@ -710,10 +730,10 @@ func TestMain(m *testing.M) {
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(nil, "internal/foo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(nil, "internal/foo"))
 }
 `,
 				},
@@ -727,10 +747,10 @@ func TestMain(m *testing.M) {
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/bar"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/bar"))
 }
 `,
 				},
@@ -746,10 +766,10 @@ package foo_test
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
 }
 `,
 				},
@@ -765,10 +785,10 @@ package foo_test
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
 }
 `,
 				},
@@ -782,26 +802,26 @@ func TestMain(m *testing.M) {
 import (
 	sysos "os"
 	"testing"
-	nx "github.com/Derrors/ohmynet/internal/netx"
+	ng "github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(runner *testing.M) {
-	sysos.Exit(nx.RunWithLoopbackDialGuardForTest(runner, "internal/foo"))
+	sysos.Exit(ng.RunWithLoopbackDialGuardForTest(runner, "internal/foo"))
 }
 `,
 				},
 				wantValid: true,
 			},
 			{
-				name:        "valid_testmain_in_same_netx_package",
-				expectedPkg: "internal/netx",
+				name:        "valid_testmain_in_same_netxguard_package",
+				expectedPkg: "internal/testutil/netxguard",
 				files: map[string]string{
-					"loopback_guard_test.go": `package netx
+					"loopback_guard_test.go": `package netxguard
 import (
 	"os"
 	"testing"
 )
 func TestMain(m *testing.M) {
-	os.Exit(RunWithLoopbackDialGuardForTest(m, "internal/netx"))
+	os.Exit(RunWithLoopbackDialGuardForTest(m, "internal/testutil/netxguard"))
 }
 `,
 				},
@@ -815,10 +835,10 @@ func TestMain(m *testing.M) {
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/foo"))
 }
 `,
 				},
@@ -924,7 +944,10 @@ func TestMain(m *testing.M) {
 	})
 }
 
-const netxImportPath = "github.com/Derrors/ohmynet/internal/netx"
+const (
+	netxImportPath      = "github.com/Derrors/ohmynet/internal/netx"
+	netxguardImportPath = "github.com/Derrors/ohmynet/internal/testutil/netxguard"
+)
 
 type goListPackage struct {
 	ImportPath   string   `json:"ImportPath"`
@@ -1028,7 +1051,7 @@ func inspectTestFilesLoopbackGuard(files map[string]*ast.File, expectedPkg strin
 			continue
 		}
 		f := files[name]
-		netxAliases, isNetxPkg := netxAliasesForFile(f)
+		guardAliases, isGuardPkg := netxguardAliasesForFile(f)
 		osAliases := packageAliasesForFile(f, "os", "os")
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -1040,7 +1063,7 @@ func inspectTestFilesLoopbackGuard(files map[string]*ast.File, expectedPkg strin
 				lastReason = name + ": TestMain file must not carry build constraints"
 				continue
 			}
-			if okReason := validateLoopbackGuardTestMain(fn, expectedPkg, netxAliases, osAliases, isNetxPkg); okReason == "" {
+			if okReason := validateLoopbackGuardTestMain(fn, expectedPkg, guardAliases, osAliases, isGuardPkg); okReason == "" {
 				valid = true
 			} else {
 				lastReason = name + ": " + okReason
@@ -1048,7 +1071,7 @@ func inspectTestFilesLoopbackGuard(files map[string]*ast.File, expectedPkg strin
 		}
 	}
 	if testMainCount == 0 {
-		return false, "missing TestMain calling os.Exit(netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\"))"
+		return false, "missing TestMain calling os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, \"<pkg>\"))"
 	}
 	if testMainCount > 1 {
 		return false, fmt.Sprintf("found %d TestMain declarations; expected exactly one", testMainCount)
@@ -1119,8 +1142,33 @@ func netxAliasesForFile(f *ast.File) (aliases map[string]bool, isNetxPkg bool) {
 	return aliases, isNetxPkg
 }
 
-func validateLoopbackGuardTestMain(fn *ast.FuncDecl, expectedPkg string, netxAliases map[string]bool, osAliases map[string]bool, isNetxPkg bool) string {
-	const expectedForm = `os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "<pkg>"))`
+func netxguardAliasesForFile(f *ast.File) (aliases map[string]bool, isGuardPkg bool) {
+	if f.Name != nil && f.Name.Name == "netxguard" {
+		isGuardPkg = true
+	}
+	aliases = make(map[string]bool)
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != netxguardImportPath {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" {
+				continue
+			}
+			if imp.Name.Name == "." {
+				isGuardPkg = true
+				continue
+			}
+			aliases[imp.Name.Name] = true
+		} else {
+			aliases["netxguard"] = true
+		}
+	}
+	return aliases, isGuardPkg
+}
+
+func validateLoopbackGuardTestMain(fn *ast.FuncDecl, expectedPkg string, guardAliases map[string]bool, osAliases map[string]bool, isGuardPkg bool) string {
+	const expectedForm = `os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "<pkg>"))`
 	if fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || len(fn.Type.Params.List[0].Names) != 1 {
 		return "TestMain must accept a single named *testing.M parameter"
 	}
@@ -1154,21 +1202,21 @@ func validateLoopbackGuardTestMain(fn *ast.FuncDecl, expectedPkg string, netxAli
 
 	runCall, ok := exitCall.Args[0].(*ast.CallExpr)
 	if !ok || runCall.Ellipsis.IsValid() || len(runCall.Args) != 2 {
-		return "os.Exit argument must be netx.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")"
+		return "os.Exit argument must be netxguard.RunWithLoopbackDialGuardForTest(m, \"<pkg>\")"
 	}
 	validHelperCallee := false
 	switch callee := runCall.Fun.(type) {
 	case *ast.Ident:
-		validHelperCallee = isNetxPkg && callee.Name == "RunWithLoopbackDialGuardForTest"
+		validHelperCallee = isGuardPkg && callee.Name == "RunWithLoopbackDialGuardForTest"
 	case *ast.SelectorExpr:
 		if callee.Sel != nil && callee.Sel.Name == "RunWithLoopbackDialGuardForTest" {
-			if pkgIdent, ok := callee.X.(*ast.Ident); ok && netxAliases[pkgIdent.Name] {
+			if pkgIdent, ok := callee.X.(*ast.Ident); ok && guardAliases[pkgIdent.Name] {
 				validHelperCallee = true
 			}
 		}
 	}
 	if !validHelperCallee {
-		return "os.Exit argument must call netx.RunWithLoopbackDialGuardForTest"
+		return "os.Exit argument must call netxguard.RunWithLoopbackDialGuardForTest"
 	}
 
 	runnerArg, ok := runCall.Args[0].(*ast.Ident)
@@ -1232,7 +1280,8 @@ func TestNoDialGuardOverrideOutsideNetxASTGuard(t *testing.T) {
 				return relErr
 			}
 			rel = filepath.ToSlash(rel)
-			if filepath.ToSlash(filepath.Dir(rel)) == "internal/netx" {
+			relDir := filepath.ToSlash(filepath.Dir(rel))
+			if relDir == "internal/netx" || relDir == "internal/testutil/netxguard" {
 				return nil
 			}
 			f, pErr := parser.ParseFile(fset, path, nil, 0)
@@ -1328,9 +1377,9 @@ func TestDisable() { _ = netx.SetOutboundDialGuardForTest(nil) }
 			relPath:            "internal/upnp/nested_test.go",
 			allowNestedInstall: false,
 			src: `package upnp
-import "github.com/Derrors/ohmynet/internal/netx"
+import "github.com/Derrors/ohmynet/internal/testutil/netxguard"
 func TestNested() {
-	_, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	_, restore := netxguard.InstallLoopbackOnlyDialGuardForTest()
 	defer restore()
 }
 `,
@@ -1341,9 +1390,9 @@ func TestNested() {
 			relPath:            "internal/agent/system_secret_cleanup_test.go",
 			allowNestedInstall: true,
 			src: `package agent_test
-import "github.com/Derrors/ohmynet/internal/netx"
+import "github.com/Derrors/ohmynet/internal/testutil/netxguard"
 func TestNested() {
-	_, restore := netx.InstallLoopbackOnlyDialGuardForTest()
+	_, restore := netxguard.InstallLoopbackOnlyDialGuardForTest()
 	defer restore()
 }
 `,
@@ -1356,10 +1405,10 @@ func TestNested() {
 import (
 	"os"
 	"testing"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/upnp"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/upnp"))
 }
 `,
 			wantViolations: false,
@@ -1383,7 +1432,8 @@ func TestMain(m *testing.M) {
 
 func inspectDialGuardOverrideInTestFile(fset *token.FileSet, relPath string, f *ast.File, allowNestedInstall bool) (violations []string, sawNestedInstall bool) {
 	netxAliases, isDotOrNetx := netxAliasesForFile(f)
-	if !isDotOrNetx && len(netxAliases) == 0 {
+	guardAliases, isDotOrGuard := netxguardAliasesForFile(f)
+	if !isDotOrNetx && len(netxAliases) == 0 && !isDotOrGuard && len(guardAliases) == 0 {
 		return nil, false
 	}
 
@@ -1394,31 +1444,28 @@ func inspectDialGuardOverrideInTestFile(fset *token.FileSet, relPath string, f *
 				return true
 			}
 			pkgIdent, ok := node.X.(*ast.Ident)
-			if !ok || !netxAliases[pkgIdent.Name] {
+			if !ok {
 				return true
 			}
-			switch node.Sel.Name {
-			case "SetOutboundDialGuardForTest":
+			if netxAliases[pkgIdent.Name] && node.Sel.Name == "SetOutboundDialGuardForTest" {
 				pos := fset.Position(node.Pos())
 				violations = append(violations, fmt.Sprintf("%s:%d: non-netx test must not reference netx.SetOutboundDialGuardForTest", relPath, pos.Line))
 				return false
-			case "InstallLoopbackOnlyDialGuardForTest":
+			}
+			if guardAliases[pkgIdent.Name] && node.Sel.Name == "InstallLoopbackOnlyDialGuardForTest" {
 				sawNestedInstall = true
 				if !allowNestedInstall {
 					pos := fset.Position(node.Pos())
-					violations = append(violations, fmt.Sprintf("%s:%d: non-netx test must not reference netx.InstallLoopbackOnlyDialGuardForTest outside allowlist", relPath, pos.Line))
+					violations = append(violations, fmt.Sprintf("%s:%d: non-netx test must not reference netxguard.InstallLoopbackOnlyDialGuardForTest outside allowlist", relPath, pos.Line))
 				}
 				return false
 			}
 		case *ast.Ident:
-			if !isDotOrNetx {
-				return true
-			}
-			switch node.Name {
-			case "SetOutboundDialGuardForTest":
+			if isDotOrNetx && node.Name == "SetOutboundDialGuardForTest" {
 				pos := fset.Position(node.Pos())
 				violations = append(violations, fmt.Sprintf("%s:%d: non-netx test must not reference SetOutboundDialGuardForTest", relPath, pos.Line))
-			case "InstallLoopbackOnlyDialGuardForTest":
+			}
+			if isDotOrGuard && node.Name == "InstallLoopbackOnlyDialGuardForTest" {
 				sawNestedInstall = true
 				if !allowNestedInstall {
 					pos := fset.Position(node.Pos())

@@ -146,7 +146,7 @@ class FakeWebSocket {
   }
 }
 
-describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
+describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
   const OriginalWebSocket = globalThis.WebSocket;
 
   beforeEach(async () => {
@@ -626,7 +626,7 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     ).toContain("rot777_ROTATED_SECRET_TOKEN");
   });
 
-  it("TakeoverPage visibly renders warnings returned by ApplyResponse (review-pre-2 §5 #3)", async () => {
+  it("TakeoverPage visibly renders warnings returned by ApplyResponse", async () => {
     vi.spyOn(proxyApi, "previewProxyApply").mockResolvedValue({
       plan_id: "prx_warn_1",
       instance_id: "inst-1",
@@ -776,7 +776,7 @@ describe("M4b Console, Device Subscriptions, and Apply Warnings UI", () => {
     expect(kinds.has("anchor_or_alias")).toBe(true);
   });
 
-  it("M4c R4: RulesPage shows default insert-before-MATCH hint and both previews display rule_unreachable_after_match", async () => {
+  it("RulesPage shows default insert-before-MATCH hint and both previews display rule_unreachable_after_match", async () => {
     vi.spyOn(proxyApi, "listProxyRules").mockResolvedValue([
       {
         id: "r-match",

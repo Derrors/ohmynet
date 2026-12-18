@@ -367,7 +367,7 @@ func (p *CloudflareProvider) RemoveTXT(ctx context.Context, zone, fqdn, value st
 	return nil
 }
 
-// ListZones 列出当前 Cloudflare Token 可访问的全部域名 Zone（分页查询，M3d A1）。
+// ListZones 列出当前 Cloudflare Token 可访问的全部域名 Zone（分页查询）。
 func (p *CloudflareProvider) ListZones(ctx context.Context) ([]string, error) {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, 8)

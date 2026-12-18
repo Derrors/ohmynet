@@ -117,7 +117,7 @@ func TestAgentDAndCmdZeroPocketBaseImports(t *testing.T) {
 	}
 }
 
-// TestStateStoreAtomicPermissionsAndCorruptRejection 覆盖 §7 #11 与 Q1 #1：
+// TestStateStoreAtomicPermissionsAndCorruptRejection 覆盖：
 // 权限 0700/0600、API 与 frps 独立密钥、frps 证书含 IsCA/ServerAuth/SAN、损坏状态拒绝启动不静默重置。
 func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "agent-state")
@@ -146,7 +146,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 		t.Fatalf("expected state.json perm 0600, got %04o", stInfo.Mode().Perm())
 	}
 
-	// 验证 frps 证书符合 Q1 #1（独立 ECDSA 密钥、ServerAuth、IsCA、SAN=ohmynet-frps.internal）
+	// 验证 frps 证书符合要求（独立 ECDSA 密钥、ServerAuth、IsCA、SAN=ohmynet-frps.internal）
 	frpsCertPath, frpsKeyPath := store.FRPSTLSPaths()
 	for _, p := range []string{frpsCertPath, frpsKeyPath} {
 		fi, err := os.Stat(p)
@@ -178,7 +178,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 		t.Fatalf("expected frps cert EKU to include ExtKeyUsageServerAuth")
 	}
 	if agentproto.ComputeSPKISHA256(frpsCert) == store.SPKIFingerprint() {
-		t.Fatalf("Q1 #1 violated: frps TLS key must be separate from agent API SPKI key")
+		t.Fatalf("frps TLS key must be separate from agent API SPKI key")
 	}
 
 	// 再次打开时复用持久化身份，不生成新配对码
@@ -207,7 +207,7 @@ func TestStateStoreAtomicPermissionsAndCorruptRejection(t *testing.T) {
 	}
 }
 
-// TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit 覆盖 §7 #1、#2、#3 与 Q4 #3。
+// TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit 覆盖配对、鉴权、两阶段令牌轮换确认/超时、吊销与限流。
 func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	var nowMu sync.Mutex
@@ -225,8 +225,16 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	var logBuf syncedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	dataDir := filepath.Join(t.TempDir(), "agent")
+	store, initCode, err := agentd.OpenStateStore(dataDir, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initCode != "" {
+		agentd.RegisterLogScrubSecret(initCode)
+	}
 	srv, err := agentd.NewServer(agentd.ServerConfig{
-		DataDir:             filepath.Join(t.TempDir(), "agent"),
+		DataDir:             dataDir,
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		Version:             "test-v1",
@@ -235,6 +243,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		AuthFailLimitPerMin: 12,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               store,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -275,17 +284,17 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		}
 	}
 	// 5 次错码后（未达限流 12）初始配对码仍有效，可直接配对成功；随后二次复用返回与错码一致的 401。
-	stInitOK, _ := doPair(srv.InitialPairCode())
+	stInitOK, _ := doPair(initCode)
 	if stInitOK != http.StatusOK {
 		t.Fatalf("expected initial pair code to remain valid after 5 wrong attempts within rate limit, got %d", stInitOK)
 	}
-	stInitReuse, bodyInitReuse := doPair(srv.InitialPairCode())
+	stInitReuse, bodyInitReuse := doPair(initCode)
 	if stInitReuse != http.StatusUnauthorized || string(bodyInitReuse) != string(bodyWrong) {
 		t.Fatalf("expected identical 401 after successful single-use consumption, got %d %s vs %s", stInitReuse, bodyInitReuse, bodyWrong)
 	}
 
 	// 2. 通过在线刷新（模拟 pair-code 子命令）签发新码 -> 过期返回相同错误。
-	_, expCode, _, err := srv.Store().IssuePairCode()
+	_, expCode, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +305,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	}
 
 	// 3. 正确配对两个客户端（A、B），且同一配对码二次复用返回相同错误。
-	_, codeA, _, err := srv.Store().IssuePairCode()
+	_, codeA, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +322,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		t.Fatalf("expected identical 401 on reused pair code, got %d %s", stReuse, bodyReuse)
 	}
 
-	_, codeB, _, err := srv.Store().IssuePairCode()
+	_, codeB, _, err := store.IssuePairCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +358,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 200 with token A, got %d", st)
 	}
 
-	// 5. Q4 #3 两阶段换发：超时场景（>10m 未确认 -> pending 作废，旧 token 依然有效）。
+	// 5. 两阶段换发超时场景（>10m 未确认 -> pending 作废，旧 token 依然有效）。
 	stRot1, bodyRot1 := doAuth(http.MethodPost, agentproto.PathTokenRotate, pairA.Token)
 	if stRot1 != http.StatusOK {
 		t.Fatalf("rotate 1 failed: %d %s", stRot1, bodyRot1)
@@ -420,7 +429,7 @@ func TestPairingAuthRotationConfirmTimeoutRevokeAndRateLimit(t *testing.T) {
 	}
 }
 
-// TestProbeTargetFilterModesAndRateLimit 覆盖 §7 #5 与 §4.1（全量禁止地址表、私网测试开关、tls/nonce/tcp/no_route_family 与限速）。
+// TestProbeTargetFilterModesAndRateLimit 覆盖入站探测目标过滤与限速（全量禁止地址表、私网测试开关、tls/nonce/tcp/no_route_family 与限速）。
 func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	ownIPs := []netip.Addr{
 		netip.MustParseAddr("198.51.100.99"),
@@ -704,19 +713,30 @@ func TestProbeTargetFilterModesAndRateLimit(t *testing.T) {
 	}
 }
 
-// TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts 覆盖 §7 #7、#4 哨兵、Q1 #6 TLS 握手（正确 CA 通过/换 CA 失败）与 frps_port 过滤。
-func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
+// TestEmbeddedFRPSConfigRollbackTLSAndGenPorts 覆盖配置失败回滚、日志脱敏哨兵、独立 CA TLS 握手与 frps_port 代次端口过滤。
+func TestEmbeddedFRPSConfigRollbackTLSAndGenPorts(t *testing.T) {
 	var logBuf syncedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	frpsDir := filepath.Join(t.TempDir(), "frps-agent")
+	frpsStore, frpsInitCode, err := agentd.OpenStateStore(frpsDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frpsInitCode != "" {
+		agentd.RegisterLogScrubSecret(frpsInitCode)
+	}
+	frpsMgr := agentd.NewFRPSManager(frpsStore, "127.0.0.1", logger)
 	srv, err := agentd.NewServer(agentd.ServerConfig{
-		DataDir:             filepath.Join(t.TempDir(), "frps-agent"),
+		DataDir:             frpsDir,
 		ListenAddr:          "127.0.0.1:0",
 		FRPSBindAddr:        "127.0.0.1",
 		AllowPrivateTargets: false, // frps_port 例外在关闭测试开关时也必须工作！
 		Logger:              logger,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               frpsStore,
+		FRPS:                frpsMgr,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -733,7 +753,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	client := newPinnedTestClient(t, srv.SPKIFingerprint())
 	defer client.CloseIdleConnections()
 	baseURL := "https://" + srv.Addr()
-	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: srv.InitialPairCode()})
+	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: frpsInitCode})
 	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
 	if err != nil {
 		t.Fatal(err)
@@ -804,7 +824,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		t.Fatalf("frps token sentinel leaked in GET /v1/frps/config")
 	}
 
-	// 4. Q1 #6：用 frp transport.NewClientTLSConfig 校验内嵌 frps TLS（正确 CA 成功，换 CA 失败）
+	// 4. 用 frp transport.NewClientTLSConfig 校验内嵌 frps TLS（正确 CA 成功，换 CA 失败）
 	caFile := filepath.Join(t.TempDir(), "frps-ca.pem")
 	if err := os.WriteFile(caFile, []byte(pr.AgentInfo.FRPSCACertPEM), 0o600); err != nil {
 		t.Fatal(err)
@@ -815,7 +835,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(frpsPort)), goodTLSCfg)
 	if err != nil {
-		t.Fatalf("Q1 #6: expected TLS handshake with derived agent frps CA to succeed: %v", err)
+		t.Fatalf("expected TLS handshake with derived agent frps CA to succeed: %v", err)
 	}
 	_ = conn.Close()
 
@@ -839,7 +859,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	}
 	if badConn, badErr := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(frpsPort)), badTLSCfg); badErr == nil {
 		_ = badConn.Close()
-		t.Fatalf("Q1 #6: expected TLS handshake with wrong CA to fail")
+		t.Fatalf("expected TLS handshake with wrong CA to fail")
 	}
 
 	// 5. frps_port 探测：放行当前监听的 bindPort，拒绝未由 frps 监听的端口
@@ -892,7 +912,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 		t.Fatalf("expected 500 on occupied bindPort apply failure, got %d", resFail.StatusCode)
 	}
 	// 验证已自动回滚回 frpsPort 仍在运行且版本号仍为 1
-	stAfter := srv.FRPS().Status()
+	stAfter := frpsMgr.Status()
 	if !stAfter.Running || stAfter.BindPort != frpsPort || stAfter.ConfigVersion != "1" {
 		t.Fatalf("expected auto-rollback to running port %d version 1, got %+v", frpsPort, stAfter)
 	}
@@ -902,7 +922,7 @@ func TestEmbeddedFRPSConfigRollbackQ1TLSAndQ2GenPorts(t *testing.T) {
 	}
 }
 
-// TestConfirmTokenIdempotentAfterCommit 验证 Q4 #3 边界场景：
+// TestConfirmTokenIdempotentAfterCommit 验证令牌提交后的幂等确认边界场景：
 // confirm 在 agent 侧已提交生效但 HTTP 响应丢包时，ohmynet 重试 confirm 仍返回 200 OK，
 // 同时未轮换过的初始 token 或已被淘汰的旧 token 绝不被 confirm 接受。
 func TestConfirmTokenIdempotentAfterCommit(t *testing.T) {
@@ -939,5 +959,118 @@ func TestConfirmTokenIdempotentAfterCommit(t *testing.T) {
 	// 旧 token 依然被拒绝
 	if _, err := store.ConfirmToken(tok1); !errors.Is(err, agentd.ErrInvalidPendingToken) {
 		t.Fatalf("expected superseded old token confirm to fail, got %v", err)
+	}
+}
+
+// TestNewServerEnforcesSingleConsistentStateStore 验证 ServerConfig.Store 与 ServerConfig.FRPS
+// 绝不会造成 GET/CA 与 PUT 读写两份不同 StateStore 的分裂状态。
+func TestNewServerEnforcesSingleConsistentStateStore(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storeA, _, err := agentd.OpenStateStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeB, initCodeB, err := agentd.OpenStateStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frpsB := agentd.NewFRPSManager(storeB, "127.0.0.1", logger)
+
+	// 1. 传入指向不同 StateStore 的 Store 与 FRPS 时，NewServer 必须直接报错拒绝。
+	if _, err := agentd.NewServer(agentd.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Logger:     logger,
+		Store:      storeA,
+		FRPS:       frpsB,
+	}); err == nil {
+		t.Fatalf("expected NewServer to reject mismatched Store and FRPS StateStore")
+	}
+
+	// 2. 传入内部 store 为 nil 的零值 FRPSManager 时，NewServer 必须拒绝。
+	if _, err := agentd.NewServer(agentd.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Logger:     logger,
+		FRPS:       &agentd.FRPSManager{},
+	}); err == nil {
+		t.Fatalf("expected NewServer to reject FRPSManager with nil StateStore")
+	}
+
+	// 3. 仅传入 FRPS（不传 Store，且 DataDir 指向另一空目录）时，NewServer 必须派生复用 FRPS 的同一 StateStore，
+	//    保证 GET /v1/frps/config 与 PUT /v1/frps/config 读写完全一致。
+	srv, err := agentd.NewServer(agentd.ServerConfig{
+		DataDir:      t.TempDir(),
+		ListenAddr:   "127.0.0.1:0",
+		FRPSBindAddr: "127.0.0.1",
+		Logger:       logger,
+		OwnIPsFn:     func() []netip.Addr { return nil },
+		HasFamilyFn:  func(ipv6 bool) bool { return !ipv6 },
+		FRPS:         frpsB,
+	})
+	if err != nil {
+		t.Fatalf("NewServer with FRPS only failed: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	}()
+
+	if srv.SPKIFingerprint() != storeB.SPKIFingerprint() {
+		t.Fatalf("expected server to reuse FRPS StateStore SPKI %q, got %q", storeB.SPKIFingerprint(), srv.SPKIFingerprint())
+	}
+
+	client := newPinnedTestClient(t, srv.SPKIFingerprint())
+	defer client.CloseIdleConnections()
+	baseURL := "https://" + srv.Addr()
+	pairBody, _ := json.Marshal(agentproto.PairRequest{PairCode: initCodeB})
+	resp, err := client.Post(baseURL+agentproto.PathPair, "application/json", bytes.NewReader(pairBody))
+	if err != nil {
+		t.Fatalf("pair against derived store failed: %v", err)
+	}
+	var pr agentproto.PairResponse
+	_ = json.NewDecoder(resp.Body).Decode(&pr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || pr.Token == "" {
+		t.Fatalf("expected pair with storeB initCode to succeed, got status=%d", resp.StatusCode)
+	}
+
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frpsPort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+
+	authTok := "consistent-store-token-01"
+	putBody, _ := json.Marshal(agentproto.PutFRPSConfigRequest{
+		Config:    agentproto.FRPSConfig{BindPort: frpsPort, LogLevel: "info"},
+		AuthToken: &authTok,
+	})
+	putReq, _ := http.NewRequest(http.MethodPut, baseURL+agentproto.PathFRPSConfig, bytes.NewReader(putBody))
+	putReq.Header.Set("Authorization", "Bearer "+pr.Token)
+	putReq.Header.Set("If-Match", `"0"`)
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT frps config failed: %v", err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected PUT frps config 200, got %d", putResp.StatusCode)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, baseURL+agentproto.PathFRPSConfig, nil)
+	getReq.Header.Set("Authorization", "Bearer "+pr.Token)
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET frps config failed: %v", err)
+	}
+	var gotCfg agentproto.GetFRPSConfigResponse
+	_ = json.NewDecoder(getResp.Body).Decode(&gotCfg)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !gotCfg.Configured || !gotCfg.AuthTokenSet || gotCfg.Config.BindPort != frpsPort || gotCfg.Version != "1" {
+		t.Fatalf("expected GET frps config to reflect PUT on same store (port=%d ver=1), got status=%d resp=%+v", frpsPort, getResp.StatusCode, gotCfg)
 	}
 }

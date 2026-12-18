@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -379,9 +380,12 @@ func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
 	srvA := newTestTunnelServer(t, svc, "scope-a", false)
 	srvB := newTestTunnelServer(t, svc, "scope-b", false)
 
-	env.authSvc.SetSetupToken("setup-tok-scope", "test")
+	setupTok, _, setupTokErr := env.authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	adminRes, _, err := env.authSvc.Setup(ctx, "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok-scope",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",
@@ -1737,7 +1741,7 @@ func TestServerAgentLinkMutationsSerializeWithAgentFRPSHotSync(t *testing.T) {
 	t.Run("rollback_server_from_snapshot_restoring_agent_serialized_with_hot_sync", func(t *testing.T) {
 		env, svc, prov, agentID, tok7000, tok8443 := setupAgentEnv(t, "rollback")
 		// 模拟生产环境中 agent.CheckSecretReferences 对 frps token 密钥的保护，避免解绑发布时被孤儿清理误删。
-		env.secretSvc.RegisterRefChecker(func(_ context.Context, secretID string) ([]string, error) {
+		env.secretSvc.RegisterRefCheckerForTest(func(_ context.Context, secretID string) ([]string, error) {
 			if secretID == tok7000 || secretID == tok8443 {
 				return []string{"agent_frps_config:" + agentID}, nil
 			}

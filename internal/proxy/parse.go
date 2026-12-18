@@ -21,7 +21,7 @@ const (
 	FormatPlainURI  = "plain_uri"
 )
 
-// ParseSubscription 按 §3 #2 依次尝试解析订阅内容：
+// ParseSubscription 按格式优先级依次尝试解析订阅内容：
 //  1. 强制检查 10 MiB 大小上限（超出立即报错，不截断继续解析）；
 //  2. Clash YAML（只提取顶层 proxies，忽略其他顶层键并在 warnings 中列出；拒绝 YAML 锚点/别名）；
 //  3. Base64 编码的 URI 列表；
@@ -71,7 +71,7 @@ func ParseSubscription(raw []byte) (*ParseResult, error) {
 	return nil, fmt.Errorf("%w: content is neither Clash YAML nor URI list", ErrUnsupportedFormat)
 }
 
-// ParseUserInfoHeader 解析订阅响应头 subscription-userinfo（§3 #6）。
+// ParseUserInfoHeader 解析订阅响应头 subscription-userinfo。
 // 示例：`upload=1234; download=5678; total=100000; expire=1799999999`。
 func ParseUserInfoHeader(headerVal string) *UserInfo {
 	s := strings.TrimSpace(headerVal)
@@ -356,7 +356,7 @@ func parseURIList(text, format string) (*ParseResult, error) {
 			recognized++
 			node, err := parseSingleURI(schemeLower, line)
 			if err != nil {
-				// B2 #1：绝不把原始 url.Parse 错误或 URI 内容拼入 parse_warnings，仅记录行号、scheme 与安全错误类别。
+				// 绝不把原始 url.Parse 错误或 URI 内容拼入 parse_warnings，仅记录行号、scheme 与安全错误类别。
 				warnings = append(warnings, fmt.Sprintf("line %d: skipped invalid %s URI (%s)", lineNo, schemeLower, classifyURIParseError(err)))
 				continue
 			}
@@ -430,7 +430,7 @@ func parsePortStrict(raw string) (int, error) {
 	return p, nil
 }
 
-// classifyURIParseError 将 URI 解析错误归一为不含任何原始 URI/凭据的固定类别标签（B2 #1）。
+// classifyURIParseError 将 URI 解析错误归一为不含任何原始 URI/凭据的固定类别标签。
 func classifyURIParseError(err error) string {
 	if err == nil {
 		return "unknown_error"

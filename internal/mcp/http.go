@@ -23,18 +23,18 @@ const (
 	maxCallRequestBytes = 64 * 1024
 )
 
-// RegisterRoutes 注册 MCP 管理接口（仅管理员会话）与 MCP 工具调用接口（仅专用 MCP token，D2/D13）。
+// RegisterRoutes 注册 MCP 管理接口（仅管理员会话）与 MCP 工具调用接口（仅专用 MCP token）。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 	mcpAuth := s.requireMCPToken()
 
-	// 管理员 token 管理接口（现有会话鉴权，D13 不改变现有鉴权模型）。
+	// 管理员 token 管理接口（沿用现有会话鉴权模型）。
 	se.Router.GET("/api/mcp/tokens", s.handleListTokens).Bind(adminOnly)
 	se.Router.POST("/api/mcp/tokens", s.handleCreateToken).Bind(adminOnly)
 	se.Router.PATCH("/api/mcp/tokens/{id}", s.handleUpdateToken).Bind(adminOnly)
 	se.Router.DELETE("/api/mcp/tokens/{id}", s.handleDeleteToken).Bind(adminOnly)
 
-	// MCP 专用只读工具接口（仅接受 omn_mcp_* token，拒绝管理员/查看者会话 token，D2）。
+	// MCP 专用只读工具接口（仅接受 omn_mcp_* token，拒绝管理员/查看者会话 token）。
 	// PocketBase v0.43+ 全局默认挂载 pbRejectUnknownToken（e.Auth==nil 且带 Authorization 头即返回 401），
 	// 自定义 MCP token 路由需显式解绑该全局中间件，由 requireMCPToken 统一校验并审计。
 	se.Router.GET("/api/mcp/v1/tools", s.handleListTools).
@@ -49,7 +49,7 @@ func (s *Service) requireMCPToken() *hook.Handler[*core.RequestEvent] {
 	return &hook.Handler[*core.RequestEvent]{
 		Id: "ohmynetRequireMCPToken",
 		Func: func(e *core.RequestEvent) error {
-			// D2：若携带的是普通 PocketBase 会话 JWT（不是 omn_mcp_*），明确拒绝为 401。
+			// 若携带的是普通 PocketBase 会话 JWT（不是 omn_mcp_*），明确拒绝为 401。
 			raw := extractBearerToken(e.Request.Header.Get("Authorization"))
 			tok, reason, err := s.authenticateMCPToken(raw)
 			if err != nil {

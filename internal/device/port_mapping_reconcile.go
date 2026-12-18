@@ -18,7 +18,7 @@ import (
 
 var _ reconcile.StepApplier = (*portMappingReconcileModule)(nil)
 
-// PortMappingModule 返回实现 reconcile.StepApplier 的 port_mapping 模块实例（M6b D12）。
+// PortMappingModule 返回实现 reconcile.StepApplier 的 port_mapping 模块实例。
 func (s *Service) PortMappingModule() reconcile.StepApplier {
 	return &portMappingReconcileModule{svc: s}
 }
@@ -37,8 +37,8 @@ func (m *portMappingReconcileModule) RevertChange(ctx context.Context, c reconci
 	return m.svc.revertPortMappingChange(ctx, c)
 }
 
-// PlanPortMapping 为指定所有者规划 UPnP 端口映射变更（M6b D6/D7/D8）：
-// 校验 D6 全局开关、D3 端口范围与管理界面冲突、D7 门槛 G（a–d）及 D8 冲突检查。
+// PlanPortMapping 为指定所有者规划 UPnP 端口映射变更：
+// 校验全局开关、端口范围与管理界面冲突、安全门槛（a–d）及端口归属冲突检查。
 func (s *Service) PlanPortMapping(ctx context.Context, owner string, externalPort, internalPort int) (*PortMappingPlanResult, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -48,7 +48,7 @@ func (s *Service) PlanPortMapping(ctx context.Context, owner string, externalPor
 		return nil, err
 	}
 
-	// 入口 1（Plan）：完整校验 D6 开关与门槛 G（a–d）。
+	// 入口 1（Plan）：完整校验全局开关与安全门槛（a–d）。
 	gate, err := s.checkGateG(ctx)
 	if err != nil {
 		return nil, err
@@ -57,7 +57,7 @@ func (s *Service) PlanPortMapping(ctx context.Context, owner string, externalPor
 	desc := PortMappingDescriptionForOwner(cleanOwner)
 	internalClient := gate.ep.EgressIPv4.Unmap().String()
 
-	// D8：写前先查询 ("", externalPort, "TCP")，确认未被他人占用。
+	// 写前先查询 ("", externalPort, "TCP")，确认未被他人占用。
 	pm := s.portMapperClient()
 	existingRouter, err := pm.GetMappingOnEndpoint(ctx, gate.ep, externalPort)
 	if err != nil && !errors.Is(err, upnpigd.ErrMappingNotFound) {
@@ -115,7 +115,7 @@ func (s *Service) PlanPortMapping(ctx context.Context, owner string, externalPor
 			sameTupleBefore = &cp
 			continue
 		}
-		// 旧映射端口或网关不同：先删除旧映射（按 D8 仅删自己的）。
+		// 旧映射端口或网关不同：先删除旧映射（按归属保护仅删自己的）。
 		changes = append(changes, reconcile.Change{
 			Module:     ModuleNamePortMapping,
 			Target:     fmt.Sprintf("port_mapping:%s:%d/TCP", st.IGDLocationHost, st.ExternalPort),
@@ -190,7 +190,7 @@ func (s *Service) PlanDeleteOwnedPortMappings(_ context.Context, owner string) (
 	return changes, nil
 }
 
-// PlanDeleteOrphanPortMapping 为孤儿清理流程构造单条端口映射删除变更（D14）。
+// PlanDeleteOrphanPortMapping 为孤儿清理流程构造单条端口映射删除变更。
 func (s *Service) PlanDeleteOrphanPortMapping(orphan PortMappingOrphanEntry) reconcile.Change {
 	st := PortMappingChangeState{
 		Owner:           orphan.Owner,
@@ -225,7 +225,7 @@ func (s *Service) applyPortMappingChange(ctx context.Context, c reconcile.Change
 			return err
 		}
 
-		// 入口 2（Apply）：发出写动作前再次校验 D6 开关与门槛 G（a–d）（D7）。
+		// 入口 2（Apply）：发出写动作前再次校验全局开关与安全门槛（a–d）。
 		gate, err := s.checkGateG(ctx)
 		if err != nil {
 			return err
@@ -237,7 +237,7 @@ func (s *Service) applyPortMappingChange(ctx context.Context, c reconcile.Change
 			desc = PortMappingDescriptionForOwner(after.Owner)
 		}
 
-		// D8：写入前再次查询当前端口占用情况，绝不覆盖他人映射。
+		// 写入前再次查询当前端口占用情况，绝不覆盖他人映射。
 		existingRouter, err := pm.GetMappingOnEndpoint(ctx, gate.ep, after.ExternalPort)
 		if err != nil && !errors.Is(err, upnpigd.ErrMappingNotFound) {
 			return wrapUPnPError(err)
@@ -390,7 +390,7 @@ func (s *Service) revertPortMappingChange(ctx context.Context, c reconcile.Chang
 	}
 }
 
-// deleteOwnedMappingSafe 严格遵循 M6b D8 执行删除：
+// deleteOwnedMappingSafe 严格遵循归属保护策略执行删除：
 // 删除前先查询路由器当前条目，仅当条目仍属于 ohmynet 本映射时执行删除；
 // 714（已不存在）视为成功；条目已变成他人的，跳过删除、发出告警并清理本地记录。
 func (s *Service) deleteOwnedMappingSafe(ctx context.Context, target *PortMappingChangeState, trackStep bool) error {
@@ -426,14 +426,14 @@ func (s *Service) deleteOwnedMappingSafe(ctx context.Context, target *PortMappin
 	existing, err := pm.GetMappingOnEndpoint(ctx, ep, target.ExternalPort)
 	switch {
 	case errors.Is(err, upnpigd.ErrMappingNotFound):
-		// D8 / §3 #3：714 视为删除成功
+		// 714 视为删除成功
 		s.removePortMappingDBAndCache(target.Owner, target.IGDLocationHost, ep.LocationHost, target.ExternalPort)
 		return nil
 	case err != nil:
 		return wrapUPnPError(err)
 	}
 
-	// D8：校验条目是否仍为本映射（描述、内部地址、内部端口匹配）
+	// 校验条目是否仍为本映射（描述、内部地址、内部端口匹配）
 	if !isMatchingOwnedEntry(existing, desc, wantClient, target.InternalPort) {
 		reconcile.AddStepWarningCode(ctx, "port_mapping_delete_skipped_foreign", map[string]any{
 			"external_port": target.ExternalPort,
@@ -482,7 +482,7 @@ func (s *Service) deleteOwnedMappingSafe(ctx context.Context, target *PortMappin
 	return nil
 }
 
-// addMappingWith725Fallback 执行写入并在路由器返回 SOAP 725（仅支持永久租期）时按 D4 回退为 lease=0。
+// addMappingWith725Fallback 执行写入并在路由器返回 SOAP 725（仅支持永久租期）时回退为 lease=0。
 func (s *Service) addMappingWith725Fallback(ctx context.Context, ep *upnpigd.GatewayEndpoint, extPort, intPort, lease int, desc string) (*adapter.PortMappingEntry, int, bool, error) {
 	pm := s.portMapperClient()
 	entry, err := pm.AddMappingOnEndpoint(ctx, ep, adapter.PortMappingAddRequest{

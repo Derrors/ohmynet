@@ -13,7 +13,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// RegisterRoutes 注册 M4a 代理配置接管的全部 HTTP API 路由（只读接口 RequireUser，写接口 RequireRole(admin)）。
+// RegisterRoutes 注册代理配置接管的全部 HTTP API 路由（只读接口 RequireUser，写接口 RequireRole(admin)）。
 func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	userAuth := auth.RequireUser()
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
@@ -76,7 +76,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET(instBase+"/config-snapshots", s.handleListConfigSnapshots).Bind(userAuth)
 	se.Router.POST(instBase+"/config-snapshots/{snapId}/preview-rollback", s.handlePreviewRollback).Bind(adminOnly)
 
-	// M4b：运行时控制台与按设备订阅路由（D1/D2/D3/D4/D5/D7）
+	// 运行时控制台与按设备订阅路由
 	s.registerConsoleRoutes(se, userAuth, adminOnly)
 	s.registerDeviceSubRoutes(se, userAuth, adminOnly)
 }

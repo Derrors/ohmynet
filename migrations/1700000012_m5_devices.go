@@ -17,7 +17,7 @@ func init() {
 
 func upM5Devices(app core.App) error {
 	if err := upgradeDevicesForM5(app); err != nil {
-		return fmt.Errorf("upgrade %s collection for M5: %w", collections.CollectionDevices, err)
+		return fmt.Errorf("upgrade %s collection for device discovery and adapters: %w", collections.CollectionDevices, err)
 	}
 	if err := createDeviceObservationsCollection(app); err != nil {
 		return fmt.Errorf("create %s collection: %w", collections.CollectionDeviceObservations, err)
@@ -175,8 +175,8 @@ func upgradeDevicesForM5(app core.App) error {
 		}
 	}
 
-	// M5 §2 / §7 #10：现有设备迁移后统一标记为 source="manual"、confirmed=true；
-	// 已有非空 vendor 标记为 vendor_source="manual" 防止被 OUI 覆盖（D1）。
+	// 现有设备迁移后统一标记为 source="manual"、confirmed=true；
+	// 已有非空 vendor 标记为 vendor_source="manual" 防止被 OUI 覆盖。
 	if _, err := app.DB().NewQuery(fmt.Sprintf(`
 		UPDATE {{%s}}
 		SET [[source]] = {:src}, [[confirmed]] = 1

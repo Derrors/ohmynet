@@ -161,7 +161,7 @@ describe("MihomoManagedPanel", () => {
 
     renderPanel();
 
-    // Entries loaded and drift alert shown in English (M13: no hardcoded Chinese!)
+    // Entries loaded and drift alert shown in English (structured codes, no hardcoded Chinese)
     expect(await screen.findByText("app.example.com")).toBeInTheDocument();
     expect(screen.getByText("+.nas.example.com")).toBeInTheDocument();
     expect(screen.getByText(/exposure:exp-1/)).toBeInTheDocument();
@@ -205,7 +205,7 @@ describe("MihomoManagedPanel", () => {
     );
   });
 
-  it("warns explicitly on full-file rollback when managed changes are empty but !noop (M2)", async () => {
+  it("warns explicitly on full-file rollback when managed changes are empty but !noop", async () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
@@ -293,7 +293,7 @@ describe("MihomoManagedPanel", () => {
     expect(previewBtn).toBeDisabled();
   });
 
-  it("translates apply step warning_codes and verify/manual-action error_codes in English UI (R3)", async () => {
+  it("translates apply step warning_codes and verify/manual-action error_codes in English UI", async () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 

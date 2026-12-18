@@ -11,13 +11,13 @@ import (
 	"testing"
 )
 
-// TestClientCommonConfigSingleConstructorASTGuard 实现 M3b §3 #6 强制 AST 守卫：
+// TestClientCommonConfigSingleConstructorASTGuard 实现 frp ClientCommonConfig 单一构造入口 AST 守卫：
 //  1. 扫描 internal/tunnel（含 internal/tunnel/frpengine）全部非测试源码，
 //     断言 v1.ClientCommonConfig 仅允许在 internal/tunnel/frpengine/common.go 的
 //     BuildClientCommonConfig 函数内部构造（禁止在其他任何位置出现字面量构造、new(...) 或值声明）；
 //  2. 断言 BuildClientCommonConfig 明确设置所有强制安全字段：
 //     ServerAddr、Transport.ConnectServerLocalIP、Transport.TLS.ServerName、DNSServer、Transport.ProxyURL；
-//  3. 断言 internal/tunnel 不直接访问 mihomo_managed_entries 表（遵守 design §9 模块边界）。
+//  3. 断言 internal/tunnel 不直接访问 mihomo_managed_entries 表（遵守 docs/design.md §9 模块边界）。
 func TestClientCommonConfigSingleConstructorASTGuard(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -169,7 +169,7 @@ func TestClientCommonConfigSingleConstructorASTGuard(t *testing.T) {
 
 	for field, assigned := range requiredAssigned {
 		if !assigned {
-			t.Errorf("BuildClientCommonConfig must explicitly assign %s (M3b §3 #6)", field)
+			t.Errorf("BuildClientCommonConfig must explicitly assign %s", field)
 		}
 	}
 }

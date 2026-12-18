@@ -10,7 +10,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// ServiceConfig 配置 M6c MCP 服务端。
+// ServiceConfig 配置只读 MCP 服务端。
 type ServiceConfig struct {
 	App                core.App
 	Audit              audit.Recorder
@@ -38,7 +38,7 @@ type Service struct {
 	toolsByName       map[string]registeredTool
 }
 
-// NewService 初始化 M6c MCP 服务。
+// NewService 初始化只读 MCP 服务。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	logger := cfg.Logger
 	if logger == nil {
@@ -78,13 +78,4 @@ func (s *Service) shouldLogRejectAudit(reason, tokenID, sourceIP string) bool {
 		sourceIP = "unknown"
 	}
 	return s.rejectAuditDedupe.ShouldLog(reason+":"+tokenID+"|"+sourceIP, s.now())
-}
-
-// RegisteredTools 返回全量已注册的只读工具元数据副本（用于测试与自省）。
-func (s *Service) RegisteredTools() []ToolDescriptor {
-	out := make([]ToolDescriptor, 0, len(s.tools))
-	for _, t := range s.tools {
-		out = append(out, t.descriptor)
-	}
-	return out
 }

@@ -9,7 +9,7 @@ import { trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { MihomoSettingsPage } from "./mihomo-settings-page";
 
-describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () => {
+describe("MihomoSettingsPage controller_url_needs_resave notice", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
     vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -112,7 +112,7 @@ describe("MihomoSettingsPage controller_url_needs_resave notice (M4b B1)", () =>
     expect(updateSpy).not.toHaveBeenCalled();
   });
 
-  it("renders D1 sampling interval selector (1000/500) with all three notes and submits selected value", async () => {
+  it("renders sampling interval selector (1000/500) with all three notes and submits selected value", async () => {
     vi.spyOn(trafficApi, "listMihomoInstances").mockResolvedValue({
       items: [
         {

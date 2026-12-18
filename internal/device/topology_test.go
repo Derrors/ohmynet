@@ -20,7 +20,7 @@ func (p stubNetdiagProvider) LatestTopologySnapshot(_ context.Context) (*device.
 	return p.snap, nil
 }
 
-// TestBuildTopologyMissingDataCombinations 覆盖 M5 §7 #9：
+// TestBuildTopologyMissingDataCombinations 覆盖：
 // 验证无光猫/无 UPnP/单层 NAT/双重 NAT/待确认与离线设备等各类缺失数据组合下输出合理。
 func TestBuildTopologyMissingDataCombinations(t *testing.T) {
 	t.Parallel()

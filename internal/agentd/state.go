@@ -1,9 +1,9 @@
 // Package agentd 实现运行在 VPS 端的独立 ohmynet-agent 守护进程（零 PocketBase 依赖）：
 // - 单文件原子持久化状态（0600，目录 0700）与跨进程文件锁；
-// - TLS 1.3 + SPKI 自签身份证书 + 独立的 frps ECDSA P-256 自签 CA/服务端证书（Q1）；
+// - TLS 1.3 + SPKI 自签身份证书 + 独立的 frps ECDSA P-256 自签 CA/服务端证书；
 // - 一次性配对码（160 位随机、15 分钟有效、成功后作废，按来源 IP 限流）与两阶段 token 换发/吊销；
-// - 内嵌 frps v0.71.1 生命周期管理、自动回滚、日志凭据擦除与 mem 统计 + 工厂代次端口表（Q2）；
-// - 入站可达性探测（tcp / tls / nonce / frps_port）与防扫描/SSRF 目标过滤与限速（§4.1）。
+// - 内嵌 frps v0.72.0 生命周期管理、自动回滚、日志凭据擦除与 mem 统计 + 工厂代次端口表；
+// - 入站可达性探测（tcp / tls / nonce / frps_port）与防扫描/SSRF 目标过滤与限速。
 package agentd
 
 import (
@@ -40,12 +40,12 @@ const (
 	frpsKeyFileName   = "frps-tls.key"
 
 	PairCodeTTL          = 15 * time.Minute
-	PendingTokenTTL      = 10 * time.Minute // Q4 #3
+	PendingTokenTTL      = 10 * time.Minute // 两阶段令牌换发状态
 	certValidityDuration = 10 * 365 * 24 * time.Hour
 )
 
 var (
-	// ErrCorruptState 表示状态文件损坏或校验失败，拒绝启动且绝不静默重置（§2.2）。
+	// ErrCorruptState 表示状态文件损坏或校验失败，拒绝启动且绝不静默重置。
 	ErrCorruptState = errors.New("agent state file is corrupt")
 	// ErrInvalidPairCode 为配对码错误、过期或已用时的统一错误。
 	ErrInvalidPairCode = errors.New("invalid or expired pairing code")
@@ -64,7 +64,7 @@ type PairCodeState struct {
 	Used       bool      `json:"used,omitempty"`
 }
 
-// PairedClient 持久化单个已配对控制端的 token 哈希与可选待确认新 token 哈希（Q4 #3）。
+// PairedClient 持久化单个已配对控制端的 token 哈希与可选待确认新 token 哈希。
 type PairedClient struct {
 	ID               string    `json:"id"`
 	Name             string    `json:"name,omitempty"`
@@ -259,7 +259,7 @@ func (s *StateStore) APITLSCertificate() tls.Certificate {
 	return s.apiCert
 }
 
-// FRPSCACertPEM 返回专供内嵌 frps 使用的公开自签 CA/服务端证书 PEM（只含 CERTIFICATE 块，Q1 #2）。
+// FRPSCACertPEM 返回专供内嵌 frps 使用的公开自签 CA/服务端证书 PEM（只含 CERTIFICATE 块）。
 func (s *StateStore) FRPSCACertPEM() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -278,7 +278,7 @@ func (s *StateStore) SnapshotFRPS() (configured bool, version string, cfg agentp
 	return s.state.FRPSConfigured, strconv.FormatUint(s.state.FRPSVersion, 10), s.state.FRPSConfig, s.state.FRPSAuthToken
 }
 
-// Pair 使用一次性配对码换取 32 字节长期随机 token（§3 #1-#3）。
+// Pair 使用一次性配对码换取 32 字节长期随机 token。
 // 无论配对码错误、过期或已用，均返回统一错误 ErrInvalidPairCode。
 func (s *StateStore) Pair(rawCode, clientName string) (clientID string, rawToken string, err error) {
 	s.mu.Lock()
@@ -355,7 +355,7 @@ func (s *StateStore) AuthenticateActive(rawToken string) (string, error) {
 	return matchedID, nil
 }
 
-// RotateToken 为指定客户端生成一个待确认的新 token（Q4 #3：同时仅允许一个、10 分钟有效，旧 token 仍有效）。
+// RotateToken 为指定客户端生成一个待确认的新 token（同时仅允许一个、10 分钟有效，旧 token 仍有效）。
 func (s *StateStore) RotateToken(clientID string) (newToken string, expiresAt time.Time, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -393,7 +393,7 @@ func (s *StateStore) RotateToken(clientID string) (newToken string, expiresAt ti
 	return
 }
 
-// ConfirmToken 使用待确认的新 token 认证并提交生效（Q4 #3）：
+// ConfirmToken 使用待确认的新 token 认证并提交生效：
 // 必须用 pending token 调用；若已超时或无效则拒绝；成功后旧 token 立即作废。
 func (s *StateStore) ConfirmToken(rawPendingToken string) (string, error) {
 	trimmed := strings.TrimSpace(rawPendingToken)
@@ -445,7 +445,7 @@ func (s *StateStore) ConfirmToken(rawPendingToken string) (string, error) {
 		s.state.Clients[idx].PendingExpiresAt = time.Time{}
 		s.state.Clients[idx].RotatedAt = now
 		if err := atomicWriteFile(s.statePath(), s.state); err != nil {
-			// M7: 写盘失败时必须恢复内存状态，避免内存已切换但磁盘未提交。
+			// 写盘失败时必须恢复内存状态，避免内存已切换但磁盘未提交。
 			s.state = prev
 			return err
 		}
@@ -458,7 +458,7 @@ func (s *StateStore) ConfirmToken(rawPendingToken string) (string, error) {
 	return confirmedClientID, nil
 }
 
-// RevokeClient 仅吊销调用方自身的客户端记录（Q4 #3：不能吊销其他客户端）。
+// RevokeClient 仅吊销调用方自身的客户端记录（不能吊销其他客户端）。
 func (s *StateStore) RevokeClient(clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -518,7 +518,7 @@ func (s *StateStore) SaveFRPSConfig(expectedVersion string, cfg agentproto.FRPSC
 	return newVer, err
 }
 
-// RotateFRPSCACertForTest 仅用于测试验证 Q1 #4「agent 证书变化」场景，重新签发独立的 frps 证书并持久化。
+// RotateFRPSCACertForTest 仅用于测试验证「agent 证书变化」场景，重新签发独立的 frps 证书并持久化。
 func (s *StateStore) RotateFRPSCACertForTest() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -663,7 +663,7 @@ func atomicWriteBytes(target string, data []byte) error {
 	}
 	cleanup = false
 	_ = os.Chmod(target, 0o600)
-	// S6: rename 后 fsync 父目录，保证崩溃时目录项持久化。
+	// rename 后 fsync 父目录，保证崩溃时目录项持久化。
 	if dirF, dErr := os.Open(dir); dErr == nil {
 		_ = dirF.Sync()
 		_ = dirF.Close()

@@ -54,7 +54,7 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		cancelCleanup()
 
-		// M5：启动延迟（默认 1 分钟）后先检查一次
+		// 启动延迟（默认 1 分钟）后先检查一次
 		initialTimer := time.NewTimer(s.initialRenewDelay)
 		select {
 		case <-runCtx.Done():
@@ -64,7 +64,7 @@ func (s *Service) Start(ctx context.Context) error {
 			s.RenewDueCertificates(runCtx)
 		}
 
-		// 随后按 renewCheckInterval 周期执行续签巡检与残留 TXT 补清（S6）
+		// 随后按 renewCheckInterval 周期执行续签巡检与残留 TXT 补清
 		ticker := time.NewTicker(s.renewCheckInterval)
 		defer ticker.Stop()
 
@@ -74,7 +74,7 @@ func (s *Service) Start(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				cCtx, cCancel := context.WithTimeout(runCtx, 60*time.Second)
-				// R1：定时清理仅处理超出安全年龄且当前无签发锁占用的陈旧 TXT 记录，避免误删进行中的 DNS-01 挑战。
+				// 定时清理仅处理超出安全年龄且当前无签发锁占用的陈旧 TXT 记录，避免误删进行中的 DNS-01 挑战。
 				if cleaned := s.CleanupStalePendingTXT(cCtx); cleaned > 0 {
 					s.logger.Info("cleaned up stale pending ACME TXT records during periodic sweep", "count", cleaned)
 				}
@@ -255,7 +255,7 @@ type RenewSummary struct {
 
 // RenewDueCertificates 巡检全部已签发证书，对距 not_after <= RenewBefore（默认 30 天）
 // 且未处于退避期、当日尝试次数未达上限（4 次/日）的证书，以 system:scheduler 身份通过 Executor 自动续签。
-// M9：处理每张证书前在记录锁下重新读取最新数据库状态，防止覆盖并发续签或手工编辑。
+// 处理每张证书前在记录锁下重新读取最新数据库状态，防止覆盖并发续签或手工编辑。
 func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 	var summary RenewSummary
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionCertificates)
@@ -279,7 +279,7 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 		}
 		summary.Checked++
 
-		// M9：每张证书处理前加记录锁重新读取最新记录再判断，避免用过期快照覆写状态
+		// 每张证书处理前加记录锁重新读取最新记录再判断，避免用过期快照覆写状态
 		now := s.now().UTC()
 		today := now.Format("2006-01-02")
 		due := false
@@ -331,7 +331,7 @@ func (s *Service) RenewDueCertificates(ctx context.Context) RenewSummary {
 			s.logger.Warn("scheduled ACME certificate renewal failed", "cert_id", certID, "error", execErr)
 			continue
 		}
-		// 建议 1：若在签发锁内重检发现证书已不再到期（所有步骤均为 StatusSkipped），单独计入 Skipped 而非 Succeeded。
+		// 若在签发锁内重检发现证书已不再到期（所有步骤均为 StatusSkipped），单独计入 Skipped 而非 Succeeded。
 		if allStepsSkipped(rep) {
 			summary.Attempted--
 			summary.Skipped++

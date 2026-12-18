@@ -199,7 +199,7 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 		}
 	}
 
-	// 校验网站图标代理开关（默认 off，仅允许 off / faviconim / google，M2b §3.2）
+	// 校验网站图标代理开关（默认 off，仅允许 off / faviconim / google）
 	favProv := strings.ToLower(strings.TrimSpace(in.FaviconProvider))
 	if favProv == "" {
 		favProv = FaviconProviderOff
@@ -262,7 +262,7 @@ func loadSettingsFromApp(app core.App, dataRootDir string, logger *slog.Logger) 
 		stored.FaviconProvider = def.FaviconProvider
 	}
 
-	// R2 S2：加载存量设置时执行同样的 URL 安全校验；不通过时记录告警（脱敏 URL，不落凭据）并在 GET 响应中打码。
+	// 加载存量设置时执行同样的 URL 安全校验；不通过时记录告警（脱敏 URL，不落凭据）并在 GET 响应中打码。
 	if logger == nil {
 		logger = slog.Default()
 	}

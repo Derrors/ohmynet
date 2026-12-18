@@ -26,10 +26,13 @@ make web-install
 make lint
 
 # 3. Run all Go unit/integration tests (including AST architecture guards) and Vitest frontend tests
-make test
+#    On Linux, wrap with ./tools/ns-run.sh to verify zero outbound packets (d0 TX delta=0) in an isolated netns.
+#    Default local mode uses unprivileged `unshare -rn` only (zero sudo). Note: delta=0 checks d0 TX only,
+#    not filesystem/Unix-socket/host-DNS-cache isolation; tests must not rely on host resolver proxies.
+./tools/ns-run.sh make test
 
-# 4. Run race detector on packages you touched
-CGO_ENABLED=1 go test -race -count=1 ./internal/...
+# 4. Run race detector on packages you touched (also recommended inside ./tools/ns-run.sh on Linux)
+./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 ./internal/...
 
 # 5. Build single-binary control plane (with embedded frontend) and VPS agent
 make build
@@ -43,8 +46,8 @@ For local dev servers, database layout, and mock/isolated test setups, see [docs
 Every pull request must uphold these invariants (enforced automatically by `make lint` and `make test`):
 
 1. **Privacy first (zero real environment data):** Never commit real public/private IPs, personal domains, hostnames, MAC addresses, tokens, subscription URLs, or private keys.
-   - Allowed example addresses: RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 3849 (`2001:db8::/32`), `192.168.1.0/24`, loopback (`127.0.0.1` / `::1`), and `example.com`.
-   - Verified automatically by `CGO_ENABLED=0 go run ./tools/check-fixtures .`.
+   - Allowed example addresses: RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 3849 (`2001:db8::/32`), `192.168.1.0/24`, loopback (`127.0.0.1` / `::1`), `example.com`, and sanitized placeholder MACs (`02:00:00:xx:xx:xx` or RFC 7042 `00:00:5e:00:53:xx`).
+   - Verified automatically across all non-binary repository text files (Go/frontend source & tests, fixtures, docs, i18n locales, configs, plus private-key scanning on `go.sum` / `pnpm-lock.yaml`) by `CGO_ENABLED=0 go run ./tools/check-fixtures .`.
 2. **All outbound network calls go through `internal/netx`:** Never construct raw `http.Client`, `http.Transport`, `net.Dialer`, `net.Resolver`, or `tls.Dialer` outside `internal/netx`. Enforced by `internal/netx/guard_test.go`.
 3. **Module boundaries & schema ownership:**
    - All PocketBase collection schemas live strictly in `migrations/`.

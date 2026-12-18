@@ -323,8 +323,8 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// migrateV2 在 M7 新增 4 张独立的入站流量统计表（分钟级与小时级，ingress 路由与 frpc 隧道各一组）。
-// 严禁修改 v1 的任何表与索引；新表不含任何访客 IP、hostname、域名、远端端口或 User-Agent 列（M7 D4 / D8）。
+// migrateV2 新增 4 张独立的入站流量统计表（分钟级与小时级，ingress 路由与 frpc 隧道各一组）。
+// 严禁修改 v1 的任何表与索引；新表不含任何访客 IP、hostname、域名、远端端口或 User-Agent 列。
 func migrateV2(ctx context.Context, tx *sql.Tx) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS inbound_route_minute_stats (

@@ -34,6 +34,9 @@ describe("DiagnosticsPage", () => {
       name: "Admin",
       role: "admin",
     });
+    const TEST_SSDP_MULTICAST_V4 = "239.255.255.250";
+    const TEST_MIHOMO_FAKE_IP_V4 = "198.18.0.12";
+
     vi.spyOn(api, "netdiagLatest").mockResolvedValue({
       report: {
         id: "r1",
@@ -61,7 +64,7 @@ describe("DiagnosticsPage", () => {
             bound_restores_physical: true,
             route_checks: [
               {
-                target: "239.255.255.250",
+                target: TEST_SSDP_MULTICAST_V4,
                 kind: "multicast",
                 unbound_dev: "Meta",
                 bound_dev: "eth0",
@@ -74,7 +77,7 @@ describe("DiagnosticsPage", () => {
             discovered: true,
             manufacturer: "ExampleNet",
             model_name: "RouterX",
-            wan_ipv4: "192.168.100.2",
+            wan_ipv4: "192.168.1.2",
           },
           public_ipv4: {
             status: "ok",
@@ -101,7 +104,7 @@ describe("DiagnosticsPage", () => {
           },
           dns: {
             probe_host: "example.com",
-            system_ips: ["198.18.0.12"],
+            system_ips: [TEST_MIHOMO_FAKE_IP_V4],
             system_fakeip_hijacked: true,
             custom_ips: ["203.0.113.10"],
             custom_healthy: true,
@@ -168,7 +171,7 @@ describe("DiagnosticsPage", () => {
     expect(screen.getByRole("note").textContent).toContain("回显服务会看到你的公网 IP");
   });
 
-  it("displays system DNS failed status and non-gateway IGD warning instead of clean status [B1, M2]", async () => {
+  it("displays system DNS failed status and non-gateway IGD warning instead of clean status", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
     vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
     vi.spyOn(api, "me").mockResolvedValue({

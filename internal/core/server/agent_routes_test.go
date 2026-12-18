@@ -12,11 +12,11 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestM3cAgentAndInboundRoutesRBAC 验证 M3c 新增全部 API 的 RBAC 与系统托管密钥保护：
+// TestAgentAndInboundRoutesRBAC 验证 agent 与入站探测 API 的 RBAC 与系统托管密钥保护：
 // - viewer 可读 GET /api/agents、GET /api/netdiag/inbound/local-targets；
 // - viewer 调用所有写/触发接口（pair、rotate-token、frps/config、preview、apply、candidate-ports、probe）一律返回 403；
 // - 通过 /api/secrets 直接创建 kind=agent 的密钥被拒绝（400）。
-func TestM3cAgentAndInboundRoutesRBAC(t *testing.T) {
+func TestAgentAndInboundRoutesRBAC(t *testing.T) {
 	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 

@@ -10,7 +10,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic/writer"
 )
 
-// TestRecentSourceIPsReturnsWindowedUniqueIPsOnly 覆盖 M5 §7 #8：
+// TestRecentSourceIPsReturnsWindowedUniqueIPsOnly 覆盖：
 // traffic 暴露的 RecentSourceIPs 仅返回最近窗口内的去重源 IP 列表（合并 DB 与实时视图），不含旧窗口数据或连接明细。
 func TestRecentSourceIPsReturnsWindowedUniqueIPsOnly(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)

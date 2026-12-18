@@ -34,7 +34,7 @@ type NetdiagTopologySnapshot struct {
 	RouterIsGW            bool
 }
 
-// NetdiagTopologyProvider 定义 device 模块获取最近网络诊断快照的最小只读接口（M5 D9 / §5）。
+// NetdiagTopologyProvider 定义 device 模块获取最近网络诊断快照的最小只读接口。
 type NetdiagTopologyProvider interface {
 	LatestTopologySnapshot(ctx context.Context) (*NetdiagTopologySnapshot, error)
 }
@@ -87,7 +87,7 @@ type TopologySummary struct {
 	NATType          string `json:"nat_type"`
 }
 
-// TopologyDTO 为 GET /api/devices/topology 的完整返回结构（M5 §5）。
+// TopologyDTO 为 GET /api/devices/topology 的完整返回结构。
 type TopologyDTO struct {
 	GeneratedAt string                `json:"generated_at"`
 	NATType     string                `json:"nat_type"`
@@ -97,20 +97,13 @@ type TopologyDTO struct {
 	Summary     TopologySummary       `json:"summary"`
 }
 
-// SetNetdiagProvider 注入只读 netdiag 快照提供者（用于逻辑拓扑推理）。
-func (s *Service) SetNetdiagProvider(p NetdiagTopologyProvider) {
-	s.netdiagMu.Lock()
-	s.netdiag = p
-	s.netdiagMu.Unlock()
-}
-
 func (s *Service) getNetdiagProvider() NetdiagTopologyProvider {
 	s.netdiagMu.RLock()
 	defer s.netdiagMu.RUnlock()
 	return s.netdiag
 }
 
-// BuildTopology 基于光猫适配器状态、最近 netdiag 画像、物理出口信息与设备清单生成逻辑拓扑（M5 D9 / §5）。
+// BuildTopology 基于光猫适配器状态、最近 netdiag 画像、物理出口信息与设备清单生成逻辑拓扑。
 // 不做交换机端口级拓扑或 traceroute；各类数据缺失组合（无光猫、无 UPnP、单层 NAT、双重 NAT）均返回合理拓扑。
 func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 	now := s.now().UTC()

@@ -55,11 +55,11 @@ func sha256Sum(b []byte) [32]byte {
 	return sha256.Sum256(b)
 }
 
-// RefreshSource 抓取、解析并归档单个 subscription 来源的加密快照（§3 #7、A1、D6）：
-//   - 失败时保留上一份成功快照不变，累加 consecutive_failures；仅在连续失败刚好达到 3 次时通知一次（A1）；
-//   - 恢复成功时清零 consecutive_failures 并写审计日志，不发恢复通知（A1）；
-//   - 成功保留最近 10 份成功快照，失败快照清理早于 7 天的记录（§2）；
-//   - 若节点发生变动且实例开启 auto_apply_subscriptions，按 D6 三个条件判断是否自动 Apply，否则生成待确认 Plan。
+// RefreshSource 抓取、解析并归档单个 subscription 来源的加密快照：
+//   - 失败时保留上一份成功快照不变，累加 consecutive_failures；仅在连续失败刚好达到 3 次时通知一次；
+//   - 恢复成功时清零 consecutive_failures 并写审计日志，不发恢复通知；
+//   - 成功保留最近 10 份成功快照，失败快照清理早于 7 天的记录；
+//   - 若节点发生变动且实例开启 auto_apply_subscriptions，按自动应用三个条件判断是否自动 Apply，否则生成待确认 Plan。
 func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string) (*RefreshResult, error) {
 	srcRec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
@@ -88,7 +88,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339)
 
-	// 记录刷新前的成功快照哈希与有效节点数（用于判断是否变化及 D6 50% 阈值校验）。
+	// 记录刷新前的成功快照哈希与有效节点数（用于判断是否变化及 50% 节点缩减阈值校验）。
 	prevSnapID := strings.TrimSpace(srcRec.GetString("last_success_snapshot"))
 	prevNodeCount := 0
 	prevSHA := ""
@@ -169,7 +169,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		return nil, fmt.Errorf("save proxy snapshot: %w", err)
 	}
 
-	// 更新来源运行时状态；如果此前处于连续失败状态，记录恢复审计事件且不发通知（A1）。
+	// 更新来源运行时状态；如果此前处于连续失败状态，记录恢复审计事件且不发通知。
 	srcRec.Set("last_fetch_at", nowStr)
 	srcRec.Set("last_success_snapshot", snRec.Id)
 	srcRec.Set("last_error", "")
@@ -201,7 +201,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		IP: ip,
 	})
 	if prevConsecFail > 0 {
-		// A1 / M11 #2：恢复时写 proxy.source.fetch_recovered 审计，不发通知。
+		// 订阅拉取恢复时写 proxy.source.fetch_recovered 审计，不发通知。
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.source.fetch_recovered",
@@ -230,7 +230,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		UserInfo:            fetchRes.UserInfo,
 	}
 
-	// D6：若节点有变化且实例为 full 模式，评估订阅自动应用的三个条件。
+	// 若节点有变化且实例为 full 模式，评估订阅自动应用的三个条件。
 	if changed {
 		s.markInstanceModelChanged(instID)
 		res.AutoApply = s.evaluateAndMaybeAutoApplySubscriptionLocked(ctx, instID, srcRec.Id, srcName, prevNodeCount, len(procRes.Nodes))
@@ -247,11 +247,11 @@ func (s *Service) recordRefreshFailure(
 	cause error,
 ) (*RefreshResult, error) {
 	errMsg := redact.TextWithKey(s.redactKey, cause.Error())
-	// S5：按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
+	// 按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
 	errMsg = truncateRunes(errMsg, 512)
 	newStreak := prevConsecFail + 1
 
-	// 保存失败快照记录（不覆盖 last_success_snapshot，确保编译不受影响，§3 #7）。
+	// 保存失败快照记录（不覆盖 last_success_snapshot，确保编译不受影响）。
 	snapID := ""
 	if snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
 		snRec := core.NewRecord(snapCol)
@@ -285,7 +285,7 @@ func (s *Service) recordRefreshFailure(
 		IP: ip,
 	})
 
-	// A1：仅在同一轮连续失败刚好达到第 3 次时发一次通知，之后不重复告警，直到成功后重置。
+	// 仅在同一轮连续失败刚好达到第 3 次时发一次通知，之后不重复告警，直到成功后重置。
 	notified := false
 	if newStreak == ConsecutiveFailureNotify && s.notifier != nil {
 		_ = s.notifier.Notify(ctx, notify.Event{
@@ -494,7 +494,7 @@ func formatAutoApplySuccessReason(warnings []string, codes []reconcile.StepWarni
 	return fmt.Sprintf("auto-applied subscription update (warning: %s)", strings.Join(parts, "; "))
 }
 
-// checkD6PlanAllProviders 对整个 Plan 的所有变化 provider 文件执行严格的 D6 条件检查（B4）：
+// checkD6PlanAllProviders 对整个 Plan 的所有变化 provider 文件执行严格的自动应用安全条件检查：
 //  1. config.yaml 哈希等于上次 Apply 基线（未被外部修改）；
 //  2. Plan 仅涉及 provider 文件变化，config.yaml 字节无变化；
 //  3. Plan 中每一个变化的 provider 文件都必须：已存在上次 Apply 基线（新建/删除均不自动应用）、新节点数 > 0、
@@ -561,7 +561,7 @@ func checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA
 	return true, ""
 }
 
-// pruneSnapshotsForSource 保留最近 10 份成功快照，并清理早于 7 天的失败快照（§2）。
+// pruneSnapshotsForSource 保留最近 10 份成功快照，并清理早于 7 天的失败快照。
 func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 	if err != nil {
@@ -637,7 +637,7 @@ func (s *Service) runDueRefreshes(ctx context.Context) {
 		All(&srcs); err != nil {
 		return
 	}
-	// 按实例分组，同一实例串行刷新（§3 #8）。
+	// 按实例分组，同一实例串行刷新。
 	byInst := make(map[string][]*core.Record)
 	var instOrder []string
 	for _, r := range srcs {

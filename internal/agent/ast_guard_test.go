@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// TestAgentOutboundHTTPClientSingleConstructorASTGuard 守卫 M3c D5：
+// TestAgentOutboundHTTPClientSingleConstructorASTGuard 守卫 Agent 出站 HTTP 客户端唯一构造约束：
 // internal/agent 中严禁直接构造 http.Client / http.Transport / net.Dialer / tls.Dialer，
 // 且全包仅有唯一一处调用 netx.Manager.NewHTTPClient（internal/agent/client.go:newPinnedHTTPClient），
 // 确保所有 ohmynet -> agent 出站均绑定物理网卡、拒绝 fake-ip 并执行 SPKI 公钥固定。

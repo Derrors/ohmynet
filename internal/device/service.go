@@ -143,13 +143,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// SetOUILookup 动态注入或替换 OUI 厂商查询函数。
-func (s *Service) SetOUILookup(fn OUILookupFunc) {
-	s.writeMu.Lock()
-	s.ouiLookup = fn
-	s.writeMu.Unlock()
-}
-
 func (s *Service) lookupOUI(mac string) string {
 	if s.ouiLookup == nil || mac == "" || IsRandomizedMAC(mac) {
 		return ""
@@ -167,7 +160,7 @@ func (s *Service) setUnmatchedTrafficIPs(ips []string) {
 	s.trafficHintMu.Unlock()
 }
 
-// UnmatchedTrafficIPs 返回最近一轮发现中「有流量但邻居表与设备清单中不存在」的源 IP 提示列表（§3.1 #4）。
+// UnmatchedTrafficIPs 返回最近一轮发现中「有流量但邻居表与设备清单中不存在」的源 IP 提示列表。
 func (s *Service) UnmatchedTrafficIPs() []string {
 	s.trafficHintMu.RLock()
 	defer s.trafficHintMu.RUnlock()
@@ -438,7 +431,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		ips = normIPs
 	}
 	if in.ResetVendorAuto != nil && *in.ResetVendorAuto {
-		// M12：用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
+		// 用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
 		vendor = ""
 		vendorSource = VendorSourceOUI
 		if mac != "" && !IsRandomizedMAC(mac) {
@@ -451,7 +444,7 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		if utf8.RuneCountInString(v) > maxVendorLength {
 			return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
 		}
-		// M12 裁定：用户清空 vendor 也算编辑，vendor_source 保持 manual，OUI 不再回填。
+		// 用户清空 vendor 也视为手动编辑，vendor_source 保持 manual，OUI 不再回填。
 		vendor = v
 		vendorSource = VendorSourceManual
 	}
@@ -593,7 +586,7 @@ func (s *Service) Delete(ctx context.Context, actor, ip, id string) error {
 	return nil
 }
 
-// checkUniquenessLocked 按 B2 要求校验主 MAC、全部 alias_macs 与手动 IP 的全局唯一性（冲突返回 ErrConflict / 409）。
+// checkUniquenessLocked 校验主 MAC、全部 alias_macs 与手动 IP 的全局唯一性（冲突返回 ErrConflict / 409）。
 func (s *Service) checkUniquenessLocked(col *core.Collection, excludeID, mac string, aliasMACs, ips []string) error {
 	wantMACs := make(map[string]struct{}, 1+len(aliasMACs))
 	if mac != "" {

@@ -11,3 +11,9 @@ func SetServerProberDialHookForTest(s *Server, fn func(ctx context.Context, netw
 		s.prober.dialContext = fn
 	}
 }
+
+func (l *slidingWindowLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
+}

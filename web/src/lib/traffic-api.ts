@@ -460,7 +460,7 @@ export const trafficApi = {
       buildUrl("/api/traffic/rule-proxy-map", { instance }),
     ),
 
-  // ---------- Gateway read-only proxy (M2b §6) ----------
+  // ---------- Gateway read-only proxy ----------
 
   getGatewayProviders: (instanceId: string) =>
     fetchJson<GatewayProvidersResponse>(
@@ -533,7 +533,7 @@ export const trafficApi = {
   getTrafficStatus: () =>
     fetchJson<TrafficStatusResponse>("/api/traffic/status"),
 
-  // ---------- Managed Devices (/api/devices, M2b §4) ----------
+  // ---------- Managed Devices (/api/devices) ----------
 
   listManagedDevices: () => fetchJson<DevicesListResponse>("/api/devices"),
 
@@ -553,7 +553,7 @@ export const trafficApi = {
   deleteManagedDevice: (id: string) =>
     fetchJson<void>(`/api/devices/${encodeURIComponent(id)}`, "DELETE"),
 
-  // ---------- Inbound Traffic (/api/traffic/inbound/*, M7 D5) ----------
+  // ---------- Inbound Traffic (/api/traffic/inbound/*) ----------
 
   getInboundSummary: (params?: {
     window?: InboundWindowPreset;
@@ -672,7 +672,7 @@ export interface InboundChartPoint {
 const MAX_FILLED_INBOUND_BUCKETS = 2000;
 
 /**
- * 按 granularity 与 [start, end] 补齐缺失的零值时间桶（M7 R1 M4）。
+ * 按 granularity 与 [start, end] 补齐缺失的零值时间桶。
  * 原始点为空时返回空数组；只要存在非空桶，就补齐中间零桶，避免稀疏访问在图表上连成虚假连续曲线。
  */
 export function fillInboundTrendBuckets(
@@ -749,7 +749,7 @@ export function fillInboundTrendBuckets(
 }
 
 /**
- * 判断入站预设时间窗口是否在当前配置的保留天数内（M7 R1 M2）。
+ * 判断入站预设时间窗口是否在当前配置的保留天数内。
  * 未拿到保留天数时放行；拿到后按 retention_hourly_days 置灰超限选项。
  */
 export function isInboundWindowAllowed(

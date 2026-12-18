@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// TestNetdiagDoesNotDirectlyAccessFRPServersTable 验证 M6a §6 模块边界：
+// TestNetdiagDoesNotDirectlyAccessFRPServersTable 验证 netdiag 模块不直接读取 frp_servers 表的架构边界：
 // internal/netdiag 生产代码绝不导入 internal/tunnel，也绝不通过 CollectionFRPServers 或字符串字面量直接查询 frp_servers 表。
 func TestNetdiagDoesNotDirectlyAccessFRPServersTable(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
@@ -37,7 +37,7 @@ func TestNetdiagDoesNotDirectlyAccessFRPServersTable(t *testing.T) {
 		for _, imp := range fileAST.Imports {
 			pkg := strings.Trim(imp.Path.Value, `"`)
 			if strings.Contains(pkg, "/internal/tunnel") {
-				t.Errorf("%s: netdiag production code must not import %q (M6a §6)", path, pkg)
+				t.Errorf("%s: netdiag production code must not import %q", path, pkg)
 			}
 		}
 
@@ -51,14 +51,14 @@ func TestNetdiagDoesNotDirectlyAccessFRPServersTable(t *testing.T) {
 			case *ast.Ident:
 				if node.Name == "CollectionFRPServers" {
 					pos := fset.Position(node.Pos())
-					t.Errorf("%s:%d: netdiag must not reference CollectionFRPServers directly; use FrpStatusReader (M6a §6)", path, pos.Line)
+					t.Errorf("%s:%d: netdiag must not reference CollectionFRPServers directly; use FrpStatusReader", path, pos.Line)
 				}
 			case *ast.BasicLit:
 				if node.Kind == token.STRING {
 					if unq, uErr := strconv.Unquote(node.Value); uErr == nil {
 						if unq == "frp_servers" || strings.Contains(strings.ToLower(unq), "from frp_servers") || strings.Contains(strings.ToLower(unq), "into frp_servers") || strings.Contains(strings.ToLower(unq), "update frp_servers") {
 							pos := fset.Position(node.Pos())
-							t.Errorf("%s:%d: netdiag must not query frp_servers table directly; use FrpStatusReader (M6a §6)", path, pos.Line)
+							t.Errorf("%s:%d: netdiag must not query frp_servers table directly; use FrpStatusReader", path, pos.Line)
 						}
 					}
 				}

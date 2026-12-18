@@ -190,7 +190,7 @@ export function FRPPage() {
     }
   }, [inboundTunnelsQuery.data?.retention_hourly_days]);
 
-  // M7 R1 S4：严格按 (proxy_name, proxy_type) 精确匹配，不按代理名兜底，避免改类型后匹配错行。
+  // 严格按 (proxy_name, proxy_type) 精确匹配，不按代理名兜底，避免改类型后匹配错行。
   const inboundTunnelByProxy = React.useMemo(() => {
     const map = new Map<string, InboundTunnelItem>();
     for (const item of inboundTunnelsQuery.data?.items ?? []) {
@@ -707,7 +707,7 @@ export function FRPPage() {
         </div>
       )}
 
-      {/* §5 TUN Exclude Status Banners */}
+      {/* TUN Exclude Status Banners */}
       {showUnmanagedBanner && (
         <div
           role="alert"

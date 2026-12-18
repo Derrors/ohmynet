@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// TestZTEONTWhitelistedClientASTGuard 覆盖 M5 D7 / §7 #7 / M5 review M8 AST 守卫：
+// TestZTEONTWhitelistedClientASTGuard 覆盖光猫白名单 HTTP 客户端封装 AST 守卫：
 //  1. 包内守卫（internal/device/adapter/zteont 非测试源码）：
 //     - 禁止使用 net/http 便捷函数（http.Get/Post/Head/PostForm/DefaultClient/DefaultTransport）与直接构造 http.Client{}；
 //     - NewHTTPClient 只能出现在 newWhitelistedClient 中；
@@ -50,7 +50,7 @@ func TestZTEONTWhitelistedClientASTGuard(t *testing.T) {
 	}
 	if violations := checkZTEONTPackageAST(inFset, zteFiles); len(violations) > 0 {
 		for _, v := range violations {
-			t.Errorf("M8 zteont internal AST guard violation: %s", v)
+			t.Errorf("zteont internal HTTP whitelist AST guard violation: %s", v)
 		}
 	}
 
@@ -102,7 +102,7 @@ func TestZTEONTWhitelistedClientASTGuard(t *testing.T) {
 				switch sel.Sel.Name {
 				case "NewClient", "Client", "whitelistedClient", "newWhitelistedClient":
 					pos := outFset.Position(sel.Pos())
-					t.Errorf("M5 D7 AST guard violation at %s: external package referenced zteont.%s", pos, sel.Sel.Name)
+					t.Errorf("zteont encapsulation AST guard violation at %s: external package referenced zteont.%s", pos, sel.Sel.Name)
 				}
 				return true
 			})
@@ -114,7 +114,7 @@ func TestZTEONTWhitelistedClientASTGuard(t *testing.T) {
 	}
 }
 
-// TestZTEONTWhitelistedClientASTGuardDetectsViolations 覆盖 M8 反向测试：
+// TestZTEONTWhitelistedClientASTGuardDetectsViolations 覆盖 AST 守卫反向测试：
 // 构造各类违规写法源码并交由同一守卫检查，证明守卫能稳定检出每一种绕过路径。
 func TestZTEONTWhitelistedClientASTGuardDetectsViolations(t *testing.T) {
 	cases := []struct {
@@ -221,7 +221,7 @@ func bad() { _, _ = net.Dial("tcp", "192.168.1.1:80") }`,
 			}
 			violations := checkZTEONTPackageAST(fset, []*ast.File{f})
 			if len(violations) == 0 {
-				t.Fatalf("expected M8 AST guard to reject %s, got 0 violations", tc.name)
+				t.Fatalf("expected zteont HTTP whitelist AST guard to reject %s, got 0 violations", tc.name)
 			}
 			joined := strings.Join(violations, "\n")
 			if !strings.Contains(joined, tc.want) {

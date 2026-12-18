@@ -104,7 +104,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		}
 	}
 
-	// 验证 M1 与 M2a 新增集合及其 API 规则均为 nil。
+	// 验证初始集合（网络诊断、DDNS、mihomo 实例）及其 API 规则均为 nil。
 	customCollections := map[string][]string{
 		collections.CollectionNetdiagReports:  {"report_json", "nat_type", "has_public_ipv4", "has_ipv6", "trigger", "duration_ms", "error", "created", "updated"},
 		collections.CollectionDNSProviders:    {"name", "type", "credential", "enabled", "created", "updated"},
@@ -167,7 +167,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate mihomo_instances name")
 	}
 
-	// 验证 M2b 新增的 devices 集合结构、全封闭 API 规则及非空 MAC 唯一索引。
+	// 验证 devices 集合结构、全封闭 API 规则及非空 MAC 唯一索引。
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
 		t.Fatalf("devices collection missing: %v", err)
@@ -210,7 +210,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate non-empty device mac")
 	}
 
-	// 验证 M3b 新增的 frp_servers / frp_proxies / frp_visitors 集合、字段清单、唯一索引及 mihomo_instances.auto_apply_owned。
+	// 验证 frp_servers / frp_proxies / frp_visitors 集合、字段清单、唯一索引及 mihomo_instances.auto_apply_owned。
 	if mihomoCol.Fields.GetByName("auto_apply_owned") == nil {
 		t.Fatalf("mihomo_instances collection missing expected field auto_apply_owned")
 	}
@@ -304,7 +304,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate frp_visitors (server, name)")
 	}
 
-	// M3c：验证 agents、agent_frps_configs 与 frp_servers.agent 关联字段及唯一索引。
+	// 验证 agents、agent_frps_configs 与 frp_servers.agent 关联字段及唯一索引。
 	agentsCol, err := app.FindCollectionByNameOrId(collections.CollectionAgents)
 	if err != nil {
 		t.Fatalf("agents collection missing: %v", err)
@@ -357,23 +357,23 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 
 	if frpSrvCol.Fields.GetByName("agent") == nil {
-		t.Fatalf("frp_servers collection missing expected M3c field %q", "agent")
+		t.Fatalf("frp_servers collection missing expected agent-link field %q", "agent")
 	}
 
-	// M3d：验证 dns_providers.zones、ip_sources.owned_by、services、exposures、exposure_jobs 及唯一索引。
+	// 验证 dns_providers.zones、ip_sources.owned_by、services、exposures、exposure_jobs 及唯一索引。
 	dnsProvCol, err := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	if err != nil {
 		t.Fatalf("dns_providers collection missing: %v", err)
 	}
 	if dnsProvCol.Fields.GetByName("zones") == nil {
-		t.Fatalf("dns_providers collection missing expected M3d field %q", "zones")
+		t.Fatalf("dns_providers collection missing expected owned-exposure field %q", "zones")
 	}
 	ipSrcCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
 	if err != nil {
 		t.Fatalf("ip_sources collection missing: %v", err)
 	}
 	if ipSrcCol.Fields.GetByName("owned_by") == nil {
-		t.Fatalf("ip_sources collection missing expected M3d field %q", "owned_by")
+		t.Fatalf("ip_sources collection missing expected owned-exposure field %q", "owned_by")
 	}
 
 	svcCol, err := app.FindCollectionByNameOrId(collections.CollectionServices)
@@ -488,22 +488,22 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		collections.CollectionDeviceIgnoredMACs,
 	} {
 		if _, err := app.FindCollectionByNameOrId(colName); err != nil {
-			t.Fatalf("expected M4/M5 collection %s: %v", colName, err)
+			t.Fatalf("expected proxy/device collection %s: %v", colName, err)
 		}
 	}
 
-	// 验证 M5 devices 新增字段（1700000012）
+	// 验证设备发现与适配器迁移（1700000012）为 devices 新增的字段
 	if col, err := app.FindCollectionByNameOrId(collections.CollectionDevices); err != nil {
 		t.Fatalf("devices collection missing: %v", err)
 	} else {
 		for _, f := range []string{"source", "confirmed", "alias_macs", "discovered_ips", "hostname", "hostname_source", "mac_randomized", "first_seen", "vendor_source", "adapter_config", "adapter_status"} {
 			if col.Fields.GetByName(f) == nil {
-				t.Fatalf("devices missing M5 field %q", f)
+				t.Fatalf("devices missing discovery/adapter field %q", f)
 			}
 		}
 	}
 
-	// 验证 M6a 链路诊断集合（1700000013）：字段、nil API 规则、零值写入与 hourly 唯一约束。
+	// 验证链路诊断集合（1700000013）：字段、nil API 规则、零值写入与 hourly 唯一约束。
 	linkCollections := map[string][]string{
 		collections.CollectionLinkProbeTargets: {"name", "kind", "address", "query_name", "paths", "region", "frp_server", "allow_ssh_port", "enabled", "interval_sec", "sort", "created", "updated"},
 		collections.CollectionLinkProbeSamples: {"target", "path", "at", "ok", "error_category", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms", "http_status", "remote_ip_family", "created"},
@@ -512,7 +512,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	for colName, fields := range linkCollections {
 		col, err := app.FindCollectionByNameOrId(colName)
 		if err != nil {
-			t.Fatalf("expected M6a collection %s: %v", colName, err)
+			t.Fatalf("expected link diagnostics collection %s: %v", colName, err)
 		}
 		if col.ListRule != nil || col.ViewRule != nil || col.CreateRule != nil || col.UpdateRule != nil || col.DeleteRule != nil {
 			t.Fatalf("expected %s API rules to be nil", colName)
@@ -576,10 +576,10 @@ func TestInitialCollectionsMigration(t *testing.T) {
 		t.Fatalf("expected unique constraint failure on duplicate link_probe_hourly (target, path, hour)")
 	}
 
-	// 验证 M6b 端口映射集合（1700000014）：字段、nil API 规则、唯一约束、lease=0 及 exposures 扩展字段。
+	// 验证端口映射集合（1700000014）：字段、nil API 规则、唯一约束、lease=0 及 exposures 扩展字段。
 	pmCol, err := app.FindCollectionByNameOrId(collections.CollectionPortMappings)
 	if err != nil {
-		t.Fatalf("expected M6b collection %s: %v", collections.CollectionPortMappings, err)
+		t.Fatalf("expected port mapping collection %s: %v", collections.CollectionPortMappings, err)
 	}
 	if pmCol.ListRule != nil || pmCol.ViewRule != nil || pmCol.CreateRule != nil || pmCol.UpdateRule != nil || pmCol.DeleteRule != nil {
 		t.Fatalf("expected port_mappings API rules to be nil")
@@ -601,7 +601,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	pm1.Set("protocol", "TCP")
 	pm1.Set("internal_client", "192.168.1.10")
 	pm1.Set("internal_port", 8443)
-	pm1.Set("lease_seconds", 0) // D4 永久租期零值必须允许
+	pm1.Set("lease_seconds", 0) // 永久租期零值必须允许
 	pm1.Set("description", "ohmynet:exp1")
 	pm1.Set("status", "active")
 	if err := app.Save(pm1); err != nil {
@@ -621,13 +621,13 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	if expCol, err := app.FindCollectionByNameOrId(collections.CollectionExposures); err != nil ||
 		expCol.Fields.GetByName("pf_external_port") == nil ||
 		expCol.Fields.GetByName("pf_internal_port") == nil {
-		t.Fatalf("expected exposures M6b fields pf_external_port/pf_internal_port: %v", err)
+		t.Fatalf("expected exposures port-forward fields pf_external_port/pf_internal_port: %v", err)
 	}
 
-	// 验证 M6c MCP token 集合（1700000015）：字段、nil API 规则、name 与 token_hash 唯一约束。
+	// 验证 MCP token 集合（1700000015）：字段、nil API 规则、name 与 token_hash 唯一约束。
 	mcpCol, err := app.FindCollectionByNameOrId(collections.CollectionMCPTokens)
 	if err != nil {
-		t.Fatalf("expected M6c collection %s: %v", collections.CollectionMCPTokens, err)
+		t.Fatalf("expected MCP token collection %s: %v", collections.CollectionMCPTokens, err)
 	}
 	if mcpCol.ListRule != nil || mcpCol.ViewRule != nil || mcpCol.CreateRule != nil || mcpCol.UpdateRule != nil || mcpCol.DeleteRule != nil {
 		t.Fatalf("expected mcp_tokens API rules to be nil")
@@ -845,7 +845,7 @@ func TestInitialCollectionsMigration(t *testing.T) {
 	}
 }
 
-// TestMigrationBackfillSecretKindsAndMultiModuleConflict 验证 R2 迁移 1700000004：
+// TestMigrationBackfillSecretKindsAndMultiModuleConflict 验证密钥 kind 回填迁移 1700000004：
 // 1. mihomo_instances.secret 引用的空/旧 kind 密钥补写为 mihomo；
 // 2. _params[ohmynet.traffic.settings].geoip_maxmind_license_secret 引用的补写为 maxmind；
 // 3. dns_providers.credential 引用的保留原非空值，空值补写为 provider.type（fake 写 generic）；
@@ -976,7 +976,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 	}
 }
 
-func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
+func TestACMEAndIngressCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	app := newTestApp(t)
 
 	// 1. 验证 snapshots 与 mihomo_instances 新增字段。
@@ -986,7 +986,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 	for _, field := range []string{"encrypted", "nonce", "key_version"} {
 		if snapCol.Fields.GetByName(field) == nil {
-			t.Fatalf("missing snapshots M3a field %q", field)
+			t.Fatalf("missing snapshots field %q", field)
 		}
 	}
 	if f := snapCol.Fields.GetByName("nonce"); f == nil || !f.GetHidden() {
@@ -999,11 +999,11 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 	for _, field := range []string{"manage_config", "reload_path"} {
 		if mihomoCol.Fields.GetByName(field) == nil {
-			t.Fatalf("missing mihomo_instances M3a field %q", field)
+			t.Fatalf("missing mihomo_instances managed-config field %q", field)
 		}
 	}
 
-	// 2. 验证 M3a 新增的 5 个集合字段清单与 API 规则全为 nil（仅自定义 API 访问）。
+	// 2. 验证受管配置、ACME 与 Ingress 相关的 5 个集合字段清单与 API 规则全为 nil（仅自定义 API 访问）。
 	m3aCollections := map[string][]string{
 		collections.CollectionMihomoManagedEntries: {
 			"instance", "kind", "value", "owned_by", "note", "enabled", "created", "updated",
@@ -1125,7 +1125,7 @@ func TestM3aCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 	}
 }
 
-func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
+func TestMigrationExposureDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	app := newTestApp(t)
 
 	ipCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
@@ -1157,17 +1157,17 @@ func TestMigrationM3dDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 	}
 
 	if _, err := app.FindRecordById(collections.CollectionIPSources, manual.Id); err != nil {
-		t.Fatalf("manual ip_source must survive M3d down migration, got: %v", err)
+		t.Fatalf("manual ip_source must survive exposure down migration, got: %v", err)
 	}
 	if _, err := app.FindRecordById(collections.CollectionIPSources, ownedUnref.Id); err == nil {
-		t.Fatalf("S3: unreferenced owned ip_source should be deleted on M3d down migration")
+		t.Fatalf("unreferenced owned ip_source should be deleted on exposure down migration")
 	}
 }
 
-// TestMigrationM5ExistingDevicesBackfilledAndConstraints 覆盖 M5 §7 #10：
+// TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints 验证：
 // 现有设备在 1700000012 迁移后自动回填 source=manual、confirmed=true（且已有 vendor 标为 manual）；
 // 同时验证 device_observations (mac, ip, source) 与 device_ignored_macs (mac) 唯一约束。
-func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
+func TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1177,7 +1177,7 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	}
 	devCol, err := app.FindCollectionByNameOrId(collections.CollectionDevices)
 	if err != nil {
-		t.Fatalf("find devices before M5: %v", err)
+		t.Fatalf("find devices before device-discovery migration: %v", err)
 	}
 	legacy1 := core.NewRecord(devCol)
 	legacy1.Set("name", "Legacy NAS")
@@ -1196,9 +1196,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 		t.Fatalf("save legacy2: %v", err)
 	}
 
-	// 重新执行 M5 迁移，验证存量设备全部回填 source=manual、confirmed=true。
+	// 重新执行设备发现迁移，验证存量设备全部回填 source=manual、confirmed=true。
 	if _, err := runner.Up(); err != nil {
-		t.Fatalf("re-run M5 migration: %v", err)
+		t.Fatalf("re-run device-discovery migration: %v", err)
 	}
 	for _, tc := range []struct {
 		id               string
@@ -1266,9 +1266,9 @@ func TestMigrationM5ExistingDevicesBackfilledAndConstraints(t *testing.T) {
 	}
 }
 
-// TestMigrationM7MihomoSampleInterval 验证 M7 迁移为 mihomo_instances 新增 sample_interval_ms 字段，
+// TestMigrationMihomoSampleInterval 验证迁移为 mihomo_instances 新增 sample_interval_ms 字段，
 // 存量记录升级后可读且默认 0（由上层按 1000 处理），支持双向迁移。
-func TestMigrationM7MihomoSampleInterval(t *testing.T) {
+func TestMigrationMihomoSampleInterval(t *testing.T) {
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1278,10 +1278,10 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 	}
 	col, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
-		t.Fatalf("find mihomo_instances before M7: %v", err)
+		t.Fatalf("find mihomo_instances before sample_interval migration: %v", err)
 	}
 	if col.Fields.GetByName("sample_interval_ms") != nil {
-		t.Fatalf("sample_interval_ms should not exist after down M7")
+		t.Fatalf("sample_interval_ms should not exist after sample_interval down migration")
 	}
 	legacy := core.NewRecord(col)
 	legacy.Set("name", "legacy-mihomo")
@@ -1292,16 +1292,16 @@ func TestMigrationM7MihomoSampleInterval(t *testing.T) {
 		t.Fatalf("save legacy mihomo instance: %v", err)
 	}
 
-	// 升级 M7 迁移
+	// 升级采样周期迁移
 	if _, err := runner.Up(); err != nil {
-		t.Fatalf("up M7 migration: %v", err)
+		t.Fatalf("up sample_interval migration: %v", err)
 	}
 	colAfter, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	if err != nil {
-		t.Fatalf("find mihomo_instances after M7: %v", err)
+		t.Fatalf("find mihomo_instances after sample_interval migration: %v", err)
 	}
 	if colAfter.Fields.GetByName("sample_interval_ms") == nil {
-		t.Fatalf("sample_interval_ms missing after up M7")
+		t.Fatalf("sample_interval_ms missing after sample_interval up migration")
 	}
 	rec, err := app.FindRecordById(collections.CollectionMihomoInstances, legacy.Id)
 	if err != nil {

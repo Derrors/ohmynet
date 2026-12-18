@@ -39,8 +39,9 @@ go version
 | `make build-agent` | 构建本机架构 VPS Agent 单二进制 → `bin/ohmynet-agent` |
 | `make build-agent-amd64` | 交叉编译 `linux/amd64` VPS Agent → `bin/ohmynet-agent-linux-amd64` |
 | `make build-agent-arm64` | 交叉编译 `linux/arm64` VPS Agent → `bin/ohmynet-agent-linux-arm64` |
-| `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`） |
-| `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`） |
+| `make test` | 运行全量 Go 测试（`CGO_ENABLED=0 go test -count=1 ./...`）与前端 Vitest（`cd web && pnpm test`）；在 Linux 上推荐通过 `./tools/ns-run.sh make test` 在无外网隔离命名空间运行 |
+| `./tools/ns-run.sh <cmd>` | 非交互测试运行器（Linux 先决条件：`unshare`、`ip`、`python3` 以隔离模式 `-I` 仅用标准库运行，`rootns` 模式另需 `setpriv`）：在仅有 `lo` 与假网卡 `d0` 的隔离网络命名空间、独立会话（`os.setsid`）及内核子进程收割器（`PR_SET_CHILD_SUBREAPER` + 自管道信号唤醒 + `poll` 等待 + `waitpid(-1)` 回收至 `ECHILD`）下监督运行命令（启动负载前先验证 `/proc/self/task/<tid>/children` 枚举能力可用），恢复子进程标准信号处置（含 `SIGPIPE`/`SIGXFSZ`），保留调用方标准输入（含管道与终端 FD 0，不触发后台进程组 `SIGTTIN`）；默认 `userns` 模式同时保留继承的额外文件描述符（FD 3+），而受限 CI `rootns` 模式经 `sudo` 默认 `--close-from` 策略仅保证标准流（FD 0/1/2），不放宽 `sudo` 策略透传额外 FD。嵌套深度仅接受精确字面量 `0`、`1`、`2`（非法文本或超限在启动任何负载前以退出码 `2` 拒绝），受支持的嵌套层在属主私有 `0700` 会话目录（`NS_RUN_SESSION_DIR`）内按祖先令牌直接寻址的 `0700` 子目录（`a.<token>/`）独占创建有界 `0600` 非秘密完成标记并保留专用 `O_CLOEXEC` 回执描述符（流式枚举不扫描无关兄弟，超限时报告 `unknown` 而非无后代；协调状态无法初始化或核验时在启动负载前明确失败，绝不静默降级）。离开回环的 IP 流量计入 `d0` TX（不离开宿主机），`delta != 0` 硬失败；严格区分取消信号「送达」「本地消费」与「逐祖先回执」：单调取消状态贯穿探测、启动、等待、TX 校验与清理（在清理完成后裁定最终退出状态），同一取消请求在单个 runner 实例内只消费一次、重复送达不触发二次清理；嵌套子 runner 消费取消后通过本次独占创建的专用描述符并核验对象身份向各祖先分别追加单字节幂等回执（不可分割写，遇瞬时失败仅在安全兜底上限内重试未成功祖先，永久失败或对象失效停止重试）；正常与异常收尾共用同一以 `ECHILD` 为终点的所有权回收循环，单轮发信号先确定所有已覆盖归属组各送达一次，再仅向未被覆盖的自有 PID 单发送达（已回收组长绝不复用旧缓存组号，失败送达不计入已送达），2s 协作宽限期（如检测到更深层受支持子 runner 已发布回执、已被接管为直接子进程或目录枚举超限则在安全兜底上限内保留有界协作窗口；若回执晚于首轮组播送达，接管后可补发一次定向送达并由内层幂等消费一次）超时后仅对归属本次作业的活跃目标升级 `SIGKILL` 并回收到 `ECHILD`，再校验最终 TX 计数。默认/本机模式只使用无特权 `unshare -rn`（零 `sudo`，失败即退出）；仅显式传入 `OHMYNET_NS_RUN_ALLOW_SUDO=1`（专用于无特权 userns 受限的 CI Runner）时才允许 `sudo -n` 创建隔离 netns，并在配置完成后通过 `setpriv` 一次性降权；调用方白名单环境变量（含 `*_PROXY`）经 `tempfile.mkdtemp` 创建的 `0700` 目录内 `0600` `child.env` 仅在降权后的 `exec_child` 中打开并加载，特权阶段绝不打开 `env_dir` 内任何文件（非秘密会话协调目录路径与祖先令牌直接经可信参数通道传入并在启动前完成 FD 级所有权与权限核验），任何秘密或代理值绝不进入命令行参数或日志。注意：`delta=0` 仅证明观察到的 `d0` 外发包增量为 0，不代表文件系统、宿主 Unix socket 或本地 DNS 缓存服务隔离，测试不得依赖宿主解析代理 |
+| `make lint` | 依次执行 `gofmt` 检查、`go mod tidy -diff`、`go vet`、`staticcheck`、`lint-deadcode`（`deadcode -test ./...` 与全模块生产 `deadcode ./...`）、`tools/ns-run.sh` 语法/shellcheck、`tools/check-fixtures` 隐私/私钥扫描、`pnpm typecheck` 与 `pnpm lint`（含 `check-i18n.mjs`）。在无外网 `./tools/ns-run.sh` 环境下运行前，需先在联网环境预缓存工具依赖（`go mod download && go -C tools/lint mod download`） |
 | `make dev` | 打印前后端联合开发启动说明 |
 | `make clean` | 清理 `bin/`、`web/dist/` 与 `internal/webui/dist/` |
 
@@ -135,10 +136,9 @@ ohmynet/
 ├── tools/
 │   ├── release/           # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
 │   ├── check-fixtures/    # 隐私 IP/MAC 与 PEM/OpenSSH/PGP 私钥头扫描工具
-│   ├── traffic-compare/   # neko-master 与 ohmynet 并行对照工具
+│   ├── lint/              # 独立静态检查工具模块（staticcheck、deadcode）
+│   ├── ns-run.sh          # 隔离网络命名空间测试运行器（外发零包门禁）
 │   ├── mock-mihomo/       # 合成流量模拟 mihomo controller（压测与精确对账）
-│   ├── collect-bench/     # 流量采集基准测试工具
-│   ├── inbound-bench/     # 入站计数基准测试
 │   └── gen-oui/           # IEEE OUI 厂商前缀生成工具
 ├── web/                   # Vite + React 19 + TypeScript + Tailwind 4 前端与质量校验脚本
 ├── deploy/                # docker-compose.yml、systemd 单元模板与 arm64 隔离测试脚本
@@ -281,33 +281,21 @@ sqlite3 /tmp/neko-snapshot/stats.db "SELECT id, name FROM backend_configs;"
 # 若目标实例已有历史流量，默认拒绝覆盖；确需覆盖时显式传 --force
 ```
 
-### 8.2 与 neko-master 并行对照（`tools/traffic-compare`）
+### 8.2 历史并行对照与评估工具（归档标签 `archive/eval-tools`）
 
-`tools/traffic-compare` 用于将 `neko-master` 副本数据库与 `ohmynet` 的 `traffic.db` 按指定时区窗口（默认 `Asia/Shanghai`）逐项比对，输出总上传/总下载/连接数、六大维度（`domain`、`ip`、`chain`、`rule`、`source_ip`、`country`）Top 50 重合率与主要项偏差、国家维度「未知国家」占比及剔除未知 IP 后的偏差，以及小时级参考表：
+原用于并行对照与流量采集评估的一次性工具（`tools/traffic-compare`、`tools/collect-bench`、`tools/inbound-bench`）已随评估结项从主干移除，并保留在归档标签 `archive/eval-tools` 中；生产流量采集、500 ms 采样与入站计数实现位于 `internal/traffic/`、`internal/ingress/` 与 `internal/tunnel/`。
+
+如需在本地临时复现历史对照或基准测试，可使用独立工作树检出归档标签后运行：
 
 ```bash
-# 按完整自然日（Asia/Shanghai）对照
-go run ./tools/traffic-compare \
-  --neko /tmp/neko-snapshot/stats.db \
-  --backend-id 1 \
-  --ohmynet ~/ohmynet-compare/traffic.db \
-  --instance <ohmynet-instance-id> \
-  --date 2026-12-10 \
-  --tz Asia/Shanghai \
-  --out-json .local/compare-2026-12-10.json \
-  --out-text .local/compare-2026-12-10.txt
-
-# 或按显式起止时间（例如 6 小时窗口）对照
-go run ./tools/traffic-compare \
-  --neko /tmp/neko-snapshot/stats.db \
-  --backend-id 1 \
-  --ohmynet ~/ohmynet-compare/traffic.db \
-  --instance <ohmynet-instance-id> \
-  --start 2026-12-10T04:00:00+08:00 \
-  --end 2026-12-10T10:00:00+08:00
+git worktree add /tmp/ohmynet-eval archive/eval-tools
+cd /tmp/ohmynet-eval
+go run ./tools/traffic-compare --help
+# 使用完毕后清理工作树
+git worktree remove /tmp/ohmynet-eval
 ```
 
-> **隐私提示**：真实环境下的对照报告包含真实域名与 IP，只允许保存在 `.local/` 或宿主机临时目录中，绝不可提交进仓库。对照时应先确保双方已连续运行至少 1 小时（跨过预存连接基线窗口），且窗口内双方无重启。
+> **隐私提示**：真实环境下的对照报告包含真实域名与 IP，只允许保存在仓库外临时目录中，绝不可提交进仓库。
 
 ### 8.3 模拟 mihomo 压力测试（`tools/mock-mihomo`）
 
@@ -334,16 +322,18 @@ ohmynet 使用 `go/ast` 单元测试在每次 `go test` 时强约束关键安全
   - `internal/mcp/guard_test.go`：禁止 `internal/mcp` 导入任何业务写路径包、强校验 `*Reader` 方法仅以 `Get`/`List`/`Query` 开头，且 `internal/mcp/stdio` 禁止导入 PocketBase / `dbx` 或业务包；
   - `internal/exposure/ast_guard_test.go`、`internal/agent/ast_guard_test.go`、`internal/tunnel/ast_guard_test.go`、`internal/proxy/ast_guard_test.go`、`internal/mihomo/runtime/ast_guard_test.go`、`internal/device/adapter/{upnpigd,zteont}/guard_test.go`、`internal/netdiag/linkprobe/guard_test.go`：各自守卫对应模块的只读/写路径隔离与跨模块依赖边界。
 
-### 9.2 Fixture 隐私与私钥头扫描（`tools/check-fixtures`）
+### 9.2 全仓隐私与私钥头扫描（`tools/check-fixtures`）
 
 ```bash
 CGO_ENABLED=0 go run ./tools/check-fixtures .
 ```
 
-该工具已集成到 `make lint` 中，扫描全仓库测试固件与 `*_test.go` 内联字面量，强拦截：
-- 非保留 IPv4/IPv6 地址（仅放行 RFC 5737 `192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、RFC 3849 `2001:db8::/32`、`192.168.1.0/24`、回环与知名公共 DNS）；
-- 非占位 MAC 地址；
-- 任何 PEM / OpenSSH / PGP 私钥头（防误提交真实私钥）。
+该工具已集成到 `make lint` 与 CI 中，采用有界滑动窗口（`64 KiB`）流式扫描全仓库所有非二进制文本文件（Go 生产与测试源码、前端源码/测试/i18n/脚本、`testdata/`/`fixtures/`、Markdown 文档以及部署/构建配置；跳过 `.git` 目录与 worktree `.git` 指针文件、构建产物；不跟随符号链接、不打开 FIFO/设备等特殊文件；无单行长度截断）。单文件显式资源上限为：通用/fixture/锁文件流式扫描 `64 MiB`、需整文件 AST/词法解析的 `*_test.go` / `*.test.ts(x)` 文件 `16 MiB`——超过上限时工具直接返回显式错误（退出码非 0），绝不静默跳过；诊断输出仅独立拷贝并保留最多 `200` 条短样本，同时统计精确总违规数，超限时打印明确截断提示并保持非 0 退出。按分层策略强拦截：
+- **测试固件与结构化内联 fixture**（`testdata/`、`fixtures/`，以及 `*_test.go`、`*.test.ts`、`*.test.tsx` 中的多行/对象内联 fixture）：执行最严格允许名单，仅放行 RFC 5737（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）、RFC 3849（`2001:db8::/32`）、`192.168.1.0/24`、回环、知名公共 DNS 以及占位 MAC（`02:00:00:xx:xx:xx`、RFC 7042 `00:00:5e:00:53:xx`、全零/广播）；**绝不接受整行 `check-fixtures:ignore` 豁免**；
+- **单行测试向量**（`*_test.go`、`*.test.ts`、`*.test.tsx`）：额外放行 IANA 特殊用途协议边界段（含 `100.64.0.0/10`、`192.88.99.0/24`、`198.18.0.0/15`、`fc00::/7`、`fe80::/10` 等）及同行 `check-fixtures:ignore` 显式豁免注释；
+- **生产源码、文档、i18n 语言包与配置**：除严格允许名单外，仅放行标准协议规范中带 CIDR 前缀长度的保留网段基址（如 `100.64.0.0/10`、`198.18.0.0/15`、`192.88.99.0/24`、`fc00::/7`、`fe80::/10`）、标准组播协议地址（SSDP `239.255.255.250`/`ff02::c`/`ff05::c`、mDNS `224.0.0.251`/`ff02::fb`）与固定协议常量（云元数据 SSRF 阻断地址及默认公共 DNS IPv6 上游），任何具体主机地址、非保留公网 IP 或非占位 MAC 一律报错；
+- **依赖锁文件（`go.sum`、`pnpm-lock.yaml`）**：跳过哈希值引发的 IP/MAC 误报，但**保留完整的私钥头零容忍检查**并计入已扫描文件数；
+- **私钥头零容忍**：全仓文本文件（含锁文件）严禁任何 PEM / OpenSSH / PGP 私钥头（防误提交真实私钥）。
 
 ### 9.3 前端质量守卫（`web/scripts/`）
 

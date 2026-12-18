@@ -21,7 +21,7 @@ type InstallerTemplateConfig struct {
 	DefaultVersion string
 }
 
-// RenderInstallerScript 生成独立、自包含、仅依赖 POSIX sh + OpenSSL 3 + tar + sha256sum（及 curl/wget、可选 systemd）的 install.sh（M8 D2）。
+// RenderInstallerScript 生成独立、自包含、仅依赖 POSIX sh + OpenSSL 3 + tar + sha256sum（及 curl/wget、可选 systemd）的 install.sh。
 func RenderInstallerScript(cfg InstallerTemplateConfig) (string, error) {
 	if strings.TrimSpace(cfg.Publisher) == "" {
 		return "", fmt.Errorf("publisher is required")
@@ -574,7 +574,7 @@ ensure_dirs_and_config() {
   chown root:root "$SHARE_DIR"
   chmod 0755 "$SHARE_DIR"
 
-  # Preserve existing config file on re-run/upgrade (M8 §3.5).
+  # Preserve existing config file on re-run/upgrade.
   if [ ! -e "$ENV_FILE" ]; then
     umask 027
     cat > "${ENV_FILE}.tmp" <<EOF
@@ -592,7 +592,7 @@ EOF
     fi
   fi
 
-  # Generate master.key only on first install; NEVER overwrite an existing master.key (M8 §3.4).
+  # Generate master.key only on first install; NEVER overwrite an existing master.key.
   master_key_file="$DATA_DIR/master.key"
   if [ ! -e "$master_key_file" ]; then
     (
@@ -802,7 +802,7 @@ do_install() {
   ensure_user
   ensure_dirs_and_config
 
-  # 6. Fresh install vs re-run upgrade/downgrade (M8 §3.5 / R1 S2).
+  # 6. Fresh install vs re-run upgrade/downgrade (preserve existing data & master.key).
   if [ -x "$BIN_PATH" ]; then
     cur_ver="$("$BIN_PATH" --version 2>/dev/null | awk '{print $NF}' || true)"
     if [ -z "$cur_ver" ]; then

@@ -12,7 +12,7 @@ import (
 const (
 	// ModuleName 为 agent 模块标识（用于密钥库作用域校验）。
 	ModuleName = "agent"
-	// ReconcilerModuleName 为 Reconciler 与快照注册名（§5.2）。
+	// ReconcilerModuleName 为 Reconciler 与快照注册名。
 	ReconcilerModuleName = "agent_frps"
 	// SystemActorAgent 为定时巡检与联动写审计时使用的系统操作者。
 	SystemActorAgent = "system:agent"
@@ -23,8 +23,8 @@ const (
 	StatusFingerprintMismatch = "fingerprint_mismatch"
 	StatusAuthFailed          = "auth_failed"
 
-	DefaultPollInterval    = 1 * time.Minute  // §5.3：每分钟拉取 /v1/info 与 /v1/frps/status
-	DefaultResolveInterval = 10 * time.Minute // §5.3：每 10 分钟重新解析地址触发 TUN 排除
+	DefaultPollInterval    = 1 * time.Minute  // 每分钟拉取 /v1/info 与 /v1/frps/status
+	DefaultResolveInterval = 10 * time.Minute // 每 10 分钟重新解析地址触发 TUN 排除
 	DefaultPlanTTL         = 10 * time.Minute
 )
 
@@ -41,7 +41,7 @@ var (
 	ErrDependencyMissing   = errors.New("agent required dependency not configured")
 )
 
-// InUseError 携带阻止删除 agent 的关联 frp_servers 列表（Q4 #1：返回 409 Conflict）。
+// InUseError 携带阻止删除 agent 的关联 frp_servers 列表（返回 409 Conflict）。
 type InUseError struct {
 	AgentID    string   `json:"agent_id"`
 	References []string `json:"references"`
@@ -131,7 +131,7 @@ type FRPSPlanPreview struct {
 	Warnings          []string                     `json:"warnings,omitempty"`
 }
 
-// LinkedFRPSServerConfig 供 tunnel 与 exposure 模块派生关联 frp_server 的只读连接字段（design §9，不直接读 agents 表，M3d §3）。
+// LinkedFRPSServerConfig 供 tunnel 与 exposure 模块派生关联 frp_server 的只读连接字段（遵循 docs/design.md §9，不直接读 agents 表）。
 type LinkedFRPSServerConfig struct {
 	AgentID         string
 	AgentName       string

@@ -54,7 +54,7 @@ type ONTAdapterConfigInput struct {
 	Adapter                string   `json:"adapter"`
 	Address                string   `json:"address"`
 	Username               string   `json:"username"`
-	AccountType            string   `json:"account_type,omitempty"` // 账号角色："user"（默认）| "admin"（review-ont-1 #4）
+	AccountType            string   `json:"account_type,omitempty"` // 账号角色："user"（默认）| "admin"
 	Password               *string  `json:"password,omitempty"`     // 更新其他参数时可留空复用已有密钥；新建时必填
 	PollIntervalSec        int      `json:"poll_interval_sec,omitempty"`
 	LowRxPowerThresholdDBm *float64 `json:"low_rx_power_threshold_dbm,omitempty"`

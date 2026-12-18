@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,7 +24,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
 )
 
-// TestLinkHTTPRBACValidationAndSamplesCap 覆盖 M6a §7 #9 与 qa.md A3 #2/#3：
+// TestLinkHTTPRBACValidationAndSamplesCap 覆盖：
 //   - 未登录 401；viewer 只读且隐藏 targets/status 中的 address，所有写/运行接口 403；
 //   - admin CRUD、推荐目标一键幂等填入、拒绝内网/22 端口/带端口 DNS/不可用 ICMP/超 20 个上限；
 //   - samples 跨度 > 48h 自动切小时聚合，单次最多返回 2000 点并标记 truncated。
@@ -32,10 +33,13 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC))
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 
 	adminRes, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",
@@ -109,7 +113,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		}
 	}
 
-	// 2. API 层拒绝非法目标（内网、22 端口未确认、DNS 带端口 A3 #3、ICMP 不可用 D6、TCP+proxy M1）
+	// 2. API 层拒绝非法目标（内网、22 端口未确认、DNS 带端口、ICMP 不可用、TCP+proxy 组合）
 	badPayloads := []struct {
 		name string
 		body string
@@ -153,7 +157,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		t.Fatalf("second recommended apply must be idempotent (added=0), got %d", recResp2.Added)
 	}
 
-	// 4. viewer 写/触发全部 403；读 targets/status 为 200 且隐藏所有 address（A3 #2 / §4 / §7 #9）
+	// 4. viewer 写/触发全部 403；读 targets/status 为 200 且隐藏所有 address
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodPost, "/api/netdiag/link/targets", `{"name":"X","kind":"dns","address":"1.1.1.1","paths":["direct"],"region":"intl"}`},
 		{http.MethodPost, "/api/netdiag/link/targets/recommended", ""},
@@ -200,19 +204,19 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		t.Fatalf("admin GET status should include address, got %+v", asResp.Targets)
 	}
 
-	// 5. M2：总开关默认关闭时，POST /api/netdiag/link/run 必须返回 409 且 0 报文；
+	// 5. 总开关默认关闭时，POST /api/netdiag/link/run 必须返回 409 且 0 报文；
 	//    开启总开关后，显式指定禁用目标同样返回 409 且 0 报文；正常启用目标第 1 次执行、第 2 次走 60s 冷却缓存。
 	targetID := recResp.Items[0].ID
 	if wOff := doReq(http.MethodPost, "/api/netdiag/link/run", adminRes.Token, fmt.Sprintf(`{"target_ids":[%q]}`, targetID)); wOff.Code != http.StatusConflict {
-		t.Fatalf("M2: POST run when disabled = %d body=%s, want 409", wOff.Code, wOff.Body.String())
+		t.Fatalf("POST run when disabled = %d body=%s, want 409", wOff.Code, wOff.Body.String())
 	}
 	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
-		t.Fatalf("M2: POST run when disabled must send 0 probes, got %d", calls)
+		t.Fatalf("POST run when disabled must send 0 probes, got %d", calls)
 	}
 
 	enableLinkSettings(t, svc, true, "", 6, false)
 
-	// 创建 1 个禁用目标并显式 run -> 必须返回 409 且 0 报文（M2），且测试后删除避免影响下方上限计数
+	// 创建 1 个禁用目标并显式 run -> 必须返回 409 且 0 报文，且测试后删除避免影响下方上限计数
 	wDis := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token,
 		`{"name":"DisabledTarget","kind":"https","address":"https://disabled-http.example.com/","paths":["direct"],"region":"intl","enabled":false}`)
 	if wDis.Code != http.StatusCreated {
@@ -221,26 +225,26 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 	var disTarget netdiag.LinkTarget
 	_ = json.Unmarshal(wDis.Body.Bytes(), &disTarget)
 	if wRunDis := doReq(http.MethodPost, "/api/netdiag/link/run", adminRes.Token, fmt.Sprintf(`{"target_ids":[%q]}`, disTarget.ID)); wRunDis.Code != http.StatusConflict {
-		t.Fatalf("M2: POST run disabled target = %d body=%s, want 409", wRunDis.Code, wRunDis.Body.String())
+		t.Fatalf("POST run disabled target = %d body=%s, want 409", wRunDis.Code, wRunDis.Body.String())
 	}
 	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
-		t.Fatalf("M2: POST run disabled target must send 0 probes, got %d", calls)
+		t.Fatalf("POST run disabled target must send 0 probes, got %d", calls)
 	}
 	if wDelDis := doReq(http.MethodDelete, "/api/netdiag/link/targets/"+disTarget.ID, adminRes.Token, ""); wDelDis.Code != http.StatusOK {
 		t.Fatalf("cleanup disabled target = %d", wDelDis.Code)
 	}
 
-	// S1：重复的（kind + address）在创建与更新时均返回 409
+	// 重复的（kind + address）在创建与更新时均返回 409
 	if wDup := doReq(http.MethodPost, "/api/netdiag/link/targets", adminRes.Token,
 		`{"name":"AliDNS-Dup","kind":"dns","address":"223.5.5.5","paths":["direct"],"region":"cn","enabled":true}`); wDup.Code != http.StatusConflict {
-		t.Fatalf("S1: duplicate kind+address create = %d body=%s, want 409", wDup.Code, wDup.Body.String())
+		t.Fatalf("duplicate kind+address create = %d body=%s, want 409", wDup.Code, wDup.Body.String())
 	}
 	if wDupUpd := doReq(http.MethodPut, "/api/netdiag/link/targets/"+recResp.Items[1].ID, adminRes.Token,
 		`{"name":"DNSPod-Conflict","kind":"dns","address":"223.5.5.5","paths":["direct"],"region":"cn","enabled":true}`); wDupUpd.Code != http.StatusConflict {
-		t.Fatalf("S1: duplicate kind+address update = %d body=%s, want 409", wDupUpd.Code, wDupUpd.Body.String())
+		t.Fatalf("duplicate kind+address update = %d body=%s, want 409", wDupUpd.Code, wDupUpd.Body.String())
 	}
 
-	// S3：直接写入原始样本但未经 AdvanceDebounceState 确认的目标，GetLinkStatus 仍显示为 unknown
+	// 直接写入原始样本但未经 AdvanceDebounceState 确认的目标，GetLinkStatus 仍显示为 unknown
 	unconfirmedID := recResp.Items[1].ID
 	if err := svc.InsertLinkSample(linkprobe.ProbeResult{
 		TargetID:      unconfirmedID,
@@ -257,7 +261,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 	_ = json.Unmarshal(wS3.Body.Bytes(), &s3Status)
 	for _, ts := range s3Status.Targets {
 		if ts.Target.ID == unconfirmedID && ts.Direct != nil && ts.Direct.State != netdiag.LinkPathStateUnknown {
-			t.Fatalf("S3: unconfirmed path without persisted debounce state must show unknown, got %q", ts.Direct.State)
+			t.Fatalf("unconfirmed path without persisted debounce state must show unknown, got %q", ts.Direct.State)
 		}
 	}
 
@@ -277,7 +281,7 @@ func TestLinkHTTPRBACValidationAndSamplesCap(t *testing.T) {
 		t.Fatalf("run 2 during cooldown want executed=0 cached=1, got %+v", run2)
 	}
 
-	// 6. samples 跨度切换（<=48h raw / >48h hourly）与 2000 点上限（§7 #9）
+	// 6. samples 跨度切换（<=48h raw / >48h hourly）与 2000 点上限
 	//    使用直接 SQL 批量插入 2050 条原始样本（覆盖最近 24 小时内），确保测试高速完成。
 	baseT := clk.Now().Add(-20 * time.Hour)
 	for i := 0; i < 2050; i++ {

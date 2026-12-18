@@ -35,7 +35,7 @@ function makeQC() {
   });
 }
 
-describe("Settings & Devices RBAC + Privacy Controls (M2b §3.2, §4, §5)", () => {
+describe("Settings & Devices RBAC + Privacy Controls", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });

@@ -23,14 +23,14 @@ import (
 	"github.com/coder/websocket"
 )
 
-// TestD1SampleIntervalSwitchNoDoubleCountNoLoss 验证 M7 D1 §2.3 / C1：
+// TestSampleIntervalSwitchNoDoubleCountNoLoss 验证：
 // 模拟假 mihomo 在「1000ms → 500ms → 1000ms」动态切换期间持续推送连接字节增量，
 // 断言：
 //  1. 采集前已存在的连接建立基线，其历史字节不重复计入；
 //  2. 1000 → 500 → 1000 重连期间同一活动连接持续累加的字节既不重复计数、也不丢失，
 //     最终落库总量严格等于假服务端推送的真实增量；
 //  3. 每次 WS 握手 URL 严格匹配 "/connections" -> "/connections?interval=500" -> "/connections"。
-func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
+func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	tmpDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{
 		DataDir: filepath.Join(tmpDir, "pb_data"),
@@ -48,8 +48,10 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	freshStart := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339Nano)
 
 	type phaseSpec struct {
-		wantURI string
-		frames  []mihomo.ConnectionsData
+		wantURI  string
+		wantUp   int64
+		wantDown int64
+		frames   []mihomo.ConnectionsData
 	}
 	mkConn := func(id, start string, up, down int64) mihomo.Connection {
 		return mihomo.Connection{
@@ -74,7 +76,9 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 	// 合计精确应落库：upload = 300 + 700 = 1000, download = 900 + 2300 = 3200
 	phases := []phaseSpec{
 		{
-			wantURI: "/connections",
+			wantURI:  "/connections",
+			wantUp:   450,
+			wantDown: 1500,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1000, 5000),
@@ -87,7 +91,9 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 			},
 		},
 		{
-			wantURI: "/connections?interval=500",
+			wantURI:  "/connections?interval=500",
+			wantUp:   700,
+			wantDown: 2300,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1200, 5600),
@@ -96,7 +102,9 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 			},
 		},
 		{
-			wantURI: "/connections",
+			wantURI:  "/connections",
+			wantUp:   1000,
+			wantDown: 3200,
 			frames: []mihomo.ConnectionsData{
 				{Connections: []mihomo.Connection{
 					mkConn("conn-pre", baseStart, 1300, 5900),
@@ -207,8 +215,18 @@ func TestD1SampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timeout waiting for phase %d", i)
 		}
-		// 留出时间让 collector 消费该段最后一帧再触发切换
-		time.Sleep(150 * time.Millisecond)
+		// 确定性轮询等待 collector 消费完该段最后一帧并刷盘，再触发下一次切换
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			sum, err := trafficSvc.GetSummary(ctx, inst, query.TimeRange{})
+			if err == nil && sum.TotalUpload >= phases[i].wantUp && sum.TotalDownload >= phases[i].wantDown {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		sum, _ := trafficSvc.GetSummary(ctx, inst, query.TimeRange{})
+		t.Fatalf("timeout waiting for collector to consume phase %d totals (want up>=%d down>=%d, got %+v)",
+			i, phases[i].wantUp, phases[i].wantDown, sum)
 	}
 
 	// Phase 0: 1000ms

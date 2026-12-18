@@ -18,7 +18,7 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// API DTO 定义（所有凭据字段脱敏或仅返回 secret ID，永不输出明文，§7 / C5）
+// API DTO 定义（所有凭据字段脱敏或仅返回 secret ID，永不输出明文）
 // -----------------------------------------------------------------------------
 
 type SourceDTO struct {
@@ -385,7 +385,7 @@ func (s *Service) ListSourceSnapshots(_ context.Context, sourceID string) ([]Sna
 	return out, nil
 }
 
-// ListSourceNodes 返回指定来源最近一次成功快照处理后的脱敏节点列表（绝不含密码/UUID 明文，§7 / §8）。
+// ListSourceNodes 返回指定来源最近一次成功快照处理后的脱敏节点列表（绝不含密码/UUID 明文）。
 func (s *Service) ListSourceNodes(ctx context.Context, sourceID string) ([]ProxyNode, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
 	if err != nil {
@@ -587,7 +587,7 @@ func (s *Service) UpdateManualNode(ctx context.Context, actor, ip, nodeID string
 	if in.Definition == nil {
 		in.Definition = existingNode
 	} else {
-		// M8：递归还原顶层与嵌套字段中的 «redacted:...» 占位符，避免编辑非敏感字段时覆盖掉密码或嵌套头。
+		// 递归还原顶层与嵌套字段中的 «redacted:...» 占位符，避免编辑非敏感字段时覆盖掉密码或嵌套头。
 		in.Definition = mergeRedactedNodeFieldsWithKey(s.redactKey, existingNode, in.Definition)
 	}
 	if strings.TrimSpace(in.Name) == "" {
@@ -691,7 +691,7 @@ func (s *Service) decryptManualNode(rec *core.Record) (ProxyNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decrypt manual node %s: %w", rec.Id, err)
 	}
-	// M10：使用 UseNumber 精确还原 64 位整数，避免手动节点扩展字段中的大整数经 JSON 失真。
+	// 使用 UseNumber 精确还原 64 位整数，避免手动节点扩展字段中的大整数经 JSON 失真。
 	m, err := decodeJSONMapWithExactNumbers([]byte(plain))
 	if err != nil {
 		return nil, fmt.Errorf("decode manual node %s JSON: %w", rec.Id, err)
@@ -824,11 +824,7 @@ func normalizeManualNodeInput(in ManualNodeInput) (ProxyNode, string, error) {
 	return node, name, nil
 }
 
-func mergeRedactedNodeFields(orig, incoming ProxyNode) ProxyNode {
-	return mergeRedactedNodeFieldsWithKey(defaultRedactHMACKey, orig, incoming)
-}
-
-// mergeRedactedNodeFieldsWithKey 递归比对 incoming 与经同一 HMAC 密钥脱敏后的 orig（M8）：
+// mergeRedactedNodeFieldsWithKey 递归比对 incoming 与经同一 HMAC 密钥脱敏后的 orig：
 // 只要任意层级（含 plugin-opts.password、ws-opts.headers.Host 等嵌套 map/slice）的值等于对应的脱敏占位符，
 // 即还原为 orig 中的原始明文值，确保前端原样回传编辑表单不会把 «redacted:...» 字面量写入密文。
 func mergeRedactedNodeFieldsWithKey(key []byte, orig, incoming ProxyNode) ProxyNode {

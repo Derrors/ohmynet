@@ -136,14 +136,10 @@ func SanitizeSubRequestPathWithBase(base *url.URL, r *http.Request) string {
 	return r.URL.Path
 }
 
-// SanitizeSubError 脱敏反向代理或 HTTP 传输错误文本中的 /sub/* 订阅路径与 URL 凭据：
+// SanitizeSubErrorWithBase 脱敏反向代理或 HTTP 传输错误文本中的 /sub/* 订阅路径与 URL 凭据，
+// 并结合上游基础 URL 路径脱敏错误文本中的订阅令牌：
 //   - 若 err 为 *url.Error 且其 URL 命中 /sub/*（或当前请求本身命中 /sub/*），将 URL 路径替换为 SubRedactedPath；
 //   - 若文本中仍残留原始请求路径片段或带凭据 URL，一并替换为脱敏占位符。
-func SanitizeSubError(r *http.Request, err error) string {
-	return SanitizeSubErrorWithBase(nil, r, err)
-}
-
-// SanitizeSubErrorWithBase 在 SanitizeSubError 基础上结合上游基础 URL 路径脱敏错误文本中的订阅令牌。
 func SanitizeSubErrorWithBase(base *url.URL, r *http.Request, err error) string {
 	if err == nil {
 		return ""

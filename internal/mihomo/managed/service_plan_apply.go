@@ -89,7 +89,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		warnings = append(warnings, WarningItem{Code: WarnRollbackStoreSelectedOff})
 	}
 
-	// M2：比较去掉托管行后的非托管正文哈希，若有差异则仅返回变动行数（绝不返回正文内容），并提示数据库条目不同步。
+	// 比较去掉托管行后的非托管正文哈希，若有差异则仅返回变动行数（绝不返回正文内容），并提示数据库条目不同步。
 	unmanagedChangedLines := 0
 	curUnmanaged := StripManagedLinesBytes(origBytes)
 	targetUnmanaged := StripManagedLinesBytes(snapBytes)
@@ -300,7 +300,7 @@ func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendi
 }
 
 // -----------------------------------------------------------------------------
-// Apply、写后校验与回滚（M3a §2.4）
+// Apply、写后校验与回滚
 // -----------------------------------------------------------------------------
 
 // ApplyPlan 通过 Reconciler Executor 执行之前预览生成的 Plan（带实例级互斥锁与完整审计）。
@@ -444,7 +444,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	pending.configPath = configPath
 	pending.reloadPath = strings.TrimSpace(inst.GetString("reload_path"))
 
-	// 第 1 步：前置哈希检查（同时读取权限与属主，拒绝符号链接 S11）
+	// 第 1 步：前置哈希检查（同时读取权限与属主，拒绝符号链接）
 	origBytes, origStat, err := readRegularConfigFile(configPath)
 	if err != nil {
 		return err
@@ -720,7 +720,7 @@ func findMissingDirectRules(rules []RuleInfo, expectedDomains []string) []string
 	return missing
 }
 
-// countChangedLines 计算两份非托管正文之间的差异行数（仅统计增删行总数，绝不返回任何正文内容，M2）。
+// countChangedLines 计算两份非托管正文之间的差异行数（仅统计增删行总数，绝不返回任何正文内容）。
 func countChangedLines(a, b string) int {
 	diff := snapshot.UnifiedDiff("current", a, "snapshot", b)
 	if diff == "" {

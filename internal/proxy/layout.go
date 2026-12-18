@@ -13,7 +13,7 @@ import (
 )
 
 // YAMLFormatNode 记录导入时接管键内部映射的原始键序、标量引号风格与流式风格，
-// 仅保存结构元数据（键名与 yaml.Style 枚举值），绝不含任何凭据或业务值（M4b §4 #1）。
+// 仅保存结构元数据（键名与 yaml.Style 枚举值），绝不含任何凭据或业务值。
 type YAMLFormatNode struct {
 	Keys      []string                   `json:"keys,omitempty"`
 	Style     uint32                     `json:"style,omitempty"`
@@ -23,7 +23,7 @@ type YAMLFormatNode struct {
 }
 
 // ImportLayout 记录导入现有 config.yaml 时 5 个接管键内部的映射键序、空键占位与标量风格，
-// 使导入后首次预览 Plan 为 noop、且后续局部修改时未改动对象保持原始键序（M4b §4 #1）。
+// 使导入后首次预览 Plan 为 noop、且后续局部修改时未改动对象保持原始键序。
 type ImportLayout struct {
 	// EmptySections 记录原文件中显式存在但为空的接管键及其原始空字面量（如 "proxies": "[]", "rule-providers": "{}"）。
 	EmptySections map[string]string          `json:"empty_sections,omitempty"`
@@ -236,7 +236,7 @@ func isTrivialFormatNode(fn *YAMLFormatNode) bool {
 	return fn.Style == 0 && len(fn.Keys) == 0 && len(fn.KeyStyles) == 0 && len(fn.Children) == 0 && len(fn.Items) == 0
 }
 
-// buildOrderedMapNodeWithFormat 优先按导入时记录的键序与风格输出映射，新增字段按 priorityKeys 与字典序排在后面（M4b §4 #1）。
+// buildOrderedMapNodeWithFormat 优先按导入时记录的键序与风格输出映射，新增字段按 priorityKeys 与字典序排在后面。
 func buildOrderedMapNodeWithFormat(m map[string]any, priorityKeys []string, fmtNode *YAMLFormatNode) *yaml.Node {
 	node := &yaml.Node{Kind: yaml.MappingNode}
 	if fmtNode != nil && fmtNode.Style != 0 {

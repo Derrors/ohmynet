@@ -99,7 +99,7 @@ function renderProxyRoute(initialPath: string) {
   );
 }
 
-describe("M4a Proxy Pages", () => {
+describe("Proxy Pages", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
     mockRole("admin");
@@ -369,7 +369,7 @@ describe("M4a Proxy Pages", () => {
     await screen.findByText("abcdef012345");
   });
 
-  it("NodesPage preserves nested redacted placeholders when editing a manual node (M8)", async () => {
+  it("NodesPage preserves nested redacted placeholders when editing a manual node", async () => {
     vi.spyOn(proxyApi, "listProxySources").mockResolvedValue([]);
     vi.spyOn(proxyApi, "listProxyManualNodes").mockResolvedValue([
       {

@@ -14,7 +14,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// SetAgentProvider 在服务装配完成后注入 agent 模块的只读配置提供方（design §9）。
+// SetAgentProvider 在服务装配完成后注入 agent 模块的只读配置提供方（docs/design.md §9）。
 func (s *Service) SetAgentProvider(p AgentProvider) {
 	s.agentProviderMu.Lock()
 	s.agentProvider = p
@@ -27,7 +27,7 @@ func (s *Service) getAgentProvider() AgentProvider {
 	return s.agentProvider
 }
 
-// applyAgentDerivedInput 在 frp_server 关联 VPS agent 时，从 agent 模块派生只读连接字段（M3c §5.1、Q1 #3）。
+// applyAgentDerivedInput 在 frp_server 关联 VPS agent 时，从 agent 模块派生只读连接字段。
 func (s *Service) applyAgentDerivedInput(ctx context.Context, in ServerInput) (ServerInput, error) {
 	agentID := strings.TrimSpace(in.AgentID)
 	if agentID == "" {

@@ -10,7 +10,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 )
 
-// InboundRouteDelta 表示单个 (route_id, exposure_id, listener_type) 桶自上次刷盘以来的原子增量（M7 D2/D4）。
+// InboundRouteDelta 表示单个 (route_id, exposure_id, listener_type) 桶自上次刷盘以来的原子增量。
 type InboundRouteDelta struct {
 	RouteID      string
 	ExposureID   string
@@ -41,7 +41,7 @@ func (d InboundRouteDelta) IsZero() bool {
 		d.WSBytesOut == 0
 }
 
-// InboundTunnelDelta 表示单个 (server_id, proxy_name, proxy_type) 桶自上次刷盘以来的原子增量（M7 D3/D4）。
+// InboundTunnelDelta 表示单个 (server_id, proxy_name, proxy_type) 桶自上次刷盘以来的原子增量。
 type InboundTunnelDelta struct {
 	ServerID  string
 	ProxyName string

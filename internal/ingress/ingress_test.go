@@ -604,7 +604,7 @@ func TestIngressBasicAuthRateLimitHeaderStripAndSentinel(t *testing.T) {
 		t.Fatalf("11th attempt: expected 429 Too Many Requests, got err=%v resp=%v", err, resp429)
 	}
 
-	// 3. 哨兵检查（C3）：明文密码绝不出现在路由 API、访问日志或 secrets 表原始字段中
+	// 3. 哨兵检查：明文密码绝不出现在路由 API、访问日志或 secrets 表原始字段中
 	routeJSON, _ := json.Marshal(routeDTO)
 	secRec, _ := env.app.FindRecordById(collections.CollectionSecrets, secMeta.ID)
 	if strings.Contains(string(routeJSON), sentinelPlainPass) ||
@@ -770,7 +770,7 @@ func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
 	}
 }
 
-// TestIngressBasicAuthHMACCacheAndInvalidation 验证 M4：
+// TestIngressBasicAuthHMACCacheAndInvalidation 验证：
 // 1. 同一凭据第二次请求命中进程内 HMAC 缓存，不再重复调用 bcrypt；
 // 2. 失败凭据绝不缓存；
 // 3. 密钥更新并调用 InvalidateSecretCache 后缓存立即失效，旧密码被拒、新密码重新校验并缓存；
@@ -938,7 +938,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 	}
 }
 
-// TestIngressTLSLeafSANOnlyAndRuntimeExpiration 验证 M6 与 S12：
+// TestIngressTLSLeafSANOnlyAndRuntimeExpiration 验证：
 // 1. ingress 仅按叶子证书 SAN（Leaf.DNSNames）建立 SNI 映射，忽略数据库 domains 字段的篡改/修改；
 // 2. 即使不重新调用 ReloadCertificates，只要当前时间超过证书 NotAfter，GetCertificate 立即拒绝握手。
 func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
@@ -996,7 +996,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatalf("ReloadFromProvider failed: %v", err)
 	}
 
-	// M6：数据库里的 fake.example.com 不在叶子 SAN 中，绝不可下发旧证书
+	// 数据库里的 fake.example.com 不在叶子 SAN 中，绝不可下发旧证书
 	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "fake.example.com"}); err == nil {
 		t.Fatalf("expected GetCertificate to reject DB-only domain fake.example.com not in Leaf.DNSNames")
 	}
@@ -1006,7 +1006,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatalf("expected GetCertificate to match Leaf.DNSNames real.example.com, got: %v", err)
 	}
 
-	// R2 裁定：status=pending 或 renewing 时，只要 deploy_ingress=true 且叶子证书未过期，
+	// 证书处于 pending 或 renewing 状态时，只要 deploy_ingress=true 且叶子证书未过期，
 	// 仍按叶子证书 SAN 继续服务旧域名，且绝不下发给未覆盖的新域名；status=failed 时卸载。
 	for _, st := range []string{"pending", "renewing"} {
 		rec.Set("status", st)
@@ -1018,13 +1018,13 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		}
 		gotCert, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"})
 		if err != nil {
-			t.Fatalf("R2: expected status=%s unexpired cert to keep serving real.example.com, got: %v", st, err)
+			t.Fatalf("expected status=%s unexpired cert to keep serving real.example.com, got: %v", st, err)
 		}
 		if !bytes.Equal(gotCert.Certificate[0], certValid.Certificate[0]) {
-			t.Fatalf("R2: expected same leaf certificate served for status=%s", st)
+			t.Fatalf("expected same leaf certificate served for status=%s", st)
 		}
 		if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "fake.example.com"}); err == nil {
-			t.Fatalf("R2: expected DB-only fake.example.com still rejected for status=%s", st)
+			t.Fatalf("expected DB-only fake.example.com still rejected for status=%s", st)
 		}
 	}
 
@@ -1036,10 +1036,10 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatalf("ReloadFromProvider with status=failed failed: %v", err)
 	}
 	if _, err := cs.GetCertificate(&tls.ClientHelloInfo{ServerName: "real.example.com"}); err == nil {
-		t.Fatalf("R2: expected status=failed cert to not be loaded")
+		t.Fatalf("expected status=failed cert to not be loaded")
 	}
 
-	// 切回 valid 再验证 S12 运行时过期检查
+	// 切回 valid 再验证运行时证书过期检查
 	rec.Set("status", "valid")
 	if err := app.Save(rec); err != nil {
 		t.Fatal(err)
@@ -1048,7 +1048,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 		t.Fatalf("ReloadFromProvider back to valid failed: %v", err)
 	}
 
-	// S12：不调用 Reload，推进时钟超过证书 48h NotAfter -> GetCertificate 必须立即拒绝
+	// 不调用 Reload，推进时钟超过证书 48h NotAfter -> GetCertificate 必须立即拒绝
 	clockMu.Lock()
 	curNow = curNow.Add(72 * time.Hour)
 	clockMu.Unlock()
@@ -1058,7 +1058,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 	}
 }
 
-// TestIngressAdminUIProtectionAtDialTime 验证 S10：
+// TestIngressAdminUIProtectionAtDialTime 验证：
 // 即使数据库路由绕过了保存期检查（如保存时 DNS 解析失败或事后 DNS 变更），
 // 只要 allow_admin_ui=false，DialContext 拨号期仍会拦截指向管理界面的连接并返回 403，管理端收到 0 次请求。
 func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
@@ -1122,7 +1122,7 @@ func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
 	}
 }
 
-// TestBasicAuthRateLimiterIPv6Slash64Bucketing 验证 S18：
+// TestBasicAuthRateLimiterIPv6Slash64Bucketing 验证：
 // 同一 IPv6 /64 前缀下的不同主机地址共享每分钟 10 次失败限流桶，不同 /64 互不影响。
 func TestBasicAuthRateLimiterIPv6Slash64Bucketing(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)

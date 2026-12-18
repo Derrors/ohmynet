@@ -42,7 +42,7 @@ type frpCheckResult struct {
 	reason     string
 }
 
-// evaluateIPv6ForAuto 按 M3d §5.2 规则 1 & 4 判定 auto 策略下 IPv6 直连是否可用：
+// evaluateIPv6ForAuto 判定 auto 策略下 IPv6 直连是否可用：
 //   - 需要存在环境画像且未超过 24h；
 //   - 画像中 ipv6_direct 为 available；
 //   - 在 ingress direct_listen 端口配置顺序中，至少有一个端口在候选端口检查或 ingress 端口检查中被确认为 open（且检查未超过 24h）；
@@ -134,7 +134,7 @@ func (s *Service) evaluateIPv6ForAuto(ctx context.Context) ipv6CheckResult {
 	return res
 }
 
-// evaluateFRPForStrategy 检查 §4.2 的 frp 策略前提是否满足。
+// evaluateFRPForStrategy 检查 frp 策略前提是否满足。
 func (s *Service) evaluateFRPForStrategy(ctx context.Context, expRec *core.Record, frpInfo *resolvedFRPInfo) frpCheckResult {
 	res := frpCheckResult{}
 	if expRec.GetString("access") == AccessLANOnly {
@@ -201,8 +201,8 @@ func (s *Service) evaluateFRPForStrategy(ctx context.Context, expRec *core.Recor
 	return res
 }
 
-// resolveAutoStrategy 按 M3d §5.2 规则在生成 Plan 时选定具体策略并生成可解释理由与告警（D5）。
-// 按 M6b D9，auto 策略绝不选择 port_forward（用户须显式指定 port_forward）。
+// resolveAutoStrategy 在生成 Plan 时按网络条件选定具体策略并生成可解释理由与告警。
+// auto 策略绝不自动选择 port_forward（用户须显式指定 port_forward）。
 func (s *Service) resolveAutoStrategy(ctx context.Context, expRec *core.Record, frpInfo *resolvedFRPInfo) (*autoResolution, error) {
 	v6 := s.evaluateIPv6ForAuto(ctx)
 	frp := s.evaluateFRPForStrategy(ctx, expRec, frpInfo)
@@ -223,7 +223,7 @@ func (s *Service) resolveAutoStrategy(ctx context.Context, expRec *core.Record, 
 
 	switch {
 	case v6.available && frp.available:
-		// M3d §5.2 修订（M4）：在已确认 open 的 direct 端口中，若存在等于 frps vhostHTTPSPort 的端口，
+		// 在已确认 open 的 direct 端口中，若存在等于 frps vhostHTTPSPort 的端口，
 		// 优先取它作为 ipv6_port（得到 hybrid）；否则按配置顺序取第一个 open 端口作为提示。
 		matchedPort := 0
 		for _, p := range v6.openPorts {
@@ -266,7 +266,7 @@ func (s *Service) resolveAutoStrategy(ctx context.Context, expRec *core.Record, 
 	}
 }
 
-// resolveExplicitIPv6Port 为显式 strategy=ipv6 / hybrid 选择并校验 direct 监听端口与环境画像前提（§4.2）。
+// resolveExplicitIPv6Port 为显式 strategy=ipv6 / hybrid 选择并校验 direct 监听端口与环境画像前提。
 func (s *Service) resolveExplicitIPv6Port(ctx context.Context, requirePort int) (port int, warnings []string, err error) {
 	if s.ingress == nil {
 		return 0, nil, fmt.Errorf("%w: ingress manager unavailable", ErrPrecheckFailed)
@@ -315,7 +315,7 @@ func (s *Service) resolveExplicitIPv6Port(ctx context.Context, requirePort int) 
 	}
 
 	if requirePort > 0 {
-		// hybrid 模式：要求 frp_vhost_https_port == ipv6_port（§4.2）。
+		// hybrid 模式：要求 frp_vhost_https_port == ipv6_port。
 		inDirect := false
 		for _, p := range directPorts {
 			if p == requirePort {
@@ -356,7 +356,7 @@ func (s *Service) resolveExplicitIPv6Port(ctx context.Context, requirePort int) 
 	return directPorts[0], warnings, nil
 }
 
-// evaluateAutoReplanSuggestion 在只读健康检查中评估 auto 策略是否有更优路径（D5：仅返回建议文案，绝不自动切换）。
+// evaluateAutoReplanSuggestion 在只读健康检查中评估 auto 策略是否有更优路径（仅返回建议文案，绝不自动切换）。
 func (s *Service) evaluateAutoReplanSuggestion(ctx context.Context, expRec *core.Record, frpInfo *resolvedFRPInfo) string {
 	if expRec.GetString("strategy") != StrategyAuto {
 		return ""

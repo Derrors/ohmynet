@@ -4,7 +4,7 @@ export interface AuditActionGroup {
 }
 
 /**
- * 覆盖全模块（M0–M8）控制面审计动作分组，与后端 audit.Action* 及各服务审计事件对齐。
+ * 覆盖全模块控制面审计动作分组，与后端 audit.Action* 及各服务审计事件对齐。
  */
 export const KNOWN_ACTION_GROUPS: readonly AuditActionGroup[] = [
   {

@@ -794,7 +794,7 @@ export function previewProxyRollback(
 }
 
 // =============================================================================
-// M4b: 运行时控制台（D1 / D2 / D3 / A1 / A2）
+// 运行时控制台（只读监控、节点切换与延迟测速）
 // =============================================================================
 
 export type ConsoleLogLevel = "debug" | "info" | "warning" | "error" | "silent";
@@ -1062,7 +1062,7 @@ export function buildConsoleLogsWSProtocols(ticket: string): string[] {
 }
 
 // =============================================================================
-// M4b: 按设备订阅（D4 / D5 / D6 / D7 / §3）
+// 按设备订阅（编译模板、令牌签发与预览）
 // =============================================================================
 
 export type DeviceSubFormat = "mihomo_profile" | "mihomo_provider";
@@ -1231,7 +1231,7 @@ export async function listDeviceLinkedSubscriptions(
 }
 
 /**
- * 使用当前浏览器页面 origin 拼接设备订阅完整链接（§3.4：绝不依赖服务端 Host 或 X-Forwarded-Host）。
+ * 使用当前浏览器页面 origin 拼接设备订阅完整链接（绝不依赖服务端 Host 或 X-Forwarded-Host）。
  */
 export function buildDeviceSubURL(token: string): string {
   return `${window.location.origin}/sub/${encodeURIComponent(token)}`;

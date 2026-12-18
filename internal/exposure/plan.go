@@ -20,7 +20,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// PreviewPlan 生成 Exposure 的聚合变更计划预览（严格只读，不落库、不触发外部写操作，M3d §4）。
+// PreviewPlan 生成 Exposure 的聚合变更计划预览（严格只读，不落库、不触发外部写操作）。
 func (s *Service) PreviewPlan(ctx context.Context, actor, exposureID, rawAction string) (*PlanPreviewDTO, error) {
 	action := strings.ToLower(strings.TrimSpace(rawAction))
 	if action == "" {
@@ -86,12 +86,12 @@ func (s *Service) buildApplyPlan(
 	}
 	warnings = append(warnings, desired.warnings...)
 
-	// 3. §4.2 三类同名冲突预检（命中任一即返回 409 并列出全部冲突，不写任何对象）
+	// 3. 三类同名冲突预检（命中任一即返回 409 并列出全部冲突，不写任何对象）
 	if err := s.checkAllManualConflicts(owner, desired.desiredRoute, desired.desiredProxy, desired.desiredDNS); err != nil {
 		return nil, err
 	}
 
-	// 4. 生成两阶段有序聚合 Plan（§4.3 / D12）
+	// 4. 生成两阶段有序聚合 Plan
 	//   Phase 1（准备与切换）：acme → ingress → tunnel → port_mapping → ddns
 	//   Phase 2（清理旧对象）：ddns → port_mapping → tunnel → ingress → acme
 	planID := newRandomID("expp_")
@@ -351,7 +351,7 @@ func (s *Service) snapshotOwnerResources(ctx context.Context, owner string) (
 	return certs, routes, proxies, records, pm, nil
 }
 
-// computeExposureFingerprint 计算 Exposure、Service、派生 agent 配置、被复用证书与相关模块所有者对象的稳定 SHA-256 摘要（§4.4 / S1）。
+// computeExposureFingerprint 计算 Exposure、Service、派生 agent 配置、被复用证书与相关模块所有者对象的稳定 SHA-256 摘要。
 // 绝不包含任何密钥明文，仅包含配置字段、secret ID 和受管对象元数据。
 func (s *Service) computeExposureFingerprint(
 	ctx context.Context,
@@ -445,7 +445,7 @@ func (s *Service) computeExposureFingerprint(
 			dnsTupleKey(dList[j].Prov, dList[j].Zone, dList[j].Name, dList[j].Type)
 	})
 
-	// S1：将从 agent 派生的公网 IP / vhost 端口以及可能被复用的外部有效证书一并纳入指纹，避免预览后漂移。
+	// 将从 agent 派生的公网 IP / vhost 端口以及可能被复用的外部有效证书一并纳入指纹，避免预览后漂移。
 	var derivedFRP map[string]any
 	if frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec); frpInfo != nil && frpInfo.agentLinked {
 		derivedFRP = map[string]any{
@@ -541,7 +541,7 @@ func (s *Service) computeExposureFingerprint(
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// portMappingSwitchDisabledWarning 在全局 UPnP 开关关闭且存在受管映射时生成拆除预览提示（M6b review-1 S2）。
+// portMappingSwitchDisabledWarning 在全局 UPnP 开关关闭且存在受管映射时生成拆除预览提示。
 
 func (s *Service) storePendingPlan(p *pendingExposurePlan) {
 	if p == nil {

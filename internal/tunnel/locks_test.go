@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 )
 
-// TestServerLocksRefCountedCleanup verifies M3b review-2 §2 #2:
+// TestServerLocksRefCountedCleanup verifies:
 // lockServer serializes per-server callers and releases map entries once no holder/waiter remains.
 func TestServerLocksRefCountedCleanup(t *testing.T) {
 	s := &Service{}

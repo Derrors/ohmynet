@@ -23,17 +23,10 @@ const (
 	minLinkWakeDelay = 50 * time.Millisecond
 )
 
-// SetFrpStatusReader 注入只读的 tunnel FrpServer 状态读取器（server 装配期调用，M6a §6）。
+// SetFrpStatusReader 注入只读的 tunnel FrpServer 状态读取器（server 装配期调用）。
 func (s *Service) SetFrpStatusReader(r FrpStatusReader) {
 	s.linkDepsMu.Lock()
 	s.frpStatusReader = r
-	s.linkDepsMu.Unlock()
-}
-
-// SetNotifier 注入统一的 core/notify 通知下发器（M6a D11 / §6）。
-func (s *Service) SetNotifier(n notify.Notifier) {
-	s.linkDepsMu.Lock()
-	s.notifier = n
 	s.linkDepsMu.Unlock()
 }
 
@@ -75,7 +68,7 @@ func (s *Service) currentLinkSettings() LinkSettings {
 }
 
 // GetLinkStatus 返回各「目标 × 路径」的当前去抖状态、最近一轮样本、窗口统计、综合定位结论与关联 frpc 状态。
-// 该方法同时服务于 GET /api/netdiag/link/status 与 M6c MCP 只读工具（§4）。
+// 该方法同时服务于 GET /api/netdiag/link/status 与 MCP 只读工具。
 func (s *Service) GetLinkStatus(ctx context.Context) (*LinkStatusResponse, error) {
 	linkCfg := s.currentLinkSettings()
 	targets, err := s.ListLinkTargets(ctx)
@@ -120,7 +113,7 @@ func (s *Service) GetLinkStatus(ctx context.Context) (*LinkStatusResponse, error
 	}, nil
 }
 
-// RunLinkProbes 执行管理员手动「立即探测」（D3 / M2）：
+// RunLinkProbes 执行管理员手动「立即探测」：
 //   - 若链路诊断总开关关闭，返回 ErrLinkProbeDisabled（HTTP 409），0 报文；
 //   - 若指定 target_ids 中包含已禁用目标，返回 ErrLinkTargetDisabled（HTTP 409），0 报文；
 //   - 若未指定 target_ids 则探测全部已启用目标；
@@ -226,14 +219,14 @@ func (s *Service) RunLinkProbes(ctx context.Context, actor, ip string, req LinkR
 }
 
 // RunLinkSchedulerTick 执行单次调度检查（供后台定时协程与注入时钟的单元测试共用）：
-//   - 总开关关闭时绝不发送任何探测报文（D12 / §3 #6）；
+//   - 总开关关闭时绝不发送任何探测报文；
 //   - 按各目标独立 interval_sec ±10% 偏移触发，且严格满足单目标 60 秒冷却与最多 4 并发；
-//   - 每小时自动触发一次 D9 聚合与过期清理。
+//   - 每小时自动触发一次小时级聚合与过期清理。
 func (s *Service) RunLinkSchedulerTick(ctx context.Context) int {
 	linkCfg := s.currentLinkSettings()
 	now := s.now().UTC()
 
-	// D9 周期维护：每小时触发一次小时聚合与 7d/90d 清理（即便探测开关关闭也清理已过期历史数据）。
+	// 周期维护：每小时触发一次小时聚合与 7d/90d 清理（即便探测开关关闭也清理已过期历史数据）。
 	s.linkMu.Lock()
 	needMaint := s.linkLastMaintAt.IsZero() || now.Sub(s.linkLastMaintAt) >= time.Hour
 	if needMaint {
@@ -246,7 +239,7 @@ func (s *Service) RunLinkSchedulerTick(ctx context.Context) int {
 		}
 	}
 
-	// D12 / §3 #6：总开关关闭时零报文。
+	// 总开关关闭时零报文。
 	if !linkCfg.Enabled {
 		return 0
 	}
@@ -424,7 +417,7 @@ func (s *Service) nextTargetDelay(intervalSec int) time.Duration {
 	}
 	base := time.Duration(intervalSec) * time.Second
 	jitter := s.sampleJitterFactor() // [-1, 1]
-	// ±10% 随机偏移（§3 #6），并钳位到不低于 60s 以严格满足 D3。
+	// ±10% 随机偏移，并钳位到不低于 60s 以严格满足最小探测间隔约束。
 	delay := time.Duration(float64(base) * (1.0 + jitter*0.10))
 	if delay < LinkTargetMinCooldown {
 		delay = LinkTargetMinCooldown
@@ -477,7 +470,7 @@ func (s *Service) executeTargetBatch(ctx context.Context, targets []LinkTarget, 
 				s.linkMu.Unlock()
 			}()
 
-			// 受 MaxConcurrentLinkTargets (4) 并发信号量限制（D3）
+			// 受 MaxConcurrentLinkTargets (4) 并发信号量限制
 			select {
 			case s.linkSem <- struct{}{}:
 				defer func() { <-s.linkSem }()
@@ -489,7 +482,7 @@ func (s *Service) executeTargetBatch(ctx context.Context, targets []LinkTarget, 
 			var targetPairs []string
 			for _, p := range t.Paths {
 				if p == linkprobe.PathProxy && proxyURL == "" {
-					// §2：proxy_url 为空时标记为未配置代理，不探测
+					// proxy_url 为空时标记为未配置代理，不探测
 					continue
 				}
 				if s.linkProber == nil {
@@ -621,7 +614,7 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 			} else if p == linkprobe.PathProxy && !proxyConfigured {
 				ps.State = LinkPathStateUnconfigured
 			} else {
-				// S3：未经 AdvanceDebounceState 确认的路径统一显示为 unknown，绝不越过状态机直接使用 raw state。
+				// 未经 AdvanceDebounceState 确认的路径统一显示为 unknown，绝不越过状态机直接使用 raw state。
 				ps.State = LinkPathStateUnknown
 			}
 
@@ -647,7 +640,7 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 
 	var events []notify.Event
 	if linkCfg.Notify {
-		// 1. 单目标路径迁移/恢复通知（受 A1 规则 ③ intl+direct 抑制与 D11 30 分钟去重保护）。
+		// 1. 单目标路径迁移/恢复通知（受规则 ③ intl+direct 抑制与 30 分钟去重保护）。
 		for _, tr := range transitions {
 			if diag.Code == DiagIntlDirectRestricted &&
 				tr.Region == linkprobe.RegionIntl &&
@@ -662,7 +655,7 @@ func (s *Service) evaluateAndNotifyAfterProbe(ctx context.Context, probedPairs m
 			events = append(events, buildTargetNotifyEvent(tr, now))
 		}
 
-		// 2. 综合定位结论变化通知（D11：规则 ③ 不通知；首次 no_data/healthy 不通知）。
+		// 2. 综合定位结论变化通知（规则 ③ 不通知；首次 no_data/healthy 不通知）。
 		if diagChanged && diag.Code != DiagNoData && diag.Code != DiagIntlDirectRestricted {
 			shouldSendDiag := diag.Alert || (diag.Code == DiagHealthy && isAlertingDiagnosisCode(prevDiagCode))
 			if shouldSendDiag {
@@ -719,7 +712,7 @@ func (s *Service) buildTargetStatus(
 			ps.State = existing.ConfirmedState
 			ps.StateSince = existing.ConfirmedSince
 		} else {
-			// S3：尚无已持久化去抖状态时统一返回 unknown，避免绕过 AdvanceDebounceState 暴露未去抖 raw state。
+			// 尚无已持久化去抖状态时统一返回 unknown，避免绕过 AdvanceDebounceState 暴露未去抖 raw state。
 			ps.State = LinkPathStateUnknown
 		}
 		cp := ps

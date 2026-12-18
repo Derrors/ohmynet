@@ -1,4 +1,4 @@
-// Package zteont 实现中兴光猫（zte-ont-web）的严格只读白名单 HTTP 客户端与状态解析适配器（M5 D7/D8/§4）。
+// Package zteont 实现中兴光猫（zte-ont-web）的严格只读白名单 HTTP 客户端与状态解析适配器。
 package zteont
 
 import (
@@ -34,20 +34,20 @@ const (
 
 	defaultHTTPTimeout        = 8 * time.Second
 	maxResponseBytes          = 256 * 1024 // 单页响应体上限 256 KiB
-	defaultMaxSessionRequests = 10         // qa.md A1 #5：常规轮询单会话请求硬上限（含登出）
-	probeMaxSessionRequests   = 20         // qa.md A1 #5：首次试探单会话请求硬上限（含登出）
+	defaultMaxSessionRequests = 10         // 常规轮询单会话请求硬上限（含登出）
+	probeMaxSessionRequests   = 20         // 首次试探单会话请求硬上限（含登出）
 )
 
 var (
-	// ErrEndpointNotAllowed 表示尝试访问白名单之外的方法、路径或查询参数（M5 D7）。
+	// ErrEndpointNotAllowed 表示尝试访问白名单之外的方法、路径或查询参数。
 	ErrEndpointNotAllowed = errors.New("zte-ont endpoint is not in the read-only whitelist")
-	// ErrInvalidAddress 表示光猫管理地址不是合法的私网 IP 或 http(s)://<私网 IP>[:端口]（M5 §4.2）。
+	// ErrInvalidAddress 表示光猫管理地址不是合法的私网 IP 或 http(s)://<私网 IP>[:端口]。
 	ErrInvalidAddress = errors.New("invalid ONT management address")
-	// ErrCrossHostRedirect 表示光猫返回了指向其他主机/端口或非法源的重定向（M5 D7）。
+	// ErrCrossHostRedirect 表示光猫返回了指向其他主机/端口或非法源的重定向。
 	ErrCrossHostRedirect = errors.New("ONT cross-host redirect is forbidden")
-	// ErrDisallowedSameOriginRedirect 表示光猫返回了指向同源但不在只读白名单内路径的重定向（qa.md A4 #2，归类为 unsupported_firmware）。
+	// ErrDisallowedSameOriginRedirect 表示光猫返回了指向同源但不在只读白名单内路径的重定向（归类为 unsupported_firmware）。
 	ErrDisallowedSameOriginRedirect = errors.New("ONT same-origin redirect to non-whitelisted path is forbidden")
-	// ErrRequestBudgetExceeded 表示单次光猫会话请求数达到安全上限（qa.md A1 #5）。
+	// ErrRequestBudgetExceeded 表示单次光猫会话请求数达到安全上限。
 	ErrRequestBudgetExceeded = errors.New("ONT per-session request budget exceeded")
 )
 
@@ -94,7 +94,7 @@ var allowedGCHNextPages = map[string]bool{
 	"status_wan_if_t.gch":        true,
 }
 
-// allowedTemplateGCHNextPages 限定进入 /template.gch 后允许访问的 3 个只读状态子页（qa.md A6 #1）：
+// allowedTemplateGCHNextPages 限定进入 /template.gch 后允许访问的 3 个只读状态子页：
 // 仅允许 PON 光功率、IPv4 WAN 与 IPv6 WAN；禁止 status_dev_info_t.gch 及一切配置类页面。
 var allowedTemplateGCHNextPages = map[string]bool{
 	"pon_status_link_info_t.gch":       true,
@@ -102,7 +102,7 @@ var allowedTemplateGCHNextPages = map[string]bool{
 	"status_wanstatu_ipv6wansta_t.gch": true,
 }
 
-// allowedGCHLoginFormKeys 限定经典 .gch（含运营商定制 POST / 与 /login.gch）登录表单允许提交的字段集合（review-ont-5 #1）。
+// allowedGCHLoginFormKeys 限定经典 .gch（含运营商定制 POST / 与 /login.gch）登录表单允许提交的字段集合。
 var allowedGCHLoginFormKeys = map[string]bool{
 	"Frm_Logintoken":      true,
 	"Frm_Loginchecktoken": true,
@@ -131,9 +131,9 @@ var allowedLuaLogoutFormKeys = map[string]bool{
 }
 
 const (
-	// gchRootLogoutFormEncoded 为运营商定制 .gch 根路径登出固定表单载荷（review-ont-5 #1）。
+	// gchRootLogoutFormEncoded 为运营商定制 .gch 根路径登出固定表单载荷。
 	gchRootLogoutFormEncoded = "logout=1&menuSucc="
-	// gchStatusMenuFormEncoded 为只读「状态」一级菜单导航固定表单载荷（review-ont-5 #2，仅允许 status）。
+	// gchStatusMenuFormEncoded 为只读「状态」一级菜单导航固定表单载荷（仅允许 status）。
 	gchStatusMenuFormEncoded = "logout=&menuSucc=status"
 )
 
@@ -151,7 +151,7 @@ func gchStatusMenuForm() orderedForm {
 	}
 }
 
-// ValidateManagementAddress 严格校验光猫管理地址（M5 §4.2 / M5 review M5）：
+// ValidateManagementAddress 严格校验光猫管理地址（仅允许纯 HTTP + 私网 IP 字面量）：
 //   - 仅接受私网 IP 字面量（RFC 1918 IPv4 或 ULA IPv6）或 http(s)://<私网 IP>[:端口]；
 //   - 拒绝域名、带 zone 的 IPv6、回环、链路本地、多播、公网、CGNAT、fake-ip、userinfo、非根路径、query 或 fragment。
 func ValidateManagementAddress(raw string) (*url.URL, netip.Addr, error) {
@@ -167,7 +167,7 @@ func validateManagementAddress(raw string, allowLoopbackForTest bool) (*url.URL,
 		return nil, netip.Addr{}, fmt.Errorf("%w: whitespace is not allowed", ErrInvalidAddress)
 	}
 
-	// 支持裸 IP 字面量（自动补 http://），严格拒绝带 zone 的 IPv6（M5）。
+	// 支持裸 IP 字面量（自动补 http://），严格拒绝带 zone 的 IPv6。
 	if ip, err := netip.ParseAddr(trimmed); err == nil {
 		if ip.Zone() != "" {
 			return nil, netip.Addr{}, fmt.Errorf("%w: IPv6 zone identifier is forbidden", ErrInvalidAddress)
@@ -243,7 +243,7 @@ func isAllowedONTIP(ip netip.Addr, allowLoopbackForTest bool) bool {
 	return netx.IsPrivateIPv4(ip) || netx.IsULA(ip)
 }
 
-// ValidateRequestTarget 严格校验单次光猫 HTTP 请求的方法、路径与查询参数是否在白名单内（M5 D7 / S7）。
+// ValidateRequestTarget 严格校验单次光猫 HTTP 请求的方法、路径与查询参数是否在白名单内。
 // 绝不允许任何写配置、WLAN、备份/恢复、固件升级、重启、路径穿越或未知参数。
 func ValidateRequestTarget(method, pathWithQuery string) error {
 	m := strings.ToUpper(strings.TrimSpace(method))
@@ -307,7 +307,7 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 		return nil // GET 或 POST
 
 	case "/logout.gch":
-		// S7：与 qa.md 清单一致，收紧为仅允许 POST。
+		// 登出路径收紧为仅允许 POST。
 		if m != http.MethodPost {
 			return fmt.Errorf("%w: /logout.gch only allows POST", ErrEndpointNotAllowed)
 		}
@@ -317,7 +317,7 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 		return nil
 
 	case "/menu.gch":
-		// review-ont-5 #2：仅允许 POST，且 ValidatePostForm 进一步严格锁定为 logout=&menuSucc=status。
+		// 仅允许 POST，且 ValidatePostForm 进一步严格锁定为 logout=&menuSucc=status。
 		if m != http.MethodPost {
 			return fmt.Errorf("%w: /menu.gch only allows POST", ErrEndpointNotAllowed)
 		}
@@ -342,7 +342,7 @@ func ValidateRequestTarget(method, pathWithQuery string) error {
 	}
 }
 
-// ValidatePostForm 按表单内容严格校验所有 POST 端点（review-ont-5 #1/#2）：
+// ValidatePostForm 按表单内容严格校验所有 POST 端点：
 //   - POST /（无 query）：仅允许登出固定表单 `logout=1&menuSucc=`，或 `action=login` 的白名单登录表单（禁止 restartplug 等写操作）；
 //   - POST /menu.gch：仅允许固定表单 `logout=&menuSucc=status`（拒绝 network/security/manager/Register 等其他任何值）；
 //   - POST /login.gch：仅允许 `action=login` 的白名单登录表单；
@@ -493,7 +493,7 @@ type formField struct {
 	Value string
 }
 
-// orderedForm 严格按字段声明顺序编码表单，避免 url.Values.Encode() 字母序重排影响老式光猫解析（review-ont-3 #1）。
+// orderedForm 严格按字段声明顺序编码表单，避免 url.Values.Encode() 字母序重排影响老式光猫解析。
 type orderedForm []formField
 
 func (f orderedForm) Encode() string {
@@ -519,7 +519,7 @@ func isLogoutRequest(req *http.Request) bool {
 	return v
 }
 
-// isExactTemplateFrameTarget 按 qa.md A5 #1 严格校验是否为无 query、无 fragment、无路径穿越的 GET /template.gch。
+// isExactTemplateFrameTarget 严格校验是否为无 query、无 fragment、无路径穿越的 GET /template.gch。
 func isExactTemplateFrameTarget(method, rawTarget string) bool {
 	if !strings.EqualFold(strings.TrimSpace(method), http.MethodGet) {
 		return false
@@ -527,7 +527,7 @@ func isExactTemplateFrameTarget(method, rawTarget string) bool {
 	return strings.TrimSpace(rawTarget) == "/template.gch"
 }
 
-// parseExactGCHGetpageTarget 按 qa.md A6 #1 严格校验是否为 GET /getpage.gch?pid=1002&nextpage=<file>（仅允许这两个单值参数，禁止路径穿越/fragment）。
+// parseExactGCHGetpageTarget 严格校验是否为 GET /getpage.gch?pid=1002&nextpage=<file>（仅允许这两个单值参数，禁止路径穿越/fragment）。
 func parseExactGCHGetpageTarget(method, rawTarget string) (string, bool) {
 	if !strings.EqualFold(strings.TrimSpace(method), http.MethodGet) {
 		return "", false
@@ -555,7 +555,7 @@ func parseExactGCHGetpageTarget(method, rawTarget string) (string, bool) {
 	return np, true
 }
 
-// whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（M8 AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
+// whitelistedClient 是包内私有的光猫白名单 HTTP 客户端（AST 守卫确保所有 HTTP 调用仅通过本客户端发出）。
 type whitelistedClient struct {
 	baseURL       *url.URL
 	targetIP      netip.Addr
@@ -570,8 +570,8 @@ type whitelistedClient struct {
 	authenticated        bool
 	portalMenuSession    bool // 登录后返回一级门户菜单页时由 do() 内部置位
 	enteredMenuDirect200 bool // POST /menu.gch 直接返回 200（未跳 /unicom.html）时由 do() 内部置位
-	enteredUnicomFrame   bool // qa.md A5 #1：仅由 do() 在本次会话成功完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 后内部置位，绝不暴露给调用方传参
-	enteredTemplateFrame bool // qa.md A6 #1：仅由 do() 在本次会话成功完成 GET /template.gch (200) 后内部置位，登出时清除
+	enteredUnicomFrame   bool // 仅由 do() 在本次会话成功完成 POST /menu.gch -> 302 -> GET /unicom.html (200) 后内部置位，绝不暴露给调用方传参
+	enteredTemplateFrame bool // 仅由 do() 在本次会话成功完成 GET /template.gch (200) 后内部置位，登出时清除
 	lastRefererPath      string
 	stats                map[string]*adapter.EndpointCallStat
 }
@@ -635,7 +635,7 @@ func newWhitelistedClient(
 			return nil
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// qa.md A5 #3：登出 POST 收到 3xx 时不再跟进，视为登出已提交并交由调用侧记录无值诊断头。
+			// 登出 POST 收到 3xx 时不再跟进，视为登出已提交并交由调用侧记录无值诊断头。
 			if len(via) > 0 && isLogoutRequest(via[0]) {
 				return http.ErrUseLastResponse
 			}
@@ -690,7 +690,7 @@ func newWhitelistedClient(
 	return wc, nil
 }
 
-// isAllowedMenuUnicomRedirect 按 qa.md A4 #1 严格校验：仅当 POST /menu.gch 返回同源 HTTP 302 且
+// isAllowedMenuUnicomRedirect 严格校验：仅当 POST /menu.gch 返回同源 HTTP 302 且
 // Location 恰好为 /unicom.html（不带任何 query 或 fragment）时才允许跟进 GET /unicom.html；
 // 不允许单独直接 GET /unicom.html，也不允许从其他来源或非 302 跳转到 /unicom.html。
 func isAllowedMenuUnicomRedirect(req *http.Request, via []*http.Request) bool {
@@ -971,15 +971,15 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 
 	switch {
 	case isTemplateFrameReq:
-		// qa.md A5 #1-#2：/template.gch 仅在本次会话已由客户端内部完成 POST /menu.gch -> 302 -> GET /unicom.html 后允许请求。
+		// /template.gch 仅在本次会话已由客户端内部完成 POST /menu.gch -> 302 -> GET /unicom.html 后允许请求。
 		if !c.hasEnteredUnicomFrame() {
 			return nil, fmt.Errorf("%w: /template.gch requires prior menu.gch -> 302 -> /unicom.html in this session", ErrEndpointNotAllowed)
 		}
 	case isGetpageReq:
-		// qa.md A6 #1：精确门控 /getpage.gch?pid=1002&nextpage=<file> 的会话顺序与允许清单。
+		// 精确门控 /getpage.gch?pid=1002&nextpage=<file> 的会话顺序与允许清单。
 		if c.hasEnteredTemplateFrame() {
 			if !allowedTemplateGCHNextPages[getpageNextPage] {
-				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q is not in A6 template status whitelist", ErrEndpointNotAllowed, getpageNextPage)
+				return nil, fmt.Errorf("%w: /getpage.gch nextpage %q is not in allowed status template whitelist", ErrEndpointNotAllowed, getpageNextPage)
 			}
 			requireTemplateReferer = true
 		} else {
@@ -1021,7 +1021,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		}
 	}
 
-	// review-ont-5 #1/#2：对所有 POST 端点按表单内容严格校验（区分 POST / 登录与登出，锁定 POST /menu.gch 仅允许 status）。
+	// 对所有 POST 端点按表单内容严格校验（区分 POST / 登录与登出，锁定 POST /menu.gch 仅允许 status）。
 	if strings.EqualFold(method, http.MethodPost) {
 		if err := ValidatePostForm(pathWithQuery, encoded); err != nil {
 			return nil, err
@@ -1034,7 +1034,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	fullURL := c.baseURL.ResolveReference(ref)
 
-	// D7：最终 req.URL 发出前再次校验同源与白名单端点，防止任何拼接绕过。
+	// 最终 req.URL 发出前再次校验同源与白名单端点，防止任何拼接绕过。
 	if !sameOrigin(c.baseURL, fullURL) {
 		return nil, ErrCrossHostRedirect
 	}
@@ -1096,7 +1096,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	if hasForm {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	// review-ont-3 #1：POST 请求默认附带同源 Origin 与 Referer（ZTE cspd/mini_httpd 对 POST 执行同源 Referer CSRF 校验）。
+	// POST 请求默认附带同源 Origin 与 Referer（ZTE cspd/mini_httpd 对 POST 执行同源 Referer CSRF 校验）。
 	if strings.EqualFold(method, http.MethodPost) {
 		if origin := c.originHeader(); origin != "" {
 			req.Header.Set("Origin", origin)
@@ -1106,17 +1106,17 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		}
 	} else if strings.EqualFold(method, http.MethodGet) {
 		if isTemplateFrameReq {
-			// qa.md A5 #1：GET /template.gch 必须带同源 Referer: .../unicom.html。
+			// GET /template.gch 必须带同源 Referer: .../unicom.html。
 			if referer := c.refererHeader("/unicom.html"); referer != "" {
 				req.Header.Set("Referer", referer)
 			}
 		} else if requireTemplateReferer {
-			// qa.md A6 #1：template.gch 子页默认附带同源 Referer: <origin>/template.gch。
+			// template.gch 子页默认附带同源 Referer: <origin>/template.gch。
 			if referer := c.refererHeader("/template.gch"); referer != "" {
 				req.Header.Set("Referer", referer)
 			}
 		} else if authed, refPath := c.authReferer(); authed {
-			// review-ont-5 #3：已登录状态下的 GET 默认附带同源 Referer。
+			// 已登录状态下的 GET 默认附带同源 Referer。
 			if referer := c.refererHeader(refPath); referer != "" {
 				req.Header.Set("Referer", referer)
 			}
@@ -1126,7 +1126,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 		req.Header.Set(k, v)
 	}
 
-	// qa.md A5 #1 & A6 #1：最终发送前强制校验 Referer（防止调用方覆盖或清空）。
+	// 最终发送前强制校验 Referer（防止调用方覆盖或清空）。
 	if isTemplateFrameReq {
 		wantRef := c.refererHeader("/unicom.html")
 		if wantRef == "" || req.Header.Get("Referer") != wantRef {
@@ -1179,7 +1179,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 			}
 		}
 		c.recordStat(stoppedMethod, stoppedStatTarget, statusCode)
-		// qa.md A5 #3：所有被中止的重定向（包括跨主机、非白名单同源及预算用尽）统一落盘无值 0600 诊断头。
+		// 所有被中止的重定向（包括跨主机、非白名单同源及预算用尽）统一落盘无值 0600 诊断头。
 		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 && c.captureDir != "" {
 			c.writeBlockedRedirectCapture(stoppedMethod, stoppedTarget, resp, stopReasonForRedirectErr(err))
 		}
@@ -1206,7 +1206,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// qa.md A5 #3：登出 POST 收到 3xx 时 CheckRedirect 返回 http.ErrUseLastResponse 不再跟进，
+	// 登出 POST 收到 3xx 时 CheckRedirect 返回 http.ErrUseLastResponse 不再跟进，
 	// 视为登出已提交并写入无值 0600 诊断头（状态码、Set-Cookie 计数、是否同源、重定向路径、query 键名）。
 	if isLogout && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		c.recordStat(method, statTarget, resp.StatusCode)
@@ -1265,9 +1265,9 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 
 	// 内部会话状态推进（严格只在 do() 内部依据实际响应置位，绝不接受调用方传参）：
 	//  - POST / 返回一级门户菜单页时标记 portalMenuSession；
-	//  - POST /menu.gch (logout=&menuSucc=status) -> 302 -> GET /unicom.html (200) 时置位 enteredUnicomFrame（qa.md A5 #1）；
+	//  - POST /menu.gch (logout=&menuSucc=status) -> 302 -> GET /unicom.html (200) 时置位 enteredUnicomFrame；
 	//  - POST /menu.gch 直接返回 200（非 unicom 框架）时置位 enteredMenuDirect200；
-	//  - GET /template.gch 返回 200（无重定向）时置位 enteredTemplateFrame（qa.md A6 #1）。
+	//  - GET /template.gch 返回 200（无重定向）时置位 enteredTemplateFrame。
 	if strings.EqualFold(method, http.MethodPost) && !isLogout && finalTarget == "/" && !redirected && resp.StatusCode == http.StatusOK && isGCHStatusMenuPortal(data) {
 		c.mu.Lock()
 		c.portalMenuSession = true
@@ -1322,7 +1322,7 @@ func (c *whitelistedClient) do(ctx context.Context, method, pathWithQuery string
 	}, nil
 }
 
-// writeBlockedRedirectCapture 在重定向被中止时（跨主机、非白名单同源、预算用尽或登出 3xx 不跟进，qa.md A1 #6 / A5 #3），
+// writeBlockedRedirectCapture 在重定向被中止时（跨主机、非白名单同源、预算用尽或登出 3xx 不跟进），
 // 仅在本地 captureDir 开启时记录 0600 无值诊断头（状态码、Set-Cookie 计数、是否同源、重定向路径与参数名，绝不记录外域主机、Cookie 或 query 值）。
 func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, resp *http.Response, stopReason string) {
 	dir := strings.TrimSpace(c.captureDir)
@@ -1398,7 +1398,7 @@ func (c *whitelistedClient) writeBlockedRedirectCapture(method, target string, r
 	}
 }
 
-// writeScrubbedCapture 按 qa.md A1 #3 与 A2/A3 将光猫响应体先在内存中脱敏再以 0600 写入本地临时目录（0700）。
+// writeScrubbedCapture 将光猫响应体先在内存中脱敏再以 0600 写入本地临时目录（0700）。
 // 仅记录布尔与计数诊断元信息，绝不记录请求体、凭据、Cookie 名/值、Location URL 或 Set-Cookie 头。
 func (c *whitelistedClient) writeScrubbedCapture(method, target string, statusCode int, contentType string, redirected, hasSessionCookie bool, setCookieCount int, hasLocationHeader bool, rawBody []byte) {
 	dir := strings.TrimSpace(c.captureDir)

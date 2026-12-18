@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	// UpdaterUserAgent 为向 GitHub 发起检查与下载时使用的通用 User-Agent，不携带任何本机信息（M8 §5.3）。
+	// UpdaterUserAgent 为向 GitHub 发起检查与下载时使用的通用 User-Agent，不携带任何本机信息。
 	UpdaterUserAgent = "ohmynet-updater/1"
 
 	defaultGitHubAPIBase     = "https://api.github.com"
@@ -38,7 +38,7 @@ var (
 	ErrUpdateInProgress   = errors.New("another ohmynet update apply is already in progress")
 )
 
-// Updater 封装签名自更新的 check / apply / status / run 核心流程（M8 D4）。
+// Updater 封装签名自更新的 check / apply / status / run 核心流程。
 type Updater struct {
 	CurrentVersion         string
 	CurrentTrafficDBSchema int
@@ -254,7 +254,7 @@ func (u *Updater) normalize() {
 }
 
 // buildDownloadHTTPClient 通过 netx.NewSystemHTTPClient 构造遵循系统路由、不绑定物理网卡、
-// 并在每一跳重定向校验域名白名单的出站 HTTP 客户端（M8 §5.3）。
+// 并在每一跳重定向校验域名白名单的出站 HTTP 客户端。
 func (u *Updater) buildDownloadHTTPClient() *http.Client {
 	validateFn := u.ValidateURLFn
 	if validateFn == nil {
@@ -324,7 +324,7 @@ func ReadOnlyStatus(dataDir, envFile string) StatusSummary {
 	return summary
 }
 
-// Status 检查运行权限与环境后返回当前更新状态（M8 §5.1 / §5.2）。
+// Status 检查运行权限与环境后返回当前更新状态。
 func (u *Updater) Status() (*StatusSummary, error) {
 	if err := u.checkEnvironment(false); err != nil {
 		return nil, err
@@ -388,7 +388,7 @@ func (u *Updater) Check(ctx context.Context, opts CheckOptions) (*StatusFile, er
 	return &st, nil
 }
 
-// Run 供 systemd timer 调用，按 OHMYNET_UPDATE_POLICY（off / check / auto）执行检查或自动安装（M8 §5.1）。
+// Run 供 systemd timer 调用，按 OHMYNET_UPDATE_POLICY（off / check / auto）执行检查或自动安装。
 func (u *Updater) Run(ctx context.Context) (*StatusFile, error) {
 	if err := u.checkEnvironment(false); err != nil {
 		return nil, err
@@ -419,7 +419,7 @@ func (u *Updater) Run(ctx context.Context) (*StatusFile, error) {
 	}
 }
 
-// Apply 执行完整的 7 步签名自更新流程，包含并发锁、降级守卫、数据快照、原子替换、60 秒健康检查与自动回滚（M8 §5.4–§5.6）。
+// Apply 执行完整的 7 步签名自更新流程，包含并发锁、降级守卫、数据快照、原子替换、60 秒健康检查与自动回滚。
 func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	if err := u.checkEnvironment(true); err != nil {
 		return nil, err
@@ -448,7 +448,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		}
 	}
 
-	// 开发构建禁止自动比较，apply 必须显式指定 --version（qa.md Q2）。
+	// 开发构建禁止自动比较，apply 必须显式指定 --version。
 	if !semver.IsValid(u.CurrentVersion) && strings.TrimSpace(opts.Version) == "" {
 		return nil, fmt.Errorf("current version %q is a development build; pass --version explicitly to apply", u.CurrentVersion)
 	}
@@ -467,7 +467,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 		return nil, err
 	}
 
-	// 3. 检测当前数据结构版本（取运行中二进制内置 schema 与数据目录实测 schema 的较高值）并执行升降级守卫（M8 §5.5）。
+	// 3. 检测当前数据结构版本（取运行中二进制内置 schema 与数据目录实测 schema 的较高值）并执行升降级守卫。
 	liveTrafficSchema, livePBMig, err := ReadDataDirSchema(u.DataDir)
 	if err != nil {
 		return nil, err
@@ -616,7 +616,7 @@ func (u *Updater) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, e
 	}
 
 	// 6. 创建升级前快照（含 WAL checkpoint 与磁盘空间检查；保护 opts.RestoreSnapshot 避免被清理；失败时中止并恢复原服务状态）。
-	snap, err := createSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
+	snap, err := CreateSnapshotLocked(ctx, u.DataDir, u.CurrentVersion, u.Now(), u.FreeSpaceFn, opts.RestoreSnapshot)
 	if err != nil {
 		_ = restoreServiceState()
 		u.recordApplyOutcome(u.CurrentVersion, manifest.Version, "", ApplyResultError, err.Error(), sourceLabel)

@@ -44,7 +44,7 @@ const (
 	DefaultRenewBefore = 30 * 24 * time.Hour
 	// DefaultRenewCheckInterval 默认每 12 小时巡检一次待续签证书。
 	DefaultRenewCheckInterval = 12 * time.Hour
-	// DefaultInitialRenewDelay 默认服务启动后首次续签检查的延迟时长（1 分钟，M5）。
+	// DefaultInitialRenewDelay 默认服务启动后首次续签检查的延迟时长（1 分钟）。
 	DefaultInitialRenewDelay = 1 * time.Minute
 	// DefaultPlanTTL 默认预览 Plan 有效期。
 	DefaultPlanTTL = 10 * time.Minute
@@ -58,14 +58,14 @@ const (
 	// EnvCertExportRoot 指定允许导出证书文件的根目录；未设置时禁用文件导出。
 	EnvCertExportRoot = "OHMYNET_CERT_EXPORT_ROOT"
 
-	// 结构化告警码（M13 / R3：由前端按当前语言环境翻译）。
+	// 结构化告警码（由前端按当前语言环境翻译）。
 	WarnLEProductionRateLimit = "acme.le_production_rate_limit"
 	WarnExportRootNotSet      = "acme.export_root_not_set"
 	WarnIngressReloadFailed   = "acme.ingress_reload_failed"
 	WarnExportFailed          = "acme.export_failed"
 )
 
-// WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，M13）。
+// WarningItem 表示 ACME 签发预览中的结构化告警（告警码 + 参数，由前端按语言环境翻译）。
 type WarningItem struct {
 	Code   string         `json:"code"`
 	Params map[string]any `json:"params,omitempty"`
@@ -88,7 +88,7 @@ var (
 	ErrNotFound = errors.New("acme resource not found")
 	// ErrConflict 表示存在唯一性冲突或对象被外部模块拥有/锁定。
 	ErrConflict = errors.New("acme resource conflict")
-	// ErrOwnerConflict 表示操作对象属于其他所有者，拒绝越权覆盖或删除（M3d §3）。
+	// ErrOwnerConflict 表示操作对象属于其他所有者，拒绝越权覆盖或删除。
 	ErrOwnerConflict = errors.New("acme certificate owned by another owner")
 	// ErrInvalidInput 表示输入参数不合法。
 	ErrInvalidInput = errors.New("invalid acme input")
@@ -155,7 +155,7 @@ type CertificateDTO struct {
 	ExportDir            string        `json:"export_dir,omitempty"`
 	OwnedBy              string        `json:"owned_by,omitempty"`
 	IngressRoutes        []string      `json:"ingress_routes,omitempty"`          // 当前引用/匹配此证书的 ingress 路由主机名提示
-	EffectiveOnNextIssue bool          `json:"effective_on_next_issue,omitempty"` // R2：配置变更将在下次签发时生效的提示标志
+	EffectiveOnNextIssue bool          `json:"effective_on_next_issue,omitempty"` // 配置变更将在下次签发时生效的提示标志
 	Warnings             []WarningItem `json:"warnings,omitempty"`                // 更新后的附加告警（例如 ingress 热重载失败）
 	Created              string        `json:"created"`
 	Updated              string        `json:"updated"`
@@ -168,7 +168,7 @@ type DeleteCertificateResult struct {
 }
 
 // CertificateInput 为创建/更新证书配置的请求体。
-// ExportDir 使用指针以支持部分更新语义（省略字段时保留原值，显式传 "" 时清空，S8）。
+// ExportDir 使用指针以支持部分更新语义（省略字段时保留原值，显式传 "" 时清空）。
 type CertificateInput struct {
 	Domains       []string `json:"domains"`
 	AccountID     string   `json:"account"`
@@ -196,7 +196,7 @@ type IssuePreviewResponse struct {
 	Plan             any           `json:"plan"`
 }
 
-// DirectoryURLForCA 根据 CA 类型规范化并校验 ACME directory URL（S5：自定义 CA 仅允许 https 且规范化 URL）。
+// DirectoryURLForCA 根据 CA 类型规范化并校验 ACME directory URL（自定义 CA 仅允许 https 且规范化 URL）。
 func DirectoryURLForCA(ca, customURL string) (string, string, error) {
 	normCA := strings.ToLower(strings.TrimSpace(ca))
 	switch normCA {
@@ -375,7 +375,7 @@ func ParseLeafDNSNames(certPEM []byte) ([]string, error) {
 	return cert.DNSNames, nil
 }
 
-// CertCoversAllDomains 判断叶子证书的 DNS SAN 是否完整覆盖期望域名列表中的每一项（R2）。
+// CertCoversAllDomains 判断叶子证书的 DNS SAN 是否完整覆盖期望域名列表中的每一项。
 func CertCoversAllDomains(certPEM []byte, domains []string) bool {
 	if len(certPEM) == 0 || len(domains) == 0 {
 		return false

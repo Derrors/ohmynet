@@ -1318,7 +1318,7 @@ export function ProxyConsolePage() {
         </TabsContent>
       </Tabs>
 
-      {/* 关闭全部连接二次确认弹窗（§5） */}
+      {/* 关闭全部连接二次确认弹窗 */}
       <AlertDialog open={closeAllOpen} onOpenChange={setCloseAllOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>

@@ -10,27 +10,27 @@ import (
 )
 
 const (
-	// PortMappingSettingsKey 为 UPnP 端口映射全局开关与租期设置的持久化键（M6b D6）。
+	// PortMappingSettingsKey 为 UPnP 端口映射全局开关与租期设置的持久化键。
 	PortMappingSettingsKey = "ohmynet.device.port_mapping"
 
-	// DefaultPortMappingLeaseSeconds 为端口映射默认有限租期（D4：3600 秒）。
+	// DefaultPortMappingLeaseSeconds 为端口映射默认有限租期（3600 秒）。
 	DefaultPortMappingLeaseSeconds = 3600
-	// MinPortMappingLeaseSeconds 为允许配置的最小有限租期（D4：1800 秒）。
+	// MinPortMappingLeaseSeconds 为允许配置的最小有限租期（1800 秒）。
 	MinPortMappingLeaseSeconds = 1800
-	// MaxPortMappingLeaseSeconds 为允许配置的最大有限租期（D4：86400 秒）。
+	// MaxPortMappingLeaseSeconds 为允许配置的最大有限租期（86400 秒）。
 	MaxPortMappingLeaseSeconds = 86400
 )
 
 var (
-	// ErrPortMappingDisabled 表示 UPnP 端口映射全局开关已关闭（D6）。
+	// ErrPortMappingDisabled 表示 UPnP 端口映射全局开关已关闭。
 	ErrPortMappingDisabled = errors.New("UPnP port mapping is disabled")
-	// ErrOrphanScanRateLimited 表示手动孤儿扫描触发过于频繁（§4：每 10 分钟最多一次）。
+	// ErrOrphanScanRateLimited 表示手动孤儿扫描触发过于频繁（每 10 分钟最多一次）。
 	ErrOrphanScanRateLimited = errors.New("port mapping orphan scan is rate limited (at most once every 10 minutes)")
-	// ErrConfirmRequired 表示开启 UPnP 端口映射全局开关时必须显式传 confirm=true（§4 / D6）。
+	// ErrConfirmRequired 表示开启 UPnP 端口映射全局开关时必须显式传 confirm=true。
 	ErrConfirmRequired = errors.New("enabling UPnP port mapping requires explicit confirm=true")
 )
 
-// PortMappingSettings 描述 UPnP 端口映射全局配置（M6b D4 / D6）。
+// PortMappingSettings 描述 UPnP 端口映射全局配置。
 type PortMappingSettings struct {
 	Enabled      bool `json:"enabled"`
 	LeaseSeconds int  `json:"lease_seconds"`
@@ -69,12 +69,12 @@ func (s *Service) GetPortMappingSettings() PortMappingSettings {
 	return normalizePortMappingSettings(cfg)
 }
 
-// IsPortMappingEnabled 返回当前全局 UPnP 端口映射开关状态（供 upnpigd.Client 第二道防线实时查询，D6）。
+// IsPortMappingEnabled 返回当前全局 UPnP 端口映射开关状态（供 upnpigd.Client 第二道防线实时查询）。
 func (s *Service) IsPortMappingEnabled() bool {
 	return s.GetPortMappingSettings().Enabled
 }
 
-// UpdatePortMappingSettings 校验并持久化 UPnP 端口映射开关与租期，并写入审计日志（D6 / §4）。
+// UpdatePortMappingSettings 校验并持久化 UPnP 端口映射开关与租期，并写入审计日志。
 // 当开关从关闭变为开启时，必须显式传入 confirm=true。
 func (s *Service) UpdatePortMappingSettings(ctx context.Context, actor, ip string, in PortMappingSettingsUpdateInput) (PortMappingSettings, error) {
 	s.writeMu.Lock()

@@ -4,9 +4,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "tools/mock-mihomo"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "tools/mock-mihomo"))
 }

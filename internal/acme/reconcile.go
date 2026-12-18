@@ -46,7 +46,7 @@ func (s *Service) PreviewIssue(ctx context.Context, certID string) (*IssuePrevie
 	return pending.preview, nil
 }
 
-// ApplyIssue 执行已预览的证书签发 Plan；M11：必须携带非空且有效的 plan_id，禁止跳过预览直接签发。
+// ApplyIssue 执行已预览的证书签发 Plan；必须携带非空且有效的 plan_id，禁止跳过预览直接签发。
 func (s *Service) ApplyIssue(ctx context.Context, actor, _ /*ip*/, certID, planID string) (*reconcile.Result, error) {
 	if strings.TrimSpace(planID) == "" {
 		return nil, fmt.Errorf("%w: plan_id is required; preview issuance first", ErrInvalidInput)
@@ -58,7 +58,7 @@ func (s *Service) ApplyIssue(ctx context.Context, actor, _ /*ip*/, certID, planI
 	return s.reconciler.Execute(ctx, actor, p.plan)
 }
 
-// RenewNow 立即续签指定证书（无需事先预览，仅供 /renew 接口使用；M11）。
+// RenewNow 立即续签指定证书（无需事先预览，仅供 /renew 接口使用）。
 func (s *Service) RenewNow(ctx context.Context, actor, _ /*ip*/, certID string) (*reconcile.Result, error) {
 	p, err := s.buildIssuePlan(ctx, strings.TrimSpace(certID))
 	if err != nil {
@@ -168,7 +168,7 @@ func (s *Service) buildIssuePlan(ctx context.Context, certID string) (*pendingIs
 
 // ApplyChange 实现 reconcile.Module：执行真正的 DNS-01 签发、落库、热更新 ingress 与文件导出；
 // 同时支持外部所有者（owned_by 非空，如 Exposure 聚合 Plan）的幂等创建签发与删除。
-// M9：使用两级证书锁（issueLock 串行化签发，recordLock 保护短事务读改写）并在写入前重新读取最新记录，
+// 使用两级证书锁（issueLock 串行化签发，recordLock 保护短事务读改写）并在写入前重新读取最新记录，
 // 防止覆盖签发期间并发发生的 export_dir/deploy_ingress 修改，或在证书已被删除时产生孤儿私钥；
 // 若由 system:scheduler 发起，在锁内重检续签资格避免重复签发。
 func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) error {
@@ -191,7 +191,7 @@ func (s *Service) ApplyChange(ctx context.Context, change reconcile.Change) erro
 }
 
 // RevertChange 实现 reconcile.Module：
-// - 对于外部所有者（Exposure）新建并签发的 owned 证书（Reversible=true），回滚时删除该 owned 证书及私钥并重载 ingress（M3d §4.3）；
+// - 对于外部所有者（Exposure）新建并签发的 owned 证书（Reversible=true），回滚时删除该 owned 证书及私钥并重载 ingress；
 // - 手动证书签发或删除不可自动回滚，返回明确错误。
 func (s *Service) RevertChange(ctx context.Context, change reconcile.Change) error {
 	if handled, err := s.revertOwnedChangeIfApplicable(ctx, change); handled {

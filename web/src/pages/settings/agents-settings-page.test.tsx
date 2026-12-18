@@ -56,7 +56,7 @@ const SAMPLE_AGENTS: AgentDTO[] = [
     status: "online",
     last_seen: "2026-12-11T09:00:00Z",
     version: "v0.1.0",
-    frp_version: "0.71.1",
+    frp_version: "0.72.0",
     public_ips: { ipv4: ["203.0.113.10"], ipv4_available: true, ipv6_available: false },
     allow_private_probe_targets: true,
     self_addr_configured: false,
@@ -217,7 +217,7 @@ describe("AgentsSettingsPage", () => {
     expect(screen.getByText("指纹不符")).toBeTruthy();
     expect(screen.getByText("认证失败")).toBeTruthy();
 
-    // Q1 #4 CA rotation notice, M2 container missing --self-addr warning & private probe test-mode warning
+    // CA rotation notice, container missing --self-addr warning & private probe test-mode warning
     expect(
       screen.getByText(/agent 的 frps 证书已更换/),
     ).toBeTruthy();
@@ -227,7 +227,7 @@ describe("AgentsSettingsPage", () => {
       screen.getByText(/容器内且未配置 --self-addr/),
     ).toBeTruthy();
 
-    // Q2 #4 metrics scope note & online proxy row (selectedAgent updates in effect)
+    // Metrics scope note & online proxy row (selectedAgent updates in effect)
     expect(
       await screen.findByText(/今日累计（自 agent 进程启动以来/),
     ).toBeTruthy();
@@ -289,7 +289,7 @@ describe("AgentsSettingsPage", () => {
     expect(screen.queryByRole("button", { name: "保存并预览应用" })).toBeNull();
   });
 
-  it("renders structured expected and actual SPKI fields on fingerprint_mismatch (S8)", async () => {
+  it("renders structured expected and actual SPKI fields on fingerprint_mismatch", async () => {
     mockRole("admin");
     vi.spyOn(agentApi, "list").mockResolvedValue({ items: [] });
     vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });

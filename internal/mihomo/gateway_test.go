@@ -161,8 +161,8 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 	inst, err := svc.CreateInstance(context.Background(), "admin", "127.0.0.1", mihomo.InstanceInput{
 		Name:          "home",
 		ControllerURL: fakeCtrl.URL,
-		Secret:        mihomo.StringOpt(secMeta.ID),
-		ConfigPath:    mihomo.StringOpt("/etc/mihomo/private.yaml"),
+		Secret:        mihomo.OptionalString{Set: true, Value: secMeta.ID},
+		ConfigPath:    mihomo.OptionalString{Set: true, Value: "/etc/mihomo/private.yaml"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +264,7 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 		}
 	}
 
-	// 6. M1：禁用实例后，所有 gateway 接口必须返回 409 且不向 controller 发任何请求。
+	// 6. 禁用实例后，所有 gateway 接口必须返回 409 且不向 controller 发任何请求。
 	disabled := false
 	if _, err := svc.UpdateInstance(context.Background(), "admin", "127.0.0.1", inst.ID, mihomo.InstanceInput{
 		Enabled: &disabled,
@@ -354,8 +354,15 @@ func TestGatewaySingleflightInvalidationRaceAndFixed502Message(t *testing.T) {
 		}()
 	}
 	<-entered
-	// 给其余协程进入 singleflight 等待的机会
-	time.Sleep(30 * time.Millisecond)
+	// 确定性等待其余 4 个并发协程全部加入 singleflight 等待
+	sfDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sfDeadline) && svc.GatewayInflightWaiters(inst.ID, "proxies") < 4 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := svc.GatewayInflightWaiters(inst.ID, "proxies"); got != 4 {
+		close(gate)
+		t.Fatalf("expected 4 singleflight waiters, got %d", got)
+	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected concurrent misses coalesced to 1 upstream call, got %d", hits.Load())
 	}

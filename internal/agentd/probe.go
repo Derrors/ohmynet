@@ -24,7 +24,7 @@ import (
 
 const defaultMaxProbeConcurrency = 8
 
-// Prober 实现 agent 侧入站可达性探测（§4.1），含严格目标地址过滤、防 SSRF/扫描器防护与地址族检测。
+// Prober 实现 agent 侧入站可达性探测，含严格目标地址过滤、防 SSRF/扫描器防护与地址族检测。
 type Prober struct {
 	allowPrivateTargets bool
 	frps                *FRPSManager
@@ -42,8 +42,8 @@ type ProberConfig struct {
 	AllowPrivateTargets bool
 	FRPS                *FRPSManager
 	Logger              *slog.Logger
-	SelfAddrs           []netip.Addr // M2: 通过 --self-addr 显式声明的宿主机公网/自身地址
-	MaxConcurrency      int          // M3: 并发探测上限（默认 8，保证 16 目标不超过 handler 超时）
+	SelfAddrs           []netip.Addr // 通过 --self-addr 显式声明的宿主机公网/自身地址
+	MaxConcurrency      int          // 并发探测上限（默认 8，保证 16 目标不超过 handler 超时）
 	OwnIPsFn            func() []netip.Addr
 	HasFamilyFn         func(ipv6 bool) bool
 }
@@ -105,7 +105,7 @@ func NewProber(cfg ProberConfig) *Prober {
 	}
 }
 
-// effectiveOwnIPs 合并网卡检测到的本机地址与通过 --self-addr 显式声明的自身地址（M2）。
+// effectiveOwnIPs 合并网卡检测到的本机地址与通过 --self-addr 显式声明的自身地址。
 func (p *Prober) effectiveOwnIPs() []netip.Addr {
 	hostIPs := p.ownIPsFn()
 	out := make([]netip.Addr, 0, len(hostIPs)+len(p.selfAddrs))
@@ -164,7 +164,7 @@ func (p *Prober) PublicIPs() agentproto.PublicIPInfo {
 	return info
 }
 
-// Probe 执行批量目标探测（最多 16 个目标、有界并发、单目标超时上限 5s、总超时后剩余目标标为 skipped，M3）。
+// Probe 执行批量目标探测（最多 16 个目标、有界并发、单目标超时上限 5s、总超时后剩余目标标为 skipped）。
 func (p *Prober) Probe(ctx context.Context, req agentproto.ProbeRequest) (*agentproto.ProbeResponse, error) {
 	if len(req.Targets) == 0 {
 		return nil, errors.New("at least one probe target is required")
@@ -318,7 +318,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 		if ctx.Err() != nil && (parentCutShort || errors.Is(ctx.Err(), context.Canceled)) {
 			return true
 		}
-		// M3-r: 当有效截止时间来自父 ctx（如 nonce 读取将 socket 截止时间设为 parentDL）时，
+		// 当有效截止时间来自父 ctx（如 nonce 读取将 socket 截止时间设为 parentDL）时，
 		// netpoll 到期唤醒读操作时 ctx.Err() 可能尚未写入，只要单调时钟已到达 parentDL 即判为 skipped。
 		return parentCutShort && !time.Now().Before(parentDL)
 	}
@@ -351,7 +351,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 			res.Error = "port is not currently listened on by embedded frps"
 			return res
 		}
-		// S5: --frps-bind-addr 为具体地址时直接拨实际监听地址；仅未指定地址（0.0.0.0 / ::）回退到回环。
+		// --frps-bind-addr 为具体地址时直接拨实际监听地址；仅未指定地址（0.0.0.0 / ::）回退到回环。
 		dialHost := "127.0.0.1"
 		dialNet := "tcp4"
 		if bindIP, err := netip.ParseAddr(strings.Trim(p.frps.BindAddr(), "[]")); err == nil {
@@ -452,7 +452,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 			return res
 
 		case agentproto.ProbeModeNonce:
-			// 只读不写（不发送任何应用层字节，§4.1 / §4.2）；同时感知父 context 截止时间（M3 / M3-r）。
+			// 只读不写（不发送任何应用层字节）；同时感知父 context 截止时间。
 			readDL := targetDeadline
 			if parentCutShort {
 				readDL = parentDL
@@ -487,7 +487,7 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 					res.NonceMatched = &matched
 				}
 			} else {
-				// M6: 非协议前缀的任意 banner 绝不回传，仅标记 open + nonce_matched=false。
+				// 非协议前缀的任意 banner 绝不回传，仅标记 open + nonce_matched=false。
 				matched := false
 				res.Nonce = ""
 				res.NonceMatched = &matched

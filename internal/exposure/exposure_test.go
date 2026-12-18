@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +23,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestServiceCRUDValidationAndExposureReplanFlag 验证 §2.1 / A4：
+// TestServiceCRUDValidationAndExposureReplanFlag 验证：
 // - Service 唯一名、删除被引用 Service 返回 409 ReferenceError；
 // - 修改 Service 将 active 暴露置为 pending (needs_replan=service_changed)，draft/disabled 不变，且记录审计；
 // - passthrough 引用的 Service 禁止从 https 改为 http；
@@ -122,7 +121,7 @@ func TestServiceCRUDValidationAndExposureReplanFlag(t *testing.T) {
 		t.Fatalf("expected ReferenceError with 2 references, got: %v", delErr)
 	}
 
-	// 修改 Service（A4）：active 变为 pending + needs_replan=service_changed，draft 保持 draft
+	// 修改 Service：active 变为 pending + needs_replan=service_changed，draft 保持 draft
 	if _, err := env.expSvc.UpdateService(ctx, "admin", "127.0.0.1", svc.ID, exposure.ServiceInput{
 		Name:   "immich",
 		Scheme: "http",
@@ -166,7 +165,7 @@ func TestServiceCRUDValidationAndExposureReplanFlag(t *testing.T) {
 	}
 }
 
-// TestIllegalCombinationsAndZoneValidation 验证 §2.2 / §2.3 / §9 #3 / A1 非法组合一律拒绝。
+// TestIllegalCombinationsAndZoneValidation 验证非法的策略/TLS/访问控制组合与 zone 校验一律拒绝。
 func TestIllegalCombinationsAndZoneValidation(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
@@ -278,7 +277,7 @@ func TestIllegalCombinationsAndZoneValidation(t *testing.T) {
 	}
 }
 
-// TestThreeManualConflictsReturn409WithoutWriting 验证 §4.2 / §9 #2：
+// TestThreeManualConflictsReturn409WithoutWriting 验证：
 // 手动 ingress 路由、手动 DNS 记录、同 frp_server 手动代理 custom_domain 冲突均返回 409 ConflictError 且什么都不写。
 func TestThreeManualConflictsReturn409WithoutWriting(t *testing.T) {
 	ctx := context.Background()
@@ -374,12 +373,12 @@ func TestThreeManualConflictsReturn409WithoutWriting(t *testing.T) {
 	}
 }
 
-// TestGoldenPlansAllValidCombosAndAutoBranches 验证 §9 #3 / §5.2：
+// TestGoldenPlansAllValidCombosAndAutoBranches 验证：
 //   - 四种策略 × 合法 tls_mode 组合各自生成符合预期的黄金 Plan（含模块顺序与内容）；
 //   - hybrid 端口不一致被预检拒绝；
 //   - auto 全部分支：端口一致->hybrid、端口不一致->frp 并提示修改 vhostHTTPSPort、仅 frp->frp、
 //     仅 ipv6->ipv6 并告警 IPv4 不可达、双不可用->报错、画像过期(>24h)、缺候选端口结果、多 direct 端口按配置顺序取首个 open；
-//   - D5：auto 选定后画像变化不自动切换，仅写 suggest_replan。
+//   - auto 选定后画像变化不自动切换，仅写 suggest_replan。
 func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
@@ -499,7 +498,7 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 		t.Fatalf("expected ErrPrecheckFailed on hybrid port mismatch, got: %v", err)
 	}
 
-	// 6. auto 全部分支（§5.2）
+	// 6. auto 全部分支
 	// 6a. 多 direct 端口按配置顺序取首个 open（443 blocked, 2053 open, 8443 open -> 取 2053）
 	if _, err := env.ingressSvc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
 		DirectListen: []string{"[::]:443", "[::]:2053", "[::]:8443"},
@@ -554,7 +553,7 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 		t.Fatalf("auto branch D (missing ports) expected frp + diagnostic hint, got strat=%q reason=%q err=%v", pd.ResolvedStrategy, pd.ResolveReason, err)
 	}
 
-	// 应用分支 D 的 frp 计划，随后恢复端口与一致 vhostHTTPSPort 模拟环境画像变化 -> D5 断言绝不自动切换，只写 suggest_replan
+	// 应用分支 D 的 frp 计划，随后恢复端口与一致 vhostHTTPSPort 模拟环境画像变化 -> 断言绝不自动切换，只写 suggest_replan
 	env.applyAndWait(t, eAuto.ID, pd.PlanID, false)
 	env.netdiag.setPort(9443, true, env.nowFn())
 	if _, err := env.ingressSvc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
@@ -568,10 +567,10 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	if afterHealth.ResolvedStrategy != exposure.StrategyFRP {
-		t.Fatalf("D5 violated: auto must NEVER auto-switch strategy after apply, got %q", afterHealth.ResolvedStrategy)
+		t.Fatalf("auto must NEVER auto-switch strategy after apply, got %q", afterHealth.ResolvedStrategy)
 	}
 	if afterHealth.StatusDetail == nil || !strings.Contains(afterHealth.StatusDetail.SuggestReplan, "hybrid") {
-		t.Fatalf("D5 expected suggest_replan mentioning hybrid, got detail=%+v", afterHealth.StatusDetail)
+		t.Fatalf("expected suggest_replan mentioning hybrid, got detail=%+v", afterHealth.StatusDetail)
 	}
 
 	// 分支 E：仅 IPv6 可用（frp 停止）-> ipv6 + 告警「IPv4 访客不可达」
@@ -597,7 +596,7 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 	}
 }
 
-// TestExecutionOrderFailureInjectionRollbackAndDeleteRollback 验证 §9 #4：
+// TestExecutionOrderFailureInjectionRollbackAndDeleteRollback 验证：
 //   - 第 1(acme)、2(ingress)、3(tunnel)、4(ddns) 步分别注入失败：
 //     断言执行顺序严格为 acme→ingress→tunnel→ddns，已成功步骤按逆序回滚，且 DNS 绝未残留写入；
 //   - 删除路径第 2 步(tunnel)失败时，验证 Executor 语义将已删除的第 1 步(ddns)回滚恢复。
@@ -756,7 +755,7 @@ func TestExecutionOrderFailureInjectionRollbackAndDeleteRollback(t *testing.T) {
 	}
 }
 
-// TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch 验证 §9 #5, #6, #7, §5.3：
+// TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch 验证：
 // - 连续两次 Apply，第二次全 noop；
 // - 证书复用（精确匹配 & 单层通配），被复用证书删除后健康检查标为 degraded；
 // - 改 hostname、改策略（frp->hybrid->ipv6）、IPv6 前缀变化由 DDNS 调度器刷新且状态不变；
@@ -793,7 +792,7 @@ func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
 		t.Fatalf("expected 0 ACME issuances when reusing wildcard cert")
 	}
 
-	// 删除被复用的通配证书 -> 健康检查将 Exposure 标为 degraded（D6 / §9 #6）
+	// 删除被复用的通配证书 -> 健康检查将 Exposure 标为 degraded
 	if _, err := env.acmeSvc.DeleteCertificate(ctx, "admin", "127.0.0.1", wildCertID); err != nil {
 		t.Fatalf("delete reused cert: %v", err)
 	}
@@ -913,7 +912,7 @@ func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
 		t.Fatalf("expected single AAAA record after switching to ipv6, got %+v", dn)
 	}
 
-	// §5.3 IPv6 前缀变化：DDNS 调度器自动刷新 owned AAAA 记录，Exposure 保持 active
+	// IPv6 前缀变化：DDNS 调度器自动刷新 owned AAAA 记录，Exposure 保持 active
 	env.sysNet.setIPv6("2001:db8:3d::99")
 	env.ddnsSvc.RunScheduledSync(ctx)
 	if dn, _ := env.ddnsSvc.ListOwned(owner); len(dn) != 1 || dn[0].LastIP != "2001:db8:3d::99" {
@@ -923,7 +922,7 @@ func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
 		t.Fatalf("expected exposure to stay active after IPv6 prefix refresh, got %s (%+v)", dto.Status, dto.StatusDetail)
 	}
 
-	// Disable：移除 DNS/代理/路由，保留 owned 证书（§4.3 / §9 #7）
+	// Disable：移除 DNS/代理/路由，保留 owned 证书
 	pDis, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionDisable)
 	if err != nil {
 		t.Fatal(err)
@@ -983,11 +982,11 @@ func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
 	}
 }
 
-// TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery 验证 §9 #8, #9 / A3：
+// TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery 验证：
 // - 修改 Exposure / Service / owned 对象导致 plan_fingerprint 不一致 -> 409；
 // - Plan 超过 10 分钟过期 -> 409；
 // - 并发 Apply 同一 Exposure 只有一个成功，另一个返回 ErrApplyInProgress；
-// - A3 confirm_overwrite：远端已存在未纳管记录（含 Preview 后才新增的情况）未传 confirm_overwrite 返回 409 ConfirmOverwriteError；
+// - confirm_overwrite 保护：远端已存在未纳管记录（含 Preview 后才新增的情况）未传 confirm_overwrite 返回 409 ConfirmOverwriteError；
 // - 进程重启时 running job 标为 failed、applying Exposure 标为 error。
 func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T) {
 	ctx := context.Background()
@@ -1048,7 +1047,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 		t.Fatalf("expected ErrPlanExpired after 11m, got: %v", err)
 	}
 
-	// 4. A3 confirm_overwrite：远端在 Preview 之后被外部写入一条未纳管记录 -> Apply 重检拦截并返回 ConfirmOverwriteError
+	// 4. confirm_overwrite 保护：远端在 Preview 之后被外部写入一条未纳管记录 -> Apply 重检拦截并返回 ConfirmOverwriteError
 	p4, err := env.expSvc.PreviewPlan(ctx, "admin", exp.ID, exposure.PlanActionApply)
 	if err != nil {
 		t.Fatal(err)
@@ -1056,7 +1055,10 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	if p4.OverwriteExisting {
 		t.Fatalf("expected OverwriteExisting=false initially")
 	}
-	fakeProv := provider.NewFakeProvider(provID, env.fakeStore)
+	fakeProv := provider.NewFakeProviderWithOptions(provider.FakeProviderOptions{
+		ProviderID: provID,
+		Store:      env.fakeStore,
+	})
 	if _, err := fakeProv.Upsert(ctx, provider.Record{Zone: "example.com", Name: "val.example.com", Type: "A", Value: "203.0.113.77", TTL: 120}); err != nil {
 		t.Fatal(err)
 	}
@@ -1070,7 +1072,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 		t.Fatalf("expected confirmed overwrite apply succeeded, got %+v", j)
 	}
 
-	// 5. 并发 Apply 互斥 + Applying 期间修改 Service (A4)
+	// 5. 并发 Apply 互斥 + Applying 期间修改 Service
 	expConc, err := env.expSvc.CreateExposure(ctx, "admin", "127.0.0.1", exposure.ExposureInput{
 		Service: svc.ID, Hostname: "conc.example.com", Strategy: exposure.StrategyFRP,
 		TLSMode: exposure.TLSModeACME, Access: exposure.AccessPublic, FRPServer: frpID,
@@ -1108,7 +1110,7 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	if _, err := env.expSvc.ApplyPlan(ctx, "admin", "127.0.0.1", expConc.ID, pb.PlanID, exposure.ApplyRequest{}); !errors.Is(err, exposure.ErrApplyInProgress) {
 		t.Fatalf("expected second concurrent apply to return ErrApplyInProgress, got: %v", err)
 	}
-	// A4：Applying 期间修改 Service
+	// Applying 期间修改 Service
 	if _, err := env.expSvc.UpdateService(ctx, "admin", "127.0.0.1", svc.ID, exposure.ServiceInput{
 		Name: "svc-val", Scheme: "http", Host: "192.168.1.62", Port: 8080,
 	}); err != nil {
@@ -1122,10 +1124,10 @@ func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T)
 	}
 	gotConc, _ := env.expSvc.GetExposure(ctx, expConc.ID)
 	if gotConc.Status != exposure.StatusPending || gotConc.StatusDetail == nil || gotConc.StatusDetail.NeedsReplan != "service_changed" {
-		t.Fatalf("A4 expected applying exposure modified via Service to end in pending/service_changed, got status=%s detail=%+v", gotConc.Status, gotConc.StatusDetail)
+		t.Fatalf("expected applying exposure modified via Service to end in pending/service_changed, got status=%s detail=%+v", gotConc.Status, gotConc.StatusDetail)
 	}
 
-	// 6. 进程重启恢复（D7 / §9 #9）：遗留的 running job 标为 failed，applying exposure 标为 error
+	// 6. 进程重启恢复：遗留的 running job 标为 failed，applying exposure 标为 error
 	jobCol, _ := env.app.FindCollectionByNameOrId(collections.CollectionExposureJobs)
 	staleJob := core.NewRecord(jobCol)
 	staleJob.Set("exposure", exp.ID)
@@ -1170,10 +1172,10 @@ func (b *blockingModule) ApplyChange(ctx context.Context, c reconcile.Change) er
 	return b.StepApplier.ApplyChange(ctx, c)
 }
 
-// TestMihomoLinkageOrphanCleanupAndCredentialSentinels 验证 §9 #10, #12, #13 (C6)：
+// TestMihomoLinkageOrphanCleanupAndCredentialSentinels 验证：
 // - mihomo OwnerSync 条目正确，mihomo_link=false 不写，delete 清空，无受管实例时跳过并提示；
 // - 孤儿对象只生成 Plan、绝不自动删除 DNS，确认后清理；
-// - C6 哨兵测试：basic_auth 密码、frp token、ACME 私钥绝不出现在 Plan、Job、Exposure DTO、审计日志、slog 日志中。
+// - 凭据哨兵测试：basic_auth 密码、frp token、ACME 私钥绝不出现在 Plan、Job、Exposure DTO、审计日志、slog 日志中。
 func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
@@ -1243,7 +1245,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	}
 	env.mihomo.mu.Unlock()
 
-	// 3. C6 凭据哨兵全覆盖检查（Plan、Exposure DTO、Job、Audit、slog）
+	// 3. 凭据哨兵全覆盖检查（Plan、Exposure DTO、Job、Audit、slog）
 	env.issueMu.Lock()
 	issuedKeyPEM := env.lastIssuedKey
 	env.issueMu.Unlock()
@@ -1275,7 +1277,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 	for where, content := range blobs {
 		for sName, sVal := range sentinels {
 			if sVal != "" && strings.Contains(content, sVal) {
-				t.Fatalf("C6 SENTINEL LEAK: %s found in %s", sName, where)
+				t.Fatalf("secret sentinel leak: %s found in %s", sName, where)
 			}
 		}
 	}
@@ -1310,7 +1312,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 		t.Fatalf("expected mihomo mode=no_managed_instances, got %+v err=%v", pNoManaged, err)
 	}
 
-	// 5. 孤儿对象扫描与清理（§9 #12）：绝不自动删除 DNS，必须确认 Plan 后才删除
+	// 5. 孤儿对象扫描与清理：绝不自动删除 DNS，必须确认 Plan 后才删除
 	orphanOwner := "exposure:ghost999"
 	if _, err := env.ddnsSvc.UpsertOwnedRecord(ctx, orphanOwner, ddns.OwnedRecordSpec{
 		ProviderID: provID, Zone: "example.com", Name: "ghost.example.com", Type: "A",
@@ -1363,9 +1365,9 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 }
 
 // TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source 补充覆盖：
-// - §9 #5：四个模块（acme/ingress/tunnel/ddns）的 ApplyChange 与 RevertChange 重复执行结果不变；
-// - §9 #8：Plan 生成后修改外部模块的 owned 对象，Apply 返回 409 ErrPlanFingerprintMismatch；
-// - A2：选用静态 unmanaged IPv6 ip_source 时预览告警，且引用期间删除该 ip_source 返回 409。
+// - 四个模块（acme/ingress/tunnel/ddns）的 ApplyChange 与 RevertChange 重复执行结果不变；
+// - Plan 生成后修改外部模块的 owned 对象，Apply 返回 409 ErrPlanFingerprintMismatch；
+// - 选用静态 unmanaged IPv6 ip_source 时预览告警，且引用期间删除该 ip_source 返回 409。
 func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *testing.T) {
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
@@ -1375,7 +1377,7 @@ func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *te
 	frpID, _ := env.seedFRPServer(t, "vps-idem", "tok-idem", true)
 	svc := env.seedService(t, "svc-idem", "http", "192.168.1.80", 8080)
 
-	// 1. 重复执行 ApplyChange / RevertChange 幂等性（§9 #5）
+	// 1. 重复执行 ApplyChange / RevertChange 幂等性
 	owner := "exposure:idem-unit"
 	ingChange := reconcile.Change{
 		Module: ingress.ModuleName,
@@ -1494,7 +1496,7 @@ func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *te
 		t.Fatalf("acme RevertChange #2 (idempotent): %v", err)
 	}
 
-	// 2. A2：可选 ipv6_ip_source（static family=6）预览告警 + 删除该 ip_source 返回引用冲突
+	// 2. 可选 ipv6_ip_source（static family=6）预览告警 + 删除该 ip_source 返回引用冲突
 	staticV6, err := env.ddnsSvc.CreateIPSource(ctx, "admin", "127.0.0.1", ddns.IPSourceInput{
 		Name:   "static-v6-test",
 		Kind:   ipsource.KindStatic,
@@ -1523,14 +1525,14 @@ func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *te
 		}
 	}
 	if !foundStaticWarn {
-		t.Fatalf("A2 expected static IPv6 source warning in preview, got %v", pV6.Warnings)
+		t.Fatalf("expected static IPv6 source warning in preview, got %v", pV6.Warnings)
 	}
 	// 删除被引用的 ipv6_ip_source 必须返回冲突
 	if err := env.ddnsSvc.DeleteIPSource(ctx, "admin", "127.0.0.1", staticV6.ID); err == nil {
 		t.Fatalf("expected DeleteIPSource blocked while referenced by exposure.ipv6_ip_source")
 	}
 
-	// 3. §9 #8：Plan 生成后外部模块的 owned 对象发生变化，Apply 必须返回 409 ErrPlanFingerprintMismatch
+	// 3. Plan 生成后外部模块的 owned 对象发生变化，Apply 必须返回 409 ErrPlanFingerprintMismatch
 	if _, err := env.ingressSvc.UpsertOwnedRoute(ctx, exposure.OwnerKey(expV6.ID), ingress.OwnedRouteSpec{
 		Hostname: "staticv6.example.com",
 		Upstream: "http://192.168.1.99:9999",
@@ -1552,6 +1554,3 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
-
-var _ = fmt.Sprintf
-var _ = acme.StatusValid

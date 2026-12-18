@@ -24,7 +24,7 @@ const (
 	// masterKeyFingerprintSettingKey 为通过 internal/core/settings 持久化主密钥指纹的配置键。
 	masterKeyFingerprintSettingKey = "ohmynet.master_key_fingerprint"
 
-	// 密钥类型枚举值（R2 / M3a）。
+	// 密钥类型枚举值。
 	KindMihomo      = "mihomo"
 	KindGeoIP       = "geoip"
 	KindMaxMind     = "maxmind"
@@ -41,7 +41,7 @@ const (
 	KindGeneric     = "generic"
 )
 
-// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值（R2 / M3a / M3b / M3c / M4a / M5）。
+// AllowedKinds 定义新建和修改密钥时允许的 kind 枚举值。
 var AllowedKinds = []string{
 	KindMihomo,
 	KindGeoIP,
@@ -85,11 +85,11 @@ var (
 	ErrInvalidInput = errors.New("invalid secret input")
 	// ErrMasterKeyMismatch 表示当前主密钥与持久化指纹不匹配，禁止写入新密文以避免混合密钥。
 	ErrMasterKeyMismatch = errors.New("master key mismatch: restore the original master key before creating or updating secret values")
-	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥（S7、R2）。
+	// ErrScopeMismatch 表示调用模块无权引用或解密该 kind 的密钥。
 	ErrScopeMismatch = errors.New("secret kind does not match caller module scope")
-	// ErrImmutableSecret 表示系统自动生成的私钥类密钥（tls_key、acme_account）禁止通过 API 修改 kind 或密文值（M3a S2）。
+	// ErrImmutableSecret 表示系统自动生成的私钥类密钥（tls_key、acme_account）禁止通过 API 修改 kind 或密文值。
 	ErrImmutableSecret = errors.New("system-managed secret kind and value cannot be modified")
-	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除（M3a S13）。
+	// ErrInUse 表示密钥仍被其他业务资源引用，拒绝删除。
 	ErrInUse = errors.New("secret is still referenced by active resources")
 	// ErrDependencyMissing 表示必需的跨模块引用检查器尚未注册。
 	ErrDependencyMissing = errors.New("secret required dependency not configured")
@@ -133,7 +133,7 @@ func ValidateKind(raw string, allowEmpty bool) (string, error) {
 	return k, nil
 }
 
-// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息，R2 / M3a）。
+// ExpectedKindHint 返回指定模块期望的密钥 kind 提示文本（用于可操作错误消息）。
 func ExpectedKindHint(module string) string {
 	switch strings.ToLower(strings.TrimSpace(module)) {
 	case "mihomo", "mihomo_config":
@@ -161,7 +161,7 @@ func ExpectedKindHint(module string) string {
 	}
 }
 
-// ScopeMismatchError 构造携带明确修复指引的 ErrScopeMismatch 错误（R2）。
+// ScopeMismatchError 构造携带明确修复指引的 ErrScopeMismatch 错误。
 func ScopeMismatchError(module, secretID, actualKind string) error {
 	expected := ExpectedKindHint(module)
 	actual := strings.TrimSpace(actualKind)
@@ -172,17 +172,17 @@ func ScopeMismatchError(module, secretID, actualKind string) error {
 		ErrScopeMismatch, expected, secretID, actual, module)
 }
 
-// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密（S7 / M3a §3.1 / M3b D5 / M3c §3 / M5 D8）：
+// IsKindAllowedForModule 校验密钥类型（kind）是否允许被指定业务模块引用与解密：
 //   - mihomo / mihomo_config：仅允许 kind == "mihomo"
 //   - geoip：仅允许 kind == "geoip" 或 "maxmind"
 //   - ddns：禁止使用 mihomo / geoip / maxmind / acme_account / tls_key / basic_auth / frp / agent / proxy / device 专用密钥
 //   - acme：仅允许 acme_account、tls_key 与 DNS 服务商 kind（cloudflare / aliyun / dnspod / generic）
 //   - ingress：仅允许 tls_key、basic_auth
-//   - tunnel：仅允许 kind == "frp"（M3b D5）
+//   - tunnel：仅允许 kind == "frp"
 //   - agent：允许 kind == "agent"（配对 token，仅 agent 模块可用）与 kind == "frp"（agent_frps_configs.auth_token）
 //   - agent_frps：仅允许 kind == "frp"
 //   - proxy：仅允许 kind == "proxy"
-//   - device：仅允许 kind == "device"（M5 D8）
+//   - device：仅允许 kind == "device"
 func IsKindAllowedForModule(module, kind string) bool {
 	m := strings.ToLower(strings.TrimSpace(module))
 	k := strings.ToLower(strings.TrimSpace(kind))
@@ -222,7 +222,7 @@ func IsKindAllowedForModule(module, kind string) bool {
 	case "device":
 		return k == KindDevice
 	default:
-		// M3a S1 / M3b D5 / M3c §3 / M4a D7 / M5 D8：未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏专用凭据。
+		// 未知模块（含未携带 caller 的 "unknown"）绝不允许解密高敏专用凭据。
 		return k != KindTLSKey && k != KindACMEAccount && k != KindBasicAuth && k != KindFRP && k != KindAgent && k != KindProxy && k != KindDevice
 	}
 }
@@ -305,8 +305,8 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// RegisterRefChecker 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
-func (s *Service) RegisterRefChecker(fn RefChecker) {
+// RegisterRefCheckerForTest 注册匿名跨模块引用检查回调（仅供单元测试使用；生产组合根须使用 RegisterNamedRefChecker）。
+func (s *Service) RegisterRefCheckerForTest(fn RefChecker) {
 	if fn == nil {
 		return
 	}

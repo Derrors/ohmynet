@@ -24,7 +24,7 @@ function renderWithProviders(ui: React.ReactElement) {
   );
 }
 
-describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
+describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
     vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -133,7 +133,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
     });
   });
 
-  it("renders DeviceDetailDialog with alias MAC removal (B2), restore auto OUI (M12), and ONT card/config", async () => {
+  it("renders DeviceDetailDialog with alias MAC removal, restore auto OUI, and ONT card/config", async () => {
     const ontDevice: DeviceDTO = {
       id: "dev-ont-1",
       name: "ZTE ONT",
@@ -221,7 +221,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       />,
     );
 
-    // 验证 B2 附属 MAC 显示与移除调用
+    // 验证附属 MAC 显示与移除调用
     expect(screen.getByText("02:00:00:00:00:aa")).toBeTruthy();
     fireEvent.click(
       screen.getByRole("button", { name: /移除附属 MAC 02:00:00:00:00:aa/ }),
@@ -232,7 +232,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       });
     });
 
-    // 验证 M12「恢复自动识别」调用 reset_vendor_auto: true
+    // 验证「恢复自动识别」调用 reset_vendor_auto: true
     fireEvent.click(screen.getByRole("button", { name: /恢复自动识别/ }));
     await waitFor(() => {
       expect(updateSpy).toHaveBeenCalledWith("dev-ont-1", {
@@ -240,7 +240,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       });
     });
 
-    // 验证关联订阅展示（M5 §6 / M4b §5）
+    // 验证关联订阅展示
     await waitFor(() => {
       expect(screen.getByText("Home Proxy Sub")).toBeTruthy();
     });
@@ -255,7 +255,7 @@ describe("M5 Devices, Discovery, ONT Detail, and Topology UI", () => {
       expect(refreshSpy).toHaveBeenCalledWith("dev-ont-1");
     });
 
-    // 验证密码输入框永不预填密码，且账号角色默认 user 并支持切换提交（review-ont-1 #4）
+    // 验证密码输入框永不预填密码，且账号角色默认 user 并支持切换提交
     const pwdInput = screen.getByLabelText(/密码/) as HTMLInputElement;
     expect(pwdInput.value).toBe("");
     const roleSelect = screen.getByLabelText(/账号角色/) as HTMLSelectElement;

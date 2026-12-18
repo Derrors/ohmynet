@@ -271,7 +271,7 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
-	// S6：128 个中文字符（384 UTF-8 字节）应允许保存，129 个中文字符应拒绝（按字符数而非字节数）
+	// 128 个中文字符（384 UTF-8 字节）应允许保存，129 个中文字符应拒绝（按字符数而非字节数）
 	ok128 := strings.Repeat("备", 128)
 	rOK := env.doReq(http.MethodPost, "/api/devices", env.adminToken, `{"name":"`+ok128+`","ips":["192.0.2.2"]}`)
 	if rOK.Code != http.StatusCreated {
@@ -283,7 +283,7 @@ func TestDeviceRuneLengthAndIPCountPrecheck(t *testing.T) {
 		t.Fatalf("expected 129-rune Chinese name to fail with 400, got %d", rBad.Code)
 	}
 
-	// S6：超过 128 条 IP 应在解析前直接拒绝（即使含无效 IP 字面量也不逐条解析）
+	// 超过 128 条 IP 应在解析前直接拒绝（即使含无效 IP 字面量也不逐条解析）
 	tooMany := make([]string, 129)
 	for i := range tooMany {
 		tooMany[i] = "not-parsed-ip"
@@ -317,5 +317,28 @@ func TestDeviceLookupName(t *testing.T) {
 	name, exists, err = env.svc.LookupName(ctx, "   ")
 	if err != nil || exists || name != "" {
 		t.Fatalf("LookupName empty = (%q, %v, %v), want (\"\", false, nil)", name, exists, err)
+	}
+}
+
+// 用户手动清空 OUI 填充的 vendor 后，后续发现轮次不得再用 OUI 结果覆盖。
+func TestUserClearedVendorNotRefilledByOUI(t *testing.T) {
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+	env.svc.SetOUILookup(func(string) string { return "Wrong OUI Vendor" })
+	d, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{Name: "TV", MAC: "00:00:5e:00:53:01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := ""
+	if _, err := env.svc.Update(ctx, "admin1", "192.0.2.1", d.ID, device.UpdateInput{Vendor: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	if _, err := env.svc.ApplyObservations(ctx, []device.ObservationInput{{MAC: "00:00:5e:00:53:01", IP: "192.168.1.9", Source: device.ObsSourceNeighbor, ObservedAt: t0}}, device.MergeOptions{Now: t0}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := env.svc.Get(ctx, d.ID)
+	if got.Vendor != "" {
+		t.Fatalf("user-cleared vendor overwritten by OUI: vendor=%q vendor_source=%q", got.Vendor, got.VendorSource)
 	}
 }

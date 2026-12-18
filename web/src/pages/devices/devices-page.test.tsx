@@ -8,7 +8,7 @@ import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
 import { DevicesPage } from "./devices-page";
 
-describe("DevicesPage linked subscriptions (M4b §5)", () => {
+describe("DevicesPage linked subscriptions", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
     vi.spyOn(authModule, "useAuth").mockReturnValue({

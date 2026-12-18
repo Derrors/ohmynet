@@ -64,11 +64,29 @@ type connSourceKeys struct {
 	agg56   string
 }
 
+// connSlot 表示单条已准入连接在 connLimiter 内持有的具体名额；
+// 所有字段仅在 connLimiter.mu 保护下读写，使名额归还、空闲队列移除与等待者唤醒在同一临界区内原子生效。
+type connSlot struct {
+	released     bool
+	idleConn     net.Conn
+	evictorElem  *list.Element
+	evictorCount int
+}
+
+type idleConnEntry struct {
+	conn net.Conn
+	slot *connSlot
+}
+
 // connLimiter 管理单个监听器的全局并发连接数、按来源并发连接数（IPv4 单地址、IPv6 /64 与 /56 两级聚合）
 // 以及按进入空闲时间排序的 Keep-Alive 连接队列；仅在来源未超限的前提下，全局名额用满时优先关闭最早进入空闲的连接。
 type connWaiter struct {
 	ch       chan struct{}
 	dequeued bool
+	// evicted 指向当前等待者正在等待归还的具体被驱逐名额；
+	// 在 evicted != nil && !evicted.released 期间，该等待者不具备再次驱逐其他空闲连接的资格，
+	// 只能等待名额释放（特别是 evicted 归还），不得吞掉给其他等待者的空闲连接唤醒。
+	evicted *connSlot
 }
 
 type connLimiter struct {
@@ -136,25 +154,93 @@ func sourceKeysFromAddr(addr net.Addr) connSourceKeys {
 	return connSourceKeys{primary: rateLimitKey(ipStr)}
 }
 
+func (l *connLimiter) pushWaiterLocked(waiter *connWaiter) *list.Element {
+	elem := l.waitQueue.PushBack(waiter)
+	if waiter.evicted != nil {
+		// 仅在 0->1 时建立首节点索引：若 evictorCount > 0 且 evictorElem 为空，
+		// 说明队列前部仍有更早的同槽等待者，不得把新入队的尾部元素写入索引以免颠倒同槽 FIFO 次序。
+		if waiter.evicted.evictorCount == 0 {
+			waiter.evicted.evictorElem = elem
+		}
+		waiter.evicted.evictorCount++
+	}
+	return elem
+}
+
+func (l *connLimiter) removeWaiterLocked(elem *list.Element) *connWaiter {
+	waiter := elem.Value.(*connWaiter)
+	waiter.dequeued = true
+	l.waitQueue.Remove(elem)
+	if waiter.evicted != nil {
+		if waiter.evicted.evictorCount > 0 {
+			waiter.evicted.evictorCount--
+		}
+		if waiter.evicted.evictorElem == elem {
+			waiter.evicted.evictorElem = nil
+		}
+	}
+	return waiter
+}
+
 // signalOneLocked 仅唤醒队头单个等待者，避免每次名额释放广播唤醒全部等待协程。
 func (l *connLimiter) signalOneLocked() {
 	front := l.waitQueue.Front()
 	if front == nil {
 		return
 	}
-	waiter := front.Value.(*connWaiter)
-	waiter.dequeued = true
-	l.waitQueue.Remove(front)
+	waiter := l.removeWaiterLocked(front)
 	close(waiter.ch)
+}
+
+// signalSlotLocked 在具体名额归还时优先唤醒正在等待该名额的驱逐者；
+// 对未关联驱逐等待者的普通连接释放（evictorCount == 0）直接 O(1) 回退到队头 FIFO 唤醒，
+// 对单一驱逐等待者（evictorElem != nil）亦 O(1) 精准定位，不再为普通关闭扫描等待队列。
+func (l *connLimiter) signalSlotLocked(releasedSlot *connSlot) {
+	if releasedSlot != nil && releasedSlot.evictorCount > 0 {
+		if elem := releasedSlot.evictorElem; elem != nil {
+			waiter := l.removeWaiterLocked(elem)
+			close(waiter.ch)
+			return
+		}
+		for elem := l.waitQueue.Front(); elem != nil; elem = elem.Next() {
+			if elem.Value.(*connWaiter).evicted == releasedSlot {
+				waiter := l.removeWaiterLocked(elem)
+				close(waiter.ch)
+				return
+			}
+		}
+	}
+	l.signalOneLocked()
+}
+
+// signalIdleLocked 唤醒队列中第一个具备驱逐资格的等待者（跳过仍在等待自身先前驱逐名额归还的等待者），
+// 防止无资格再驱逐的等待者吞掉新空闲连接事件导致后续等待者饥饿。
+func (l *connLimiter) signalIdleLocked() {
+	for elem := l.waitQueue.Front(); elem != nil; elem = elem.Next() {
+		waiter := elem.Value.(*connWaiter)
+		if waiter.evicted != nil && !waiter.evicted.released {
+			continue
+		}
+		l.removeWaiterLocked(elem)
+		close(waiter.ch)
+		return
+	}
+}
+
+// relayWakeupLocked 在当前等待者未能消费名额或仍存在剩余可推进资源时，按可用资源类型向队列接力唤醒。
+func (l *connLimiter) relayWakeupLocked() {
+	if l.activeTotal < l.maxTotal {
+		l.signalOneLocked()
+	} else if l.idleList.Len() > 0 {
+		l.signalIdleLocked()
+	}
 }
 
 func (l *connLimiter) close() {
 	l.mu.Lock()
 	l.closed = true
 	for front := l.waitQueue.Front(); front != nil; front = l.waitQueue.Front() {
-		waiter := front.Value.(*connWaiter)
-		waiter.dequeued = true
-		l.waitQueue.Remove(front)
+		waiter := l.removeWaiterLocked(front)
 		close(waiter.ch)
 	}
 	l.mu.Unlock()
@@ -179,14 +265,14 @@ func (l *connLimiter) exceedsSourceLimitLocked(keys connSourceKeys) bool {
 //  4. 否则入队等待单个唤醒信号、监听器关闭、本连接关闭或等待截止时间到期；
 //     若被唤醒的等待者未能消费名额（如因来源超限或同时超时取消），立即向下一等待者接力唤醒。
 //
-// 返回 (accepted, err)：accepted=false 表示被来源上限拒绝。
-func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-chan struct{}, deadline time.Time) (bool, error) {
+// 返回 (slot, accepted, err)：accepted=false 表示被来源上限拒绝；accepted=true 时返回与本次连接绑定的具体名额对象。
+func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-chan struct{}, deadline time.Time) (*connSlot, bool, error) {
 	var timer *time.Timer
 	var timerCh <-chan time.Time
 	if !deadline.IsZero() {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return false, os.ErrDeadlineExceeded
+			return nil, false, os.ErrDeadlineExceeded
 		}
 		timer = time.NewTimer(rem)
 		defer timer.Stop()
@@ -194,20 +280,22 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 	}
 
 	woken := false
+	var evictedSlot *connSlot
 	for {
 		l.mu.Lock()
 		if l.closed {
 			l.mu.Unlock()
-			return false, net.ErrClosed
+			return nil, false, net.ErrClosed
 		}
 		if l.exceedsSourceLimitLocked(keys) {
-			if woken && (l.activeTotal < l.maxTotal || l.idleList.Len() > 0) {
-				l.signalOneLocked()
+			if woken {
+				l.relayWakeupLocked()
 			}
 			l.mu.Unlock()
-			return false, nil
+			return nil, false, nil
 		}
 		if l.activeTotal < l.maxTotal {
+			slot := &connSlot{}
 			l.activeTotal++
 			if keys.primary != "" {
 				l.perSource[keys.primary]++
@@ -215,23 +303,48 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 			if keys.agg56 != "" {
 				l.perSource56[keys.agg56]++
 			}
+			l.relayWakeupLocked()
 			l.mu.Unlock()
-			return true, nil
+			return slot, true, nil
+		}
+		if evictedSlot != nil && evictedSlot.released {
+			evictedSlot = nil
 		}
 		// 全局名额已满且本来源未超限：优先关闭最早进入空闲状态的 Keep-Alive 连接以腾出名额。
-		if front := l.idleList.Front(); front != nil {
-			evicted := front.Value.(net.Conn)
-			l.idleList.Remove(front)
-			delete(l.idleMap, evicted)
-			l.mu.Unlock()
-			_ = evicted.SetDeadline(time.Now())
-			_ = evicted.Close()
-			woken = false
-			continue
+		// 当被驱逐连接的 Close() 早于底层名额归还（例如并发 tls.Conn.Close 返回 net.ErrClosed）时，
+		// 当前准入仅在自身驱逐的具体名额（evictedSlot）于锁内标记归还后才允许再次驱逐，
+		// 避免其他无关连接归还触发重复驱逐并误伤较新的空闲连接。
+		if evictedSlot == nil {
+			var evicted net.Conn
+			for front := l.idleList.Front(); front != nil; front = l.idleList.Front() {
+				entry := front.Value.(idleConnEntry)
+				l.idleList.Remove(front)
+				delete(l.idleMap, entry.conn)
+				if entry.slot != nil && entry.slot.idleConn == entry.conn {
+					entry.slot.idleConn = nil
+				}
+				if entry.slot != nil && entry.slot.released {
+					continue
+				}
+				evicted = entry.conn
+				evictedSlot = entry.slot
+				break
+			}
+			if evicted != nil {
+				l.mu.Unlock()
+				_ = evicted.SetDeadline(time.Now())
+				_ = evicted.Close()
+				woken = false
+				continue
+			}
+		} else if woken && l.idleList.Len() > 0 {
+			// 本等待者仍受限于自身未归还的 evictedSlot，若本次被唤醒且队列中仍有可用空闲连接，
+			// 将空闲事件转交给后续具备驱逐资格的等待者，避免阻断其他请求。
+			l.signalIdleLocked()
 		}
 
-		waiter := &connWaiter{ch: make(chan struct{})}
-		elem := l.waitQueue.PushBack(waiter)
+		waiter := &connWaiter{ch: make(chan struct{}), evicted: evictedSlot}
+		elem := l.pushWaiterLocked(waiter)
 		curWaiters := l.waiters.Add(1)
 		for {
 			prev := l.waitersPeak.Load()
@@ -270,20 +383,33 @@ func (l *connLimiter) acquireGlobalWithSource(keys connSourceKeys, cancelCh <-ch
 		if waitErr != nil {
 			l.mu.Lock()
 			if !waiter.dequeued {
-				waiter.dequeued = true
-				l.waitQueue.Remove(elem)
-			} else if !l.closed && (l.activeTotal < l.maxTotal || l.idleList.Len() > 0) {
-				l.signalOneLocked()
+				l.removeWaiterLocked(elem)
+			} else if !l.closed {
+				l.relayWakeupLocked()
 			}
 			l.mu.Unlock()
-			return false, waitErr
+			return nil, false, waitErr
 		}
 		woken = true
 	}
 }
 
-func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
+func (l *connLimiter) releaseGlobal(slot *connSlot, keys connSourceKeys) {
 	l.mu.Lock()
+	if slot != nil {
+		if slot.released {
+			l.mu.Unlock()
+			return
+		}
+		slot.released = true
+		if slot.idleConn != nil {
+			if elem, exists := l.idleMap[slot.idleConn]; exists {
+				l.idleList.Remove(elem)
+				delete(l.idleMap, slot.idleConn)
+			}
+			slot.idleConn = nil
+		}
+	}
 	if l.activeTotal > 0 {
 		l.activeTotal--
 	}
@@ -301,8 +427,32 @@ func (l *connLimiter) releaseGlobal(keys connSourceKeys) {
 			l.perSource56[keys.agg56] = n - 1
 		}
 	}
-	l.signalOneLocked()
+	l.signalSlotLocked(slot)
 	l.mu.Unlock()
+}
+
+func connSlotOf(c net.Conn) *connSlot {
+	type netConnUnwrapper interface {
+		NetConn() net.Conn
+	}
+	type slotOwner interface {
+		connSlot() *connSlot
+	}
+	for cur := c; cur != nil; {
+		if o, ok := cur.(slotOwner); ok {
+			return o.connSlot()
+		}
+		u, ok := cur.(netConnUnwrapper)
+		if !ok {
+			return nil
+		}
+		next := u.NetConn()
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
 }
 
 // onConnState 接入 http.Server.ConnState，维护按进入空闲时间先后排序的空闲连接队列。
@@ -310,21 +460,39 @@ func (l *connLimiter) onConnState(c net.Conn, state http.ConnState) {
 	if l == nil || c == nil {
 		return
 	}
+	slot := connSlotOf(c)
 	l.mu.Lock()
 	switch state {
 	case http.StateIdle:
+		if slot != nil && slot.released {
+			l.mu.Unlock()
+			return
+		}
+		if slot != nil && slot.idleConn != nil && slot.idleConn != c {
+			if prev, exists := l.idleMap[slot.idleConn]; exists {
+				l.idleList.Remove(prev)
+				delete(l.idleMap, slot.idleConn)
+			}
+		}
 		if elem, exists := l.idleMap[c]; exists {
+			elem.Value = idleConnEntry{conn: c, slot: slot}
 			l.idleList.MoveToBack(elem)
 		} else {
-			l.idleMap[c] = l.idleList.PushBack(c)
+			l.idleMap[c] = l.idleList.PushBack(idleConnEntry{conn: c, slot: slot})
 		}
-		l.signalOneLocked()
+		if slot != nil {
+			slot.idleConn = c
+		}
+		l.signalIdleLocked()
 		l.mu.Unlock()
 		return
 	case http.StateActive, http.StateHijacked, http.StateClosed:
 		if elem, exists := l.idleMap[c]; exists {
 			l.idleList.Remove(elem)
 			delete(l.idleMap, c)
+		}
+		if slot != nil && slot.idleConn == c {
+			slot.idleConn = nil
 		}
 	}
 	l.mu.Unlock()
@@ -351,7 +519,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		keys := sourceKeysFromAddr(c.RemoteAddr())
-		accepted, err := l.limiter.acquireGlobalWithSource(keys, nil, time.Time{})
+		slot, accepted, err := l.limiter.acquireGlobalWithSource(keys, nil, time.Time{})
 		if err != nil {
 			_ = c.Close()
 			return nil, err
@@ -364,6 +532,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 			Conn:       c,
 			limiter:    l.limiter,
 			sourceKeys: keys,
+			slot:       slot,
 		}, nil
 	}
 }
@@ -377,13 +546,18 @@ type trackedConn struct {
 	net.Conn
 	limiter    *connLimiter
 	sourceKeys connSourceKeys
+	slot       *connSlot
 	closeOnce  sync.Once
+}
+
+func (c *trackedConn) connSlot() *connSlot {
+	return c.slot
 }
 
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.closeOnce.Do(func() {
-		c.limiter.releaseGlobal(c.sourceKeys)
+		c.limiter.releaseGlobal(c.slot, c.sourceKeys)
 	})
 	return err
 }
@@ -460,10 +634,18 @@ type frpLimitedConn struct {
 	closed       bool
 	readDeadline time.Time
 	sourceKeys   connSourceKeys
+	slot         *connSlot
 	rejectErr    error
 	closedCh     chan struct{}
 	closeChOnce  sync.Once
 	preAdmitOnce sync.Once
+}
+
+func (c *frpLimitedConn) connSlot() *connSlot {
+	c.mu.Lock()
+	slot := c.slot
+	c.mu.Unlock()
+	return slot
 }
 
 func (c *frpLimitedConn) SetDeadline(t time.Time) error {
@@ -544,7 +726,7 @@ func (c *frpLimitedConn) ensureAdmitted() error {
 	}
 	c.mu.Unlock()
 
-	accepted, err := c.limiter.acquireGlobalWithSource(keys, c.closedCh, deadline)
+	slot, accepted, err := c.limiter.acquireGlobalWithSource(keys, c.closedCh, deadline)
 
 	c.mu.Lock()
 	if err != nil {
@@ -571,14 +753,16 @@ func (c *frpLimitedConn) ensureAdmitted() error {
 	}
 	if c.closed {
 		c.checked = true
+		c.slot = slot
 		c.rejectErr = net.ErrClosed
 		c.mu.Unlock()
-		c.limiter.releaseGlobal(keys)
+		c.limiter.releaseGlobal(slot, keys)
 		return net.ErrClosed
 	}
 	c.checked = true
 	c.admitted = true
 	c.sourceKeys = keys
+	c.slot = slot
 	c.mu.Unlock()
 	return nil
 }
@@ -606,12 +790,13 @@ func (c *frpLimitedConn) Close() error {
 	c.closed = true
 	wasAdmitted := c.admitted
 	keys := c.sourceKeys
+	slot := c.slot
 	c.admitted = false
 	c.sourceKeys = connSourceKeys{}
 	c.mu.Unlock()
 
 	if wasAdmitted {
-		c.limiter.releaseGlobal(keys)
+		c.limiter.releaseGlobal(slot, keys)
 	}
 	if !wasClosed {
 		return c.Conn.Close()
@@ -628,7 +813,7 @@ type compiledRoute struct {
 	basicAuthSecretID     string
 	proxy                 *httputil.ReverseProxy
 	// directCounter / frpCounter 指向 InboundStatsRegistry 中按 (route_id, listener_type) 持久保存的计数器，
-	// 路由重建后复用同一指针，热路径无需查 map 或加锁（M7 D2）。
+	// 路由重建后复用同一指针，热路径无需查 map 或加锁。
 	directCounter *RouteCounter
 	frpCounter    *RouteCounter
 }
@@ -667,6 +852,7 @@ type activeListener struct {
 	boundAddr    string
 	server       *http.Server
 	rawListener  net.Listener
+	limiter      *connLimiter
 	frpLimiter   *frpLimitListener
 	done         chan struct{}
 	errMsg       string
@@ -838,7 +1024,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			if ctr != nil && !rw.hijacked.Load() {
 				ctr.recordResponse(status, false)
 			}
-			// M7 R1 S1：在 recordResponse（或 Hijack 内 activeWS.Add(1)）之后才递减 inflight，
+			// 在 recordResponse（或 Hijack 内 activeWS.Add(1)）之后才递减 inflight，
 			// 确保已删除路由上的慢响应或延迟 Hijack 在途请求不会被 SwapDeltas 提前回收。
 			if matchedCtr != nil {
 				matchedCtr.inflight.Add(-1)
@@ -857,7 +1043,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			)
 		}()
 
-		// 1. Host 与 SNI 必须严格一致（忽略端口、不区分大小写），否则返回 421 Misdirected Request（M3a §4.3）
+		// 1. Host 与 SNI 必须严格一致（忽略端口、不区分大小写），否则返回 421 Misdirected Request
 		if r.TLS == nil {
 			http.Error(rw, "TLS required", http.StatusMisdirectedRequest)
 			return
@@ -901,7 +1087,7 @@ func (s *Service) newIngressHandler(listenerType string) http.Handler {
 			return
 		}
 
-		// 4. 包装请求体并反向代理转发（M7 D2：仅在非空请求体时套入无锁计数包装器）
+		// 4. 包装请求体并反向代理转发（仅在非空请求体时套入无锁计数包装器）
 		if ctr != nil && r.Body != nil && r.Body != http.NoBody {
 			r.Body = &countingReadCloser{ReadCloser: r.Body, bytesIn: &ctr.bytesIn}
 		}
@@ -1174,6 +1360,7 @@ func (s *Service) startListener(listenerType, addr string) (*activeListener, err
 		boundAddr:    tcpLn.Addr().String(),
 		server:       srv,
 		rawListener:  tlsLn,
+		limiter:      limiter,
 		frpLimiter:   frpLimiter,
 		done:         make(chan struct{}),
 	}
@@ -1234,7 +1421,7 @@ func extractClientIPString(remoteAddr string) string {
 
 // accessLogResponseWriter 以无锁原子方式记录状态码与响应体字节数，
 // 同时完整透传 Flusher、Hijacker 与 Unwrap，保证 SSE 流式响应与 WebSocket 升级不受影响，
-// 并在 Hijack() 成功后即时记入 ws_upgrades 并用 wsCountingConn 边传边计双向载荷（M7 D2）。
+// 并在 Hijack() 成功后即时记入 ws_upgrades 并用 wsCountingConn 边传边计双向载荷。
 type accessLogResponseWriter struct {
 	http.ResponseWriter
 	counter     *RouteCounter

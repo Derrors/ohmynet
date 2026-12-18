@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	// InboundServerIDAnnotation 为注入运行期 frpc 代理配置的不透明记录 ID 注解键（M7 D3）。
-	// frp v0.71.1 会在 msg.NewProxy 中将 Annotations 发送给 frps，因此该值严格只允许存不透明 PocketBase 记录 ID，
+	// InboundServerIDAnnotation 为注入运行期 frpc 代理配置的不透明记录 ID 注解键。
+	// frp v0.72.0 会在 msg.NewProxy 中将 Annotations 发送给 frps，因此该值严格只允许存不透明 PocketBase 记录 ID，
 	// 严禁包含服务器名称、域名或 IP 地址，且仅在 frpengine 运行期内存副本上注入，不写入数据库或 frpc.toml 导出。
 	InboundServerIDAnnotation = "ohmynet.server_id"
 
@@ -29,7 +29,7 @@ type TunnelCounterKey struct {
 	ProxyType string
 }
 
-// InboundTunnelDelta 表示单个隧道桶自上次交换以来的原子增量（M7 D3/D4）。
+// InboundTunnelDelta 表示单个隧道桶自上次交换以来的原子增量。
 type InboundTunnelDelta struct {
 	ServerID  string
 	ProxyName string
@@ -108,7 +108,7 @@ func (r *InboundTunnelRegistry) GetOrCreate(serverID, proxyName, proxyType strin
 	return ctr
 }
 
-// MarkServerDeleted 标记指定 frp_server 已删除：其残留计数会在下一次 SwapDeltas 刷盘后丢弃回收（M7 D3 §4.4）。
+// MarkServerDeleted 标记指定 frp_server 已删除：其残留计数会在下一次 SwapDeltas 刷盘后丢弃回收。
 func (r *InboundTunnelRegistry) MarkServerDeleted(serverID string) {
 	sid := strings.TrimSpace(serverID)
 	if sid == "" {
@@ -116,14 +116,6 @@ func (r *InboundTunnelRegistry) MarkServerDeleted(serverID string) {
 	}
 	r.mu.Lock()
 	r.deletedServers[sid] = true
-	r.mu.Unlock()
-}
-
-// Reset 清空注册表内全部计数（仅供测试隔离使用）。
-func (r *InboundTunnelRegistry) Reset() {
-	r.mu.Lock()
-	r.counters = make(map[TunnelCounterKey]*TunnelCounter)
-	r.deletedServers = make(map[string]bool)
 	r.mu.Unlock()
 }
 
@@ -174,11 +166,6 @@ var (
 // DefaultFallbackInboundRegistry 返回未绑定 server_id 的兜底注册表（存放 server_id="unknown" 桶，避免丢弃或 panic）。
 func DefaultFallbackInboundRegistry() *InboundTunnelRegistry {
 	return defaultFallbackInbound
-}
-
-// InboundFactoryInstallCount 返回进程内 RegisterProxyFactory 包装初始化的执行次数（供测试断言严格等于 1）。
-func InboundFactoryInstallCount() int64 {
-	return inboundFactoryInstallCount.Load()
 }
 
 func bindServerInboundRegistry(serverID string, reg *InboundTunnelRegistry) {

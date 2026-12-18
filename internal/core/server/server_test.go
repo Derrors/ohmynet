@@ -61,7 +61,7 @@ func setupServerTestEnv(t *testing.T) (core.App, *server.Services, http.Handler)
 		"assets/app.js": {Data: []byte("console.log('ok');")},
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, webFS)
+	server.RegisterRoutesWithOptions(se, svcs, webFS, server.RouteOptions{})
 
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
@@ -197,7 +197,7 @@ func TestHealthReportsMasterKeyMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs2, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: pbRouter}, svcs2, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +286,7 @@ func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
 	if strings.Count(help, "--dir ") != 1 {
 		t.Fatalf("expected exactly one --dir flag in serve --help, got %d:\n%s", strings.Count(help, "--dir "), help)
 	}
-	// M3：不得暴露 --https 或域名参数。
+	// 不得暴露 --https 或域名参数。
 	if strings.Contains(help, "--https") || strings.Contains(help, "domain(s)") {
 		t.Fatalf("serve --help must not include --https or domain args:\n%s", help)
 	}
@@ -294,7 +294,7 @@ func TestCLIDefaultFlagsAndDataDirMapping(t *testing.T) {
 		t.Fatalf("serve --help should state CORS is disabled by default:\n%s", help)
 	}
 
-	// 验证传入域名位置参数时 serve 拒绝执行（M3）。
+	// 验证传入域名位置参数时 serve 拒绝执行。
 	rt2 := server.NewRuntime([]string{"serve", "--dir", customDir, "example.com"}, nil)
 	var errOut bytes.Buffer
 	rt2.RootCmd.SetOut(&errOut)
@@ -329,7 +329,7 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	pbRouter.Bind(apis.CORS(apis.CORSConfig{}))
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: pbRouter}, svcs, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: pbRouter}, svcs, nil, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +386,7 @@ func TestCORSDisabledByDefaultAndExplicitOriginsWork(t *testing.T) {
 	}
 }
 
-func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
+func TestCoreRoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	t.Parallel()
 	rootDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
@@ -412,7 +412,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.RegisterRoutes(&core.ServeEvent{App: app, Router: r1}, svcsDefault, nil)
+	server.RegisterRoutesWithOptions(&core.ServeEvent{App: app, Router: r1}, svcsDefault, nil, server.RouteOptions{})
 	mux1, err := r1.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -437,7 +437,7 @@ func TestM1RoutesRegisteredAndFakeProviderVisibility(t *testing.T) {
 	}
 }
 
-// TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs 验证 B3 & S3：
+// TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs 验证：
 // 1. 真正调用 POST /api/auth/logout 后，已建连流量 WS 立即收到 Close Code 4003，且登出前签发的票据不能再兑换（401）；
 // 2. 修改非鉴权字段（name）不会误断开已建连的 WS；
 // 3. 删除用户记录后，活跃 WS 立即收到 4003，未用票据返回 401；
@@ -574,7 +574,7 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 		t.Fatalf("expected 401 for pre-delete ticket, got resp=%v err=%v", respB2, errB2)
 	}
 
-	// 4. S3：检查 PocketBase _logs 中不含明文票据值。
+	// 4. 检查 PocketBase _logs 中不含明文票据值。
 	var leaked int
 	if err := app.AuxDB().NewQuery(`SELECT COUNT(*) FROM _logs WHERE data LIKE {:q1} OR data LIKE {:q2}`).
 		Bind(map[string]any{"q1": "%" + ticketA1 + "%", "q2": "%" + ticketB1 + "%"}).
@@ -583,7 +583,7 @@ func TestTrafficWSRevokedOnRealLogoutAndUserDeleteAndTicketRedactedInLogs(t *tes
 	}
 }
 
-// TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003 验证 R1：
+// TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003 验证：
 // 握手卡在 websocket.Accept 完成、连接尚未登记进 clients 期间发生并发登出、删号或 DB tokenKey 轮换时，
 // 连接必须在首帧推送之前收到 Close Code 4003；而并发修改非鉴权字段（name）则不受影响。
 func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
@@ -653,11 +653,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -700,11 +700,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -733,11 +733,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -769,11 +769,11 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		svcs.Traffic.WS().SetAfterAcceptHook(func(_ string) {
+		svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(func(_ string) {
 			close(entered)
 			<-release
 		})
-		defer svcs.Traffic.WS().SetAfterAcceptHook(nil)
+		defer svcs.Traffic.WS().GuardForTest().SetAfterAcceptHookForTest(nil)
 
 		conn := dialWS(ticket)
 		defer conn.CloseNow()
@@ -797,7 +797,7 @@ func TestTrafficWSHandshakeLogoutAndDeleteRaceReturns4003(t *testing.T) {
 	})
 }
 
-// TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus 验证 R2 端到端：
+// TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus 验证旧版空 kind 密钥迁移回填与作用域不匹配状态：
 //  1. 升级前库中存在空 kind 的密钥且被 mihomo_instances 引用；运行迁移 1700000004 后启动服务，
 //     迁移将其补写为 "mihomo"，Hub 正常建连 mock mihomo 并采集流量；
 //  2. 若实例引用的密钥 kind 不符（如双模块共用被迁移跳过），Hub 状态（/api/traffic/status）与
@@ -882,7 +882,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 强制将数据库里的 kind 改为空字符串，精确复现 M2a 之前自由文本留空的旧记录。
+	// 强制将数据库里的 kind 改为空字符串，精确复现早期自由文本留空的旧记录。
 	secRec, err := app.FindRecordById(collections.CollectionSecrets, legacySec.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -972,7 +972,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 		t.Fatal(err)
 	}
 	se := &core.ServeEvent{App: app, Router: pbRouter}
-	server.RegisterRoutes(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}})
+	server.RegisterRoutesWithOptions(se, svcs, fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.RouteOptions{})
 	mux, err := pbRouter.BuildMux()
 	if err != nil {
 		t.Fatal(err)
@@ -1086,7 +1086,7 @@ func TestLegacyEmptyKindSecretUpgradeBackfillAndScopeMismatchHubStatus(t *testin
 	}
 }
 
-// TestFrontendHTMLCSPHeaderAndDeviceRouteWiring 验证 M2b §3.3 与 §4.2：
+// TestFrontendHTMLCSPHeaderAndDeviceRouteWiring 验证：
 // 1. 前端 HTML 响应（根路径、SPA 路由回退）带有严格 Content-Security-Policy 头，含全部必选指令且不含 unsafe-eval；
 // 2. connect-src 按请求 Host 动态补齐 ws:/wss:，且恶意 Host 头被过滤防止 CSP 注入；
 // 3. /api/devices 路由已正确装配。
@@ -1159,7 +1159,7 @@ func TestFrontendHTMLCSPHeaderAndDeviceRouteWiring(t *testing.T) {
 	}
 }
 
-// TestAPICreatedMihomoInstanceExactReconciliation 验证 R2-M1：
+// TestAPICreatedMihomoInstanceExactReconciliation 验证：
 // 通过 HTTP POST /api/mihomo/instances 动态创建并启用实例后，仅建立 1 条 Hub WS 订阅、
 // 仅运行 1 个采集器，且 summary 与 chain-flow-all DAG 每个节点的字节与连接数与上游流精确对账（零重复计数）。
 func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
@@ -1367,13 +1367,13 @@ func TestAPICreatedMihomoInstanceExactReconciliation(t *testing.T) {
 	}
 }
 
-// TestM3aCrossModuleWiringAndHTTPEndpoints 验证 M3a 第 1 轮跨模块装配与 HTTP 合约：
-//   - M3：删除 mihomo 实例经由 InstanceHooks 级联清理 mihomo_managed_entries 与 snapshots；
-//   - M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或空 plan_id 均返回 400；
-//   - M12：DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
-//   - S2：系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
-//   - S13：被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
-func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
+// TestCrossModuleWiringAndHTTPEndpoints 验证跨模块装配与 HTTP 合约：
+//   - 删除 mihomo 实例经由 InstanceHooks 级联清理 mihomo_managed_entries 与 snapshots；
+//   - POST /api/acme/certificates/{id}/apply 畸形 JSON 或空 plan_id 均返回 400；
+//   - DELETE /api/ddns/providers/{id} 在被 ACME 证书或待清理 TXT 引用时返回 409 并列出引用对象；
+//   - 系统托管密钥（acme_account / tls_key）禁止通过 API 修改 kind/value（403），普通密钥禁止改为这两种 kind（403）；
+//   - 被 mihomo / ddns / acme / ingress 引用的密钥通过 DELETE /api/secrets/{id} 删除时返回 409。
+func TestCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
@@ -1402,7 +1402,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		return rec
 	}
 
-	// 1. S2 + S13：创建各类密钥并引用到业务对象
+	// 1. 创建各类密钥并引用到业务对象
 	mihomoSec, err := svcs.Secret.Create(ctx, "admin", "127.0.0.1", secret.CreateInput{
 		Name: "wire-mihomo-sec", Kind: secret.KindMihomo, Value: "tok-1",
 	})
@@ -1434,18 +1434,18 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// S2：PATCH 修改系统托管密钥 kind/value 返回 403；将普通密钥改成 tls_key 也返回 403
+	// PATCH 修改系统托管密钥 kind/value 返回 403；将普通密钥改成 tls_key 也返回 403
 	if rec := doJSON(http.MethodPatch, "/api/secrets/"+tlsKey.ID, `{"kind":"mihomo"}`); rec.Code != http.StatusForbidden {
-		t.Fatalf("S2: expected 403 changing tls_key kind, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 changing tls_key kind, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doJSON(http.MethodPatch, "/api/secrets/"+acmeAccKey.ID, `{"value":"hijacked"}`); rec.Code != http.StatusForbidden {
-		t.Fatalf("S2: expected 403 changing acme_account value, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 changing acme_account value, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doJSON(http.MethodPatch, "/api/secrets/"+mihomoSec.ID, `{"kind":"tls_key"}`); rec.Code != http.StatusForbidden {
-		t.Fatalf("S2: expected 403 changing secret kind to tls_key, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 changing secret kind to tls_key, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. 创建 mihomo 实例、托管条目和快照，验证 S13 拦截删除 mihomoSec，以及 M3 删实例级联清理
+	// 2. 创建 mihomo 实例、托管条目和快照，验证引用检查拦截删除 mihomoSec，以及删实例级联清理
 	instCol, _ := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
 	instRec := core.NewRecord(instCol)
 	instRec.Set("name", "wire-mihomo")
@@ -1474,28 +1474,28 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// S13：mihomoSec 被实例引用 -> DELETE 返回 409
+	// mihomoSec 被实例引用 -> DELETE 返回 409
 	if rec := doJSON(http.MethodDelete, "/api/secrets/"+mihomoSec.ID, ""); rec.Code != http.StatusConflict {
-		t.Fatalf("S13: expected 409 deleting secret referenced by mihomo instance, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 409 deleting secret referenced by mihomo instance, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// M3：DELETE /api/mihomo/instances/{id} 必须级联删除托管条目和加密快照
+	// DELETE /api/mihomo/instances/{id} 必须级联删除托管条目和加密快照
 	if rec := doJSON(http.MethodDelete, "/api/mihomo/instances/"+instRec.Id, ""); rec.Code != http.StatusNoContent {
-		t.Fatalf("M3: DELETE mihomo instance failed: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("DELETE mihomo instance failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if _, err := app.FindRecordById(collections.CollectionMihomoManagedEntries, entRec.Id); err == nil {
-		t.Fatalf("M3: expected managed entry deleted when mihomo instance is deleted")
+		t.Fatalf("expected managed entry deleted when mihomo instance is deleted")
 	}
 	snaps, err := svcs.Snapshot.List(ctx, "mihomo_config:"+instRec.Id)
 	if err != nil || len(snaps) != 0 {
-		t.Fatalf("M3: expected 0 snapshots remaining after instance deletion, got %d err=%v", len(snaps), err)
+		t.Fatalf("expected 0 snapshots remaining after instance deletion, got %d err=%v", len(snaps), err)
 	}
 	// 实例删除后，不再被引用的 mihomoSec 现在可以成功删除
 	if rec := doJSON(http.MethodDelete, "/api/secrets/"+mihomoSec.ID, ""); rec.Code != http.StatusNoContent {
-		t.Fatalf("S13: expected 204 deleting unreferenced mihomo secret, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 204 deleting unreferenced mihomo secret, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. M12 + M11 + S13：DNS 服务商、ACME 账户、证书、待清理 TXT、Ingress 路由
+	// 3. 跨模块引用保护与参数校验：DNS 服务商、ACME 账户、证书、待清理 TXT、Ingress 路由
 	provCol, _ := app.FindCollectionByNameOrId(collections.CollectionDNSProviders)
 	provRec := core.NewRecord(provCol)
 	provRec.Set("name", "wire-cf-provider")
@@ -1536,21 +1536,21 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// M11：POST /api/acme/certificates/{id}/apply 畸形 JSON 或缺失 plan_id 返回 400
+	// POST /api/acme/certificates/{id}/apply 畸形 JSON 或缺失 plan_id 返回 400
 	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{bad-json`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("M11: expected 400 for malformed JSON body on /apply, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for malformed JSON body on /apply, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doJSON(http.MethodPost, "/api/acme/certificates/"+certRec.Id+"/apply", `{}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("M11: expected 400 for empty plan_id on /apply, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for empty plan_id on /apply, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// M12：删除被 ACME 证书引用的 DNS 服务商 -> 409 且响应含 acme_certificate
+	// 删除被 ACME 证书引用的 DNS 服务商 -> 409 且响应含 acme_certificate
 	recProv409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
 	if recProv409.Code != http.StatusConflict || !strings.Contains(recProv409.Body.String(), "acme_certificate") {
-		t.Fatalf("M12: expected 409 with acme_certificate reference, got %d %s", recProv409.Code, recProv409.Body.String())
+		t.Fatalf("expected 409 with acme_certificate reference, got %d %s", recProv409.Code, recProv409.Body.String())
 	}
 
-	// S13：仍被引用的 tls_key、ddns、acme_account、ingress basic_auth 密钥均返回 409
+	// 仍被引用的 tls_key、ddns、acme_account、ingress basic_auth 密钥均返回 409
 	for name, secID := range map[string]string{
 		"tls_key":      tlsKey.ID,
 		"ddns":         cfSec.ID,
@@ -1558,7 +1558,7 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 		"ingress":      basicSec.ID,
 	} {
 		if rec := doJSON(http.MethodDelete, "/api/secrets/"+secID, ""); rec.Code != http.StatusConflict {
-			t.Fatalf("S13: expected 409 deleting referenced %s secret, got %d %s", name, rec.Code, rec.Body.String())
+			t.Fatalf("expected 409 deleting referenced %s secret, got %d %s", name, rec.Code, rec.Body.String())
 		}
 	}
 
@@ -1577,17 +1577,17 @@ func TestM3aCrossModuleWiringAndHTTPEndpoints(t *testing.T) {
 	}
 	recProvTXT409 := doJSON(http.MethodDelete, "/api/ddns/providers/"+provRec.Id, "")
 	if recProvTXT409.Code != http.StatusConflict || !strings.Contains(recProvTXT409.Body.String(), "acme_pending_txt") {
-		t.Fatalf("M12: expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
+		t.Fatalf("expected 409 with acme_pending_txt reference, got %d %s", recProvTXT409.Code, recProvTXT409.Body.String())
 	}
 }
 
-// TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak 验证 M3b 跨模块装配与 HTTP 合约：
+// TestTunnelHTTPRoutesRBACAndSentinelNoLeak 验证隧道模块跨模块装配与 HTTP 合约：
 //   - GET /api/tunnel/capabilities 与 GET /api/mihomo/managed/status 正常响应；
 //   - POST /api/tunnel/servers/{id}/proxies 含哨兵明文凭据返回 400 且 HTTP 响应体不含哨兵；
 //   - GET /api/tunnel/servers/{id}/export?include_secrets=true 对 viewer 返回 403、对 admin 返回 200；
 //   - DELETE /api/secrets/{id} 对被 tunnel 引用的 frp 密钥返回 409；
 //   - SSE ticket 接口签发一次性票据，重复使用返回 401。
-func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
+func TestTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 	t.Parallel()
 	app, svcs, mux := setupServerTestEnv(t)
 	ctx := context.Background()
@@ -1666,7 +1666,7 @@ func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 		t.Fatalf("expected 409 deleting frp secret referenced by tunnel server, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Q3 HTTP 哨兵测试：含明文 httpPassword 的代理返回 400 且响应体绝不含哨兵明文
+	// HTTP 哨兵测试：含明文 httpPassword 的代理返回 400 且响应体绝不含哨兵明文
 	const pwdSentinel = "HTTP-M3B-PLAINTEXT-SENTINEL-888"
 	badProxyBody := `{"name":"bad-http","proxy_type":"http","local_ip":"127.0.0.1","local_port":80,"custom_domains":["a.example.test"],"options":{"httpPassword":"` + pwdSentinel + `"}}`
 	badProxyRec := doReq(adminTok, http.MethodPost, "/api/tunnel/servers/"+createdSrv.ID+"/proxies", badProxyBody)
@@ -1685,22 +1685,22 @@ func TestM3bTunnelHTTPRoutesRBACAndSentinelNoLeak(t *testing.T) {
 	if rec := doReq(viewerTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for viewer include_secrets export, got %d %s", rec.Code, rec.Body.String())
 	}
-	// S9：viewer 导出凭据被 403 拒绝时必须记入审计日志
+	// viewer 导出凭据被 403 拒绝时必须记入审计日志
 	deniedAudit, err := svcs.Audit.Query(ctx, audit.QueryFilter{Action: "tunnel.server.export_with_secrets", Page: 1, PerPage: 10})
 	if err != nil || len(deniedAudit.Items) == 0 || deniedAudit.Items[0].Result != audit.ResultError {
-		t.Fatalf("S9: expected denied export audit log with result=error, got %+v err=%v", deniedAudit, err)
+		t.Fatalf("expected denied export audit log with result=error, got %+v err=%v", deniedAudit, err)
 	}
 	expAdmin := doReq(adminTok, http.MethodGet, "/api/tunnel/servers/"+createdSrv.ID+"/export?include_secrets=true", "")
 	if expAdmin.Code != http.StatusOK || !strings.Contains(expAdmin.Body.String(), authSentinel) {
 		t.Fatalf("admin include_secrets export failed: %d %s", expAdmin.Code, expAdmin.Body.String())
 	}
 
-	// M3：导入预览/确认超过 1 MiB 限制必须在读取前由 BodyLimit 拦截并返回 413（绝不报 invalid JSON）
+	// 导入预览/确认超过 1 MiB 限制必须在读取前由 BodyLimit 拦截并返回 413（绝不报 invalid JSON）
 	oversizeJSON := `{"filename":"huge.toml","toml_content":"` + strings.Repeat("a", (1<<20)+(80<<10)) + `"}`
 	if rec := doReq(adminTok, http.MethodPost, "/api/tunnel/import/preview", oversizeJSON); rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("M3: expected 413 for oversized JSON import preview, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 413 for oversized JSON import preview, got %d %s", rec.Code, rec.Body.String())
 	} else if strings.Contains(strings.ToLower(rec.Body.String()), "invalid json") {
-		t.Fatalf("M3: oversized import must not report invalid JSON: %s", rec.Body.String())
+		t.Fatalf("oversized import must not report invalid JSON: %s", rec.Body.String())
 	}
 
 	// SSE 日志流无票据返回 401

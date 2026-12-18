@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 )
 
-// RouteCounterKey 唯一标识一条入站路由在指定监听类型上的计数桶（M7 D2）。
+// RouteCounterKey 唯一标识一条入站路由在指定监听类型上的计数桶。
 // 未匹配任何路由的请求以 RouteID == "" 归入对应监听类型的「未匹配」桶，不记录 Host。
 type RouteCounterKey struct {
 	RouteID      string
@@ -75,7 +75,7 @@ func (c *RouteCounter) getExposureID() string {
 func (c *RouteCounter) recordResponse(status int, hijacked bool) {
 	c.requests.Add(1)
 	if hijacked {
-		// M7 D2：101 升级记入 ws_upgrades，不计入 status_*。
+		// 101 升级记入 ws_upgrades，不计入 status_*。
 		c.wsUpgrades.Add(1)
 		return
 	}

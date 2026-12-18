@@ -60,7 +60,7 @@ const SAMPLE_SERVICE: ServiceDTO = {
   updated: "2026-12-12T00:00:00Z",
 };
 
-describe("M6b port_forward UI (§5 / §7 #8)", () => {
+describe("port_forward UI", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -218,7 +218,7 @@ describe("M6b port_forward UI (§5 / §7 #8)", () => {
     expect(screen.getByText(/部分运营商封锁 80\/443 入站/)).toBeInTheDocument();
   });
 
-  it("renders port_mapping detail card with permanent-lease D4 warning", async () => {
+  it("renders port_mapping detail card with permanent-lease warning", async () => {
     await i18n.changeLanguage("zh");
     mockAdminAuth();
 

@@ -215,7 +215,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("expected 401 without auth, got %d", rUnauth.Code)
 	}
 
-	// 3. 非法域名 / IP / 全数字尾标签 / .arpa 及本地后缀必须返回 400 且绝不出网（S2）
+	// 3. 非法域名 / IP / 全数字尾标签 / .arpa 及本地后缀必须返回 400 且绝不出网
 	for _, bad := range []string{
 		"", "192.168.1.1", "203.0.113.5", "2001:db8::1",
 		"192.168.1", "127.1", "10.0.1",
@@ -231,7 +231,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("invalid domains must never trigger upstream requests, got %d", fimHits.Load())
 	}
 
-	// 4. 正常拉取命中上游并写入磁盘缓存，二次请求命中缓存不打上游，并带安全响应头（S3）
+	// 4. 正常拉取命中上游并写入磁盘缓存，二次请求命中缓存不打上游，并带安全响应头
 	r1 := doReq(http.MethodGet, "/api/traffic/favicon?domain=Example.COM", viewerTok, "")
 	if r1.Code != http.StatusOK || r1.Header().Get("Content-Type") != "image/png" || !bytes.Equal(r1.Body.Bytes(), minimalValidPNG) {
 		t.Fatalf("first favicon fetch failed: status=%d ct=%q len=%d", r1.Code, r1.Header().Get("Content-Type"), r1.Body.Len())
@@ -340,7 +340,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("expected google provider hit=1, got status=%d hits=%d", rG.Code, googleHits.Load())
 	}
 
-	// 9. S1：关闭 favicon（切回 off）时清空磁盘缓存目录，防止残留历史访问域名痕迹
+	// 9. 关闭 favicon（切回 off）时清空磁盘缓存目录，防止残留历史访问域名痕迹
 	rDisable := doReq(http.MethodPut, "/api/traffic/settings", adminTok, `{"favicon_provider":"off"}`)
 	if rDisable.Code != http.StatusOK {
 		t.Fatalf("disable favicon failed: %d %s", rDisable.Code, rDisable.Body.String())
@@ -353,7 +353,7 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 		t.Fatalf("expected favicon cache dir to be empty after turning off, found %d files", len(remaining))
 	}
 
-	// 10. M6：POST /api/traffic/ws-ticket 触发 429 时返回标准 Retry-After 整数秒头
+	// 10. POST /api/traffic/ws-ticket 触发 429 时返回标准 Retry-After 整数秒头
 	hitWS429 := false
 	for i := 0; i < 35; i++ {
 		rT := doReq(http.MethodPost, "/api/traffic/ws-ticket", viewerTok, "")

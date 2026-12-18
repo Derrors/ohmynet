@@ -24,12 +24,12 @@ func (r *singleConnConfigResolver) ResolveConnectionConfig(_ context.Context, _ 
 	return r.cfg, nil
 }
 
-// TestHubConnectionsA1AllPathsSingleflightAndSizeLimit 验证 M4b A1 的全部要求：
+// TestHubConnectionsAllPathsSingleflightAndSizeLimit 验证活动连接快照的全部回退路径、singleflight 与体积上限：
 //  1. Hub 中有活跃 runner 且 WS 快照 <= 5 秒：直接复用，不发起 HTTP 请求；
 //  2. 无 runner（未开启 collect_traffic）：回退 GET /connections，缓存 10 秒，并发请求经 singleflight 合并为 1 次；
 //  3. 有 runner 但最新快照已超过 5 秒：走 HTTP 回退；
 //  4. 响应体超过 16 MiB 时报错（不截断继续使用）。
-func TestHubConnectionsA1AllPathsSingleflightAndSizeLimit(t *testing.T) {
+func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
 	var httpGetCount atomic.Int32
 	var wsSent atomic.Bool
 	var sendOversized atomic.Bool
@@ -139,7 +139,7 @@ func TestHubConnectionsA1AllPathsSingleflightAndSizeLimit(t *testing.T) {
 		t.Fatalf("cached snapshot failed: %v", err)
 	}
 	if got := httpGetCount.Load(); got != 1 {
-		t.Fatalf("A1 expected 10s cache hit, got %d HTTP calls", got)
+		t.Fatalf("expected 10s cache hit, got %d HTTP calls", got)
 	}
 
 	// 超过 10 秒缓存失效，触发第 2 次 HTTP 请求
@@ -192,7 +192,7 @@ func TestHubConnectionsA1AllPathsSingleflightAndSizeLimit(t *testing.T) {
 	hub.InvalidateConnectionsCache("inst1")
 	sendOversized.Store(true)
 	if _, err := hub.GetConnectionsSnapshot(ctx, "inst1"); err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
-		t.Fatalf("A1 expected size limit error for >16 MiB response, got: %v", err)
+		t.Fatalf("expected size limit error for >16 MiB response, got: %v", err)
 	}
 }
 
@@ -220,5 +220,59 @@ func TestValidateSpeedtestURLA2(t *testing.T) {
 		if _, err := mihomo.ValidateSpeedtestURL(bad, false); err == nil {
 			t.Errorf("expected invalid speedtest url %q rejected", bad)
 		}
+	}
+}
+
+type switchingConnConfigResolver struct {
+	mu  sync.Mutex
+	url string
+}
+
+func (r *switchingConnConfigResolver) set(u string) { r.mu.Lock(); r.url = u; r.mu.Unlock() }
+func (r *switchingConnConfigResolver) ResolveConnectionConfig(_ context.Context, id string) (*mihomo.ConnectionConfig, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return &mihomo.ConnectionConfig{InstanceID: id, ControllerURL: r.url, Enabled: true}, nil
+}
+
+// controller 地址变更发生在 HTTP 回退请求飞行期间时，旧 controller 的结果不得在失效之后回填缓存。
+func TestFallbackCacheInvalidationDuringInflight(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		_ = json.NewEncoder(w).Encode(mihomo.ConnectionsData{Connections: []mihomo.Connection{{ID: "old-ctrl-conn"}}})
+	}))
+	defer oldSrv.Close()
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(mihomo.ConnectionsData{Connections: []mihomo.Connection{{ID: "new-ctrl-conn"}}})
+	}))
+	defer newSrv.Close()
+
+	res := &switchingConnConfigResolver{url: oldSrv.URL}
+	hub := mihomo.NewHub(mihomo.HubOptions{
+		Client:   mihomo.NewReadOnlyClient(netx.NewManager(netx.Config{})),
+		Resolver: res,
+	})
+	defer hub.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = hub.GetConnectionsSnapshot(context.Background(), "inst1")
+	}()
+	<-started
+	res.set(newSrv.URL)
+	hub.NotifyInstanceChanged("inst1")
+	close(release)
+	<-done
+
+	snap, err := hub.GetConnectionsForDeleteCheck(context.Background(), "inst1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Data.Connections) != 1 || snap.Data.Connections[0].ID != "new-ctrl-conn" {
+		t.Errorf("expected fresh snapshot from new controller after invalidation, got: %+v", snap.Data.Connections)
 	}
 }

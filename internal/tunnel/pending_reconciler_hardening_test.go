@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -30,9 +31,12 @@ func TestHandleApplyPlanReturnsStructuredResultOnFailure(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
 
-	env.authSvc.SetSetupToken("setup-tok-apply-fail", "test")
+	setupTok, _, setupTokErr := env.authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	adminRes, _, err := env.authSvc.Setup(ctx, "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok-apply-fail",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",
@@ -1401,7 +1405,7 @@ func TestSecretReferencedOnlyByAppliedBlocksDeletion(t *testing.T) {
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
-	env.secretSvc.RegisterRefChecker(svc.FindSecretReferences)
+	env.secretSvc.RegisterRefCheckerForTest(svc.FindSecretReferences)
 
 	_, keyPEM1 := generateTestSelfSignedCertAndKey(t)
 	_, keyPEM2 := generateTestSelfSignedCertAndKey(t)
@@ -1528,9 +1532,12 @@ func TestFullPreviewReportsPerServerValidationErrorWithoutBlockingOthers(t *test
 
 func setupAdminUserForTunnelHTTP(t *testing.T, env *tunnelTestEnv) *auth.AuthResult {
 	t.Helper()
-	env.authSvc.SetSetupToken("setup-tok-tunnel-http", "test")
+	setupTok, _, setupTokErr := env.authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 	res, _, err := env.authSvc.Setup(context.Background(), "127.0.0.1", auth.SetupInput{
-		Token:    "setup-tok-tunnel-http",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Alice Admin",

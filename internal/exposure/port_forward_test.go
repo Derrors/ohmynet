@@ -24,11 +24,11 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/exposure"
 	"github.com/Derrors/ohmynet/internal/ingress"
 	"github.com/Derrors/ohmynet/internal/netdiag"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/igdmock"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -410,7 +410,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 	return env
 }
 
-// TestPortForwardHTTPAPIEndToEndWithIGDMock 覆盖 M6b C4 / §7 #5：
+// TestPortForwardHTTPAPIEndToEndWithIGDMock 覆盖：
 // 通过真实 HTTP API + igdmock 全链路验证：
 // 1. availability 只读接口（含权限校验与零 SOAP 请求）；
 // 2. 创建 Service & port_forward Exposure → 预览顺序为 acme → ingress → port_mapping → ddns；
@@ -418,7 +418,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 // 4. 注入 DNS 步骤失败 → port_mapping 自动回滚，mock 上映射消失；
 // 5. 拆除 Exposure → mock 上映射删除；
 // 6. 孤儿扫描 → 生成清理 Plan → 清理后 mock 上孤儿映射消失；
-// 7. D11：WAN 退化为 CGNAT 时 DDNS 拒绝更新并使 Exposure 进入 degraded。
+// 7. WAN 退化为 CGNAT 时 DDNS 拒绝更新并使 Exposure 进入 degraded。
 func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 	env := setupPortForwardE2EEnv(t)
 
@@ -487,7 +487,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 	var expDTO exposure.ExposureDTO
 	_ = json.Unmarshal(expRec.Body.Bytes(), &expDTO)
 
-	// 3. 预览 Plan：校验顺序严格为 acme → ingress → port_mapping → ddns（D12）
+	// 3. 预览 Plan：校验顺序严格为 acme → ingress → port_mapping → ddns
 	planRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": "apply"})
 	if planRec.Code != http.StatusOK {
 		t.Fatalf("preview plan = %d %s", planRec.Code, planRec.Body.String())
@@ -546,7 +546,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 		t.Fatalf("unexpected active exposure DTO: %+v", activeDTO)
 	}
 
-	// 5. D11：WAN 退化为 CGNAT 时 DDNS 拒绝更新并写入 last_error，触发健康检查后 Exposure 进入 degraded
+	// 5. WAN 退化为 CGNAT 时 DDNS 拒绝更新并写入 last_error，触发健康检查后 Exposure 进入 degraded
 	env.mock.SetWANIPv4("100.64.8.8")
 	_ = env.ddnsSvc.RunScheduledSync(context.Background())
 	healthRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/health", env.adminTok, nil)
@@ -561,7 +561,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 	// 恢复公网 WAN 地址以继续后续回滚与拆除测试
 	env.mock.SetWANIPv4("203.0.113.10")
 
-	// 6. 注入 DNS 步骤失败 → port_mapping 被回滚，mock 上 18444 映射消失（§7 #5）
+	// 6. 注入 DNS 步骤失败 → port_mapping 被回滚，mock 上 18444 映射消失
 	expRBRec := env.doJSON(http.MethodPost, "/api/exposures", env.adminTok, map[string]any{
 		"service":          svcDTO.ID,
 		"hostname":         "rollback.example.com",
@@ -620,7 +620,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 		delPreview.Plan.Changes[2].Module != ingress.ModuleName {
 		t.Fatalf("expected teardown order ddns -> port_mapping -> ingress, got %+v", delPreview.Plan)
 	}
-	// review-1 B1 探针：预览与 Apply 跨秒后不得因 remaining_seconds 变化返回 409
+	// 预览与 Apply 跨秒后不得因 remaining_seconds 变化返回 409
 	env.Advance(2 * time.Second)
 	delApplyRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plans/"+delPreview.PlanID+"/apply", env.adminTok, map[string]any{})
 	if delApplyRec.Code != http.StatusAccepted {
@@ -635,7 +635,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 		t.Fatalf("expected 0 mappings on mock after teardown, got %+v", env.mock.Mappings())
 	}
 
-	// 8. 孤儿扫描 → 清理 Plan → Apply 清除路由器上的 ohmynet:* 孤儿映射（D14）
+	// 8. 孤儿扫描 → 清理 Plan → Apply 清除路由器上的 ohmynet:* 孤儿映射
 	env.mock.SeedMapping(adapter.PortMappingEntry{
 		ExternalPort:   19443,
 		Protocol:       "TCP",
@@ -681,12 +681,12 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 	}
 }
 
-// TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5 覆盖 M6b C5 / §7 #6：
-// - D10 组合约束（仅允许 acme + public|basic_auth，拒绝 passthrough/none/lan_only）；
-// - D3 端口范围与禁止管理界面端口（8787）；
-// - D9 auto 绝不选择 port_forward（即使 port_forward 完全可用）；
-// - D5 direct_listen 仅绑定 IPv6 时 Plan 返回 internal_port_ipv6_only 且写请求数为 0。
-func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *testing.T) {
+// TestPortForwardConstraintsAutoExclusionAndIPv6OnlyDirectPort 覆盖：
+// - 组合约束（仅允许 acme + public|basic_auth，拒绝 passthrough/none/lan_only）；
+// - 端口范围与禁止管理界面端口（8787）；
+// - auto 绝不选择 port_forward（即使 port_forward 完全可用）；
+// - direct_listen 仅绑定 IPv6 时 Plan 返回 internal_port_ipv6_only 且写请求数为 0。
+func TestPortForwardConstraintsAutoExclusionAndIPv6OnlyDirectPort(t *testing.T) {
 	env := setupPortForwardE2EEnv(t)
 
 	// 开启全局开关
@@ -705,7 +705,7 @@ func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *test
 	var svcDTO exposure.ServiceDTO
 	_ = json.Unmarshal(svcRec.Body.Bytes(), &svcDTO)
 
-	// 1. D10 非法组合全部 400
+	// 1. 非法组合全部 400
 	badCombos := []struct {
 		name string
 		body map[string]any
@@ -752,7 +752,7 @@ func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *test
 		t.Fatalf("port_forward + basic_auth = %d %s", okRec.Code, okRec.Body.String())
 	}
 
-	// 2. D9：即使 port_forward 完全可用，strategy=auto 也绝不选择 port_forward（无 ipv6/frp 时必须拒绝）
+	// 2. 即使 port_forward 完全可用，strategy=auto 也绝不选择 port_forward（无 ipv6/frp 时必须拒绝）
 	autoRec := env.doJSON(http.MethodPost, "/api/exposures", env.adminTok, map[string]any{
 		"service":      svcDTO.ID,
 		"hostname":     "auto.example.com",
@@ -769,13 +769,13 @@ func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *test
 	env.mock.ResetRequests()
 	autoPlanRec := env.doJSON(http.MethodPost, "/api/exposures/"+autoDTO.ID+"/plan", env.adminTok, map[string]any{"action": "apply"})
 	if autoPlanRec.Code == http.StatusOK {
-		t.Fatalf("D9 violation: auto strategy must never select port_forward when ipv6 and frp are unavailable, got 200: %s", autoPlanRec.Body.String())
+		t.Fatalf("auto strategy must never select port_forward when ipv6 and frp are unavailable, got 200: %s", autoPlanRec.Body.String())
 	}
 	if env.mock.WriteRequestCount() != 0 {
 		t.Fatalf("expected 0 mock writes during auto plan, got %d", env.mock.WriteRequestCount())
 	}
 
-	// 3. D5：ingress direct_listen 仅绑定具体 IPv6 地址时，port_forward Plan 必须拒绝并返回 internal_port_ipv6_only
+	// 3. ingress direct_listen 仅绑定具体 IPv6 地址时，port_forward Plan 必须拒绝并返回 internal_port_ipv6_only
 	if _, err := env.ingressSvc.UpdateSettings(context.Background(), "admin", "127.0.0.1", ingress.Settings{
 		DirectListen: []string{"[2001:db8::10]:8443"},
 	}); err != nil {
@@ -798,11 +798,11 @@ func TestPortForwardConstraintsD10AutoExclusionD9AndIPv6OnlyDirectPortD5(t *test
 	}
 }
 
-// TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve 覆盖 M6b review-1 B1 与 S2：
+// TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve 覆盖：
 // - 预览与重新 apply 之间推进时钟（+5s）-> 不返回 409，Apply 成功；
 // - 预览 disable 后推进时钟跨过半租期并执行续租（更新 last_renewed_at / expires_at / remaining_seconds）-> Apply 仍成功；
 // - 预览 delete 后运行 ObservePortMapping 将状态改为 degraded 并写入 last_error -> Apply 仍成功；
-// - S2：全局开关关闭时拆除预览返回包含「打开开关」与「有限租期失效分钟数」的告警；
+// - 全局开关关闭时拆除预览返回包含「打开开关」与「有限租期失效分钟数」的告警；
 // - 真实配置变更（修改 pf_external_port）仍正确命中 409 ErrPlanFingerprintMismatch。
 func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.T) {
 	env := setupPortForwardE2EEnv(t)
@@ -871,12 +871,12 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 		t.Fatalf("expected 1 mapping after initial apply, got %+v", env.mock.Mappings())
 	}
 
-	// 2. B1 场景 A：预览与重新 apply 之间推进时钟 +5s -> 必须成功，不得返回 409
+	// 2. 场景 A：预览与重新 apply 之间推进时钟 +5s -> 必须成功，不得返回 409
 	runPreviewAndApply("apply", func(_ exposure.PlanPreviewDTO) {
 		env.Advance(5 * time.Second)
 	})
 
-	// 3. B1 场景 B：推进到半租期前 5 秒，预览 disable，再推进 +10 秒跨过半租期并触发续租，然后 Apply 该 disable 预览 -> 必须成功
+	// 3. 场景 B：推进到半租期前 5 秒，预览 disable，再推进 +10 秒跨过半租期并触发续租，然后 Apply 该 disable 预览 -> 必须成功
 	env.Advance(29*time.Minute + 50*time.Second)
 	beforeRenew, err := env.deviceSvc.GetOwnedPortMapping(context.Background(), owner)
 	if err != nil || beforeRenew == nil {
@@ -901,13 +901,13 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 		t.Fatalf("expected 0 mappings after disable apply, got %+v", env.mock.Mappings())
 	}
 
-	// 4. 重新启用 Exposure，验证 B1 场景 C：预览 delete 后运行 ObservePortMapping 将状态改为 degraded -> Apply 仍成功
+	// 4. 重新启用 Exposure，验证场景 C：预览 delete 后运行 ObservePortMapping 将状态改为 degraded -> Apply 仍成功
 	runPreviewAndApply("apply", nil)
 	if len(env.mock.Mappings()) != 1 {
 		t.Fatalf("expected 1 mapping after re-enable, got %+v", env.mock.Mappings())
 	}
 
-	// 4a. S2：全局开关关闭时，拆除预览应返回清晰提示（需先打开开关 + 有限租期剩余分钟数）
+	// 4a. 全局开关关闭时，拆除预览应返回清晰提示（需先打开开关 + 有限租期剩余分钟数）
 	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
 		"enabled": false,
 	}); rec.Code != http.StatusOK {
@@ -927,16 +927,16 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 		}
 	}
 	if !foundS2Warn {
-		t.Fatalf("S2: expected teardown preview warning when UPnP switch is disabled, got warnings=%v", offDelPreview.Warnings)
+		t.Fatalf("expected teardown preview warning when UPnP switch is disabled, got warnings=%v", offDelPreview.Warnings)
 	}
-	// 重新开启开关以继续 B1 Observe 回归与最终拆除
+	// 重新开启开关以继续 Observe 回归与最终拆除
 	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
 		"enabled": true, "confirm": true,
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("re-enable port mapping switch = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4b. B1 场景 D：真实配置修改（修改外部端口或受管 port_mappings 租期）仍必须命中 409 ErrPlanFingerprintMismatch
+	// 4b. 场景 D：真实配置修改（修改外部端口或受管 port_mappings 租期）仍必须命中 409 ErrPlanFingerprintMismatch
 	stalePlanRec := env.doJSON(http.MethodPost, "/api/exposures/"+expDTO.ID+"/plan", env.adminTok, map[string]any{"action": "delete"})
 	if stalePlanRec.Code != http.StatusOK {
 		t.Fatalf("preview stale delete = %d %s", stalePlanRec.Code, stalePlanRec.Body.String())
@@ -961,7 +961,7 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 		t.Fatalf("restore lease_seconds on port_mappings: %v", err)
 	}
 
-	// 4c. 执行 B1 场景 C：预览 delete -> 推进时钟 + ObservePortMapping 改为 degraded -> Apply 仍成功
+	// 4c. 执行场景 C：预览 delete -> 推进时钟 + ObservePortMapping 改为 degraded -> Apply 仍成功
 	runPreviewAndApply("delete", func(_ exposure.PlanPreviewDTO) {
 		env.Advance(6 * time.Minute)
 		env.mock.SetActionFault(upnpigd.ActionGetSpecificPortMappingEntry, 501)

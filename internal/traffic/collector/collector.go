@@ -23,10 +23,6 @@ import (
 )
 
 const (
-	// DefaultStaleConnectionTimeout 与 neko-master 保持一致：相对最后快照时间 5 分钟未见即视为过期连接。
-	DefaultStaleConnectionTimeout = 5 * time.Minute
-	// DefaultCleanupInterval 与 neko-master 保持一致：每 2 分钟执行一次过期连接清理。
-	DefaultCleanupInterval = 2 * time.Minute
 	// DefaultFlushInterval 与 neko-master 保持一致：每 30 秒定时刷盘。
 	DefaultFlushInterval = 30 * time.Second
 	// DefaultFlushMaxBufferSize 与 neko-master 保持一致：聚合条目达到 5000 立即触发刷盘。
@@ -62,26 +58,24 @@ type GeoLookup interface {
 
 // Options 配置单个 mihomo 实例的流量采集器。
 type Options struct {
-	InstanceID             string
-	Writer                 buffer.TrafficWriter
-	Realtime               *realtime.Store
-	GeoLookup              GeoLookup
-	CommitLock             func() (unlock func()) // M1：刷盘提交与实时清空期间持有的实例写锁
-	OnTrafficUpdate        func(instanceID string)
-	Logger                 *slog.Logger
-	Clock                  func() time.Time
-	FlushInterval          time.Duration
-	FlushMaxBufferSize     int
-	MaxBufferEntries       int
-	FlushBackoffInitial    time.Duration
-	FlushBackoffMax        time.Duration
-	CleanupInterval        time.Duration
-	StaleConnectionTimeout time.Duration
-	PruneInterval          time.Duration
-	BroadcastThrottle      time.Duration
-	MaxActiveConnections   int
-	GeoWorkers             int
-	MaxGeoPending          int
+	InstanceID           string
+	Writer               buffer.TrafficWriter
+	Realtime             *realtime.Store
+	GeoLookup            GeoLookup
+	CommitLock           func() (unlock func()) // 刷盘提交与实时清空期间持有的实例写锁
+	OnTrafficUpdate      func(instanceID string)
+	Logger               *slog.Logger
+	Clock                func() time.Time
+	FlushInterval        time.Duration
+	FlushMaxBufferSize   int
+	MaxBufferEntries     int
+	FlushBackoffInitial  time.Duration
+	FlushBackoffMax      time.Duration
+	PruneInterval        time.Duration
+	BroadcastThrottle    time.Duration
+	MaxActiveConnections int
+	GeoWorkers           int
+	MaxGeoPending        int
 }
 
 // Status 描述单个实例采集器的运行时状态与关键指标。
@@ -95,7 +89,6 @@ type Status struct {
 	DroppedSnapshots     int64     `json:"dropped_snapshots"`
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
-	StaleCleaned         int64     `json:"stale_cleaned"`
 	CapacityEvictions    int64     `json:"capacity_evictions"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
@@ -141,28 +134,26 @@ type geoPendingJob struct {
 // 总体沿用 neko-master@a45e01de 的采集语义（基线宽限、连接关闭最后 <1s 增量自然丢失与断网不驱逐）；
 // 唯一偏差在于计数器回退按上行/下行分别独立判定，仅双方向同时回退时才按新连接重新计数（见文件头说明）。
 type Collector struct {
-	instanceID             string
-	writer                 buffer.TrafficWriter
-	realtime               *realtime.Store
-	geoLookup              GeoLookup
-	commitLock             func() (unlock func())
-	onTrafficUpdate        func(instanceID string)
-	logger                 *slog.Logger
-	clock                  func() time.Time
-	flushInterval          time.Duration
-	flushMaxBufferSize     int
-	cleanupInterval        time.Duration
-	staleConnectionTimeout time.Duration
-	pruneInterval          time.Duration
-	broadcastThrottle      time.Duration
-	maxActiveConnections   int
+	instanceID           string
+	writer               buffer.TrafficWriter
+	realtime             *realtime.Store
+	geoLookup            GeoLookup
+	commitLock           func() (unlock func())
+	onTrafficUpdate      func(instanceID string)
+	logger               *slog.Logger
+	clock                func() time.Time
+	flushInterval        time.Duration
+	flushMaxBufferSize   int
+	pruneInterval        time.Duration
+	broadcastThrottle    time.Duration
+	maxActiveConnections int
 
 	batchBuffer *buffer.BatchBuffer
 
 	connMu            sync.Mutex
 	activeConnections map[string]*trackedConnection
 	// evictedIDs 记录因触及 maxActiveConnections 上限而被驱逐的连接 ID 及其最新驱逐代数（有界 FIFO），
-	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量（M8、R2 S4）。
+	// 若这些仍存活的连接再次出现在快照中则按基线处理，避免将其历史累计值重复计入流量。
 	evictedSeq       uint64
 	evictedIDs       map[string]uint64
 	evictedOrder     []evictedEntry
@@ -180,7 +171,6 @@ type Collector struct {
 	lastFlushErr         atomic.Value // string
 	counterResets        atomic.Int64
 	baselined            atomic.Int64
-	staleCleaned         atomic.Int64
 	capacityEvictions    atomic.Int64
 
 	runMu        sync.Mutex
@@ -224,14 +214,6 @@ func New(opts Options) *Collector {
 	flushMax := opts.FlushMaxBufferSize
 	if flushMax <= 0 {
 		flushMax = DefaultFlushMaxBufferSize
-	}
-	cleanupInterval := opts.CleanupInterval
-	if cleanupInterval <= 0 {
-		cleanupInterval = DefaultCleanupInterval
-	}
-	staleTimeout := opts.StaleConnectionTimeout
-	if staleTimeout <= 0 {
-		staleTimeout = DefaultStaleConnectionTimeout
 	}
 	pruneInterval := opts.PruneInterval
 	if pruneInterval <= 0 {
@@ -301,41 +283,39 @@ func New(opts Options) *Collector {
 	geoCtx, geoCancel := context.WithCancel(context.Background())
 
 	c := &Collector{
-		instanceID:             opts.InstanceID,
-		writer:                 opts.Writer,
-		realtime:               opts.Realtime,
-		geoLookup:              opts.GeoLookup,
-		commitLock:             opts.CommitLock,
-		onTrafficUpdate:        opts.OnTrafficUpdate,
-		logger:                 logger,
-		clock:                  clock,
-		flushInterval:          flushInterval,
-		flushMaxBufferSize:     flushMax,
-		flushBackoffInitial:    backoffInit,
-		flushBackoffMax:        backoffMax,
-		cleanupInterval:        cleanupInterval,
-		staleConnectionTimeout: staleTimeout,
-		pruneInterval:          pruneInterval,
-		broadcastThrottle:      broadcastThrottle,
-		maxActiveConnections:   maxConns,
-		batchBuffer:            bb,
-		activeConnections:      make(map[string]*trackedConnection),
-		evictedIDs:             make(map[string]uint64),
-		startedAtMS:            nowMS,
-		lastSnapshotAtMS:       nowMS,
-		flushTrigger:           make(chan struct{}, 1),
-		geoWorkers:             geoWorkers,
-		maxGeoPending:          maxGeoPending,
-		geoCtx:                 geoCtx,
-		geoCancel:              geoCancel,
-		geoPending:             make(map[string]*geoPendingJob),
-		geoWake:                make(chan struct{}, geoWorkers),
+		instanceID:           opts.InstanceID,
+		writer:               opts.Writer,
+		realtime:             opts.Realtime,
+		geoLookup:            opts.GeoLookup,
+		commitLock:           opts.CommitLock,
+		onTrafficUpdate:      opts.OnTrafficUpdate,
+		logger:               logger,
+		clock:                clock,
+		flushInterval:        flushInterval,
+		flushMaxBufferSize:   flushMax,
+		flushBackoffInitial:  backoffInit,
+		flushBackoffMax:      backoffMax,
+		pruneInterval:        pruneInterval,
+		broadcastThrottle:    broadcastThrottle,
+		maxActiveConnections: maxConns,
+		batchBuffer:          bb,
+		activeConnections:    make(map[string]*trackedConnection),
+		evictedIDs:           make(map[string]uint64),
+		startedAtMS:          nowMS,
+		lastSnapshotAtMS:     nowMS,
+		flushTrigger:         make(chan struct{}, 1),
+		geoWorkers:           geoWorkers,
+		maxGeoPending:        maxGeoPending,
+		geoCtx:               geoCtx,
+		geoCancel:            geoCancel,
+		geoPending:           make(map[string]*geoPendingJob),
+		geoWake:              make(chan struct{}, geoWorkers),
 	}
 	c.lastFlushErr.Store("")
 	return c
 }
 
-// Start 启动快照消费循环、定时刷盘和过期连接清理协程。
+// Start 启动快照消费循环和定时刷盘协程。
 func (c *Collector) Start(sub Subscription) {
 	c.runMu.Lock()
 	if c.running {
@@ -348,12 +328,10 @@ func (c *Collector) Start(sub Subscription) {
 	stopCh := c.stopCh
 	c.runMu.Unlock()
 
-	// 快照消费与过期清理协程
+	// 快照消费协程
 	c.loopWG.Add(1)
 	go func() {
 		defer c.loopWG.Done()
-		cleanupTicker := time.NewTicker(c.cleanupInterval)
-		defer cleanupTicker.Stop()
 
 		var snapCh <-chan mihomo.Snapshot
 		if sub != nil {
@@ -370,8 +348,6 @@ func (c *Collector) Start(sub Subscription) {
 					continue
 				}
 				c.ProcessSnapshot(snap.Data)
-			case <-cleanupTicker.C:
-				c.CleanupStaleConnections()
 			}
 		}
 	}()
@@ -451,11 +427,6 @@ func (c *Collector) Stop(ctx context.Context) buffer.FlushOutcome {
 	return c.FlushNow(flushCtx)
 }
 
-// ClearRuntimeState 清空待刷盘内存缓冲但保留活动连接基线，防止清库后把历史累计字节重新记账。
-func (c *Collector) ClearRuntimeState() {
-	c.batchBuffer.Clear()
-}
-
 // GeoDropped 返回因 GeoIP 待查队列达到硬上限而被丢弃的新增 IP 查询次数。
 func (c *Collector) GeoDropped() int64 {
 	return c.geoDropped.Load()
@@ -481,27 +452,6 @@ func (c *Collector) WaitGeo(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// CleanupStaleConnections 按相对最后快照时间清理超过 StaleConnectionTimeout 未更新的过期连接。
-// 严格对照 neko-master outage-eviction 语义：断网期间 lastSnapshotAt 停止推进，因此不会驱逐仍打开的连接。
-func (c *Collector) CleanupStaleConnections() int {
-	c.connMu.Lock()
-	staleMS := c.staleConnectionTimeout.Milliseconds()
-	cleaned := 0
-	for connID, conn := range c.activeConnections {
-		if c.lastSnapshotAtMS-conn.lastSeenMS > staleMS {
-			delete(c.activeConnections, connID)
-			cleaned++
-		}
-	}
-	c.connMu.Unlock()
-
-	if cleaned > 0 {
-		c.staleCleaned.Add(int64(cleaned))
-		c.logger.Debug("cleaned stale tracked connections", "instance_id", c.instanceID, "cleaned", cleaned)
-	}
-	return cleaned
 }
 
 // ProcessSnapshot 处理单次 /connections 快照，计算增量并写入 BatchBuffer 与 RealtimeStore。
@@ -714,7 +664,7 @@ func (c *Collector) recordCapacityEvictedLocked(connID string) {
 		c.evictedOrder[0] = evictedEntry{}
 		c.evictedOrder = c.evictedOrder[1:]
 		popped = true
-		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录（R2 S4）。
+		// 仅当 FIFO 头部条目仍是该 ID 的最新驱逐代数时才移除，防止重复驱逐时旧条目误删新记录。
 		if cur, ok := c.evictedIDs[drop.id]; ok && cur == drop.seq {
 			delete(c.evictedIDs, drop.id)
 		}
@@ -1067,7 +1017,6 @@ func (c *Collector) Status() Status {
 		DroppedSnapshots:     dropped,
 		CounterResets:        c.counterResets.Load(),
 		BaselinedConnections: c.baselined.Load(),
-		StaleCleaned:         c.staleCleaned.Load(),
 		CapacityEvictions:    c.capacityEvictions.Load(),
 	}
 	if lastSnapMS > 0 {

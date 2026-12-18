@@ -125,12 +125,6 @@ func ResolveSafeExportDir(exportRoot, exportDir string) (string, error) {
 	return candidate, nil
 }
 
-// ExportCertificate 将证书链（fullchain.pem）与私钥（privkey.pem）成对原子替换写入受限导出目录（权限严格 0600）。
-// 两个新文件先写入同目录临时文件并 fsync，对原文件建立可恢复副本后再依次替换；任一步失败立即恢复原配对，完成后 fsync 目录并清理副本。
-func ExportCertificate(exportRoot, exportDir string, certPEM, keyPEM []byte) (string, error) {
-	return exportCertificateLockedCheck(exportRoot, exportDir, certPEM, keyPEM, nil)
-}
-
 func exportCertificateLockedCheck(exportRoot, exportDir string, certPEM, keyPEM []byte, beforeWriteLocked func(realTarget string) error) (string, error) {
 	targetDir, err := ResolveSafeExportDir(exportRoot, exportDir)
 	if err != nil {

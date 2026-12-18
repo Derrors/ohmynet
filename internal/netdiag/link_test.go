@@ -134,7 +134,7 @@ func enableLinkSettings(t *testing.T, svc *netdiag.Service, enabled bool, proxyU
 	}
 }
 
-// TestLinkDebounceStateMachineAndProxyError 覆盖 §7 #5 与 qa.md A2 状态机全部边界。
+// TestLinkDebounceStateMachineAndProxyError 覆盖去抖状态机与 proxy_error 处理全部边界。
 func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	t0 := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
 
@@ -148,7 +148,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 		t.Fatalf("unconfigured proxy window = %q, want unconfigured", st.State)
 	}
 
-	// 2. 冷启动 unknown -> ok 立即生效且不发恢复通知（A2）
+	// 2. 冷启动 unknown -> ok 立即生效且不发恢复通知
 	var deb netdiag.PathDebounceState
 	deb, _, newSt, notifyKind := netdiag.AdvanceDebounceState(deb, netdiag.LinkPathStateOK, t0)
 	if newSt != netdiag.LinkPathStateOK || deb.ConfirmedState != netdiag.LinkPathStateOK || notifyKind != "" {
@@ -190,7 +190,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 		t.Fatalf("2nd recovery round must confirm ok with recovered notify, got st=%q n=%q", st2, n2)
 	}
 
-	// 5. D7 延迟劣化判定：p95 > 3*baseline 且 > 300ms
+	// 5. 延迟劣化判定：p95 > 3*baseline 且 > 300ms
 	base := 50.0
 	highLatSamples := []netdiag.LinkSamplePoint{
 		{OK: true, TotalMs: 40},
@@ -215,7 +215,7 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 		t.Fatalf("p95 <= 300ms must remain ok, got %+v", mildSt)
 	}
 
-	// 6. A2 proxy_error：窗口内失败全为 proxy -> proxy_error，不发单目标通知；混合错误走正常 D7
+	// 6. proxy_error 语义：窗口内失败全为 proxy -> proxy_error，不发单目标通知；混合错误走常规故障判定
 	proxyOnlyErrs := []netdiag.LinkSamplePoint{
 		{OK: false, ErrorCategory: linkprobe.ErrCatProxy},
 		{OK: false, ErrorCategory: linkprobe.ErrCatProxy},
@@ -230,19 +230,19 @@ func TestLinkDebounceStateMachineAndProxyError(t *testing.T) {
 	if st2 != netdiag.LinkPathStateProxyError || n2 != "" {
 		t.Fatalf("proxy_error must not emit per-target notify, got st=%q n=%q", st2, n2)
 	}
-	// 混合 proxy + timeout 必须按正常 D7 判定为 down
+	// 混合 proxy + timeout 必须按常规故障规则判定为 down
 	mixedErrs := []netdiag.LinkSamplePoint{
 		{OK: false, ErrorCategory: linkprobe.ErrCatProxy},
 		{OK: false, ErrorCategory: linkprobe.ErrCatTimeout},
 	}
 	mixedSt := netdiag.EvaluateRawPathWindow(linkprobe.PathProxy, true, mixedErrs, nil)
 	if mixedSt.RawState != netdiag.LinkPathStateDown {
-		t.Fatalf("mixed proxy+timeout errors want down (normal D7), got %+v", mixedSt)
+		t.Fatalf("mixed proxy+timeout errors want down, got %+v", mixedSt)
 	}
 }
 
-// TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked 覆盖 §7 #5 与 A1 全部 6 条规则的正反例及「VPS 故障不被 ③ 掩盖」。
-func TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked(t *testing.T) {
+// TestLinkDiagnosisRulesAllPositiveNegativeAndVPSNotMasked 覆盖全部 6 条综合定位规则的正反例及「VPS 故障不被 ③ 掩盖」。
+func TestLinkDiagnosisRulesAllPositiveNegativeAndVPSNotMasked(t *testing.T) {
 	mkTarget := func(id, name, kind, addr, region, directSt, proxySt string, frp *netdiag.FrpServerStatus) netdiag.LinkTargetStatus {
 		ts := netdiag.LinkTargetStatus{
 			Target: netdiag.LinkTarget{
@@ -316,7 +316,7 @@ func TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked(t *testing.T) {
 		t.Fatalf("rule 2 negative should not trigger without IP-literal TCP/HTTPS target: %+v", d2Neg)
 	}
 
-	// 3. 规则 ④ 正例 + 关键场景「VPS 故障不被 ③ 掩盖」（规格 §0 / qa.md A1）：
+	// 3. 规则 ④ 正例 + 关键场景「VPS 故障不被 ③ 掩盖」：
 	//    cn direct 正常、intl direct（Google 204）down、intl proxy 正常、vps direct down（带 frp 关联）。
 	d4Masked := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
 		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
@@ -380,7 +380,7 @@ func TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked(t *testing.T) {
 		t.Fatalf("rule 3 negative (degraded VPS) must fall through to rule 6 partial_failure, got %+v", d3Neg)
 	}
 
-	// 6. M3 正例：未配置代理（proxy 为 unconfigured，无任何 proxy 路径参与评估），
+	// 6. 未配置代理正例（proxy 为 unconfigured，无任何 proxy 路径参与评估），
 	//    cn 与 vps direct 正常、仅 intl direct 异常 -> 仍命中 ③，标注「未配置代理，无法对比」，Alert=false。
 	d3NoProxy := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
 		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
@@ -389,41 +389,41 @@ func TestLinkDiagnosisRulesA1AllPositiveNegativeAndVPSNotMasked(t *testing.T) {
 		mkTarget("t4", "MyVPS", linkprobe.KindTCP, "1.1.1.1:443", linkprobe.RegionVPS, netdiag.LinkPathStateOK, "", nil),
 	})
 	if d3NoProxy.Code != netdiag.DiagIntlDirectRestricted || d3NoProxy.Rule != 3 || d3NoProxy.Alert || !d3NoProxy.ProxyUncompared {
-		t.Fatalf("M3 positive (no proxy configured) want rule 3 with Alert=false & ProxyUncompared=true, got %+v", d3NoProxy)
+		t.Fatalf("rule 3 positive (no proxy configured) want rule 3 with Alert=false & ProxyUncompared=true, got %+v", d3NoProxy)
 	}
 	if !strings.Contains(d3NoProxy.Summary, "未配置代理") {
-		t.Fatalf("M3 positive summary should note proxy not configured, got %q", d3NoProxy.Summary)
+		t.Fatalf("rule 3 positive summary should note proxy not configured, got %q", d3NoProxy.Summary)
 	}
 
-	// M3 反例 1：未配置代理且 VPS direct down -> 命中规则 ④（绝不被 ③ 掩盖）
+	// 未配置代理反例 1：未配置代理且 VPS direct down -> 命中规则 ④（绝不被 ③ 掩盖）
 	d3NoProxyVPSDown := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
 		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
 		mkTarget("t2", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateUnconfigured, nil),
 		mkTarget("t3", "MyVPS", linkprobe.KindTCP, "1.1.1.1:443", linkprobe.RegionVPS, netdiag.LinkPathStateDown, "", frpErr),
 	})
 	if d3NoProxyVPSDown.Code != netdiag.DiagVPSFailure || d3NoProxyVPSDown.Rule != 4 || !d3NoProxyVPSDown.Alert {
-		t.Fatalf("M3 negative (no proxy + VPS down) want rule 4 vps_failure, got %+v", d3NoProxyVPSDown)
+		t.Fatalf("rule 3 negative (no proxy + VPS down) want rule 4 vps_failure, got %+v", d3NoProxyVPSDown)
 	}
 
-	// M3 反例 2：未配置代理且无 cn 目标、仅 intl direct down -> 命中规则 ①，不命中 ③
+	// 未配置代理反例 2：未配置代理且无 cn 目标、仅 intl direct down -> 命中规则 ①，不命中 ③
 	d3NoProxyNoCN := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
 		mkTarget("t1", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateUnconfigured, nil),
 	})
 	if d3NoProxyNoCN.Code != netdiag.DiagLocalEgressDown || d3NoProxyNoCN.Rule != 1 || !d3NoProxyNoCN.Alert {
-		t.Fatalf("M3 negative (no proxy + no cn targets) want rule 1 local_egress_down, got %+v", d3NoProxyNoCN)
+		t.Fatalf("rule 3 negative (no proxy + no cn targets) want rule 1 local_egress_down, got %+v", d3NoProxyNoCN)
 	}
 
-	// M3 反例 3：已配置代理且某 proxy 路径劣化 -> 不能命中 ③，落入规则 ⑥ 告警
+	// 未配置代理反例 3：已配置代理且某 proxy 路径劣化 -> 不能命中 ③，落入规则 ⑥ 告警
 	d3ProxyDeg := netdiag.EvaluateDiagnosis([]netdiag.LinkTargetStatus{
 		mkTarget("t1", "AliDNS", linkprobe.KindDNS, "223.5.5.5", linkprobe.RegionCN, netdiag.LinkPathStateOK, "", nil),
 		mkTarget("t2", "Google 204", linkprobe.KindHTTPS, "https://www.google.com/generate_204", linkprobe.RegionIntl, netdiag.LinkPathStateDown, netdiag.LinkPathStateDegraded, nil),
 	})
 	if d3ProxyDeg.Code != netdiag.DiagPartialFailure || d3ProxyDeg.Rule != 6 || !d3ProxyDeg.Alert {
-		t.Fatalf("M3 negative (configured proxy degraded) want rule 6 partial_failure, got %+v", d3ProxyDeg)
+		t.Fatalf("rule 3 negative (configured proxy degraded) want rule 6 partial_failure, got %+v", d3ProxyDeg)
 	}
 }
 
-// TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled 覆盖 §7 #4 / D3 / D12 / M2。
+// TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled 覆盖调度频率下限、手动冷却、并发上限与禁用开关。
 func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 	app := newTestApp(t)
 	clk := newFakeClock(time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC))
@@ -438,7 +438,7 @@ func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 		LinkJitterFn: func() float64 { return -1.0 }, // 最大负向偏移 -10%，用于验证 60s 硬下限钳位
 	})
 
-	// 创建 8 个不同地址的目标（间隔 60s）以测试并发上限 4，并遵守 S1 去重约束。
+	// 创建 8 个不同地址的目标（间隔 60s）以测试并发上限 4，并遵守目标去重约束。
 	targets := make([]*netdiag.LinkTarget, 0, 8)
 	for i := 0; i < 8; i++ {
 		tr, err := svc.CreateLinkTarget(context.Background(), "admin1", "127.0.0.1", linkprobe.TargetSpec{
@@ -468,29 +468,29 @@ func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 		t.Fatalf("create disabled target: %v", err)
 	}
 
-	// 1. 默认关闭（enabled=false）时调度器与手动触发均发送 0 报文（D12 / M2）。
+	// 1. 默认关闭（enabled=false）时调度器与手动触发均发送 0 报文。
 	if ran := svc.RunLinkSchedulerTick(context.Background()); ran != 0 {
 		t.Fatalf("disabled scheduler must execute 0 targets, got %d", ran)
 	}
 	if _, err := svc.RunLinkProbes(context.Background(), "admin1", "127.0.0.1", netdiag.LinkRunRequest{}); !errors.Is(err, netdiag.ErrLinkProbeDisabled) {
-		t.Fatalf("M2: manual RunLinkProbes when globally disabled want ErrLinkProbeDisabled, got %v", err)
+		t.Fatalf("manual RunLinkProbes when globally disabled want ErrLinkProbeDisabled, got %v", err)
 	}
 	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
 		t.Fatalf("disabled scheduler and manual run must send 0 probes, got %d", calls)
 	}
 
-	// 2. 开启总开关后，显式指定禁用目标仍被拒绝且 0 报文（M2）。
+	// 2. 开启总开关后，显式指定禁用目标仍被拒绝且 0 报文。
 	enableLinkSettings(t, svc, true, "", 6, false)
 	if _, err := svc.RunLinkProbes(context.Background(), "admin1", "127.0.0.1", netdiag.LinkRunRequest{
 		TargetIDs: []string{disabledTarget.ID},
 	}); !errors.Is(err, netdiag.ErrLinkTargetDisabled) {
-		t.Fatalf("M2: manual RunLinkProbes on disabled target want ErrLinkTargetDisabled, got %v", err)
+		t.Fatalf("manual RunLinkProbes on disabled target want ErrLinkTargetDisabled, got %v", err)
 	}
 	if calls := atomic.LoadInt64(&prober.calls); calls != 0 {
-		t.Fatalf("M2: rejected disabled target run must send 0 probes, got %d", calls)
+		t.Fatalf("rejected disabled target run must send 0 probes, got %d", calls)
 	}
 
-	// 3. 调度器：8 个启用目标并发执行但峰值并发不超过 4（D3），禁用目标不执行。
+	// 3. 调度器：8 个启用目标并发执行但峰值并发不超过 4，禁用目标不执行。
 	if ran := svc.RunLinkSchedulerTick(context.Background()); ran != 8 {
 		t.Fatalf("enabled first tick should run 8 targets, got %d", ran)
 	}
@@ -540,7 +540,7 @@ func TestLinkSchedulerFrequencyCooldownConcurrencyAndDisabled(t *testing.T) {
 	}
 }
 
-// TestLinkNotificationsDedupAndRule3Suppression 覆盖 §7 #6 / D11 / A1（规则 ③ 抑制）/ A2（proxy_error 抑制）。
+// TestLinkNotificationsDedupAndRule3Suppression 覆盖通知 30 分钟去重、规则 ③ 抑制与 proxy_error 抑制。
 func TestLinkNotificationsDedupAndRule3Suppression(t *testing.T) {
 	app := newTestApp(t)
 	clk := newFakeClock(time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
@@ -605,14 +605,14 @@ func TestLinkNotificationsDedupAndRule3Suppression(t *testing.T) {
 		}
 	}
 
-	// 冷启动 1 轮全部 ok -> 立即 ok，不发任何通知（A2）
+	// 冷启动 1 轮全部 ok -> 立即 ok，不发任何通知
 	runRound()
 	if evs := notifier.Events(); len(evs) != 0 {
 		t.Fatalf("cold-start unknown->ok must send 0 notifications, got %+v", evs)
 	}
 
 	// 1. 规则 ③ 抑制：intl direct 连续失败进入 down（window=3，需填满 3 轮全败 + 去抖 2 轮 = 4 轮），
-	//    综合结论进入 intl_direct_restricted -> 0 诊断通知，且 intl direct 单目标通知也被抑制（A1 / D11）！
+	//    综合结论进入 intl_direct_restricted -> 0 诊断通知，且 intl direct 单目标通知也被抑制！
 	mu.Lock()
 	outcomes["intl:direct"] = struct {
 		ok  bool
@@ -727,7 +727,7 @@ func TestLinkNotificationsDedupAndRule3Suppression(t *testing.T) {
 		t.Fatalf("expected link_target_down after 30m dedup window, got %+v", notifier.Events())
 	}
 
-	// 4. A2：代理自身失败（error_category="proxy"）-> 0 单目标通知，仅通过综合定位 rule 5 (proxy_error) 通知一次。
+	// 4. 代理自身失败（error_category="proxy"）-> 0 单目标通知，仅通过综合定位 rule 5 (proxy_error) 通知一次。
 	mu.Lock()
 	outcomes["vps:direct"] = struct {
 		ok  bool
@@ -756,7 +756,7 @@ func TestLinkNotificationsDedupAndRule3Suppression(t *testing.T) {
 	}
 }
 
-// TestLinkRetentionAndHourlyAggregation 覆盖 §7 #7 / D9：
+// TestLinkRetentionAndHourlyAggregation 覆盖：
 // 验证精确的 p50 / p95 / 抖动计算、7 天原始样本清理、90 天小时聚合清理与重复执行幂等性。
 func TestLinkRetentionAndHourlyAggregation(t *testing.T) {
 	app := newTestApp(t)

@@ -8,7 +8,7 @@ package realtime
 
 import "github.com/Derrors/ohmynet/internal/geoip"
 
-// DomainStats 对应 neko-master DomainStats DTO（M3d 新增 own_service 字段，兼容既有全部字段）。
+// DomainStats 对应 neko-master DomainStats DTO（扩展 own_service 字段，兼容既有全部字段）。
 type DomainStats struct {
 	Domain           string   `json:"domain"`
 	IPs              []string `json:"ips"`

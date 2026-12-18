@@ -12,7 +12,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// ListServices 列出所有内网服务，附带关联设备名与引用 Exposure 数量（§2.1）。
+// ListServices 列出所有内网服务，附带关联设备名与引用 Exposure 数量。
 func (s *Service) ListServices(_ context.Context) ([]ServiceDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionServices)
 	if err != nil {
@@ -41,7 +41,7 @@ func (s *Service) GetService(_ context.Context, id string) (*ServiceDTO, error) 
 	return &dto, nil
 }
 
-// CreateService 创建内网服务（校验唯一名、可选关联设备、scheme/host/port，§2.1）。
+// CreateService 创建内网服务（校验唯一名、可选关联设备、scheme/host/port）。
 func (s *Service) CreateService(ctx context.Context, actor, ip string, in ServiceInput) (*ServiceDTO, error) {
 	name, devID, scheme, host, port, skipVerify, note, err := s.validateServiceInput(in, "")
 	if err != nil {
@@ -85,7 +85,7 @@ func (s *Service) CreateService(ctx context.Context, actor, ip string, in Servic
 	return &dto, nil
 }
 
-// UpdateService 更新内网服务，并将所有引用该服务的 Exposure 标为需要重新规划（不自动 Apply，§2.1 / A4）：
+// UpdateService 更新内网服务，并将所有引用该服务的 Exposure 标为需要重新规划（不自动 Apply）：
 //   - 原状态为 active / degraded / error → 置为 pending，在 status_detail 记录 needs_replan=service_changed；
 //   - 原状态为 draft / disabled → 保持不变；
 //   - 原状态为 applying → 登记待 Apply job 结束后再置为 pending；
@@ -106,7 +106,7 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 		return nil, err
 	}
 
-	// 检查是否有 passthrough 暴露引用该服务，若把 scheme 改为 http 则拒绝（§2.3：passthrough 要求 Service 为 https）
+	// 检查是否有 passthrough 暴露引用该服务，若把 scheme 改为 http 则拒绝（passthrough 要求 Service 为 https）
 	refExps, err := s.findExposuresByService(rec.Id)
 	if err != nil {
 		s.svcRefMu.Unlock()
@@ -164,7 +164,7 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 			s.jobsMu.Unlock()
 			affectedIDs = append(affectedIDs, fresh.Id)
 		case StatusDraft, StatusDisabled:
-			// A4：draft / disabled 保持不变
+			// draft / disabled 保持不变
 		}
 		unlock()
 	}
@@ -188,7 +188,7 @@ func (s *Service) UpdateService(ctx context.Context, actor, ip, id string, in Se
 	return &dto, nil
 }
 
-// DeleteService 删除内网服务；若被任何 Exposure 引用，返回 409 ReferenceError 并列出引用方（§2.1 / S2）。
+// DeleteService 删除内网服务；若被任何 Exposure 引用，返回 409 ReferenceError 并列出引用方。
 func (s *Service) DeleteService(ctx context.Context, actor, ip, id string) error {
 	s.svcRefMu.Lock()
 	rec, err := s.findServiceRecord(id)

@@ -216,7 +216,7 @@ func (s *Service) DeleteAccount(ctx context.Context, actor, ip, id string) error
 	return nil
 }
 
-func (s *Service) registerAccountWithLego(ctx context.Context, directoryURL, email, caBundle string, accountKey crypto.PrivateKey) (string, error) {
+func (s *Service) registerAccountWithLego(_ context.Context, directoryURL, email, caBundle string, accountKey crypto.PrivateKey) (string, error) {
 	ensureLegoCNAMEDisabled()
 	user := &legoAccountUser{
 		email: email,
@@ -234,7 +234,6 @@ func (s *Service) registerAccountWithLego(ctx context.Context, directoryURL, ema
 	if err != nil {
 		return "", fmt.Errorf("create lego client: %w", err)
 	}
-	_ = ctx
 	reg, err := client.Registration.Register(registration.RegisterOptions{
 		TermsOfServiceAgreed: true,
 	})

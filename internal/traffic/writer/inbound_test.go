@@ -9,7 +9,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/traffic/writer"
 )
 
-// TestFlushInboundMinuteAndHourlyConsistency 验证 M7 D4 / C3：
+// TestFlushInboundMinuteAndHourlyConsistency 验证：
 // 多次 FlushInbound 在同分钟内 upsert 累加，在跨分钟同小时内分别写分钟行并累加到同一小时行，
 // 分钟表聚合总和与小时表严格一致，全零增量不产生空行。
 func TestFlushInboundMinuteAndHourlyConsistency(t *testing.T) {

@@ -72,7 +72,7 @@ async function flushMicrotasks() {
   await Promise.resolve();
 }
 
-describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
+describe("useTrafficWebSocket", () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -82,7 +82,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     vi.restoreAllMocks();
   });
 
-  it("computes capped full-jitter exponential backoff delays within expected bounds (M6)", () => {
+  it("computes capped full-jitter exponential backoff delays within expected bounds", () => {
     // Deterministic boundary checks via injected rng
     expect(computeReconnectDelayMs(0, () => 1)).toBe(WS_INITIAL_BACKOFF_MS);
     expect(computeReconnectDelayMs(1, () => 1)).toBe(WS_INITIAL_BACKOFF_MS * 2);
@@ -326,7 +326,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     expect(sockets[0].closedWith).not.toBeNull();
   });
 
-  it("does not leak sockets or timers under React.StrictMode double mount (B1)", async () => {
+  it("does not leak sockets or timers under React.StrictMode double mount", async () => {
     const sockets: FakeWebSocket[] = [];
     const resolvers: Array<(res: WSTicketResponse) => void> = [];
     const issueTicket = vi.fn(
@@ -385,7 +385,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("ignores stale ticket when switching instance before issueTicket resolves (B1)", async () => {
+  it("ignores stale ticket when switching instance before issueTicket resolves", async () => {
     const sockets: FakeWebSocket[] = [];
     const resolvers: Array<(res: WSTicketResponse) => void> = [];
     const issueTicket = vi.fn(
@@ -443,7 +443,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("honors Retry-After backoff on 429 ws-ticket response (M6)", async () => {
+  it("honors Retry-After backoff on 429 ws-ticket response", async () => {
     const sockets: FakeWebSocket[] = [];
     let attempt = 0;
     const issueTicket = vi.fn().mockImplementation(async () => {
@@ -491,7 +491,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     unmount();
   });
 
-  it("pauses delivery while document.hidden and flushes latest frame on visibilitychange (M6)", async () => {
+  it("pauses delivery while document.hidden and flushes latest frame on visibilitychange", async () => {
     const sockets: FakeWebSocket[] = [];
     const onMessage = vi.fn();
     const issueTicket = vi
@@ -550,7 +550,7 @@ describe("useTrafficWebSocket (M2b §2.5 & §7.4)", () => {
     unmount();
   });
 
-  it("only resets backoff attempt after stable open duration (S8)", async () => {
+  it("only resets backoff attempt after stable open duration", async () => {
     const sockets: FakeWebSocket[] = [];
     let n = 0;
     const issueTicket = vi.fn().mockImplementation(async () => ({

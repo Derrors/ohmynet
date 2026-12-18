@@ -111,18 +111,3 @@ func Set[T any](app core.App, key string, value T) error {
 	}
 	return nil
 }
-
-// Delete 删除指定配置键；若键不存在则静默成功。
-func Delete(app core.App, key string) error {
-	if app == nil {
-		return errors.New("settings app is nil")
-	}
-	if err := ValidateKey(key); err != nil {
-		return err
-	}
-	_, err := app.DB().Delete("_params", dbx.HashExp{"id": key}).Execute()
-	if err != nil {
-		return fmt.Errorf("delete setting %q: %w", key, err)
-	}
-	return nil
-}

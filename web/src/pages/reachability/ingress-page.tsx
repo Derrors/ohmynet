@@ -105,7 +105,7 @@ function CertStatusBadge({
       </Badge>
     );
   }
-  // missing 或 expired 一律标红（M3a §4.7）
+  // missing 或 expired 一律标红
   return (
     <Badge
       variant="destructive"

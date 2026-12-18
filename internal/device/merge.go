@@ -595,7 +595,7 @@ func (s *Service) ApplyObservations(ctx context.Context, obs []ObservationInput,
 	return res, nil
 }
 
-// PruneOldObservations 清理超过 retentionDays 天（默认 30 天）的 device_observations 观测记录（M5 §2）。
+// PruneOldObservations 清理超过 retentionDays 天（默认 30 天）的 device_observations 观测记录。
 func (s *Service) PruneOldObservations(_ context.Context, retentionDays int) (int64, error) {
 	if retentionDays <= 0 {
 		retentionDays = DefaultObservationRetentionDays
@@ -772,7 +772,7 @@ func (s *Service) loadIgnoredMACSetLocked(app core.App) (map[string]bool, error)
 	return set, nil
 }
 
-// stripManualIPsFromOtherDiscoveredLocked 在用户手动分配 ips 后，立即从其他设备的 discovered_ips 中移除相同 IP（§3.2 手动优先）。
+// stripManualIPsFromOtherDiscoveredLocked 在用户手动分配 ips 后，立即从其他设备的 discovered_ips 中移除相同 IP（手动优先）。
 func (s *Service) stripManualIPsFromOtherDiscoveredLocked(col *core.Collection, ownerID string, manualIPs []string) error {
 	if len(manualIPs) == 0 {
 		return nil
@@ -812,7 +812,7 @@ func (s *Service) stripManualIPsFromOtherDiscoveredLocked(col *core.Collection, 
 	return nil
 }
 
-// attachIPConflicts 计算并返回每个设备当前存在的「发现观测 IP 与另一设备手动 IP 冲突」提示（§3.2）。
+// attachIPConflicts 计算并返回每个设备当前存在的「发现观测 IP 与另一设备手动 IP 冲突」提示。
 func (s *Service) attachIPConflicts(items []DeviceDTO) {
 	if len(items) == 0 {
 		return
@@ -911,7 +911,7 @@ func upsertDiscoveredIP(list []DiscoveredIP, ip string, family int, source strin
 		LastSeen: seenStr,
 		Sources:  sources,
 	})
-	// 严格限制单个设备的 discovered_ips 条数上限（M5 §2），超出时淘汰最久未见的条目。
+	// 严格限制单个设备的 discovered_ips 条数上限，超出时淘汰最久未见的条目。
 	if len(out) > maxDiscoveredIPsPerDev {
 		sort.SliceStable(out, func(i, j int) bool {
 			ti, _ := time.Parse(time.RFC3339, out[i].LastSeen)
@@ -1066,7 +1066,7 @@ func modelSourceRank(src string) int {
 	}
 }
 
-// shouldReplaceModel 落实设备型号合并优先级：mDNS > SSDP；永不覆盖手动维护（含手动清空）的型号（D1）。
+// shouldReplaceModel 落实设备型号合并优先级：mDNS > SSDP；永不覆盖手动维护（含手动清空）的型号。
 func shouldReplaceModel(curModel, curSrc, newModel, obsSource string) bool {
 	if newModel == "" {
 		return false

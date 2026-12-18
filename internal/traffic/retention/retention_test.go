@@ -60,7 +60,7 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 		defer db.Close()
 
 		seedDimRows(t, db, "2026-06-01T00:00:00")
-		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+		svc := retention.New(db, retention.Config{AutoCleanup: true}, nil, nil, nil)
 
 		if err := svc.DeleteOldMinuteStats(ctx, "2026-06-20T00:00:00.000Z", nil); err != nil {
 			t.Fatal(err)
@@ -85,7 +85,7 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 
 		seedDimRows(t, db, "2026-06-01T00:00:00")
 		_, _ = db.WriteDB().Exec(`INSERT INTO hourly_stats (instance_id, hour, upload, download, connections) VALUES (?, '2026-06-01T00:00:00', 1, 1, 1)`, instID)
-		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+		svc := retention.New(db, retention.Config{AutoCleanup: true}, nil, nil, nil)
 
 		if err := svc.DeleteOldHourlyStats(ctx, "2026-06-20T00:00:00", nil); err != nil {
 			t.Fatal(err)
@@ -103,7 +103,7 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 		defer db.Close()
 
 		seedDimRows(t, db, "2026-06-25T00:00:00")
-		svc := retention.New(db, retention.DefaultConfig(), nil, nil, nil)
+		svc := retention.New(db, retention.Config{AutoCleanup: true}, nil, nil, nil)
 
 		if err := svc.DeleteOldHourlyStats(ctx, "2026-06-20T00:00:00", nil); err != nil {
 			t.Fatal(err)
@@ -188,7 +188,7 @@ func TestTieredRetentionPortedFromNekoMaster(t *testing.T) {
 		}
 	})
 
-	t.Run("cleans expired M7 inbound minute and hourly tables while preserving fresh rows", func(t *testing.T) {
+	t.Run("cleans expired inbound minute and hourly tables while preserving fresh rows", func(t *testing.T) {
 		db, err := storage.Open(":memory:")
 		if err != nil {
 			t.Fatal(err)

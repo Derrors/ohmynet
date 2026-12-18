@@ -15,8 +15,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/igdmock"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"

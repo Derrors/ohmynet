@@ -48,7 +48,7 @@ type Config struct {
 // InterfaceParams 定义 interface 来源的 JSON 参数。
 type InterfaceParams struct {
 	Interface   string `json:"interface,omitempty"`    // 为空时自动选择物理出口网卡
-	IPv6Suffix  string `json:"ipv6_suffix,omitempty"`  // 可选静态接口 ID（如 "::1234:5678:9abc:def0"）
+	IPv6Suffix  string `json:"ipv6_suffix,omitempty"`  // 可选静态接口 ID（如 "::1"）
 	PrefixLen   int    `json:"prefix_len,omitempty"`   // 默认 64，允许 48~64
 	MatchPrefix string `json:"match_prefix,omitempty"` // 可选 CIDR 筛选多前缀
 }

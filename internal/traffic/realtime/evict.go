@@ -112,10 +112,6 @@ func (c cappedRefSet) has(key string) bool {
 	return ok
 }
 
-func (c cappedRefSet) len() int {
-	return len(c.entries)
-}
-
 // PruneIfNeeded 检查所有维度内存表容量上限，超限时淘汰按总流量排序最低的 25%（分钟桶淘汰最旧键）。
 func (s *Store) PruneIfNeeded(instanceID string) {
 	s.mu.Lock()

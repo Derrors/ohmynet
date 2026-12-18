@@ -28,7 +28,7 @@ type SimConfig struct {
 	Logger          *slog.Logger
 }
 
-// SimStats 暴露用于 C10 精确对账的累计统计。
+// SimStats 暴露用于流量采集精确对账的累计统计。
 // 满足恒等式：
 //
 //	TotalUploadGenerated   == ObservableUploadEmitted   + TheoreticalCloseLossUp

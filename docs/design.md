@@ -323,7 +323,7 @@ ingress / frpc（进程内）──► 入站流量原子计数 ──► 每 30
 | 子模块 | 内容 |
 |---|---|
 | collector | 订阅 mihomo `/connections`；心跳看门狗；断线重连；WS 不可用时回退 HTTP 轮询。采样间隔按 `MihomoInstance` 配置，只允许 `1000`（默认，与 neko-master 一致）和 `500` 毫秒两档（M7；依据见 [M6d 评估](evaluations/m6d-traffic-collection.md) §1） |
-| delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退按上行、下行分别处理：某一方向回退时，该方向按新的累计值计入，另一方向照常按差值计入；只有两个方向同时回退时，才按新连接重新计数；连接关闭前最后一次采样之后的增量无法获得（`/connections` 不提供已关闭连接的最终计数），与 neko-master 相同；实测两边约捕获 mihomo 下载总量的 93–95%、上传总量的 99.5% 以上，差额主要来自两次采样之间就已开始并结束的短连接；网关掉线时驱逐过期连接 |
+| delta / baseline | 累计计数转增量；采集器启动前已存在的连接只建立基线（避免重启尖峰）；计数器回退按上行、下行分别处理：某一方向回退时，该方向按新的累计值计入，另一方向照常按差值计入；只有两个方向同时回退时，才按新连接重新计数；连接关闭前最后一次采样之后的增量无法获得（`/connections` 不提供已关闭连接的最终计数），与 neko-master 相同；实测两边约捕获 mihomo 下载总量的 93–95%、上传总量的 99.5% 以上，差额主要来自两次采样之间就已开始并结束的短连接；网关断线期间保留活动连接基线，恢复后按新快照同步移除已关闭连接 |
 | normalize | 规则名清洗、代理链、域名（host / sniffHost）与目标 IP、来源 IP |
 | aggregator | 维度：域名、IP、代理、规则、设备（来源 IP）、国家、ASN；交叉维度：设备×域名、设备×IP、域名×代理、IP×代理、规则→代理映射、规则链流向；时间粒度：分钟、小时 |
 | writer | 单写协程，按时间间隔批量 upsert；退出时刷盘 |
@@ -564,16 +564,16 @@ ohmynet/
 │   ├── agent/              # ohmynet 控制面侧 VPS Agent 客户端与 Reconciler
 │   ├── agentd/             # VPS 端 ohmynet-agent 服务与内嵌 frps 管理
 │   ├── agentproto/         # ohmynet ↔ agent 通信协议与 SPKI 指纹校验
+│   ├── testutil/           # 跨包测试辅助（pbtest、igdmock；禁止非测试代码导入）
 │   └── webui/              # embed.FS 嵌入的前端静态构建产物
 ├── migrations/             # PocketBase 集合迁移（表结构唯一来源）
 ├── tools/
 │   ├── release/            # 可复现双平台签名发布构建（ohmynet + ohmynet-agent + install.sh + SHA256SUMS）
-│   ├── check-fixtures/     # 隐私 IP/MAC 与私钥头扫描工具
-│   ├── traffic-compare/    # neko-master 与 ohmynet 并行对照工具
+│   ├── check-fixtures/     # 全仓隐私 IP/MAC 与私钥头扫描工具
+│   ├── lint/               # Go 静态检查工具锁定（staticcheck、deadcode）
 │   ├── mock-mihomo/        # 合成流量模拟 mihomo 压测服务
-│   ├── collect-bench/      # 采集性能基准工具
-│   ├── inbound-bench/      # 入站计数基准测试
-│   └── gen-oui/            # IEEE OUI 厂商数据表生成工具
+│   ├── gen-oui/            # IEEE OUI 厂商数据表生成工具
+│   └── ns-run.sh           # 隔离网络命名空间零外发测试运行器
 ├── deploy/                 # docker-compose.yml、systemd 单元模板与 arm-test 隔离验证脚本
 ├── web/                    # Vite + React 19 + TypeScript + Tailwind 4 前端
 ├── docs/                   # 设计、部署、开发、暴露、Agent、流量 API、MCP 与评估文档

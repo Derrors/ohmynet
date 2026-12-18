@@ -125,7 +125,7 @@ func (cs *CertStore) loadMaterials(ctx context.Context, materials []CertificateM
 			continue
 		}
 
-		// M6：严格仅使用叶子证书 SAN（Leaf.DNSNames）中实际覆盖的域名建立 SNI 映射，
+		// 严格仅使用叶子证书 SAN（Leaf.DNSNames）中实际覆盖的域名建立 SNI 映射，
 		// 绝不信任数据库中的 domains 字段，避免改域名后对新域名下发旧证书。
 		if len(pair.Leaf.DNSNames) == 0 {
 			logger.Warn("ingress leaf certificate has no DNS SAN entries", "cert_id", mat.ID)
@@ -168,7 +168,7 @@ func (cs *CertStore) loadMaterials(ctx context.Context, materials []CertificateM
 }
 
 // GetCertificate 实现 tls.Config.GetCertificate：
-// 严格按 SNI 选择证书（精确匹配优先，其次单层通配符），同时实时校验证书未过期（S12），
+// 严格按 SNI 选择证书（精确匹配优先，其次单层通配符），同时实时校验证书未过期，
 // 无有效匹配时返回错误使握手失败，绝不返回默认证书。
 func (cs *CertStore) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if hello == nil {
@@ -239,7 +239,7 @@ func (cs *CertStore) LoadedCount() int {
 	return cs.snap.Load().total
 }
 
-// FirstValidCertTarget 返回任一张已加载有效证书的一个 SNI 域名及其叶子证书 SHA-256 指纹（供 netdiag §4.2 TLS 入站核验使用）。
+// FirstValidCertTarget 返回任一张已加载有效证书的一个 SNI 域名及其叶子证书 SHA-256 指纹（供 netdiag TLS 入站核验使用）。
 func (cs *CertStore) FirstValidCertTarget() (sni string, certSHA256 string, ok bool) {
 	snap := cs.snap.Load()
 	if snap == nil {
@@ -289,7 +289,7 @@ func (cs *CertStore) matchEntry(hostname string) *loadedCertEntry {
 	return nil
 }
 
-// BuildTLSConfig 构造符合 M3a §4.3 安全要求的 tls.Config：
+// BuildTLSConfig 构造满足安全基线的 tls.Config：
 // TLS 最低 1.2，ALPN 为 h2 + http/1.1，严禁配置默认证书。
 func (cs *CertStore) BuildTLSConfig() *tls.Config {
 	return &tls.Config{

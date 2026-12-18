@@ -67,7 +67,7 @@ var containerUplinkLinkTypes = map[string]bool{
 	"ipvlan":  true,
 }
 
-// IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge、macvlan、ipvlan、ovs-system 或隧道等虚拟网卡（M5 §3.1 #1 / S5）。
+// IsVirtualLink 判断网络接口是否为 TUN、回环、Docker、veth、bridge、macvlan、ipvlan、ovs-system 或隧道等虚拟网卡。
 // 注意：Open vSwitch 内部端口（如承载宿主机局域网 IP 的 enp*-ovs）不视为虚拟隔离接口，仅排除内核数据面控制口 ovs-system。
 func IsVirtualLink(lk LinkInfo) bool {
 	if lk.IsTUN || lk.IsLoopback {
@@ -134,7 +134,7 @@ func isContainerUplinkLink(lk LinkInfo) bool {
 	return true
 }
 
-// ListPhysicalLinks 返回所有非虚拟的可用物理网卡列表（按名称排序，供 M5 设备发现使用）。
+// ListPhysicalLinks 返回所有非虚拟的可用物理网卡列表（按名称排序，供设备发现使用）。
 func ListPhysicalLinks(sys SysNet) ([]LinkInfo, error) {
 	if sys == nil {
 		return nil, fmt.Errorf("%w: sysnet is nil", ErrNoPhysicalEgress)

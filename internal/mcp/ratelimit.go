@@ -11,7 +11,7 @@ const (
 	maxTrackedDedupKeys = 4096
 )
 
-// tokenRateLimiter 实现每个 MCP token 滑动 1 分钟窗口的调用限流（D7：默认 60 次/分钟）。
+// tokenRateLimiter 实现每个 MCP token 滑动 1 分钟窗口的调用限流（默认 60 次/分钟）。
 type tokenRateLimiter struct {
 	mu      sync.Mutex
 	limit   int

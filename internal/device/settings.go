@@ -18,7 +18,7 @@ const (
 	maxNeighborIntervalSec = 3600
 	defaultNeighborIntSec  = 60
 
-	// MinActiveIntervalSec 为 mDNS + SSDP 主动查询的硬下限（M5 D5：合计每分钟最多 1 次）。
+	// MinActiveIntervalSec 为 mDNS + SSDP 主动查询的硬下限（合计每分钟最多 1 次）。
 	MinActiveIntervalSec = 60
 	maxActiveIntervalSec = 86400
 	defaultActiveIntSec  = 300 // 默认 5 分钟
@@ -32,7 +32,7 @@ const (
 	defaultIPv6TTLHours = 2
 )
 
-// DiscoverySettings 描述设备发现全局配置（M5 §3.3 / D5 / C3）。
+// DiscoverySettings 描述设备发现全局配置。
 // Enabled 默认关闭，仅在用户显式开启后才会执行后台轮询与主动查询。
 type DiscoverySettings struct {
 	Enabled             bool   `json:"enabled"`
@@ -65,7 +65,7 @@ func DefaultDiscoverySettings() DiscoverySettings {
 	}
 }
 
-// ValidateDiscoverySettings 校验并规范化发现配置，强制执行 D5 频率下限。
+// ValidateDiscoverySettings 校验并规范化发现配置，强制执行主动查询频率下限。
 func ValidateDiscoverySettings(in DiscoverySettings) (DiscoverySettings, error) {
 	out := in
 	out.Interface = strings.TrimSpace(out.Interface)
@@ -82,7 +82,7 @@ func ValidateDiscoverySettings(in DiscoverySettings) (DiscoverySettings, error) 
 		out.ActiveIntervalSec = defaultActiveIntSec
 	}
 	if out.ActiveIntervalSec < MinActiveIntervalSec || out.ActiveIntervalSec > maxActiveIntervalSec {
-		return out, fmt.Errorf("%w: active_interval_sec must be between %d and %d (D5 rate limit)", ErrInvalidInput, MinActiveIntervalSec, maxActiveIntervalSec)
+		return out, fmt.Errorf("%w: active_interval_sec must be between %d and %d", ErrInvalidInput, MinActiveIntervalSec, maxActiveIntervalSec)
 	}
 	if out.IPv4TTLHours == 0 {
 		out.IPv4TTLHours = defaultIPv4TTLHours

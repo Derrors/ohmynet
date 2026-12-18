@@ -48,7 +48,7 @@ func (s *stubOwnDomainSource) EnabledHostnames(_ context.Context) (map[string]st
 	return out, nil
 }
 
-// TestOwnServiceTaggingFilteringAndCacheInvalidation 验证 M3d §9 #11：
+// TestOwnServiceTaggingFilteringAndCacheInvalidation 验证：
 // 1. /api/traffic/domains 与 /api/traffic/summary 对自有服务域名标注 own_service=true，其余为 false；
 // 2. ?own_service=true 精确过滤 DB 与实时增量并保持分页 total 准确；
 // 3. 自有域名集合在内存中缓存，Exposure 变更调用 InvalidateOwnDomains 后立刻生效；

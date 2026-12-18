@@ -246,3 +246,82 @@ func TestApplyObservationsCountsAndLogsUpsertErrorsAndDeduplicatesWithinRound(t 
 		t.Fatalf("expected summary warning log for observation upsert errors, got: %q", logged)
 	}
 }
+
+// 把待确认设备合并到已有 MAC 的设备后，应保留别名 MAC，下一轮发现不得重新建出待确认设备。
+func TestMergeIntoDeviceWithMACPersistsAliasAcrossRounds(t *testing.T) {
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+
+	target, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
+		Name: "My Phone",
+		Kind: device.KindClient,
+		MAC:  "00:00:5e:00:53:01",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	obs := []device.ObservationInput{{MAC: "02:00:00:00:00:aa", IP: "192.168.1.50", Source: device.ObsSourceNeighbor, ObservedAt: t0}}
+	if _, err := env.svc.ApplyObservations(ctx, obs, device.MergeOptions{Now: t0}); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := env.svc.List(ctx)
+	var pendingID string
+	for _, d := range list {
+		if !d.Confirmed {
+			pendingID = d.ID
+		}
+	}
+	if pendingID == "" {
+		t.Fatal("expected pending device")
+	}
+
+	if _, err := env.svc.MergeInto(ctx, "admin1", "192.0.2.1", pendingID, target.ID); err != nil {
+		t.Fatalf("MergeInto: %v", err)
+	}
+
+	t1 := t0.Add(time.Minute)
+	obs[0].ObservedAt = t1
+	res, err := env.svc.ApplyObservations(ctx, obs, device.MergeOptions{Now: t1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, _ = env.svc.List(ctx)
+	pending := 0
+	for _, d := range list {
+		if !d.Confirmed {
+			pending++
+		}
+	}
+	if res.CreatedDevices != 0 || pending != 0 {
+		t.Fatalf("merge was undone: next round created=%d pending=%d", res.CreatedDevices, pending)
+	}
+}
+
+// MergeInto 必须拒绝已确认的手动设备作为合并源，避免手动维护的 IP、名称和备注丢失。
+func TestMergeIntoRejectsConfirmedSource(t *testing.T) {
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+
+	src, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
+		Name:  "NAS",
+		Kind:  device.KindHost,
+		IPs:   []string{"192.168.1.10"},
+		Notes: "important",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
+		Name: "Other",
+		MAC:  "00:00:5e:00:53:02",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := env.svc.MergeInto(ctx, "admin1", "192.0.2.1", src.ID, dst.ID)
+	if err == nil {
+		t.Fatalf("MergeInto accepted a confirmed manual source; target ips=%v", merged.IPs)
+	}
+}

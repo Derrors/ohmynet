@@ -20,7 +20,7 @@ const AppShell = lazy(() =>
   })),
 );
 
-// 全部路由页面均按需懒加载，保持首屏（登录/概览）体积满足 M2b §7 预算
+// 全部路由页面均按需懒加载，保持首屏（登录/概览）体积精简
 const SetupPage = lazy(() =>
   import("@/pages/setup-page").then((m) => ({ default: m.SetupPage })),
 );

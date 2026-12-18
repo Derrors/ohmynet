@@ -20,8 +20,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/device"
 	"github.com/Derrors/ohmynet/internal/device/adapter"
 	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd"
-	"github.com/Derrors/ohmynet/internal/device/adapter/upnpigd/igdmock"
 	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/igdmock"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
@@ -176,7 +176,7 @@ func setupPortMappingEnv(t *testing.T, enableSwitch bool) *pmTestEnv {
 	return env
 }
 
-// TestGateGEnforcedAcrossAllFourEntryPoints 覆盖 M6b C2 / §7 #2：
+// TestGateGEnforcedAcrossAllFourEntryPoints 覆盖：
 // 表驱动验证门槛 G 的每一项 (a)–(d)、全局开关关闭、私网/CGNAT/0.0.0.0/保留/不一致 WAN 及组合场景，
 // 在 Plan、Apply、续租（Renewal）、自动重建（AutoRebuild）全部 4 个入口中均严格拦截，且 mock 收到的写请求数为 0。
 func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
@@ -438,7 +438,7 @@ func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				// 推进时钟越过 D13 5 分钟健康观察冷却
+				// 推进时钟越过 5 分钟健康观察冷却
 				env.Advance(6 * time.Minute)
 				resetHealthy(env)
 				col, _ := env.app.FindCollectionByNameOrId(collections.CollectionPortMappings)
@@ -469,7 +469,7 @@ func TestGateGEnforcedAcrossAllFourEntryPoints(t *testing.T) {
 	})
 }
 
-// TestPortMappingOwnershipConflictAndSafeDelete 覆盖 M6b C3 / §7 #3 / D8：
+// TestPortMappingOwnershipConflictAndSafeDelete 覆盖：
 // 1. 他人映射预置在路由器上 -> Plan 拒绝 port_mapping_conflict 且零写请求；
 // 2. 删除前路由器映射被替换为他人的 -> 跳过删除、保留他人映射并产出告警；
 // 3. 删除前映射已消失（SOAP 714）-> 视为删除成功。
@@ -569,7 +569,7 @@ func TestPortMappingOwnershipConflictAndSafeDelete(t *testing.T) {
 	}
 }
 
-// TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup 覆盖 M6b C3 / §7 #4 / D4 / §3 #4/#5：
+// TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup 覆盖：
 // - 可注入时钟验证半租期续租（且续租成功不写审计）；
 // - SOAP 725 回退为 lease=0 永久映射并发出告警；
 // - 门槛 G 正常时映射丢失可自动重建并写审计；
@@ -596,7 +596,7 @@ func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t 
 		t.Fatalf("expected no renewal before half-lease, processed=%d writes=%d", n, env.mock.WriteRequestCount())
 	}
 
-	// 2. 越过半租期（再推进 200s -> 1900s >= 1800s）触发续租，且常规续租成功不写审计（§3 #4）
+	// 2. 越过半租期（再推进 200s -> 1900s >= 1800s）触发续租，且常规续租成功不写审计
 	auditBefore, err := env.app.CountRecords(collections.CollectionAuditLogs)
 	if err != nil {
 		t.Fatalf("count audit before renewal: %v", err)
@@ -668,14 +668,14 @@ func TestPortMappingLeaseRenewal725PermanentFallbackAutoRebuildAndNotifyDedup(t 
 	}
 }
 
-// TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability 覆盖 M6b §4 / D6 / D13 / D14：
+// TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability 覆盖：
 // - 所有端口映射管理接口仅管理员可用（viewer 403）；
 // - 开启开关无 confirm=true 返回 400，带 confirm=true 返回 200；
 // - 孤儿扫描在开关关闭时返回 409，开启后扫描出路由器端 ohmynet:* 孤儿（忽略非 ohmynet 条目），10 分钟内重复触发返回 429；
 // - EvaluatePortForwardAvailability 在双重 NAT + 开关关闭时返回 port_forward_double_nat 且发出 0 个 SOAP 请求。
 func TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability(t *testing.T) {
 	t.Parallel()
-	env := setupPortMappingEnv(t, false) // 初始开关关闭（D6 默认）
+	env := setupPortMappingEnv(t, false) // 初始开关默认关闭
 
 	usersCol, err := env.app.FindCollectionByNameOrId(collections.CollectionUsers)
 	if err != nil {
@@ -737,7 +737,7 @@ func TestPortMappingHTTPAPIRBACConfirmOrphanScanAndAvailability(t *testing.T) {
 		}
 	}
 
-	// 2. 双重 NAT + 开关关闭时只读可用性评估必须返回 port_forward_double_nat 且零 SOAP 请求（§5 / §8）
+	// 2. 双重 NAT + 开关关闭时只读可用性评估必须返回 port_forward_double_nat 且零 SOAP 请求
 	sDN := healthyPublicSnapshot(env.Now())
 	sDN.NATType = "double_nat"
 	sDN.HasPublicIPv4 = false

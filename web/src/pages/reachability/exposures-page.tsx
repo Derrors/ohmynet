@@ -302,7 +302,7 @@ export function ExposuresPage() {
         </div>
       </div>
 
-      {/* Orphan banner (§7) */}
+      {/* Orphan banner */}
       {orphans && orphans.count > 0 && (
         <div
           className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"

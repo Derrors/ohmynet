@@ -1,7 +1,7 @@
 // Package importer 实现将静态复制出的 neko-master stats.db 副本导入至 ohmynet traffic.db 的离线工具逻辑。
 // 使用前必须先停止 neko-master，或先用 cp 同时复制 stats.db、stats.db-wal、stats.db-shm 到静态快照目录；
 // 导入器内部仍会将源文件只读暂存到目标数据目录下的 .import-tmp-* 并在复制前后比对 stat 一致性及执行
-// PRAGMA integrity_check，同时全程持有 <dir>/.ohmynet.lock 排他锁，确保源目录不受触碰、半写入副本被拒绝且与 serve 互斥（M2、R3）。
+// PRAGMA integrity_check，同时全程持有 <dir>/.ohmynet.lock 排他锁，确保源目录不受触碰、半写入副本被拒绝且与 serve 互斥。
 package importer
 
 import (
@@ -33,7 +33,7 @@ var (
 	ErrTargetNotEmpty = errors.New("target instance already has traffic data (pass --force to overwrite)")
 	// ErrInvalidArgs 表示导入参数缺失或不合法。
 	ErrInvalidArgs = errors.New("invalid import arguments")
-	// ErrSourceModified 表示源库或其 -wal 在复制暂存期间发生变化（多次重试仍不一致，R3）。
+	// ErrSourceModified 表示源库或其 -wal 在复制暂存期间发生变化（多次重试仍不一致）。
 	ErrSourceModified = errors.New("source database changed during staging copy: 请先停止 neko-master，或先用 cp 复制一份再导入")
 
 	stageTestMu     sync.Mutex
@@ -41,7 +41,7 @@ var (
 	stageRetryDelay = defaultStageRetryDelay
 )
 
-// SetStageHooksForTest 仅供单元测试在暂存复制完成后、第二次 stat 之前注入同步/变更钩子（R3）。
+// SetStageHooksForTest 仅供单元测试在暂存复制完成后、第二次 stat 之前注入同步/变更钩子。
 func SetStageHooksForTest(afterCopy func(attempt int, stageDir string), retryDelay time.Duration) func() {
 	stageTestMu.Lock()
 	prevHook := stageAfterCopy
@@ -151,7 +151,7 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 		return nil, fmt.Errorf("source database %q not found or is a directory", absFrom)
 	}
 
-	// R3 & S10：目标为磁盘路径时，在导入全过程持有 <dir>/.ohmynet.lock 排他锁（防 serve 中途启动），
+	// 目标为磁盘路径时，在导入全过程持有 <dir>/.ohmynet.lock 排他锁（防 serve 中途启动），
 	// 并将临时暂存副本放在目标数据目录（<dir>/.import-tmp-*）下，避免占用可能容量受限的 tmpfs。
 	targetDir := ""
 	if targetPath := targetDB.Path(); targetPath != "" && targetPath != ":memory:" && !strings.HasPrefix(targetPath, "file::memory:") {
@@ -166,7 +166,7 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 	}
 
 	startedAt := time.Now()
-	// M2 & R3：将源库及其 -wal/-shm 只读复制到目标数据目录下的 .import-tmp-*，
+	// 将源库及其 -wal/-shm 只读复制到目标数据目录下的 .import-tmp-*，
 	// 复制前后比对 db 与 -wal 的 stat（size、mtime、inode），不一致最多重试 3 次，绝不触碰源目录。
 	stagedPath, cleanupStage, err := stageSourceCopy(ctx, absFrom, targetDir)
 	if err != nil {
@@ -245,9 +245,9 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 }
 
 // stageSourceCopy 将源 SQLite 文件及其同目录下可能存在的 -wal/-shm 以纯只读方式复制到目标数据目录下的
-// 隔离临时目录（<targetDir>/.import-tmp-*），确保 SQLite 打开与 WAL 恢复只发生在临时副本内，源目录完全不变（M2）；
+// 隔离临时目录（<targetDir>/.import-tmp-*），确保 SQLite 打开与 WAL 恢复只发生在临时副本内，源目录完全不变；
 // 同时在每次复制前后分别对 db 和 -wal 做 stat（size、mtime、dev、inode）比对，若期间发生写入或 checkpoint
-// 导致不一致则自动重试（最多 3 次），仍不一致返回 ErrSourceModified（R3）。
+// 导致不一致则自动重试（最多 3 次），仍不一致返回 ErrSourceModified。
 func stageSourceCopy(ctx context.Context, absFrom, stageParentDir string) (string, func(), error) {
 	walPath := absFrom + "-wal"
 	shmPath := absFrom + "-shm"
@@ -495,7 +495,7 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	}
 	insertVerb := "INSERT OR REPLACE"
 	if !tbl.instanceKey {
-		// S10：geoip_cache / asn_cache 为全局共享缓存表，导入历史库时不覆盖目标库已有缓存记录。
+		// geoip_cache / asn_cache 为全局共享缓存表，导入历史库时不覆盖目标库已有缓存记录。
 		insertVerb = "INSERT OR IGNORE"
 	}
 	insertQ := fmt.Sprintf(`%s INTO %s (%s) VALUES (%s)`,

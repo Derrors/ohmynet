@@ -16,7 +16,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// OwnerConflictError 携带同名冲突路由的对象 ID 与所有者信息，供 Exposure 预检返回 409（M3d §3 / §4.2）。
+// OwnerConflictError 携带同名冲突路由的对象 ID 与所有者信息，供 Exposure 预检返回 409。
 type OwnerConflictError struct {
 	ConflictID    string `json:"conflict_id"`
 	ConflictOwner string `json:"conflict_owner,omitempty"`
@@ -27,7 +27,7 @@ type OwnerConflictError struct {
 func (e *OwnerConflictError) Error() string { return e.Detail }
 func (e *OwnerConflictError) Unwrap() error { return ErrOwnerConflict }
 
-// OwnedRouteSpec 描述外部所有者（如 exposure:<id>）声明的一条入口路由期望状态（M3d §3）。
+// OwnedRouteSpec 描述外部所有者（如 exposure:<id>）声明的一条入口路由期望状态。
 type OwnedRouteSpec struct {
 	Hostname              string `json:"hostname"`
 	Upstream              string `json:"upstream"`
@@ -52,12 +52,12 @@ type OwnedRouteChangeState struct {
 
 var _ reconcile.StepApplier = (*Service)(nil)
 
-// Name 实现 reconcile.StepApplier（M3d D2）。
+// Name 实现 reconcile.StepApplier。
 func (s *Service) Name() string {
 	return ModuleName
 }
 
-// ApplyChange 实现 reconcile.StepApplier：仅处理 owned_by 非空的受管路由变更（幂等，M3d D2 / §3）。
+// ApplyChange 实现 reconcile.StepApplier：仅处理 owned_by 非空的受管路由变更（幂等）。
 func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	switch c.Op {
 	case reconcile.OpNoop:
@@ -101,7 +101,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	}
 }
 
-// RevertChange 实现 reconcile.Module：幂等回滚受管入口路由变更（M3d D2 / §3）。
+// RevertChange 实现 reconcile.Module：幂等回滚受管入口路由变更。
 func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	switch c.Op {
 	case reconcile.OpNoop:
@@ -162,12 +162,12 @@ func (s *Service) RevertChange(ctx context.Context, c reconcile.Change) error {
 	}
 }
 
-// CheckAdminUIProtection 校验上游 host:port 是否指向 ohmynet 管理界面，供 Exposure 复用相同保护规则（M3d §2.1）。
+// CheckAdminUIProtection 校验上游 host:port 是否指向 ohmynet 管理界面，供 Exposure 复用相同保护规则。
 func (s *Service) CheckAdminUIProtection(ctx context.Context, upstreamHost string, upstreamPort int) error {
 	return s.checkAdminUIProtection(ctx, upstreamHost, upstreamPort)
 }
 
-// DirectListenPorts 按 direct_listen 配置顺序返回监听端口列表（运行中取实际绑定端口，未启动时取配置端口，M3d §5.2）。
+// DirectListenPorts 按 direct_listen 配置顺序返回监听端口列表（运行中取实际绑定端口，未启动时取配置端口）。
 func (s *Service) DirectListenPorts(ctx context.Context) []int {
 	s.listenerMu.Lock()
 	var runningPorts []int
@@ -210,7 +210,7 @@ func (s *Service) DirectListenPorts(ctx context.Context) []int {
 	return out
 }
 
-// FRPListenHostPort 返回 ingress frp 监听器的回环主机与端口（优先返回实际绑定地址，供 Exposure 组装 frp 代理目标，M3d §3）。
+// FRPListenHostPort 返回 ingress frp 监听器的回环主机与端口（优先返回实际绑定地址，供 Exposure 组装 frp 代理目标）。
 func (s *Service) FRPListenHostPort(ctx context.Context) (host string, port int, ok bool) {
 	s.listenerMu.Lock()
 	for _, al := range s.listeners {
@@ -244,7 +244,7 @@ func (s *Service) FRPListenHostPort(ctx context.Context) (host string, port int,
 	return h, p, true
 }
 
-// CheckManualRouteConflict 检查 hostname 是否与手动 ingress 路由或其他所有者的路由冲突（M3d §3 / §4.2）。
+// CheckManualRouteConflict 检查 hostname 是否与手动 ingress 路由或其他所有者的路由冲突。
 func (s *Service) CheckManualRouteConflict(hostname, owner string) (*OwnerConflictError, error) {
 	host, err := NormalizeRouteHostname(hostname)
 	if err != nil {
@@ -273,7 +273,7 @@ func (s *Service) CheckManualRouteConflict(hostname, owner string) (*OwnerConfli
 	}, nil
 }
 
-// UpsertOwnedRoute 按所有者幂等创建或更新入口路由并立即热重载（同名冲突时返回 ErrOwnerConflict，绝不覆盖，M3d §3）。
+// UpsertOwnedRoute 按所有者幂等创建或更新入口路由并立即热重载（同名冲突时返回 ErrOwnerConflict，绝不覆盖）。
 func (s *Service) UpsertOwnedRoute(ctx context.Context, owner string, spec OwnedRouteSpec) (*RouteDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -364,7 +364,7 @@ func (s *Service) UpsertOwnedRoute(ctx context.Context, owner string, spec Owned
 	return &dto, nil
 }
 
-// DeleteOwnedRoute 按所有者幂等删除入口路由并热重载（hostname 为空时删除该所有者的全部路由，M3d §3）。
+// DeleteOwnedRoute 按所有者幂等删除入口路由并热重载（hostname 为空时删除该所有者的全部路由）。
 func (s *Service) DeleteOwnedRoute(ctx context.Context, owner, hostname string) error {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -424,7 +424,7 @@ func (s *Service) DeleteOwnedRoute(ctx context.Context, owner, hostname string) 
 	return nil
 }
 
-// ListOwned 列出属于指定所有者的全部入口路由（M3d §3）。
+// ListOwned 列出属于指定所有者的全部入口路由。
 func (s *Service) ListOwned(_ context.Context, owner string) ([]RouteDTO, error) {
 	cleanOwner := strings.TrimSpace(owner)
 	if cleanOwner == "" {
@@ -448,7 +448,7 @@ func (s *Service) ListOwned(_ context.Context, owner string) ([]RouteDTO, error)
 	return out, nil
 }
 
-// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的入口路由，供孤儿扫描使用（M3d §3）。
+// ListAllOwnedByPrefix 列出所有 owned_by 以指定前缀（如 "exposure:"）开头的入口路由，供孤儿扫描使用。
 func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]RouteDTO, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionIngressRoutes)
 	if err != nil {
@@ -468,7 +468,7 @@ func (s *Service) ListAllOwnedByPrefix(_ context.Context, prefix string) ([]Rout
 	return out, nil
 }
 
-// AdminHTTPPort 返回 ohmynet 管理界面当前监听端口（用于 D3 禁止将管理界面端口映射至公网）；未知时返回 0。
+// AdminHTTPPort 返回 ohmynet 管理界面当前监听端口（用于禁止将管理界面端口映射至公网）；未知时返回 0。
 func (s *Service) AdminHTTPPort() int {
 	if s == nil {
 		return 0
@@ -484,7 +484,7 @@ func (s *Service) AdminHTTPPort() int {
 	return port
 }
 
-// DirectPortAcceptsIPv4 只读判断 ingress 的指定 direct 监听端口是否接受来自 NAS 局域网 IPv4 的连接（M6b D5 / §6）。
+// DirectPortAcceptsIPv4 只读判断 ingress 的指定 direct 监听端口是否接受来自 NAS 局域网 IPv4 的连接。
 // localIPv4 非空时，若某条 direct_listen 绑定到具体 IPv4 地址则要求与 localIPv4 一致；通配地址（"" / 0.0.0.0 / ::）均视为接受。
 // 仅监听在具体 IPv6 地址（如 [2001:db8::1]:8443）或回环地址上的端口返回 false。
 func (s *Service) DirectPortAcceptsIPv4(ctx context.Context, port int, localIPv4 string) (bool, error) {
@@ -513,7 +513,7 @@ func (s *Service) DirectPortAcceptsIPv4(ctx context.Context, port int, localIPv4
 	return false, nil
 }
 
-// DirectIPv4ListenPorts 只读返回所有已配置的 direct_listen 端口中接受 NAS 局域网 IPv4 的端口列表与全部 direct 端口列表（M6b D5）。
+// DirectIPv4ListenPorts 只读返回所有已配置的 direct_listen 端口中接受 NAS 局域网 IPv4 的端口列表与全部 direct 端口列表。
 func (s *Service) DirectIPv4ListenPorts(ctx context.Context, localIPv4 string) (ipv4Ports []int, allDirectPorts []int, err error) {
 	cfg, err := s.GetSettings(ctx)
 	if err != nil {

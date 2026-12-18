@@ -77,7 +77,7 @@ func (s *Service) CreateIPSource(ctx context.Context, actor, ip string, in IPSou
 	return &dto, nil
 }
 
-// UpdateIPSource 更新 IP 来源配置（拒绝修改 owned_by 非空的托管来源，M3d A2）。
+// UpdateIPSource 更新 IP 来源配置（拒绝修改 owned_by 非空的托管来源）。
 func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in IPSourceInput) (*IPSourceDTO, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionIPSources, id)
 	if err != nil {
@@ -115,7 +115,7 @@ func (s *Service) UpdateIPSource(ctx context.Context, actor, ip, id string, in I
 		}
 	}
 
-	// M3d M7 #3：若被外部模块（如 exposure.ipv6_ip_source）引用，禁止改为违反 A2 约束的 family 或 kind。
+	// 若被外部模块（如 exposure.ipv6_ip_source）引用，禁止改为破坏引用约束的 family 或 kind。
 	if family != rec.GetInt("family") || kind != rec.GetString("kind") {
 		s.refCheckersMu.RLock()
 		checkers := append([]ProviderRefChecker(nil), s.ipSourceRefCheckers...)

@@ -37,7 +37,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 	}{
 		{
 			name: "comments_blank_lines_dns_profile_preserved_verbatim",
-			// 对齐 neko-cube compile.test.ts:398/443 的 M4a D1 语义（A3）：dns/profile 等非接管键字节原样保留。
+			// 对齐 neko-cube compile.test.ts:398/443 语义：dns/profile 等非接管键字节原样保留。
 			raw: "# top header comment\n" +
 				"mixed-port: 7890 # inline port comment\n" +
 				"\n" +
@@ -97,7 +97,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 		},
 		{
 			name: "unterminated_eof_block_scalar_m3a_review3_s1",
-			// M3a review-3 建议 1：文件以无尾换行的块标量结尾，追加缺失接管键时绝不能给块标量多加一个换行！
+			// 文件以无尾换行的块标量结尾，追加缺失接管键时绝不能给块标量多加一个换行！
 			raw: "mixed-port: 7890\nscript: |\n  line-a\n  line-b",
 			wantCheck: func(t *testing.T, out []byte) {
 				var parsed map[string]any
@@ -146,7 +146,7 @@ func TestReplaceTopLevelSectionsBytePreservationAndEdgeCases(t *testing.T) {
 }
 
 func TestReplaceTopLevelSectionsRandomizedPermutations(t *testing.T) {
-	// 随机化位置测试（§9 #7）：将 5 个受管键与非受管键（含块标量、注释、空行、CRLF）随机排列，
+	// 随机化位置测试：将 5 个受管键与非受管键（含块标量、注释、空行、CRLF）随机排列，
 	// 每次随机子集缺失/存在/替换，验证双重不变量 100% 成立。
 	rng := rand.New(rand.NewSource(42))
 	nonManagedBlocks := []string{
@@ -231,7 +231,7 @@ rules:
 }
 
 func TestExtractTopLevelSectionsForHistoryFiveKeyRollback(t *testing.T) {
-	// A4 #2：历史快照按 5 键回滚时，只恢复 5 个接管键，保留当前文件的 dns/tun 修改。
+	// 历史快照按 5 键回滚时，只恢复 5 个接管键，保留当前文件的 dns/tun 修改。
 	snapCfg := "mixed-port: 7890\ndns:\n  enable: true\n  listen: 127.0.0.1:5353\nrules:\n  - MATCH,OLD_GROUP\n"
 	curCfg := "mixed-port: 7890\ndns:\n  enable: true\n  listen: 127.0.0.1:1053\ntun:\n  enable: true\nrules:\n  - MATCH,NEW_GROUP\n"
 
@@ -253,7 +253,7 @@ func TestExtractTopLevelSectionsForHistoryFiveKeyRollback(t *testing.T) {
 }
 
 func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
-	// A5 #1：full 模式编译输出的 rule_direct 行与 M3a EditConfig 逐字节一致，
+	// full 模式编译输出的 rule_direct 行与局部托管 EditConfig 逐字节一致，
 	// 双向切换 full <-> off 不产生任何多余 diff！
 	entries := []managed.Entry{
 		{Kind: managed.KindRuleDirect, Value: "nas.example.com", OwnedBy: "exposure:e2", Enabled: true},
@@ -273,7 +273,7 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 		t.Fatalf("ReplaceTopLevelSections: %v", err)
 	}
 
-	// 2. 切回 off 模式：运行 M3a EditConfig，断言零 diff（BeforeSHA256 == AfterSHA256）！
+	// 2. 切回 off 模式：运行局部托管 EditConfig，断言零 diff（BeforeSHA256 == AfterSHA256）！
 	offRes, err := managed.EditConfig(fullRes.NewBytes, entries)
 	if err != nil {
 		t.Fatalf("EditConfig after full->off: %v", err)
@@ -283,7 +283,7 @@ func TestFullAndOffModeRuleDirectByteIdenticalZeroDiff(t *testing.T) {
 			len(offRes.Changes), string(fullRes.NewBytes), string(offRes.NewBytes))
 	}
 
-	// 3. 反向：先由 M3a EditConfig（off 模式）写入，再用 full 模式替换同等 rules，断言逐字节相同！
+	// 3. 反向：先由局部托管 EditConfig（off 模式）写入，再用 full 模式替换同等 rules，断言逐字节相同！
 	offFirst, err := managed.EditConfig([]byte(baseCfg), entries)
 	if err != nil {
 		t.Fatalf("EditConfig off first: %v", err)
@@ -431,5 +431,84 @@ func TestLargeConfigASTTraversalPerformance(t *testing.T) {
 	if editRatio > maxRelativeRatio {
 		t.Fatalf("EditConfig scaled super-linearly for 8x input: %v vs %v (ratio %.2fx > %.1fx)",
 			editLarge, editSmall, editRatio, maxRelativeRatio)
+	}
+}
+
+func TestReplaceTopLevelSectionsBoundaryMatrix(t *testing.T) {
+	desired := map[string]string{
+		"proxies":         "proxies:\n  - {name: N1, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: x}",
+		"proxy-providers": "proxy-providers:\n  s1:\n    type: file\n    path: ./ohmynet-providers/s1.yaml",
+		"proxy-groups":    "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - N1",
+		"rule-providers":  "rule-providers: {}",
+		"rules":           "rules:\n  - MATCH,PROXY",
+	}
+	present := map[string]bool{
+		"proxies": true, "proxy-providers": true, "proxy-groups": true, "rule-providers": true, "rules": true,
+	}
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{name: "crlf", raw: "mixed-port: 7890\r\nrules:\r\n  - MATCH,DIRECT\r\ndns:\r\n  enable: true\r\n"},
+		{name: "bom", raw: "\xEF\xBB\xBFmixed-port: 7890\nrules: []\n"},
+		{name: "comment_between", raw: "dns:\n  enable: true\n# about rules\nrules:\n  - MATCH,DIRECT\n# about tun (after rules)\n  # indented comment after rules\ntun:\n  enable: false\n"},
+		{name: "flow_rules", raw: "rules: [MATCH,DIRECT]\ntun: {enable: false}\n"},
+		{name: "quoted_key", raw: "\"rules\":\n  - MATCH,DIRECT\n'proxies': []\nlog-level: info\n"},
+		{name: "dup_rules", raw: "rules:\n  - DOMAIN,old.example.com,DIRECT\ndns:\n  enable: true\nrules:\n  - MATCH,DIRECT\n", wantErr: "duplicate"},
+		{name: "eof_block_no_nl", raw: "dns:\n  enable: true\nscript:\n  code: |\n    def main():\n      return 1"},
+		{name: "eof_empty_managed", raw: "dns:\n  enable: true\nrules:"},
+		{name: "doc_header", raw: "---\nmixed-port: 7890\nrules:\n  - MATCH,DIRECT\n"},
+		{name: "doc_end_marker", raw: "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n...\n"},
+		{name: "doc_end_marker_miss", raw: "mixed-port: 7890\n...\n"},
+		{name: "tab_in_value", raw: "log-level: \"in\tfo\"\nrules:\n  - MATCH,DIRECT\n"},
+		{name: "nel", raw: "log-level: info\u0085x\nrules:\n  - MATCH,DIRECT\n", wantErr: "U+0085"},
+		{name: "ls", raw: "dns:\n  nameserver: [\"a b\"]\nrules:\n  - MATCH,DIRECT\n", wantErr: "U+2028"},
+		{name: "explicit_key", raw: "? rules\n: - MATCH,DIRECT\ndns:\n  enable: true\n"},
+		{name: "middle_key_plain_multiline", raw: "dns:\n  enable: true\nrules:\n  - DOMAIN,a.example.com,\n    DIRECT\nprofile:\n  store-selected: true\n"},
+		{name: "rules_seq_same_indent", raw: "rules:\n- MATCH,DIRECT\n# c\ntun:\n  enable: false\n"},
+		{name: "commented_out_tail", raw: "rules:\n  - MATCH,DIRECT\n#  - DOMAIN,x.example.com,DIRECT\nhosts:\n  a.example.com: 192.0.2.1\n"},
+		{name: "merge_key_dns", raw: "dns: &d\n  enable: true\nrules:\n  - MATCH,DIRECT\n", wantErr: "anchors"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := managed.ReplaceTopLevelSections([]byte(tc.raw), desired, present)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil (out=%q)", tc.wantErr, res.NewBytes)
+				}
+				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErr)) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var parsed map[string]any
+			if uErr := yaml.Unmarshal(res.NewBytes, &parsed); uErr != nil {
+				t.Fatalf("output YAML invalid: %v\n%s", uErr, res.NewBytes)
+			}
+			if _, ok := parsed["rules"]; !ok {
+				t.Fatalf("expected managed rules section in output:\n%s", res.NewBytes)
+			}
+		})
+	}
+}
+
+// sectionPresent=true 但期望文本为空时，应删除原顶层键并保留其他非托管配置。
+func TestReplaceTopLevelSectionsEmptyDesiredRemovesSection(t *testing.T) {
+	raw := "dns:\n  enable: true\nrules:\n  - MATCH,DIRECT\nproxies:\n  - {name: a, type: ss, server: 192.0.2.1, port: 1}\n"
+	d := map[string]string{"rules": "", "proxies": "proxies: []"}
+	p := map[string]bool{"rules": true, "proxies": true}
+	res, err := managed.ReplaceTopLevelSections([]byte(raw), d, p)
+	if err != nil {
+		t.Fatalf("ReplaceTopLevelSections: %v", err)
+	}
+	want := "dns:\n  enable: true\nproxies: []\n"
+	if string(res.NewBytes) != want {
+		t.Fatalf("output mismatch:\ngot =%q\nwant=%q", string(res.NewBytes), want)
 	}
 }

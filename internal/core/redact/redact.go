@@ -25,7 +25,7 @@ import (
 	"unicode/utf8"
 )
 
-// DomainProxyPreview 为安装级脱敏标签 HMAC 密钥的默认派生域（与 M4a 预览脱敏标签保持一致）。
+// DomainProxyPreview 为安装级脱敏标签 HMAC 密钥的默认派生域（与代理配置预览脱敏标签保持一致）。
 const DomainProxyPreview = "ohmynet:proxy:preview-redact:v1"
 
 const (
@@ -934,7 +934,7 @@ func redactRawURLFragment(key []byte, match string) string {
 	return URLQueryAndUserInfoWithKey(key, trimmed) + trail
 }
 
-// UpstreamErrorMessageWithKey 从上游（如 mihomo controller）非 2xx 响应体中提取错误消息并执行脱敏（M4b review-1 B1）：
+// UpstreamErrorMessageWithKey 从上游（如 mihomo controller）非 2xx 响应体中提取错误消息并执行脱敏：
 //   - 优先解析 JSON `{"message": "..."}`；若非 JSON 且 allowPlainText 为 true，则取原始正文（上限 8 KiB）；
 //   - **先脱敏后截断**（StringURLsWithKey），保证 URL token 或敏感参数绝不会因截断边界泄露残片；
 //   - 将换行符归一化为空格，并按 rune 上限（默认 256）安全截断。

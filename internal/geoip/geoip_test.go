@@ -74,7 +74,7 @@ func newTestNetMgr() *netx.Manager {
 
 func allowLoopbackTarget(netip.Addr) error { return nil }
 
-// TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证 C7 & qa.md Q1：
+// TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline 验证：
 // 私有、回环、链路本地、ULA、CGNAT（100.64.0.0/10）归 LOCAL；
 // fake-ip（198.18.0.0/15）、RFC 5737 / RFC 3849 文档地址、组播与保留段归 RESERVED；
 // 即使配置为 online 模式，上述地址也绝不能发往在线 GeoIP 服务。
@@ -137,7 +137,7 @@ func TestPrivateReservedFakeIPAndDocAddressesNeverSentOnline(t *testing.T) {
 		"ff02::1",
 		"::ffff:198.18.0.10",
 		"::ffff:203.0.113.5",
-		// S5 新增 IPv6 过渡与保留段（可能内嵌私有 IPv4）
+		// IPv6 过渡与保留段（可能内嵌私有 IPv4）
 		"::192.168.1.1",
 		"::10.0.0.1",
 		"64:ff9b::192.168.1.1",
@@ -319,6 +319,15 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 	blockGate = gate
 	blockGateMu.Unlock()
 
+	var joinedCount atomic.Int32
+	allJoined := make(chan struct{})
+	svc.SetOnOnlineJoinForTest(func() {
+		if joinedCount.Add(1) == 7 {
+			close(allJoined)
+		}
+	})
+	defer svc.SetOnOnlineJoinForTest(nil)
+
 	var wg sync.WaitGroup
 	results := make([]*geoip.Location, 8)
 	for i := 0; i < 8; i++ {
@@ -328,7 +337,12 @@ func TestOnlineSingleflightRateLimitCooldownAndQueueCap(t *testing.T) {
 			results[idx] = svc.Lookup(context.Background(), "1.1.1.1")
 		}(i)
 	}
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-allJoined:
+	case <-time.After(3 * time.Second):
+		close(gate)
+		t.Fatalf("timed out waiting for 7 singleflight joiners, got %d", joinedCount.Load())
+	}
 	close(gate)
 	blockGateMu.Lock()
 	blockGate = nil
@@ -495,7 +509,7 @@ func TestNormalizeGeoIPArrayPreservesEmptyCity(t *testing.T) {
 	}
 }
 
-// TestSwitchToLocalDrainsQueuedOnlineRequests 验证 B4：
+// TestSwitchToLocalDrainsQueuedOnlineRequests 验证：
 // 从 online 模式切到严格 local 模式后，已排队的在线查询必须立即被清空且返回 nil，
 // 后续绝不能向模拟在线服务端发出任何请求。
 func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
@@ -556,8 +570,15 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 			results[idx] = svc.Lookup(context.Background(), target)
 		}(i, ip)
 	}
-	// 等排队 goroutine 全部入队后再切到 local 模式。
-	time.Sleep(50 * time.Millisecond)
+	// 确定性等待排队 goroutine 全部入队后再切到 local 模式。
+	qDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(qDeadline) && svc.OnlineQueueLenForTest() < len(queuedIPs) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := svc.OnlineQueueLenForTest(); got != len(queuedIPs) {
+		close(releaseGate)
+		t.Fatalf("expected %d queued lookups before mode switch, got %d", len(queuedIPs), got)
+	}
 
 	svc.UpdateConfig(geoip.Config{
 		Mode:         geoip.ModeLocal,
@@ -580,7 +601,7 @@ func TestSwitchToLocalDrainsQueuedOnlineRequests(t *testing.T) {
 	}
 }
 
-// TestGeoIPURLValidationAndDownloadHardening 验证 M5 & S4：
+// TestGeoIPURLValidationAndDownloadHardening 验证：
 // URL 严禁 userinfo 与凭据 query 参数；自定义下载仅允许 HTTPS；tar 条目超限被拒绝。
 func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 	badURLs := []string{
@@ -600,7 +621,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		}
 	}
 
-	// R2 S2：合法参数名（design、author、monkey 等）不得被子串匹配误伤！
+	// 合法参数名（design、author、monkey 等）不得被子串匹配误伤！
 	goodURLs := []string{
 		"https://api.example.com/ipinfo?design=v2&author=team&monkey=1&lang=en",
 		"https://downloads.example.com/GeoLite2-City.mmdb?format=mmdb&version=2026",
@@ -617,7 +638,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		t.Fatalf("unexpected MaskUnsafeURL result: masked=%q unsafe=%v", masked, wasUnsafe)
 	}
 
-	// 自定义下载 URL 仅允许 https（S4）
+	// 自定义下载 URL 仅允许 https
 	if _, err := geoip.ValidateSafeURL("geoip_custom_city_url", "http://downloads.example.com/GeoLite2-City.mmdb", true); err == nil {
 		t.Fatalf("expected plain http custom MMDB URL to be rejected")
 	}
@@ -631,7 +652,7 @@ func TestGeoIPURLValidationAndDownloadHardening(t *testing.T) {
 		t.Fatalf("unexpected sanitized URL: %q", sanitized)
 	}
 
-	// 验证 tar 条目数超限拒绝解压（S4）
+	// 验证 tar 条目数超限拒绝解压
 	var bomb bytes.Buffer
 	gzw := gzip.NewWriter(&bomb)
 	tw := tar.NewWriter(gzw)

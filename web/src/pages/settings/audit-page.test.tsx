@@ -16,7 +16,7 @@ describe("AuditPage & KNOWN_ACTIONS", () => {
     vi.restoreAllMocks();
   });
 
-  it("covers all M0-M8 key action domains with localized labels in both zh and en", async () => {
+  it("covers all key action domains with localized labels in both zh and en", async () => {
     expect(KNOWN_ACTIONS).toContain("system.update.apply");
     expect(KNOWN_ACTIONS).toContain("mcp.tool_call");
     expect(KNOWN_ACTIONS).toContain("netdiag.inbound.probe");

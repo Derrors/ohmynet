@@ -1088,7 +1088,7 @@
       },
       "interfaceLabel": "指定网卡名（留空自动选物理出口）",
       "ipv6SuffixLabel": "静态 IPv6 接口 ID 后缀（可选）",
-      "ipv6SuffixPlaceholder": "::1234:5678:9abc:def0",
+      "ipv6SuffixPlaceholder": "::1",
       "prefixLenLabel": "保留前缀长度（48~64，默认 64）",
       "matchPrefixLabel": "匹配前缀 CIDR 过滤（可选）",
       "matchPrefixPlaceholder": "2001:db8::/48",
@@ -1481,7 +1481,7 @@
       "client": "终端设备"
     },
     "mac": "MAC 地址（可选）",
-    "macPlaceholder": "aa:bb:cc:dd:ee:ff",
+    "macPlaceholder": "00:00:5e:00:53:01",
     "vendor": "厂商（可选）",
     "vendorPlaceholder": "手动填写后将不被 OUI 自动覆盖",
     "model": "设备型号（可选）",

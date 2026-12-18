@@ -6,14 +6,13 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/redact"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"gopkg.in/yaml.v3"
 )
 
 // defaultRedactHMACKey 为进程级默认随机 HMAC 密钥（复用 internal/core/redact 单一实现）。
 var defaultRedactHMACKey = redact.DefaultHMACKey()
 
-// DeriveRedactHMACKey 从安装级主密钥派生用于预览与 API 脱敏标签的 HMAC-SHA256 密钥（B2 #3）。
+// DeriveRedactHMACKey 从安装级主密钥派生用于预览与 API 脱敏标签的 HMAC-SHA256 密钥。
 // 同一实例重启后派生结果保持一致，既避免跨实例彩虹表/弱密码猜测，又能稳定判断字段是否改动。
 func DeriveRedactHMACKey(mk *secret.MasterKey) []byte {
 	if mk == nil || len(mk.Bytes) == 0 {
@@ -22,33 +21,33 @@ func DeriveRedactHMACKey(mk *secret.MasterKey) []byte {
 	return redact.DeriveHMACKey(mk.Bytes, redact.DomainProxyPreview)
 }
 
-// RedactTokenWithKey 使用指定 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
+// RedactTokenWithKey 使用指定 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`。
 func RedactTokenWithKey(key []byte, plain string) string {
 	return redact.TokenWithKey(key, plain)
 }
 
-// RedactToken 使用默认进程级 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`（§7、B2 #3）。
+// RedactToken 使用默认进程级 HMAC 密钥生成脱敏占位符 `«redacted:<hmac前8位>»`。
 func RedactToken(plain string) string {
 	return redact.TokenWithKey(defaultRedactHMACKey, plain)
 }
 
 // RedactPublicOrURLWithKey 若 raw 为公开的、不含 userinfo/query/fragment 的 http(s) 地址则原样返回，
-// 否则按 RedactURLQueryAndUserInfoWithKey 脱敏（M4b S1：用于控制台测速响应与 debug 日志）。
+// 否则按 RedactURLQueryAndUserInfoWithKey 脱敏（用于控制台测速响应与 debug 日志）。
 func RedactPublicOrURLWithKey(key []byte, raw string) string {
 	return redact.PublicOrURLWithKey(key, raw)
 }
 
-// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数（M4a B2 #2 / M4b M1）。
+// RedactStringURLsWithKey 扫描任意字符串中嵌入的 URL 与敏感凭据，脱敏其 userinfo、path/query/fragment 及敏感参数。
 func RedactStringURLsWithKey(key []byte, s string) string {
 	return redact.StringURLsWithKey(key, s)
 }
 
-// RedactStringURLs 使用默认 HMAC 密钥脱敏字符串中嵌入的 URL（B2 #2）。
+// RedactStringURLs 使用默认 HMAC 密钥脱敏字符串中嵌入的 URL。
 func RedactStringURLs(s string) string {
 	return redact.StringURLsWithKey(defaultRedactHMACKey, s)
 }
 
-// RedactYAMLForPreviewWithKey 在生成全文预览 diff 之前，基于 YAML AST 对全部注释、敏感键与 URL/header 做彻底脱敏（§7、B2、B3）：
+// RedactYAMLForPreviewWithKey 在生成全文预览 diff 之前，基于 YAML AST 对全部注释、敏感键与 URL/header 做彻底脱敏：
 //   - 移除全部 YAML 注释（HeadComment / LineComment / FootComment），防止注释中残余旧密码或订阅 URL 泄露；
 //   - 键名先按 NormalizeMihomoKey 规范化（忽略大小写并将 _ 映射为 -），再匹配 SensitiveRedactKeys（含 authentication）、url、header/headers；
 //   - 任意标量若呈 URL 形态（如 dns.nameserver 中的 DoH 地址），一律剥离 userinfo 及 host 之后全部 path/query/fragment；
@@ -82,11 +81,6 @@ func redactParsedYAMLDocInPlace(key []byte, doc *yaml.Node) (string, error) {
 	return string(out), nil
 }
 
-// RedactYAMLForPreview 使用默认 HMAC 密钥执行预览 YAML 脱敏。
-func RedactYAMLForPreview(raw []byte) (string, error) {
-	return RedactYAMLForPreviewWithKey(defaultRedactHMACKey, raw)
-}
-
 func stripCommentsRecursive(n *yaml.Node) {
 	if n == nil {
 		return
@@ -99,12 +93,12 @@ func stripCommentsRecursive(n *yaml.Node) {
 	}
 }
 
-// isPublicHealthCheckURL 判断 URL 是否是不含 userinfo/query/fragment 的公开 http/https 探测地址（M4b §4 #2）。
+// isPublicHealthCheckURL 判断 URL 是否是不含 userinfo/query/fragment 的公开 http/https 探测地址。
 func isPublicHealthCheckURL(raw string) bool {
 	return redact.IsPublicURL(raw)
 }
 
-// isExemptPublicHealthCheckURLPath 仅对 proxy-providers.<name>.health-check.url 与 proxy-groups[].url 放行公开无凭据探测 URL（M4b §4 #2）。
+// isExemptPublicHealthCheckURLPath 仅对 proxy-providers.<name>.health-check.url 与 proxy-groups[].url 放行公开无凭据探测 URL。
 func isExemptPublicHealthCheckURLPath(path []string) bool {
 	if len(path) == 3 && path[0] == "proxy-providers" && path[2] == "health-check" {
 		return true
@@ -188,24 +182,6 @@ func redactSubtreeScalars(key []byte, n *yaml.Node) {
 	}
 }
 
-// RedactedUnifiedDiffWithKey 使用指定 HMAC 密钥先分别脱敏前后 YAML，再计算行级 unified diff（§7、B2）。
-func RedactedUnifiedDiffWithKey(key []byte, beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
-	beforeRedacted, err := RedactYAMLForPreviewWithKey(key, beforeRaw)
-	if err != nil {
-		return "", fmt.Errorf("redact before config: %w", err)
-	}
-	afterRedacted, err := RedactYAMLForPreviewWithKey(key, afterRaw)
-	if err != nil {
-		return "", fmt.Errorf("redact after config: %w", err)
-	}
-	return snapshot.UnifiedDiff(beforeName, beforeRedacted, afterName, afterRedacted), nil
-}
-
-// RedactedUnifiedDiff 使用默认 HMAC 密钥计算脱敏后的行级 unified diff（§7）。
-func RedactedUnifiedDiff(beforeName string, beforeRaw []byte, afterName string, afterRaw []byte) (string, error) {
-	return RedactedUnifiedDiffWithKey(defaultRedactHMACKey, beforeName, beforeRaw, afterName, afterRaw)
-}
-
 // RedactProxyNodeForAPIWithKey 返回可安全通过 HTTP API 展示的节点副本（使用安装级 HMAC 密钥脱敏）。
 func RedactProxyNodeForAPIWithKey(key []byte, node ProxyNode) ProxyNode {
 	if node == nil {
@@ -213,11 +189,6 @@ func RedactProxyNodeForAPIWithKey(key []byte, node ProxyNode) ProxyNode {
 	}
 	redacted, _ := redactAnyMap(key, map[string]any(node), false).(map[string]any)
 	return ProxyNode(redacted)
-}
-
-// RedactProxyNodeForAPI 返回可安全通过 HTTP API 展示的节点副本：所有敏感字段替换为 «redacted:<hmac8>»。
-func RedactProxyNodeForAPI(node ProxyNode) ProxyNode {
-	return RedactProxyNodeForAPIWithKey(defaultRedactHMACKey, node)
 }
 
 func redactAnyMap(key []byte, v any, redactAll bool) any {

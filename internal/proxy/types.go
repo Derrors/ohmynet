@@ -15,7 +15,7 @@ const (
 	// ProxyModeFull 表示实例已通过导入往返校验并开启 5 顶层键全量接管。
 	ProxyModeFull = "full"
 
-	// 来源类型（D4）。
+	// 来源类型。
 	SourceKindSubscription    = "subscription"
 	SourceKindPassthroughHTTP = "passthrough_http"
 	SourceKindLocalFile       = "local_file"
@@ -24,14 +24,14 @@ const (
 	SnapshotStatusOK     = "ok"
 	SnapshotStatusFailed = "failed"
 
-	// 策略组类型（§2）。
+	// 策略组类型。
 	GroupTypeSelect      = "select"
 	GroupTypeURLTest     = "url-test"
 	GroupTypeFallback    = "fallback"
 	GroupTypeLoadBalance = "load-balance"
 	GroupTypeRelay       = "relay"
 
-	// 订阅抓取限制与默认值（§2、§3）。
+	// 订阅抓取限制与默认值。
 	DefaultUserAgent          = "clash.meta"
 	DefaultRefreshIntervalSec = 21600
 	MinRefreshIntervalSec     = 600
@@ -43,10 +43,10 @@ const (
 	MaxSuccessSnapshotsPerSrc = 10
 	FailedSnapshotRetention   = 7 * 24 * time.Hour
 
-	// ManagedProvidersDirName 是 ohmynet 托管 provider 文件在 config 目录下的固定子目录名（§5 #4）。
+	// ManagedProvidersDirName 是 ohmynet 托管 provider 文件在 config 目录下的固定子目录名。
 	ManagedProvidersDirName = "ohmynet-providers"
 
-	// ManagedRuleCommentPrefix 是托管块 rule_direct 行的注释前缀，与 M3a 逐字节一致（A5 #1）。
+	// ManagedRuleCommentPrefix 是托管块 rule_direct 行的注释前缀，与局部托管编辑器逐字节一致。
 	ManagedRuleCommentPrefix = "# ohmynet:managed"
 )
 
@@ -69,7 +69,7 @@ var (
 	ErrUnsupportedFormat = errors.New("unsupported subscription format")
 	// ErrDependencyMissing 表示必需的跨模块依赖尚未注入。
 	ErrDependencyMissing = errors.New("proxy required dependency not configured")
-	// ErrCompileFailed 表示代理配置编译校验失败（§4.2）。
+	// ErrCompileFailed 表示代理配置编译校验失败。
 	ErrCompileFailed = errors.New("proxy compile failed")
 	// ErrReadOnlyMode 表示实例处于 proxy_mode=off，禁止写入配置。
 	ErrReadOnlyMode = errors.New("instance proxy_mode is off")
@@ -91,7 +91,7 @@ var (
 	ErrUpstream = errors.New("mihomo controller upstream error")
 	// ErrConsoleUnavailable 表示运行时控制台桥接未就绪。
 	ErrConsoleUnavailable = errors.New("mihomo runtime console is unavailable")
-	// ErrDeployedArtifactMissing 表示实例尚未有已部署记录（需先 Apply 一次，M4b A3）。
+	// ErrDeployedArtifactMissing 表示实例尚未有已部署记录（需先 Apply 一次）。
 	ErrDeployedArtifactMissing = errors.New("no deployed proxy artifact available; please apply proxy configuration first")
 )
 
@@ -110,7 +110,7 @@ func (e *RateLimitError) Error() string {
 
 func (e *RateLimitError) Unwrap() error { return ErrRateLimited }
 
-// AllowedProxyTypes 定义订阅与节点处理允许的协议类型白名单（§3 #3）。
+// AllowedProxyTypes 定义订阅与节点处理允许的协议类型白名单。
 var AllowedProxyTypes = map[string]bool{
 	"ss":        true,
 	"ssr":       true,
@@ -127,7 +127,7 @@ var AllowedProxyTypes = map[string]bool{
 	"http":      true,
 }
 
-// AllowedGroupTypes 定义合法的策略组类型集合（§2）。
+// AllowedGroupTypes 定义合法的策略组类型集合。
 var AllowedGroupTypes = map[string]bool{
 	GroupTypeSelect:      true,
 	GroupTypeURLTest:     true,
@@ -146,12 +146,12 @@ var BuiltinPolicies = map[string]bool{
 }
 
 // NormalizeMihomoKey 按上游 mihomo structure 解码规则规范化键名（MetaCubeX/mihomo@0455d0d common/structure/structure.go:505-522）：
-// 去空白、转小写并将下划线 `_` 统一替换为连字符 `-`，防止通过大小写或下划线变体（如 Interface_Name、dialer_proxy）绕过安全检查（B3）。
+// 去空白、转小写并将下划线 `_` 统一替换为连字符 `-`，防止通过大小写或下划线变体（如 Interface_Name、dialer_proxy）绕过安全检查。
 func NormalizeMihomoKey(key string) string {
 	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "_", "-")
 }
 
-// ForbiddenSubscriptionNodeKeys 定义订阅节点中必须剥离的危险键（§3 #3，均按 NormalizeMihomoKey 匹配）。
+// ForbiddenSubscriptionNodeKeys 定义订阅节点中必须剥离的危险键（均按 NormalizeMihomoKey 匹配）。
 var ForbiddenSubscriptionNodeKeys = []string{
 	"interface-name",
 	"routing-mark",
@@ -164,12 +164,12 @@ var forbiddenSubscriptionNodeKeySet = map[string]bool{
 	"dialer-proxy":   true,
 }
 
-// IsForbiddenSubscriptionNodeKey 判断节点键名（经 mihomo 规范化后）是否属于订阅必须剥离的危险字段（B3）。
+// IsForbiddenSubscriptionNodeKey 判断节点键名（经 mihomo 规范化后）是否属于订阅必须剥离的危险字段。
 func IsForbiddenSubscriptionNodeKey(key string) bool {
 	return forbiddenSubscriptionNodeKeySet[NormalizeMihomoKey(key)]
 }
 
-// AllowedProviderOverrideKeys 定义 subscription / local_file 来源的 override 字段白名单（§4.3）。
+// AllowedProviderOverrideKeys 定义 subscription / local_file 来源的 override 字段白名单。
 var AllowedProviderOverrideKeys = map[string]bool{
 	"additional-prefix": true,
 	"additional-suffix": true,
@@ -178,14 +178,14 @@ var AllowedProviderOverrideKeys = map[string]bool{
 	"proxy-name":        true,
 }
 
-// ForbiddenProviderOverrideKeys 定义 subscription / local_file 来源明确禁止的 override 字段（§4.3）。
+// ForbiddenProviderOverrideKeys 定义 subscription / local_file 来源明确禁止的 override 字段。
 var ForbiddenProviderOverrideKeys = map[string]bool{
 	"dialer-proxy":   true,
 	"interface-name": true,
 	"routing-mark":   true,
 }
 
-// AllowedGroupOptionKeys 定义策略组字段白名单（§4.4）。
+// AllowedGroupOptionKeys 定义策略组字段白名单。
 var AllowedGroupOptionKeys = map[string]bool{
 	"name":                  true,
 	"type":                  true,
@@ -210,13 +210,13 @@ var AllowedGroupOptionKeys = map[string]bool{
 	"expected-status":       true,
 }
 
-// ForbiddenGroupOptionKeys 定义策略组中一律拒绝的出口控制字段（§4.4）。
+// ForbiddenGroupOptionKeys 定义策略组中一律拒绝的出口控制字段。
 var ForbiddenGroupOptionKeys = map[string]bool{
 	"interface-name": true,
 	"routing-mark":   true,
 }
 
-// SensitiveRedactKeys 定义全文 diff 脱敏、API 脱敏与 raw_options 禁写检查所覆盖的敏感键名集合（§7、A4 #1、B2、B3）。
+// SensitiveRedactKeys 定义全文 diff 脱敏、API 脱敏与 raw_options 禁写检查所覆盖的敏感键名集合。
 var SensitiveRedactKeys = map[string]bool{
 	"password":       true,
 	"uuid":           true,
@@ -280,13 +280,13 @@ func (n ProxyNode) Clone() ProxyNode {
 	return ProxyNode(m)
 }
 
-// RenameRule 描述订阅节点名称正则替换规则（§2）。
+// RenameRule 描述订阅节点名称正则替换规则。
 type RenameRule struct {
 	Pattern     string `json:"pattern"`
 	Replacement string `json:"replacement"`
 }
 
-// UserInfo 表示从响应头 subscription-userinfo 解析得到的订阅流量与到期信息（§3 #6）。
+// UserInfo 表示从响应头 subscription-userinfo 解析得到的订阅流量与到期信息。
 type UserInfo struct {
 	Upload   int64 `json:"upload,omitempty"`
 	Download int64 `json:"download,omitempty"`
@@ -304,9 +304,9 @@ type ParseResult struct {
 // ProcessOptions 配置节点清洗、过滤、去重与重命名参数。
 type ProcessOptions struct {
 	// IsSubscription 为 true 时执行订阅安全策略：剥离 interface-name/routing-mark/dialer-proxy，并执行占位节点过滤。
-	// 手动节点（false）保留合法字段且不做占位过滤（A2）。
+	// 手动节点（false）保留合法字段且不做占位过滤。
 	IsSubscription bool
-	// PlaceholderKeywords 可覆盖默认的占位节点名称关键字列表（§3 #4）。
+	// PlaceholderKeywords 可覆盖默认的占位节点名称关键字列表。
 	PlaceholderKeywords []string
 	// Filter 正则白名单（匹配节点名）。
 	Filter string

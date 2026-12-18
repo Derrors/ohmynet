@@ -58,7 +58,7 @@ func (s *Service) GetExposure(ctx context.Context, id string) (*ExposureDTO, err
 	return &dto, nil
 }
 
-// CreateExposure 创建一条 Exposure 草案（保存时严格校验 §2.2 / §2.3 组合约束、zone 归属与管理界面保护；尚未执行外部变更）。
+// CreateExposure 创建一条 Exposure 草案（保存时严格校验策略/TLS/访问控制组合约束、zone 归属与管理界面保护；尚未执行外部变更）。
 func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in ExposureInput) (*ExposureDTO, error) {
 	s.svcRefMu.RLock()
 	norm, err := s.validateExposureInput(ctx, in, "")
@@ -110,7 +110,7 @@ func (s *Service) CreateExposure(ctx context.Context, actor, ip string, in Expos
 	return &dto, nil
 }
 
-// UpdateExposure 更新 Exposure 期望配置（保存时同样校验 §2.3 组合约束；不自动 Apply，需后续预览并 Apply）。
+// UpdateExposure 更新 Exposure 期望配置（保存时同样校验组合约束；不自动 Apply，需后续预览并 Apply）。
 func (s *Service) UpdateExposure(ctx context.Context, actor, ip, id string, in ExposureInput) (*ExposureDTO, error) {
 	unlock := s.lockExposure(id)
 	defer unlock()
@@ -167,7 +167,7 @@ func (s *Service) UpdateExposure(ctx context.Context, actor, ip, id string, in E
 }
 
 // DeleteDraftExposure 仅允许直接删除从未 Apply（无任何外部/内部受管对象）的草稿 Exposure；
-// 若已存在受管对象，必须通过 PreviewPlan(action="delete") + Apply 走逆序拆解流程（§4.3）。
+// 若已存在受管对象，必须通过 PreviewPlan(action="delete") + Apply 走逆序拆解流程。
 func (s *Service) DeleteDraftExposure(ctx context.Context, actor, ip, id string) error {
 	unlock := s.lockExposure(id)
 	defer unlock()
@@ -292,7 +292,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		return out, fmt.Errorf("%w: exposure for hostname %q already exists (id=%s)", ErrConflict, hostname, dup[0].Id)
 	}
 
-	// 3. 校验 dns_provider 与最长后缀 zone（A1）
+	// 3. 校验 dns_provider 与最长后缀 zone
 	dnsProvID := strings.TrimSpace(in.DNSProvider)
 	if dnsProvID == "" {
 		return out, fmt.Errorf("%w: dns_provider is required", ErrInvalidInput)
@@ -322,7 +322,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		out.dnsProxied = true
 	}
 
-	// 4. 校验 strategy / tls_mode / access 枚举与 §2.3 / M6b D10 组合约束
+	// 4. 校验 strategy / tls_mode / access 枚举与组合约束
 	strategy := strings.ToLower(strings.TrimSpace(in.Strategy))
 	switch strategy {
 	case StrategyAuto, StrategyFRP, StrategyIPv6, StrategyHybrid, StrategyPortForward:
@@ -353,7 +353,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	}
 	out.access = access
 
-	// §2.3 组合约束校验
+	// 策略与访问控制组合约束校验
 	switch tlsMode {
 	case TLSModePassthrough:
 		if strategy != StrategyFRP {
@@ -374,7 +374,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		}
 	}
 
-	// §2.3 / M6b D10：lan_only 不能用于 frp / hybrid / port_forward；port_forward 只允许 tls_mode=acme 与 access=public|basic_auth。
+	// lan_only 不能用于 frp / hybrid / port_forward；port_forward 只允许 tls_mode=acme 与 access=public|basic_auth。
 	if strategy == StrategyPortForward {
 		if tlsMode != TLSModeACME {
 			return out, fmt.Errorf("%w: strategy=port_forward only supports tls_mode=acme", ErrInvalidInput)
@@ -387,7 +387,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		return out, fmt.Errorf("%w: access=lan_only cannot be combined with strategy=%s because ingress frp listener rejects lan_only traffic; use strategy=ipv6 instead", ErrInvalidInput, strategy)
 	}
 
-	// M6b D3：校验可选 pf_external_port（0 表示默认等于内部端口；非 0 须在 1024–65535 且不得与管理界面端口冲突）。
+	// 校验可选 pf_external_port（0 表示默认等于内部端口；非 0 须在 1024–65535 且不得与管理界面端口冲突）。
 	if in.PFExternalPort != nil && *in.PFExternalPort != 0 {
 		p := *in.PFExternalPort
 		if p < 1024 || p > 65535 {
@@ -401,7 +401,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		out.pfExternalPort = p
 	}
 
-	// 5. 校验管理界面保护（§2.1 / design §1 原则 6）
+	// 5. 校验管理界面保护（docs/design.md §1 原则 6）
 	if in.AllowAdminUI != nil {
 		out.allowAdminUI = *in.AllowAdminUI
 	}
@@ -414,7 +414,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		}
 	}
 
-	// 6. 校验 basic_auth 密钥引用（仅读元数据，绝不解析明文，§2.2 / C6）
+	// 6. 校验 basic_auth 密钥引用（仅读元数据，绝不解析明文）
 	if access == AccessBasicAuth {
 		secID := strings.TrimSpace(in.BasicAuth)
 		if secID == "" {
@@ -433,7 +433,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		out.basicAuth = secID
 	}
 
-	// 7. 校验 frp_server 及关联/手动字段（§2.2）
+	// 7. 校验 frp_server 及关联/手动字段
 	frpServerID := strings.TrimSpace(in.FRPServer)
 	if (strategy == StrategyFRP || strategy == StrategyHybrid) && frpServerID == "" {
 		return out, fmt.Errorf("%w: frp_server is required when strategy=%s", ErrInvalidInput, strategy)
@@ -501,7 +501,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		}
 	}
 
-	// 8. 校验可选 ipv6_ip_source（M3d A2：只允许未托管、family=6、kind 为 interface 或 static）
+	// 8. 校验可选 ipv6_ip_source（只允许未托管、family=6、kind 为 interface 或 static）
 	v6SrcID := strings.TrimSpace(in.IPv6IPSource)
 	if v6SrcID != "" {
 		srcDTO, err := s.ddns.GetIPSource(v6SrcID)

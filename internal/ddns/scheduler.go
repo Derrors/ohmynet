@@ -20,7 +20,7 @@ import (
 )
 
 // SyncRecord 手动立即同步单条已有记录（与 Apply 和定时同步共用记录锁）。
-// 拒绝手动同步 owned_by 非空的记录（定时调度器 RunScheduledSync 仍可按 IP 来源刷新，M3d D4 / §5.3）。
+// 拒绝手动同步 owned_by 非空的记录（定时调度器 RunScheduledSync 仍可按 IP 来源刷新）。
 func (s *Service) SyncRecord(ctx context.Context, actor, ip, recordID string) (*SyncResponse, error) {
 	rec, err := s.app.FindRecordById(collections.CollectionDNSRecords, recordID)
 	if err != nil {
@@ -66,7 +66,7 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 
 func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record, actor, ip string, forceCheckRemote bool) (*SyncResponse, error) {
 	// 加锁后必须重新加载记录并核对锁键：若记录在加锁前被改名/改区/改类型/换服务商，
-	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁（M1）。
+	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁。
 	cur := initialRec
 	var (
 		unlock  func()

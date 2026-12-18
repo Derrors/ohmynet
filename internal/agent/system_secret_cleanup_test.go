@@ -14,7 +14,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/agent"
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -22,7 +22,7 @@ import (
 
 func TestDeleteAgentCleansOnlyUnreferencedSystemGeneratedFRPSecrets(t *testing.T) {
 	ctx := context.Background()
-	dialStats, restoreGuard := netx.InstallLoopbackOnlyDialGuardForTest()
+	dialStats, restoreGuard := netxguard.InstallLoopbackOnlyDialGuardForTest()
 	defer restoreGuard()
 	t.Cleanup(func() {
 		if dialStats.Count() != 0 {

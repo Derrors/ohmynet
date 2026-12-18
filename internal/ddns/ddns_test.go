@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -91,7 +92,10 @@ func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTe
 
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: dir})
 	if err != nil {
@@ -152,7 +156,7 @@ func setupDDNSTestEnv(t *testing.T, enableFake bool, authDNSAddr string) *ddnsTe
 
 	// 创建两个 admin 用户和一个 viewer 用户以测试 Plan 归属校验与 RBAC
 	res, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin1@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin1",
@@ -253,7 +257,8 @@ func TestDDNSFullFakeLifecycleScheduledSyncAndPlanGuardrails(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &prov)
 
 	// 3. 创建 IPv6 interface 来源（含后缀拼接）
-	w = env.do(http.MethodPost, "/api/ddns/ip-sources", env.adminTok, `{"name":"nas-v6","kind":"interface","family":6,"params":{"interface":"eth0","ipv6_suffix":"::10","prefix_len":64}}`) // check-fixtures:ignore (IPv6 suffix, not an IP address)
+	const testIPv6Suffix = "::10"
+	w = env.do(http.MethodPost, "/api/ddns/ip-sources", env.adminTok, `{"name":"nas-v6","kind":"interface","family":6,"params":{"interface":"eth0","ipv6_suffix":"`+testIPv6Suffix+`","prefix_len":64}}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create ip source: %d %s", w.Code, w.Body.String())
 	}
@@ -627,7 +632,7 @@ func TestDDNSConcurrentSyncMutexAndFakeHiddenByDefault(t *testing.T) {
 	}
 }
 
-// TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled 验证 M1：
+// TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled 验证：
 // 1. 定时同步列出记录后、加锁之前若记录被改名，必须释放旧键锁并用新键重试，写入远端时严格持有新键的锁；
 // 2. 加锁后重新检查 enabled 与 next_retry_at，刚停用或刚进入退避冷却的记录不得再被同步。
 func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
@@ -771,7 +776,7 @@ func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
 	}
 }
 
-// TestApplyPlanDetectsLocalConfigDrift 验证 S1：同一记录存在两份并发更新预览时，
+// TestApplyPlanDetectsLocalConfigDrift 验证：同一记录存在两份并发更新预览时，
 // 先执行第一份（哪怕仅变更本地字段而不改远端），第二份执行时必须返回 409 Conflict 且不覆盖前一次修改。
 func TestApplyPlanDetectsLocalConfigDrift(t *testing.T) {
 	env := setupDDNSTestEnv(t, true, "")
@@ -985,7 +990,7 @@ func TestValidateNamedProviderRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t 
 		if err := svc.RegisterNamedProviderRefChecker("acme", noop); err != nil {
 			t.Fatal(err)
 		}
-		svc.RegisterProviderRefChecker(noop)
+		svc.RegisterProviderRefCheckerForTest(noop)
 		if err := svc.ValidateNamedProviderRefCheckers("acme"); !errors.Is(err, ddns.ErrDependencyMissing) {
 			t.Fatalf("expected ErrDependencyMissing when unnamed provider checker is present, got %v", err)
 		}

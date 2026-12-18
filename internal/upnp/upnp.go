@@ -34,7 +34,7 @@ const (
 	maxUPnPSOAPBytes  = 64 * 1024
 )
 
-// allowedReadOnlySOAPActions 严格白名单：M1 仅允许这 3 个只读 UPnP SOAP 动作，
+// allowedReadOnlySOAPActions 严格白名单：只读 UPnP 客户端仅允许这 3 个 SOAP 动作，
 // 在构造和发送请求之前强制校验，任何不在白名单中的动作均立即返回 ErrActionNotAllowed。
 var allowedReadOnlySOAPActions = map[string]struct{}{
 	ActionGetExternalIPAddress:  {},
@@ -92,7 +92,7 @@ type Client interface {
 // UPnPClient 为 Client 的兼容别名。
 type UPnPClient = Client
 
-// SOAPCallLog 记录每一次发出的只读 UPnP SOAP 请求元数据（用于审阅证据与测试断言）。
+// SOAPCallLog 记录每一次发出的只读 UPnP SOAP 请求元数据（用于调试审计与测试断言）。
 type SOAPCallLog struct {
 	Action      string `json:"action"`
 	SOAPAction  string `json:"soap_action"`
@@ -107,7 +107,7 @@ type SSDPCandidate struct {
 }
 
 // GatewayIGDInfo 描述经 SSDP 发现并通过默认网关/同源校验的可信 IGD 控制端点，
-// 供 internal/device/adapter/upnpigd 复用，避免重复实现发现与安全校验逻辑（M6b D1）。
+// 供 internal/device/adapter/upnpigd 复用，避免重复实现发现与安全校验逻辑。
 type GatewayIGDInfo struct {
 	Location     string
 	LocationHost string
@@ -120,7 +120,7 @@ type GatewayIGDInfo struct {
 	FriendlyName string
 }
 
-// IsSupportedIGDServiceType 校验 UPnP 服务类型是否为允许的 WANIPConnection:1/2 或 WANPPPConnection:1（M6b D2）。
+// IsSupportedIGDServiceType 校验 UPnP 服务类型是否为允许的 WANIPConnection:1/2 或 WANPPPConnection:1。
 func IsSupportedIGDServiceType(serviceType string) bool {
 	switch strings.TrimSpace(serviceType) {
 	case "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -154,18 +154,18 @@ func NewReadOnlyUPnPClient(netMgr *netx.Manager, logger *slog.Logger) *ReadOnlyU
 	}
 }
 
-// SetSOAPCallHook 注册只读 SOAP 请求日志回调（供测试断言无非白名单动作发出）。
-func (c *ReadOnlyUPnPClient) SetSOAPCallHook(fn func(SOAPCallLog)) {
+// SetSOAPCallHookForTest 注册只读 SOAP 请求日志回调（供测试断言无非白名单动作发出）。
+func (c *ReadOnlyUPnPClient) SetSOAPCallHookForTest(fn func(SOAPCallLog)) {
 	c.onSOAPCall = fn
 }
 
-// SetHTTPClientFactory 仅用于单元测试注入自定义 HTTP 客户端（仍会强制禁用重定向）。
-func (c *ReadOnlyUPnPClient) SetHTTPClientFactory(fn func(srcV4 netip.Addr) *http.Client) {
+// SetHTTPClientFactoryForTest 仅用于单元测试注入自定义 HTTP 客户端（仍会强制禁用重定向）。
+func (c *ReadOnlyUPnPClient) SetHTTPClientFactoryForTest(fn func(srcV4 netip.Addr) *http.Client) {
 	c.httpClientFactory = fn
 }
 
 // ExternalIPv4 通过只读 SSDP + GetExternalIPAddress 获取路由器 WAN IPv4 地址（供 DDNS upnp_wan 使用）。
-// 安全约束（B1）：必须校验发送方与 LOCATION IP 字面量一致、在出口子网内、且必须等于 main 表默认网关。
+// 安全约束：必须校验发送方与 LOCATION IP 字面量一致、在出口子网内、且必须等于 main 表默认网关。
 func (c *ReadOnlyUPnPClient) ExternalIPv4(ctx context.Context) (netip.Addr, error) {
 	info, err := c.discoverAndQuery(ctx, true)
 	if err != nil {
@@ -189,7 +189,7 @@ func (c *ReadOnlyUPnPClient) DiscoverAndQuery(ctx context.Context) (*RouterRepor
 }
 
 // DiscoverGatewayIGD 复用 SSDP 发现、ValidateSSDPLocation(requireGateway=true)、
-// 禁重定向描述抓取与 ValidateControlURLSameOrigin，定位并校验默认网关上的 UPnP IGD 控制端点（M6b D1）。
+// 禁重定向描述抓取与 ValidateControlURLSameOrigin，定位并校验默认网关上的 UPnP IGD 控制端点。
 // 该方法不调用任何端口映射写动作。
 func (c *ReadOnlyUPnPClient) DiscoverGatewayIGD(ctx context.Context) (*GatewayIGDInfo, error) {
 	if c.netMgr == nil {
@@ -306,7 +306,7 @@ func (c *ReadOnlyUPnPClient) resolveGatewayIGDFromDescription(
 	}, nil
 }
 
-// QueryGatewayExternalIPv4 复用只读白名单动作 GetExternalIPAddress 向已校验的默认网关 IGD 查询实时 WAN IPv4（M6b D2/D7）。
+// QueryGatewayExternalIPv4 复用只读白名单动作 GetExternalIPAddress 向已校验的默认网关 IGD 查询实时 WAN IPv4。
 func (c *ReadOnlyUPnPClient) QueryGatewayExternalIPv4(ctx context.Context, igd *GatewayIGDInfo) (netip.Addr, error) {
 	if igd == nil || strings.TrimSpace(igd.ControlURL) == "" || !IsSupportedIGDServiceType(igd.ServiceType) {
 		return netip.Addr{}, ErrIGDNotFound

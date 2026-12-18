@@ -91,9 +91,9 @@ type Service struct {
 	frpsInspector    InboundFRPSProxyInspector
 	listenTCPFn      func(network, addr string) (net.Listener, error)
 	candidateTimeout time.Duration
-	candidateCheckMu sync.Mutex // S3: 全局互斥，防止两次候选端口检查同时监听互相误报 skipped_in_use
+	candidateCheckMu sync.Mutex // 全局互斥，防止两次候选端口检查同时监听互相误报 skipped_in_use
 
-	// M6a 链路诊断探测、调度、去抖状态、frp 只读关联与通知。
+	// 链路诊断探测、调度、去抖状态、frp 只读关联与通知。
 	linkProber                 linkprobe.Prober
 	linkDepsMu                 sync.RWMutex
 	frpStatusReader            FrpStatusReader
@@ -325,7 +325,7 @@ func (s *Service) ListReports(page, perPage int) (*ReportPage, error) {
 	}, nil
 }
 
-// ListReportsStored 供 M6c MCP 只读工具查询历史诊断报告列表（D4：仅读 netdiag_reports 已存储记录，零出站、支持上限 500 条）。
+// ListReportsStored 供 MCP 只读工具查询历史诊断报告列表（仅读 netdiag_reports 已存储记录，零出站、支持上限 500 条）。
 func (s *Service) ListReportsStored(limit int) ([]ReportRecord, int, error) {
 	if limit < 1 {
 		limit = 50

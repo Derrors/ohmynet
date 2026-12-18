@@ -262,7 +262,7 @@ export function ExposurePlanPanel({
         </div>
       )}
 
-      {/* A3 / review-pre-2: Explicit confirm_overwrite checkbox for unmanaged remote DNS records */}
+      {/* Explicit confirm_overwrite checkbox for unmanaged remote DNS records */}
       {needsConfirmOverwrite && (
         <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-3 space-y-2 text-xs">
           <div className="font-medium text-destructive flex items-center gap-1.5">

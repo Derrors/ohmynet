@@ -58,9 +58,8 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.GET("/api/traffic/hourly", s.handleHourly).Bind(userAuth)
 	se.Router.GET("/api/traffic/trend", s.handleTrend).Bind(userAuth)
 	se.Router.GET("/api/traffic/trend/aggregated", s.handleTrendAggregated).Bind(userAuth)
-	se.Router.GET("/api/traffic/connections", s.handleConnections).Bind(userAuth)
 
-	// M7 D5：入站流量只读查询接口（仅 GET，RequireUser 与现有 /api/traffic/* 只读查询一致；无任何写方法）
+	// 入站流量只读查询接口（仅 GET，RequireUser 与现有 /api/traffic/* 只读查询一致；无任何写方法）
 	se.Router.GET("/api/traffic/inbound/summary", s.handleInboundSummary).Bind(userAuth)
 	se.Router.GET("/api/traffic/inbound/trend", s.handleInboundTrend).Bind(userAuth)
 	se.Router.GET("/api/traffic/inbound/routes", s.handleInboundRoutes).Bind(userAuth)
@@ -550,18 +549,6 @@ func (s *Service) handleTrendAggregated(e *core.RequestEvent) error {
 		return httperr.WriteInternal(e, s.logger, err)
 	}
 	return e.JSON(http.StatusOK, res)
-}
-
-func (s *Service) handleConnections(e *core.RequestEvent) error {
-	inst, err := s.ResolveInstance(e.Request.Context(), e.Request.URL.Query().Get("instance"))
-	if err != nil {
-		if errors.Is(err, ErrInstanceNotFound) {
-			return e.JSON(http.StatusNotFound, map[string]string{"error": "No instance specified or active"})
-		}
-		return httperr.WriteInternal(e, s.logger, err)
-	}
-	limit := parseQueryLimit(e.Request.URL.Query().Get("limit"), 100, 2000)
-	return e.JSON(http.StatusOK, s.repo.GetRecentConnections(e.Request.Context(), inst.ID, limit))
 }
 
 func (s *Service) handleGetFaviconConfig(e *core.RequestEvent) error {

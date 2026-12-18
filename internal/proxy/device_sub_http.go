@@ -12,7 +12,7 @@ import (
 func (s *Service) registerDeviceSubRoutes(se *core.ServeEvent, userAuth, adminOnly *hook.Handler[*core.RequestEvent]) {
 	instBase := "/api/proxy/instances/{id}"
 
-	// 按设备订阅管理接口（全部仅限管理员，§6 #11）
+	// 按设备订阅管理接口（全部仅限管理员）
 	se.Router.GET(instBase+"/device-subscriptions", s.handleListDeviceSubscriptions).Bind(adminOnly)
 	se.Router.POST(instBase+"/device-subscriptions", s.handleCreateDeviceSubscription).Bind(adminOnly)
 	se.Router.PUT("/api/proxy/device-subscriptions/{subId}", s.handleUpdateDeviceSubscription).Bind(adminOnly)
@@ -20,7 +20,7 @@ func (s *Service) registerDeviceSubRoutes(se *core.ServeEvent, userAuth, adminOn
 	se.Router.POST("/api/proxy/device-subscriptions/{subId}/rotate", s.handleRotateDeviceSubscription).Bind(adminOnly)
 	se.Router.POST("/api/proxy/device-subscriptions/{subId}/preview", s.handlePreviewDeviceSubscription).Bind(adminOnly)
 
-	// 设备页关联订阅摘要（仅含非敏感字段，已登录用户可读，§5）
+	// 设备页关联订阅摘要（仅含非敏感字段，已登录用户可读）
 	se.Router.GET("/api/proxy/devices/{deviceId}/subscriptions", s.handleListDeviceSubscriptionsByDevice).Bind(userAuth)
 }
 

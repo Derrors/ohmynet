@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	// DefaultDataDir 为 systemd 原生部署下的数据根目录（M8 §3.4 / §5.1）。
+	// DefaultDataDir 为 systemd 原生部署下的数据根目录。
 	DefaultDataDir = "/var/lib/ohmynet"
 	// DefaultBinPath 为 systemd 原生部署下的二进制安装路径。
 	DefaultBinPath = "/usr/local/bin/ohmynet"
@@ -38,7 +38,7 @@ const (
 	LockFileName = ".update.lock"
 	// SnapshotsDirName 为升级前数据快照目录名。
 	SnapshotsDirName = "snapshots"
-	// MaxRetainedSnapshots 为最多保留的升级前快照份数（M8 §5.4）。
+	// MaxRetainedSnapshots 为最多保留的升级前快照份数。
 	MaxRetainedSnapshots = 2
 
 	DeploymentSystemd   = "systemd"
@@ -70,7 +70,7 @@ type StatusFile struct {
 	LastSnapshotID  string `json:"last_snapshot_id,omitempty"`
 }
 
-// PendingAudit 记录一次 apply 操作的审计信息，由服务重启后的 ohmynet serve 补写入 audit_logs（M8 §5.6）。
+// PendingAudit 记录一次 apply 操作的审计信息，由服务重启后的 ohmynet serve 补写入 audit_logs。
 type PendingAudit struct {
 	Time        time.Time `json:"time"`
 	FromVersion string    `json:"from_version"`
@@ -81,7 +81,7 @@ type PendingAudit struct {
 	Source      string    `json:"source,omitempty"`
 }
 
-// IsRunningInContainer 判断当前进程是否运行在容器环境中（M8 §5.2 / §6 / R1 S1）。
+// IsRunningInContainer 判断当前进程是否运行在容器环境中。
 // 检测到 OHMYNET_IN_CONTAINER=1（Dockerfile 内置）或存在 /.dockerenv / /run/.containerenv 即返回 true。
 func IsRunningInContainer() bool {
 	if envTruthy("OHMYNET_IN_CONTAINER") {
@@ -275,7 +275,7 @@ func acquireAuditFileLock(dataDir string) (func(), error) {
 	}, nil
 }
 
-// AppendPendingAudit 并发安全地向 <dataDir>/update-audit-pending.json 追加待补写的更新审计记录（M8 R1 M2）。
+// AppendPendingAudit 并发安全地向 <dataDir>/update-audit-pending.json 追加待补写的更新审计记录。
 func AppendPendingAudit(dataDir string, ev PendingAudit) error {
 	return appendPendingAudits(dataDir, []PendingAudit{ev})
 }
@@ -311,7 +311,7 @@ func newDrainClaimPath(dataDir string) string {
 }
 
 // RecoverOrphanDrainingAudits 扫描 <dataDir> 下因进程意外崩溃残留的 update-audit-pending.json.draining-<pid>-* 文件，
-// 若归属进程已不存在（ESRCH）或文件陈旧超过 maxAge（默认 5 分钟），则安全并回待处理审计队列并删除残留文件（M8 review-2 N1）。
+// 若归属进程已不存在（ESRCH）或文件陈旧超过 maxAge（默认 5 分钟），则安全并回待处理审计队列并删除残留文件。
 func RecoverOrphanDrainingAudits(dataDir string, maxAge time.Duration, logger *slog.Logger) int {
 	if strings.TrimSpace(dataDir) == "" {
 		return 0
@@ -409,7 +409,7 @@ func RecoverOrphanDrainingAudits(dataDir string, maxAge time.Duration, logger *s
 	return len(recovered)
 }
 
-// DrainPendingAudits 以原子 rename 独占认领 <dataDir>/update-audit-pending.json 后补写入 audit_logs（M8 §5.6 / R1 M2）：
+// DrainPendingAudits 以原子 rename 独占认领 <dataDir>/update-audit-pending.json 后补写入 audit_logs：
 //   - 短锁保护下的 os.Rename 确保多个并发调用方中至多一个认领成功（避免重复写审计）；
 //   - 认领后立即释放锁，期间 updater 追加的新记录会落入全新的 update-audit-pending.json，
 //     本轮处理结束仅删除独占临时文件，绝不丢失并发追加的新记录；

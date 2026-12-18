@@ -598,7 +598,9 @@ func TestDirectListenerIPv6Slash56AggregateLimitAndIsolation(t *testing.T) {
 	defer c4.Close()
 
 	// 等待全部连接进入 StateIdle。
-	time.Sleep(40 * time.Millisecond)
+	waitForConnLimiterState(t, limiter, "all 5 direct conns idle", func(lim *connLimiter) bool {
+		return lim.activeTotal == 5 && lim.idleList.Len() == 5
+	})
 
 	// 3. 同一 /56 下的第 3 个 /64（自身 /64 计数为 0，但 /56 已达 4/4）：
 	//    必须被拒绝，且绝不能驱逐另一 /56 的空闲连接 other56！
@@ -612,7 +614,10 @@ func TestDirectListenerIPv6Slash56AggregateLimitAndIsolation(t *testing.T) {
 
 	// 4. 释放 /56 下的 1 条连接后，同一 /56 下的第 3 个 /64 立即恢复可连接（验证计数释放）。
 	_ = c1.Close()
-	time.Sleep(30 * time.Millisecond)
+	agg56Key := sourceKeysFromAddr(&net.TCPAddr{IP: net.ParseIP("2001:db8:1234:5601::1")}).agg56
+	waitForConnLimiterState(t, limiter, "c1 released from /56", func(lim *connLimiter) bool {
+		return lim.activeTotal == 4 && lim.perSource56[agg56Key] == 3
+	})
 	c5, _, err := dial("2001:db8:1234:5603::1")
 	if err != nil {
 		t.Fatalf("expected /56 quota to release after closing c1: %v", err)
@@ -734,7 +739,9 @@ func TestDirectPerSourceReleaseAndOverLimitIsolation(t *testing.T) {
 		t.Fatalf("127.0.0.2 idle conn: %v", err)
 	}
 	defer other.Close()
-	time.Sleep(30 * time.Millisecond)
+	waitForListenerState(t, svc, "127.0.0.2 idle", func(lim *connLimiter) bool {
+		return lim.activeTotal == 1 && lim.idleList.Len() == 1
+	})
 
 	// 127.0.0.1 占满自己的 2 个名额（同时填满全局 3/3）。
 	a1, _, err := dialFrom("127.0.0.1")
@@ -746,7 +753,9 @@ func TestDirectPerSourceReleaseAndOverLimitIsolation(t *testing.T) {
 		_ = a1.Close()
 		t.Fatalf("127.0.0.1 conn 2: %v", err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	waitForListenerState(t, svc, "3 direct conns idle", func(lim *connLimiter) bool {
+		return lim.activeTotal == 3 && lim.idleList.Len() == 3
+	})
 
 	// 隔离校验：已超限的 127.0.0.1 发起第 3 条连接，必须被拒且不得驱逐 127.0.0.2 的空闲连接！
 	if a3, _, err := dialFrom("127.0.0.1"); err == nil {
@@ -764,7 +773,9 @@ func TestDirectPerSourceReleaseAndOverLimitIsolation(t *testing.T) {
 	// 释放校验：关闭 127.0.0.1 的两条连接后，127.0.0.1 必须能重新用满全部 2 个名额。
 	_ = a1.Close()
 	_ = a2.Close()
-	time.Sleep(50 * time.Millisecond)
+	waitForListenerState(t, svc, "127.0.0.1 released", func(lim *connLimiter) bool {
+		return lim.activeTotal == 1 && lim.perSource["127.0.0.1"] == 0
+	})
 
 	r1, _, err := dialFrom("127.0.0.1")
 	if err != nil {
@@ -884,7 +895,9 @@ func TestFRPListenerIPv6Slash56AggregateLimitIsolationAndRelease(t *testing.T) {
 		t.Fatalf("frp other /56 idle conn: %v", err)
 	}
 	defer otherIdle.Close()
-	time.Sleep(30 * time.Millisecond)
+	waitForListenerState(t, svc, "frp other /56 idle", func(lim *connLimiter) bool {
+		return lim.activeTotal == 1 && lim.idleList.Len() == 1
+	})
 
 	// 2. 同一 /56（2001:db8:aa00:0100::/56）下两个 /64 各占满 2 条连接，合计 4 条（达到 /56 上限 4 且全局 5/5）。
 	s1a, _, err := dialFRP("2001:db8:aa00:0101::1")
@@ -909,7 +922,9 @@ func TestFRPListenerIPv6Slash56AggregateLimitIsolationAndRelease(t *testing.T) {
 		_ = s2a.Close()
 		t.Fatalf("frp /64 #2 conn 2: %v", err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	waitForListenerState(t, svc, "all 5 frp conns idle", func(lim *connLimiter) bool {
+		return lim.activeTotal == 5 && lim.idleList.Len() == 5
+	})
 
 	// 3. 同一 /56 下的第 3 个 /64（2001:db8:aa00:0103::1）被 /56 聚合上限拒绝，
 	//    且 frp 路径先查来源上限再驱逐，因此 otherIdle 必须保持存活！
@@ -938,7 +953,10 @@ func TestFRPListenerIPv6Slash56AggregateLimitIsolationAndRelease(t *testing.T) {
 	_ = s1b.Close()
 	_ = s2a.Close()
 	_ = s2b.Close()
-	time.Sleep(50 * time.Millisecond)
+	frpAgg56Key := sourceKeysFromAddr(&net.TCPAddr{IP: net.ParseIP("2001:db8:aa00:0101::1")}).agg56
+	waitForListenerState(t, svc, "frp /56 released", func(lim *connLimiter) bool {
+		return lim.perSource56[frpAgg56Key] == 0
+	})
 
 	refill1, _, err := dialFRP("2001:db8:aa00:0101::10")
 	if err != nil {
@@ -967,7 +985,9 @@ func TestFRPListenerIPv6Slash56AggregateLimitIsolationAndRelease(t *testing.T) {
 	}
 	_ = v4a.Close()
 	_ = v4b.Close()
-	time.Sleep(50 * time.Millisecond)
+	waitForListenerState(t, svc, "frp ipv4 .11 released", func(lim *connLimiter) bool {
+		return lim.perSource["198.51.100.11"] == 0
+	})
 	v4c, _, err := dialFRP("198.51.100.11")
 	if err != nil {
 		t.Fatalf("frp ipv4 .11 refill conn 1: %v", err)

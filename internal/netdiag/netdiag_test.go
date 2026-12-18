@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -414,11 +415,11 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 	}
 	mgr := netx.NewManager(netx.Config{Sys: referenceSysNet()})
 	client := netdiag.NewReadOnlyUPnPClient(mgr, nil)
-	client.SetHTTPClientFactory(func(netip.Addr) *http.Client {
+	client.SetHTTPClientFactoryForTest(func(netip.Addr) *http.Client {
 		return &http.Client{Transport: handlerRoundTripper{h: handler}}
 	})
 	var logged []netdiag.SOAPCallLog
-	client.SetSOAPCallHook(func(l netdiag.SOAPCallLog) {
+	client.SetSOAPCallHookForTest(func(l netdiag.SOAPCallLog) {
 		logged = append(logged, l)
 	})
 
@@ -444,7 +445,7 @@ func TestReadOnlyUPnPWhitelistAndSOAPAudit(t *testing.T) {
 		t.Fatalf("non-whitelisted SOAP action must be blocked before sending any HTTP request")
 	}
 
-	// 3. B1 安全用例：全部伪造来源、主机名、回环 SSRF、跨子网、跨源 controlURL、重定向与非网关 upnp_wan 必须被拒！
+	// 3. 安全用例：全部伪造来源、主机名、回环 SSRF、跨子网、跨源 controlURL、重定向与非网关 upnp_wan 必须被拒！
 	t.Run("B1_rejects_spoofed_sender", func(t *testing.T) {
 		before := serverHits.Load()
 		_, err := client.QueryDescriptionURL(context.Background(), "http://192.168.1.1:52869/desc.xml", netip.MustParseAddr("192.168.1.50"), egress, false)
@@ -819,10 +820,13 @@ func TestSettingsValidationAndHTTPRBAC(t *testing.T) {
 	app := newTestApp(t)
 	auditSvc := audit.NewService(app, nil)
 	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetSetupToken("tok", "")
+	setupTok, _, setupTokErr := authSvc.EnsureSetupToken(context.Background(), t.TempDir(), "127.0.0.1:8787", slog.New(slog.DiscardHandler))
+	if setupTokErr != nil {
+		t.Fatalf("EnsureSetupToken: %v", setupTokErr)
+	}
 
 	adminRes, _, err := authSvc.Setup(context.Background(), "192.0.2.1", auth.SetupInput{
-		Token:    "tok",
+		Token:    setupTok,
 		Email:    "admin@example.com",
 		Password: "StrongPassword123!",
 		Name:     "Admin",

@@ -35,7 +35,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("single update writes domain, IP, proxy, rule, hourly, and device stats", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "example.com",
 			IP:          "203.0.113.4",
 			Chain:       "ProxyA",
@@ -46,7 +46,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    200,
 			SourceIP:    "192.168.1.10",
 			TimestampMS: time.Now().UnixMilli(),
-		})
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,14 +78,14 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("skips zero-traffic updates", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		if err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain: "zero.example.com",
 			IP:     "0.0.0.0",
 			Chain:  "DIRECT",
 			Chains: []string{"DIRECT"},
 			Rule:   "Match",
 			Upload: 0, Download: 0,
-		}); err != nil {
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		var cnt int
@@ -200,10 +200,10 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 
 	t.Run("mid-transaction failure rolls back every table atomically", func(t *testing.T) {
 		db, w := newTestWriter(t)
-		w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+		w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 			return errors.New("simulated disk failure before commit")
 		})
-		err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "atomic.example.com",
 			IP:          "203.0.113.20",
 			Chain:       "DIRECT",
@@ -213,7 +213,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    1000,
 			SourceIP:    "192.168.1.50",
 			TimestampMS: time.Now().UnixMilli(),
-		})
+		}})
 		if err == nil {
 			t.Fatalf("expected simulated commit error")
 		}
@@ -227,8 +227,8 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 		}
 
 		// 清除故障后重试应干净落库且无双倍计数
-		w.SetBeforeCommitHook(nil)
-		if err := w.WriteSingle(ctx, testInst, writer.TrafficUpdate{
+		w.SetBeforeCommitHookForTest(nil)
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
 			Domain:      "atomic.example.com",
 			IP:          "203.0.113.20",
 			Chain:       "DIRECT",
@@ -238,7 +238,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Download:    1000,
 			SourceIP:    "192.168.1.50",
 			TimestampMS: time.Now().UnixMilli(),
-		}); err != nil {
+		}}); err != nil {
 			t.Fatal(err)
 		}
 		var up, down int64
@@ -255,8 +255,8 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 			Domain: "shared.example.com", IP: "203.0.113.5", Chain: "DIRECT", Chains: []string{"DIRECT"},
 			Rule: "Match", Upload: 100, Download: 200, SourceIP: "192.168.1.2", TimestampMS: nowMS,
 		}
-		_ = w.WriteSingle(ctx, "inst-A", upd)
-		_ = w.WriteSingle(ctx, "inst-B", upd)
+		_ = w.WriteTrafficBatch(ctx, "inst-A", []writer.TrafficUpdate{upd})
+		_ = w.WriteTrafficBatch(ctx, "inst-B", []writer.TrafficUpdate{upd})
 		_ = w.WriteCountryBatch(ctx, "inst-A", []writer.CountryUpdate{{Country: "US", CountryName: "United States", Continent: "NA", Upload: 100, Download: 200, TimestampMS: nowMS}})
 		_ = w.WriteCountryBatch(ctx, "inst-B", []writer.CountryUpdate{{Country: "US", CountryName: "United States", Continent: "NA", Upload: 100, Download: 200, TimestampMS: nowMS}})
 
@@ -278,7 +278,7 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 	})
 }
 
-// TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites 验证 B2：
+// TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites 验证：
 // 当写协程已开始执行事务且调用方 ctx 在提交前到期时，enqueue 必须等待事务的真实结果，
 // 防止调用方误判超时并把已提交批次重新放回缓冲导致二次写库。
 func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
@@ -286,7 +286,7 @@ func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
 
 	hookEntered := make(chan struct{})
 	releaseCommit := make(chan struct{})
-	w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+	w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		close(hookEntered)
 		<-releaseCommit
 		return nil
@@ -331,7 +331,7 @@ func TestWriterEnqueueTimeoutDuringCommitNeverDoubleWrites(t *testing.T) {
 	}
 }
 
-// TestWriterEnqueueCanceledBeforeStartSkipsWrite 验证 B2 另一侧：
+// TestWriterEnqueueCanceledBeforeStartSkipsWrite 验证入队后尚未执行即取消的语义：
 // 任务仍在队列等待、尚未被写协程接手前 ctx 已到期，应跳过执行且返回 ctx 错误、不写库。
 func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	db, w := newTestWriter(t)
@@ -339,7 +339,7 @@ func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	blockFirst := make(chan struct{})
 	firstEntered := make(chan struct{})
 	firstOnce := true
-	w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+	w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		if firstOnce {
 			firstOnce = false
 			close(firstEntered)
@@ -386,7 +386,7 @@ func TestWriterEnqueueCanceledBeforeStartSkipsWrite(t *testing.T) {
 	}
 }
 
-// TestWriterLockWaitMetrics 验证 R2 S5：Writer 准确记录提交锁等待耗时分位数与最大值。
+// TestWriterLockWaitMetrics 验证：Writer 准确记录提交锁等待耗时分位数与最大值。
 func TestWriterLockWaitMetrics(t *testing.T) {
 	_, w := newTestWriter(t)
 	w.RecordLockWait(5 * time.Millisecond)

@@ -88,7 +88,7 @@ func TestConfigClientWhitelistEnforcement(t *testing.T) {
 	}
 }
 
-// TestConfigClientRejectsControllerURLQueryAndFragment 覆盖 B1 #4：
+// TestConfigClientRejectsControllerURLQueryAndFragment 覆盖：
 // 配置写客户端（mihomo/managed）对含 ?x=、?、#x、# 的 controller_url 一律拒绝且零网络请求。
 func TestConfigClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	var (
@@ -132,7 +132,7 @@ func TestConfigClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 	}
 }
 
-// TestConfigClientRedactsUpstreamErrorBody 覆盖 M4b review-1 B1：
+// TestConfigClientRedactsUpstreamErrorBody 覆盖：
 // PUT /configs 返回 400 且 body 带明文订阅 URL 时，错误信息必须保留已脱敏的 URL 且不含明文哨兵。
 func TestConfigClientRedactsUpstreamErrorBody(t *testing.T) {
 	const sentinel = "SENTINEL_MANAGED_CLIENT_TOK_400"

@@ -49,7 +49,7 @@ func NewBasicAuthRateLimiterWithLimit(nowFn func() time.Time, maxTrackedIPs int)
 	}
 }
 
-// rateLimitKey 将客户端 IP 规范化为限流桶键：IPv4 按单地址计数，IPv6 按 /64 前缀计数（S18）。
+// rateLimitKey 将客户端 IP 规范化为限流桶键：IPv4 按单地址计数，IPv6 按 /64 前缀计数。
 func rateLimitKey(clientIP string) string {
 	trimmed := strings.TrimSpace(clientIP)
 	if ip, err := netip.ParseAddr(trimmed); err == nil {

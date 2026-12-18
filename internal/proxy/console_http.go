@@ -27,7 +27,7 @@ func (s *Service) registerConsoleRoutes(se *core.ServeEvent, userAuth, adminOnly
 	se.Router.POST(base+"/providers/{name}/refresh", s.handleConsoleRefreshProvider).Bind(adminOnly)
 	se.Router.POST(base+"/providers/{name}/healthcheck", s.handleConsoleHealthCheckProvider).Bind(adminOnly)
 
-	// 活动连接（只读复用 Hub/A1 回退；关闭单个与关闭全部限管理员，写审计）
+	// 活动连接（只读复用 Hub 与 HTTP 回退；关闭单个与关闭全部限管理员，写审计）
 	se.Router.GET(base+"/connections", s.handleConsoleGetConnections).Bind(userAuth)
 	se.Router.DELETE(base+"/connections/{connId}", s.handleConsoleCloseConnection).Bind(adminOnly)
 	se.Router.DELETE(base+"/connections", s.handleConsoleCloseAllConnections).Bind(adminOnly)

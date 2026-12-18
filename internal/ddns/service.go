@@ -31,7 +31,7 @@ type SecretStore interface {
 	Resolve(ctx context.Context, id string) (string, error)
 }
 
-// ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循模块边界（M12）。
+// ProviderRefChecker 由外部模块（如 acme）注入，在删除 DNS 服务商前检查跨模块引用，遵循 docs/design.md §9 模块边界。
 type ProviderRefChecker func(ctx context.Context, providerID string) ([]RefRecord, error)
 
 // ServiceConfig 配置 DDNS 业务服务。
@@ -73,7 +73,7 @@ type Service struct {
 	remoteIDMu       sync.Mutex
 	appliedRemoteIDs map[string]string
 
-	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚（M3d B1）。
+	// ownedStepsMu 记录单次 owned ApplyChange 实际写入远端的变更详情，供 RevertChange 精确回滚。
 	ownedStepsMu      sync.Mutex
 	ownedAppliedSteps map[string]ownedStepMutation
 
@@ -150,33 +150,6 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// SetLocalPersistHook 仅供测试模拟本地落库异常。
-func (s *Service) SetLocalPersistHook(fn func(action string) error) {
-	s.localPersistHook = fn
-}
-
-// SetSyncLockHooks 仅供测试在同步加锁前/持稳正确锁后插入回调。
-func (s *Service) SetSyncLockHooks(beforeLock func(recordID, lockKey string), onLocked func(heldKey, recordName string)) {
-	s.beforeSyncLockHook = beforeLock
-	s.onSyncLockedHook = onLocked
-}
-
-// IsLockKeyHeldForTest 仅供测试非阻塞探测指定 (provider, zone, name, type) 的记录锁是否正被持有。
-func (s *Service) IsLockKeyHeldForTest(providerID, zone, name, recType string) bool {
-	key := recordLockKey(providerID, zone, name, recType)
-	s.locksMu.Lock()
-	m, ok := s.recordLocks[key]
-	s.locksMu.Unlock()
-	if !ok {
-		return false
-	}
-	if m.TryLock() {
-		m.Unlock()
-		return false
-	}
-	return true
-}
-
 // FakeProviderEnabled 返回当前环境是否启用了 dev/test 专用 fake 服务商。
 func (s *Service) FakeProviderEnabled() bool {
 	return s.registry.FakeEnabled()
@@ -192,8 +165,8 @@ func (s *Service) Registry() *provider.Registry {
 	return s.registry
 }
 
-// RegisterProviderRefChecker 注册匿名 DNS 服务商引用检查器（仅供单元测试使用；生产组合根须使用 RegisterNamedProviderRefChecker）。
-func (s *Service) RegisterProviderRefChecker(fn ProviderRefChecker) {
+// RegisterProviderRefCheckerForTest 注册匿名 DNS 服务商引用检查器（仅供单元测试使用；生产组合根须使用 RegisterNamedProviderRefChecker）。
+func (s *Service) RegisterProviderRefCheckerForTest(fn ProviderRefChecker) {
 	if fn == nil {
 		return
 	}
@@ -347,7 +320,7 @@ func (s *Service) ValidateNamedProviderRefCheckers(requiredModules ...string) er
 	return errors.Join(errs...)
 }
 
-// FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查，S13）。
+// FindSecretReferences 返回引用指定密钥 ID 的 DNS 服务商列表（供 secret.Service 删除前检查）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	secretID = strings.TrimSpace(secretID)
 	if secretID == "" || s.app == nil {

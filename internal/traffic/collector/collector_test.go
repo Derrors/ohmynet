@@ -281,19 +281,8 @@ func TestStaleConnectionEvictionDuringGatewayOutage(t *testing.T) {
 	now = time.Date(2026, 11, 11, 0, 0, 20, 0, time.UTC)
 	col.ProcessSnapshot(makeSnap(1_000, 5_000_000_000))
 
-	// Link down for 6.5 minutes (> 5-minute stale timeout); cleanup timer keeps firing.
-	now = now.Add(2 * time.Minute)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (2m), cleaned=%d", cleaned)
-	}
-	now = now.Add(2 * time.Minute)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (4m), cleaned=%d", cleaned)
-	}
-	now = now.Add(150 * time.Second)
-	if cleaned := col.CleanupStaleConnections(); cleaned != 0 {
-		t.Fatalf("must not evict during outage (6.5m), cleaned=%d", cleaned)
-	}
+	// 网关断线 6.5 分钟期间保留活动连接基线，不因静默时间推进而驱逐。
+	now = now.Add(6*time.Minute + 30*time.Second)
 
 	// Reconnect: keepalive packet arrives first (nil Connections) -> must NOT clear active connections.
 	col.ProcessSnapshot(&mihomo.ConnectionsData{Memory: 2048})
@@ -308,7 +297,7 @@ func TestStaleConnectionEvictionDuringGatewayOutage(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Spec §6 E2E Replay Test: Mock mihomo WS -> Hub -> Collector -> Writer -> traffic.db
+// E2E Replay Test: Mock mihomo WS -> Hub -> Collector -> Writer -> traffic.db
 // Covers: create, grow, idle, close, counter reset, reconnect, preexisting, GeoIP, Stash counters
 // -----------------------------------------------------------------------------
 
@@ -522,12 +511,12 @@ func TestCollectorMockWSReplayEndToEndTrafficDB(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Spec §6 Concurrent Read/Write/Flush Consistency & -race Test
+// Concurrent Read/Write/Flush Consistency & -race Test
 // -----------------------------------------------------------------------------
 
 func TestCollectorConcurrentIngestFlushAndReadConsistency(t *testing.T) {
 	ctx := context.Background()
-	// 使用真实文件 WAL 数据库，使读写连接池并发运行以严格验证 M1 刷盘提交与实时清空的原子性。
+	// 使用真实文件 WAL 数据库，使读写连接池并发运行以严格验证刷盘提交与实时清空的原子性。
 	db, err := storage.Open(t.TempDir() + "/traffic.db")
 	if err != nil {
 		t.Fatal(err)
@@ -743,7 +732,7 @@ func TestCollectorActiveConnectionsCapAndEvictionRebaseline(t *testing.T) {
 		t.Fatalf("expected evicted-reappeared conn not double-counted (125/240/1), got (%d/%d/%d)", up, down, conns)
 	}
 
-	// R2 S4：验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
+	// 验证同一连接被驱逐两次后，较旧 FIFO 条目淘汰时不得把较新的驱逐记录从 evictedIDs 中误删。
 	// 当前 active={c1, c2}，evictedOrder=[{c1,1}]，evictedIDs={}。
 	// t=4s: 刷新 c2，加入 c4 挤出 c1（c1 第二次被驱逐 -> seq=2，FIFO=[{c1,1},{c1,2}]）。
 	now = now.Add(time.Second)

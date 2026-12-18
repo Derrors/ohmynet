@@ -109,7 +109,7 @@ func buildTestMDNSResponse(hostName, serviceType, instanceName string, ipv4 [4]b
 	return pkt
 }
 
-// TestMDNSOneShotQuerySemanticsBoundsAndMalformed 覆盖 M5 §7 #2：
+// TestMDNSOneShotQuerySemanticsBoundsAndMalformed 覆盖：
 // 绝不绑定 5353、查询带 RFC 6762 QU 一次性查询位、响应条数与报文大小上限、畸形报文不崩溃。
 func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
 	sys := &fakeSysNet{
@@ -193,7 +193,7 @@ func TestMDNSOneShotQuerySemanticsBoundsAndMalformed(t *testing.T) {
 	}
 }
 
-// TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel 覆盖 M14（本链路主机不得冒充他机 IP）与 S2（ctx 取消立刻返回）。
+// TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel 验证本链路主机不得冒充他机 IP 且 ctx 取消时立刻返回。
 func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	sys := &fakeSysNet{
 		links:  []netx.LinkInfo{{Index: 2, Name: "eth0", Type: "device", IsUp: true}},
@@ -202,7 +202,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	}
 	netMgr := netx.NewManager(netx.Config{Sys: sys})
 
-	// 1. M14：192.168.1.50（本链路内）发送 A 记录声称自己是网关 192.168.1.1 -> 必须丢弃该 A 记录，192.168.1.1 不得获得主机名。
+	// 1. 跨主机 A 记录防伪造：192.168.1.50（本链路内）发送 A 记录声称自己是网关 192.168.1.1 -> 必须丢弃该 A 记录，192.168.1.1 不得获得主机名。
 	spoofPkt := buildTestMDNSResponse("FakeGateway.local.", "_http._tcp.local.", "FakeGateway._http._tcp.local.", [4]byte{192, 168, 1, 1})
 	conn := &fakePacketConn{
 		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50010},
@@ -219,11 +219,11 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	}
 	for _, o := range obs {
 		if o.IP == "192.168.1.1" {
-			t.Fatalf("M14: on-link host 192.168.1.50 spoofed A record for gateway 192.168.1.1: %+v", obs)
+			t.Fatalf("cross-host spoof check failed: on-link host 192.168.1.50 spoofed A record for gateway 192.168.1.1: %+v", obs)
 		}
 	}
 
-	// 2. S2：ctx 取消时阻塞中的 ReadFrom 必须被 Close 立刻唤醒，不等待 5 秒 CollectWindow。
+	// 2. ctx 取消时阻塞中的 ReadFrom 必须被 Close 立刻唤醒，不等待 5 秒 CollectWindow。
 	bConn := newBlockingPacketConn(&net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50011})
 	cliSlow := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
 		ServiceTypes:  []string{"_http._tcp.local."},
@@ -238,7 +238,7 @@ func TestMDNSRejectsCrossHostSpoofedARecordAndRespectsCtxCancel(t *testing.T) {
 	start := time.Now()
 	_, _, _ = cliSlow.Discover(ctx, "", time.Now())
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
-		t.Fatalf("S2: mDNS Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
+		t.Fatalf("mDNS Discover did not unblock promptly on ctx cancel (took %v)", elapsed)
 	}
 }
 
@@ -262,7 +262,7 @@ func (b *blockingPacketConn) SetDeadline(time.Time) error               { return
 func (b *blockingPacketConn) SetReadDeadline(time.Time) error           { return nil }
 func (b *blockingPacketConn) SetWriteDeadline(time.Time) error          { return nil }
 
-// FuzzParseMDNSMessage 覆盖 M5 §7 #2 fuzz 测试：任意畸形字节输入均不得 panic 或死循环。
+// FuzzParseMDNSMessage 覆盖 mDNS 报文解析模糊测试：任意畸形字节输入均不得 panic 或死循环。
 func FuzzParseMDNSMessage(f *testing.F) {
 	f.Add(buildTestMDNSResponse("NAS.local.", "_http._tcp.local.", "NAS._http._tcp.local.", [4]byte{192, 168, 1, 2}))
 	f.Add([]byte{0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x0C})
@@ -402,5 +402,71 @@ func TestMDNSAllowlistedTXTModelExtractionAndSecretDrop(t *testing.T) {
 	if obs[2].IP != "192.168.1.63" || obs[2].Hostname != "Living Room TV" ||
 		obs[2].Detail["model"] != "Chromecast Ultra" {
 		t.Fatalf("unexpected Cast obs: %+v", obs[2])
+	}
+}
+
+// mDNS 主机名中的控制字符（ESC、换行）不得原样进入观测 Hostname。
+func TestMDNSHostnameRejectsControlChars(t *testing.T) {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], 1)
+	labels := []string{"\x1b[2Jevil\nhost", "local"}
+	for _, l := range labels {
+		pkt = append(pkt, byte(len(l)))
+		pkt = append(pkt, l...)
+	}
+	pkt = append(pkt, 0)
+	rr := make([]byte, 10)
+	binary.BigEndian.PutUint16(rr[0:2], 1)
+	binary.BigEndian.PutUint16(rr[2:4], 1)
+	binary.BigEndian.PutUint16(rr[8:10], 4)
+	pkt = append(pkt, rr...)
+	pkt = append(pkt, 192, 168, 1, 77)
+
+	conn := &fakePacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50001},
+		incoming: []fakePacket{{data: pkt, from: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 77), Port: 5353}}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: newLANSysNetFixture()})
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, err := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range obs {
+		if strings.ContainsAny(o.Hostname, "\x1b\n") {
+			t.Fatalf("hostname with control characters accepted: %q", o.Hostname)
+		}
+	}
+}
+
+// mDNS 须按 RFC 6762 §11 仅接受本链路来源，拒绝非本链路公网来源的伪造应答。
+func TestMDNSRejectsOffLinkResponder(t *testing.T) {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x8400)
+	binary.BigEndian.PutUint16(pkt[6:8], 1)
+	pkt = append(pkt, encodeTestDNSName("spoof.local")...)
+	rr := make([]byte, 10)
+	binary.BigEndian.PutUint16(rr[0:2], 1)
+	binary.BigEndian.PutUint16(rr[2:4], 1)
+	binary.BigEndian.PutUint16(rr[8:10], 4)
+	pkt = append(pkt, rr...)
+	pkt = append(pkt, 192, 168, 1, 1)
+
+	conn := &fakePacketConn{
+		local:    &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 50002},
+		incoming: []fakePacket{{data: pkt, from: &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 5353}}},
+	}
+	netMgr := netx.NewManager(netx.Config{Sys: newLANSysNetFixture()})
+	cli := discovery.NewMDNSClient(netMgr, discovery.MDNSOptions{
+		CollectWindow: 50 * time.Millisecond,
+		OpenUDP4:      func(netip.Addr) (net.PacketConn, error) { return conn, nil },
+	})
+	obs, _, _ := cli.Discover(context.Background(), "", time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC))
+	if len(obs) != 0 {
+		t.Fatalf("off-link responder 203.0.113.9 accepted, produced %+v", obs)
 	}
 }

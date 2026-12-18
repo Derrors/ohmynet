@@ -256,7 +256,7 @@ export function ExposureWizardDialog({
     (s) => s.kind === "basic_auth",
   );
 
-  // M6b §4 / §5：只读环境画像 + 开关可用性查询（零 SOAP 请求）
+  // 只读环境画像 + 开关可用性查询（零 SOAP 请求）
   const { data: pfAvailability } = useQuery({
     queryKey: ["exposure", "port-forward-availability"],
     queryFn: () => exposureApi.getPortForwardAvailability(),
@@ -822,7 +822,7 @@ export function ExposureWizardDialog({
                 {t(`exposure.strategyHints.${form.strategy}`)}
               </p>
 
-              {/* M6b §5：port_forward 不可用时就近展示原因与引导链接 */}
+              {/* port_forward 不可用时就近展示原因与引导链接 */}
               {pfAvailability && !pfAvailability.available && (
                 <div
                   className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1"

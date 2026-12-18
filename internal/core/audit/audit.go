@@ -80,7 +80,7 @@ type QueryFilter struct {
 	PerPage int
 }
 
-// StoredQueryFilter 定义供 M6c MCP 只读工具使用的审计日志查询条件（支持 module、action 前缀与上限 500 条）。
+// StoredQueryFilter 定义供 MCP 只读工具使用的审计日志查询条件（支持 module、action 前缀与上限 500 条）。
 type StoredQueryFilter struct {
 	Module       string
 	ActionPrefix string
@@ -308,7 +308,7 @@ func (s *Service) Query(_ context.Context, filter QueryFilter) (*PageResult, err
 	}, nil
 }
 
-// QueryStored 供 M6c MCP 只读工具查询已存储审计日志（D4：支持 module、action 前缀、时间范围、limit 1..500）。
+// QueryStored 供 MCP 只读工具查询已存储审计日志（支持 module、action 前缀、时间范围、limit 1..500）。
 func (s *Service) QueryStored(_ context.Context, filter StoredQueryFilter) ([]Entry, int, error) {
 	col, err := s.app.FindCollectionByNameOrId(collections.CollectionAuditLogs)
 	if err != nil {

@@ -258,8 +258,8 @@ func setupAgentTestEnv(t *testing.T, netCfg *netx.Config, resolveFn func(context
 	tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: agentSvc})
 	agentSvc.SetFRPServerRefChecker(tunnelSvc.CheckAgentReferences)
 	agentSvc.SetOnFRPSConfigApplied(tunnelSvc.OnAgentFRPSConfigApplied)
-	secretSvc.RegisterRefChecker(tunnelSvc.FindSecretReferences)
-	secretSvc.RegisterRefChecker(agentSvc.CheckSecretReferences)
+	secretSvc.RegisterRefCheckerForTest(tunnelSvc.FindSecretReferences)
+	secretSvc.RegisterRefCheckerForTest(agentSvc.CheckSecretReferences)
 
 	return &agentTestEnv{
 		app:         app,
@@ -392,7 +392,18 @@ func reserveDistinctLoopbackPorts(t *testing.T, n int) []int {
 	return ports
 }
 
-func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn func() time.Time, allowPrivate bool) *agentd.Server {
+type testAgentD struct {
+	*agentd.Server
+	store           *agentd.StateStore
+	frps            *agentd.FRPSManager
+	initialPairCode string
+}
+
+func (a *testAgentD) InitialPairCode() string   { return a.initialPairCode }
+func (a *testAgentD) Store() *agentd.StateStore { return a.store }
+func (a *testAgentD) FRPS() *agentd.FRPSManager { return a.frps }
+
+func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn func() time.Time, allowPrivate bool) *testAgentD {
 	t.Helper()
 	if dataDir == "" {
 		dataDir = t.TempDir()
@@ -400,6 +411,15 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
 	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, initialCode, err := agentd.OpenStateStore(dataDir, nowFn)
+	if err != nil {
+		t.Fatalf("agentd.OpenStateStore: %v", err)
+	}
+	if initialCode != "" {
+		agentd.RegisterLogScrubSecret(initialCode)
+	}
+	frpsMgr := agentd.NewFRPSManager(store, "127.0.0.1", logger)
 	srv, err := agentd.NewServer(agentd.ServerConfig{
 		DataDir:             dataDir,
 		ListenAddr:          listenAddr,
@@ -407,9 +427,11 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 		Version:             "test-v1",
 		AllowPrivateTargets: allowPrivate,
 		Now:                 nowFn,
-		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:              logger,
 		OwnIPsFn:            func() []netip.Addr { return nil },
 		HasFamilyFn:         func(ipv6 bool) bool { return !ipv6 },
+		Store:               store,
+		FRPS:                frpsMgr,
 	})
 	if err != nil {
 		t.Fatalf("agentd.NewServer: %v", err)
@@ -422,7 +444,12 @@ func startLocalAgentD(t *testing.T, dataDir string, listenAddr string, nowFn fun
 		defer cancel()
 		_ = srv.Close(ctx)
 	})
-	return srv
+	return &testAgentD{
+		Server:          srv,
+		store:           store,
+		frps:            frpsMgr,
+		initialPairCode: initialCode,
+	}
 }
 
 func generateSelfSignedTLS(t *testing.T) tls.Certificate {
@@ -450,7 +477,7 @@ func generateSelfSignedTLS(t *testing.T) tls.Certificate {
 	}
 }
 
-// TestPairWrongSPKISendsZeroRequests 验证 §7 #1：
+// TestPairWrongSPKISendsZeroRequests 验证：
 // 配对时若 SPKI 指纹不匹配，TLS 握手阶段即被中止，agent 侧收到 0 条 HTTP 请求，配对码绝不会被发出。
 func TestPairWrongSPKISendsZeroRequests(t *testing.T) {
 	env := setupAgentTestEnv(t, nil, nil)
@@ -482,7 +509,7 @@ func TestPairWrongSPKISendsZeroRequests(t *testing.T) {
 	}
 }
 
-// TestStatusSeparationAndAuditOnSecurityErrors 验证 §5.3：
+// TestStatusSeparationAndAuditOnSecurityErrors 验证：
 // 严格区分 online / offline / fingerprint_mismatch / auth_failed，并在指纹不符与认证失败时写审计日志。
 func TestStatusSeparationAndAuditOnSecurityErrors(t *testing.T) {
 	ctx := context.Background()
@@ -585,7 +612,7 @@ func TestStatusSeparationAndAuditOnSecurityErrors(t *testing.T) {
 	}
 }
 
-// TestFakeIPRejectionInAgentDNSAndClient 验证 §7 #9 与 C5：
+// TestFakeIPRejectionInAgentDNSAndClient 验证：
 // 1. RefreshAgentDNS 遇到 fake-ip（198.18.0.55）直接拒绝且不写 TUN 排除条目；
 // 2. PairAgent 通过 netx 解析域名命中 fake-ip 时直接拦截，绝不拨号。
 func TestFakeIPRejectionInAgentDNSAndClient(t *testing.T) {
@@ -650,7 +677,7 @@ func TestFakeIPRejectionInAgentDNSAndClient(t *testing.T) {
 	}
 }
 
-// TestTokenRotationTwoPhaseAndFailureRecovery 验证 §7 #3 与 Q4 #3 全部换发路径：
+// TestTokenRotationTwoPhaseAndFailureRecovery 验证两阶段令牌换发与失败恢复全部路径：
 // (a) 正常换发 -> 旧 token 失效、新 token 正常、旧密钥删除；
 // (b) 写密钥库失败 -> 旧 token 完好无损；
 // (c) confirm 失败（pending 保留）-> 下次访问自动重试 confirm 并完成切换；
@@ -813,7 +840,7 @@ func TestTokenRotationTwoPhaseAndFailureRecovery(t *testing.T) {
 	}
 }
 
-// TestDeleteAgentConflictAndUnpairFlow 验证 Q4 #1 与 §3 #6：
+// TestDeleteAgentConflictAndUnpairFlow 验证：
 // 仍有 frp_server 关联时即使 force=true 也必须返回 InUseError(409)；解除关联后正常解绑会吊销远端 token 并清理密钥/快照/TUN 排除；
 // agent 离线时普通删除失败，force=true 允许删除。
 func TestDeleteAgentConflictAndUnpairFlow(t *testing.T) {
@@ -871,12 +898,12 @@ func TestDeleteAgentConflictAndUnpairFlow(t *testing.T) {
 		t.Fatalf("CreateServer linked to agent: %v", err)
 	}
 
-	// Q4 #1：即使 force=true 也必须返回 409 InUseError
+	// 即使 force=true 也必须返回 409 InUseError
 	for _, force := range []bool{false, true} {
 		delErr := env.agentSvc.DeleteAgent(ctx, "admin", "127.0.0.1", dto.ID, force)
 		var inUse *agent.InUseError
 		if !errors.As(delErr, &inUse) || len(inUse.References) == 0 {
-			t.Fatalf("Q4 #1: expected InUseError for force=%v while frp_server linked, got %v", force, delErr)
+			t.Fatalf("expected InUseError for force=%v while frp_server linked, got %v", force, delErr)
 		}
 	}
 
@@ -921,7 +948,7 @@ func TestDeleteAgentConflictAndUnpairFlow(t *testing.T) {
 	}
 }
 
-// TestCredentialSentinelZeroLeak 验证 §7 #4 与 C3：
+// TestCredentialSentinelZeroLeak 验证：
 // 配对码、agent bearer token、frps auth token 哨兵绝不出现在审计日志、API DTO、Plan 预览、快照元数据或日志中。
 func TestCredentialSentinelZeroLeak(t *testing.T) {
 	ctx := context.Background()
@@ -1010,7 +1037,7 @@ func TestCredentialSentinelZeroLeak(t *testing.T) {
 	}
 }
 
-// TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict 验证 §7 #8：
+// TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict 验证：
 // 1. Apply 失败时，关联 frp_server 的派生端口与 token 绝不提前切换；
 // 2. If-Match 并发版本冲突时拒绝陈旧计划。
 func TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict(t *testing.T) {
@@ -1102,7 +1129,7 @@ func TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict(t *testing.T
 		t.Fatal(err)
 	}
 	if resolved.ServerPort != port1 || resolved.AuthSecretID != sec1.ID {
-		t.Fatalf("§7 #8 VIOLATION: failed apply leaked unapplied port/token into linked server config: %+v", resolved)
+		t.Fatalf("failed apply leaked unapplied port/token into linked server config: %+v", resolved)
 	}
 	srvAfterFail, err := env.tunnelSvc.GetServer(ctx, srvDTO.ID)
 	if err != nil {
@@ -1126,7 +1153,7 @@ func TestFRPSApplyFailureDoesNotAlterLinkedServerAndIfMatchConflict(t *testing.T
 	}
 }
 
-// TestAgentCAChangeAutoUpdatesLinkedServerAndAudits 验证 Q1 #4 与 Q1 #6：
+// TestAgentCAChangeAutoUpdatesLinkedServerAndAudits 验证：
 // agent 的 frps CA 证书变化后，PollAgent 自动检测变更、写 agent.frps_ca_changed 审计、
 // 设置 frps_ca_changed_at，并自动更新关联 frp_server 的 tls_trusted_ca 并热重载 frpc。
 func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
@@ -1242,7 +1269,7 @@ func TestAgentCAChangeAutoUpdatesLinkedServerAndAudits(t *testing.T) {
 	}
 }
 
-// TestAgentFullInProcessE2E 验证 §7 #10 完整端到端闭环：
+// TestAgentFullInProcessE2E 验证完整端到端闭环：
 // 配对 -> Reconciler 推送 frps 配置 -> 关联 frp_server 与 TCP 代理 -> frpc 自动连通（严格 TLS CA 校验）->
 // 流量经由内嵌 frps 到达本地 upstream -> /v1/frps/status 显示在线与流量 > 0 -> frps_port 探测 open ->
 // 改 bind_port Apply 后 frpc 自动重连到新端口 -> 快照回滚后 frpc 自动回到原端口。

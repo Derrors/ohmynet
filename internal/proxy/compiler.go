@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ManagedTopLevelKeys 定义 M4a 接管的 5 个顶层键及固定渲染顺序（D1）。
+// ManagedTopLevelKeys 定义代理配置接管的 5 个顶层键及固定渲染顺序。
 var ManagedTopLevelKeys = []string{
 	"proxies",
 	"proxy-providers",
@@ -24,7 +24,7 @@ var ManagedTopLevelKeys = []string{
 	"rules",
 }
 
-// ManagedDirectRule 表示从托管块（mihomo_managed_entries）注入编译器的一等 rule_direct 输入（§4.5、A5 #1）。
+// ManagedDirectRule 表示从托管块（mihomo_managed_entries）注入编译器的一等 rule_direct 输入。
 type ManagedDirectRule struct {
 	Value   string `json:"value"`
 	OwnedBy string `json:"owned_by,omitempty"`
@@ -43,7 +43,7 @@ type CompileSourceInput struct {
 	NamePrefix    string            `json:"name_prefix,omitempty"`
 	HealthCheck   map[string]any    `json:"health_check,omitempty"`
 	Override      map[string]any    `json:"override,omitempty"`
-	RawOptions    map[string]any    `json:"raw_options,omitempty"` // 仅用于 passthrough_http（A4 #1）
+	RawOptions    map[string]any    `json:"raw_options,omitempty"` // 仅用于 passthrough_http
 	LocalPath     string            `json:"local_path,omitempty"`
 	UserInfo      *UserInfo         `json:"userinfo,omitempty"`
 	HasSnapshot   bool              `json:"has_snapshot"`
@@ -94,7 +94,7 @@ type CompileRuleInput struct {
 	Note    string `json:"note,omitempty"`
 }
 
-// CompileInput 定义纯函数编译器的全部输入（§4.1）。
+// CompileInput 定义纯函数编译器的全部输入。
 type CompileInput struct {
 	Sources             []CompileSourceInput
 	ManualNodes         []CompileManualNodeInput
@@ -102,12 +102,12 @@ type CompileInput struct {
 	RuleProviders       []CompileRuleProviderInput
 	Rules               []CompileRuleInput
 	ManagedDirectRules  []ManagedDirectRule
-	Layout              *ImportLayout // 导入时提取的键序/空键/风格元数据（M4b §4 #1，可空）
+	Layout              *ImportLayout // 导入时提取的键序/空键/风格元数据（可空）
 	PlaceholderKeywords []string
 	Now                 time.Time
 }
 
-// CompileWarning 表示编译过程中的非致命告警（§4.2）。
+// CompileWarning 表示编译过程中的非致命告警。
 type CompileWarning struct {
 	Code    string         `json:"code"`
 	Message string         `json:"message"`
@@ -126,7 +126,7 @@ type CompiledProviderFile struct {
 	NodeNames  []string
 }
 
-// CompileOutput 表示纯函数编译器的确定性输出（§4.1）。
+// CompileOutput 表示纯函数编译器的确定性输出。
 type CompileOutput struct {
 	// Sections 映射 5 个顶层键名 -> 对应已渲染的完整 YAML 块文本（含顶层 "key:" 行；为空表示该顶层键省略）。
 	Sections map[string]string
@@ -134,19 +134,19 @@ type CompileOutput struct {
 	SectionPresent map[string]bool
 	// ProviderFiles 映射文件名（<source_id>.yaml）-> 编译产物。
 	ProviderFiles map[string]*CompiledProviderFile
-	// ProviderNodeCounts 映射 provider 名（source.name）-> 期望节点数（仅包含 ohmynet file provider，供写后校验 §5 #3）。
+	// ProviderNodeCounts 映射 provider 名（source.name）-> 期望节点数（仅包含 ohmynet file provider，供写后校验）。
 	ProviderNodeCounts map[string]int
 	// SourceNodes 映射 source.name -> 处理后的节点列表（用于组预览与导入比较）。
 	SourceNodes map[string][]ProxyNode
 	// ExpectedRuleCount 编译后有效 rules 总条数（含托管 rule_direct 与普通规则，供 GET /rules 校验）。
 	ExpectedRuleCount int
-	// ManagedRuleLines 编译后位于 rules 最前面的托管行列表（用于验证与 A5 协同）。
+	// ManagedRuleLines 编译后位于 rules 最前面的托管行列表（用于验证与受管条目协同）。
 	ManagedRuleLines []string
 	// Warnings 编译告警列表。
 	Warnings []CompileWarning
 }
 
-// ValidateRawOptionsNoSecrets 校验 passthrough_http 的 raw_options 不得包含顶层 url、任何 header 或任何敏感键（A4 #1）。
+// ValidateRawOptionsNoSecrets 校验 passthrough_http 的 raw_options 不得包含顶层 url、任何 header 或任何敏感键。
 // 允许 health-check.url 作为测速探测地址，前提是不得包含 userinfo 或 query 凭据参数。
 func ValidateRawOptionsNoSecrets(raw map[string]any) error {
 	return scanMapForSensitiveKeys(raw, "raw_options", 0)
@@ -200,7 +200,7 @@ func isSafeHealthCheckURL(raw string) bool {
 	return u.User == nil && u.RawQuery == ""
 }
 
-// ValidateProviderOverride 校验 subscription / local_file 的 override 字段是否在白名单内（§4.3、B3）。
+// ValidateProviderOverride 校验 subscription / local_file 的 override 字段是否在白名单内。
 func ValidateProviderOverride(override map[string]any) error {
 	for k := range override {
 		kl := NormalizeMihomoKey(k)
@@ -214,7 +214,7 @@ func ValidateProviderOverride(override map[string]any) error {
 	return nil
 }
 
-// ValidateGroupOptions 校验策略组 options 中不含被禁字段 interface-name / routing-mark（§4.4、B3）。
+// ValidateGroupOptions 校验策略组 options 中不含被禁字段 interface-name / routing-mark。
 func ValidateGroupOptions(opts map[string]any) error {
 	return scanGroupOptionsForForbidden(opts, "")
 }
@@ -241,7 +241,7 @@ func scanGroupOptionsForForbidden(v any, prefix string) error {
 	return nil
 }
 
-// FormatManagedDirectRuleLine 按 M3a editor.go 逐字节一致的格式渲染单条托管 rule_direct 行（§4.5、A5 #1）。
+// FormatManagedDirectRuleLine 按 managed/editor.go 逐字节一致的格式渲染单条托管 rule_direct 行。
 // 输出不含前导缩进，格式为：
 //   - `- DOMAIN,<value>,DIRECT # ohmynet:managed`（ownedBy 为空）
 //   - `- DOMAIN,<value>,DIRECT # ohmynet:managed owner=<ownedBy>`（ownedBy 非空）
@@ -254,7 +254,7 @@ func FormatManagedDirectRuleLine(value, ownedBy string) string {
 	return fmt.Sprintf("- DOMAIN,%s,DIRECT %s", val, marker)
 }
 
-// Compile 是纯函数代理配置编译器（§4）：相同输入保证逐字节完全相同的输出。
+// Compile 是纯函数代理配置编译器：相同输入保证逐字节完全相同的输出。
 func Compile(in CompileInput) (*CompileOutput, error) {
 	now := in.Now
 	if now.IsZero() {
@@ -325,7 +325,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		return rules[i].ID < rules[j].ID
 	})
 
-	// 1. 共享命名空间唯一性校验：组名、启用手动节点名、启用来源名不得重名（§4.2）。
+	// 1. 共享命名空间唯一性校验：组名、启用手动节点名、启用来源名不得重名。
 	namespace := make(map[string]string) // name -> kind
 	claimName := func(name, kind string) error {
 		n := strings.TrimSpace(name)
@@ -383,7 +383,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		activeManualNodes = append(activeManualNodes, node)
 	}
 
-	// 2. 处理来源并生成 provider 文件与 proxy-providers 映射（§4.3、A4 #1）。
+	// 2. 处理来源并生成 provider 文件与 proxy-providers 映射。
 	activeSourceNames := make(map[string]bool, len(sources))
 	sourceKinds := make(map[string]string, len(sources))
 	compiledProviders := make([]namedMapEntry, 0, len(sources))
@@ -413,7 +413,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 					Detail:  map[string]any{"source": sName, "source_id": src.ID},
 				})
 			}
-			// 订阅到期与低流量告警（§4.2：<5% 或 7 天内到期）。
+			// 订阅到期与低流量告警（<5% 或 7 天内到期）。
 			if src.UserInfo != nil {
 				checkUserInfoWarnings(src.Name, src.UserInfo, now, &out.Warnings)
 			}
@@ -479,7 +479,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			compiledProviders = append(compiledProviders, namedMapEntry{Name: sName, Value: provMap})
 
 		case SourceKindPassthroughHTTP:
-			// A4 #1：passthrough_http 仅使用 raw_options（校验不含敏感键）+ 密钥库还原的 url/header。
+			// passthrough_http 仅使用 raw_options（校验不含敏感键）+ 密钥库还原的 url/header。
 			if err := ValidateRawOptionsNoSecrets(src.RawOptions); err != nil {
 				return nil, fmt.Errorf("%w: source %q: %v", ErrCompileFailed, sName, err)
 			}
@@ -509,7 +509,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
-	// 3. 策略组引用环检测（§4.2）。
+	// 3. 策略组引用环检测。
 	if err := detectGroupCycles(groups, groupNames); err != nil {
 		return nil, err
 	}
@@ -533,7 +533,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			validUse = append(validUse, uName)
 		}
 
-		// 校验 members：内置策略、组名、启用手动节点或 provider 节点；缺失的成员跳过并告警（§4.2 / neko-cube:245）。
+		// 校验 members：内置策略、组名、启用手动节点或 provider 节点；缺失的成员跳过并告警（参考 neko-cube:245）。
 		validMembers := make([]string, 0, len(g.Members))
 		for _, m := range g.Members {
 			mName := strings.TrimSpace(m)
@@ -559,7 +559,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			return nil, fmt.Errorf("%w: proxy group %q has no members and no use providers", ErrCompileFailed, gName)
 		}
 
-		// 若该组设置了 filter / exclude-filter 且仅依赖已知快照的托管来源，检查过滤后是否为空（§4.2 告警）。
+		// 若该组设置了 filter / exclude-filter 且仅依赖已知快照的托管来源，检查过滤后是否为空并告警。
 		if err := checkGroupFilterEmptiness(g, validMembers, validUse, sourceKinds, out.SourceNodes, &out.Warnings); err != nil {
 			return nil, err
 		}
@@ -620,7 +620,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		compiledRuleProviders = append(compiledRuleProviders, namedMapEntry{Name: rpName, Value: rpm})
 	}
 
-	// 6. 先校验业务规则并收集非托管 DOMAIN,...,DIRECT 等价键（与 M3a filterUnmanagedDuplicates 保持 100% 一致，M2 / A5 #1），
+	// 6. 先校验业务规则并收集非托管 DOMAIN,...,DIRECT 等价键（与 managed filterUnmanagedDuplicates 保持 100% 一致），
 	// 再对托管块 rule_direct 按 (Value, OwnedBy) 排序并去重过滤，确保 full <-> off 切换零 diff。
 	validUserRules := make([]string, 0, len(rules))
 	unmanagedDirectEquiv := make(map[string]string)
@@ -646,7 +646,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
-	// M4c R4：检测位于第一条 MATCH 之后的不可达规则（不删除，不破坏导入 noop，仅在预览中告警）。
+	// 检测位于第一条 MATCH 之后的不可达规则（不删除，不破坏导入 noop，仅在预览中告警）。
 	// 托管的 rule_direct 始终排在用户规则最前面，不受影响。
 	if unreachable := collectUnreachableRulesAfterMatch(validUserRules); len(unreachable) > 0 {
 		out.Warnings = append(out.Warnings, CompileWarning{
@@ -689,7 +689,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			OwnedBy: strings.TrimSpace(m.OwnedBy),
 		})
 	}
-	// 按 (Value, OwnedBy) 排序，与 M3a editor.go 逐字节一致，确保 full <-> off 切换零 diff（A5 #1）。
+	// 按 (Value, OwnedBy) 排序，与 managed/editor.go 逐字节一致，确保 full <-> off 切换零 diff。
 	sort.Slice(managedDirect, func(i, j int) bool {
 		if managedDirect[i].Value != managedDirect[j].Value {
 			return managedDirect[i].Value < managedDirect[j].Value
@@ -704,7 +704,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	out.ManagedRuleLines = managedLines
 	out.ExpectedRuleCount = len(managedLines) + len(validUserRules)
 
-	// 7. 渲染 5 个顶层键的确定性 YAML 块（保留导入时的原始键序、空键占位与风格，M4b §4 #1）。
+	// 7. 渲染 5 个顶层键的确定性 YAML 块（保留导入时的原始键序、空键占位与风格）。
 	renderEmptyIfImported := func(secKey string) {
 		if in.Layout == nil || in.Layout.EmptySections == nil {
 			return
@@ -891,7 +891,7 @@ func checkGroupFilterEmptiness(
 	return nil
 }
 
-// collectUnreachableRulesAfterMatch 找出最终规则序列中位于第一条 MATCH 之后的全部规则（M4c R4）。
+// collectUnreachableRulesAfterMatch 找出最终规则序列中位于第一条 MATCH 之后的全部规则。
 // 仅用于生成告警，不修改或删除原规则。
 func collectUnreachableRulesAfterMatch(rules []string) []string {
 	seenMatch := false
@@ -954,7 +954,7 @@ func anyToBool(v any) bool {
 }
 
 // -----------------------------------------------------------------------------
-// 确定性 YAML 渲染辅助（固定键序，确保相同输入产生逐字节相同的输出，§4.1）
+// 确定性 YAML 渲染辅助（固定键序，确保相同输入产生逐字节相同的输出）
 // -----------------------------------------------------------------------------
 
 var (
@@ -1167,8 +1167,8 @@ func encodeYAMLNode(root *yaml.Node) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// canonicalDirectRuleEquivKey 返回与 M3a editor.go canonicalEquivKey(KindRuleDirect, raw) 完全一致的等价键，
-// 用于在编译阶段跳过已被用户非托管规则覆盖的 DOMAIN,<domain>,DIRECT 条目（M2 / A5 #1）。
+// canonicalDirectRuleEquivKey 返回与 managed/editor.go canonicalEquivKey(KindRuleDirect, raw) 完全一致的等价键，
+// 用于在编译阶段跳过已被用户非托管规则覆盖的 DOMAIN,<domain>,DIRECT 条目。
 func canonicalDirectRuleEquivKey(raw string) string {
 	v := strings.TrimSpace(raw)
 	if v == "" {

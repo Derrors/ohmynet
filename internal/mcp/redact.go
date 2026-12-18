@@ -9,7 +9,7 @@ import (
 
 const truncationHintText = "结果超过 256 KiB 上限，已截断；请缩小时间范围或减小 limit"
 
-// sensitiveKeySubstrings 匹配绝不允许出现在 MCP 工具响应中的敏感字段名（D9）。
+// sensitiveKeySubstrings 匹配绝不允许出现在 MCP 工具响应中的敏感字段名。
 var sensitiveKeySubstrings = []string{
 	"password",
 	"secret",
@@ -105,7 +105,7 @@ func sanitizeNormalizedValue(key []byte, v any) any {
 	}
 }
 
-// primaryListKeys 按优先级列举可安全截断的结果列表键名（D7）。
+// primaryListKeys 按优先级列举可安全截断的结果列表键名。
 var primaryListKeys = []string{
 	"items",
 	"samples",
@@ -124,7 +124,7 @@ var primaryListKeys = []string{
 }
 
 // marshalWithSizeCap 将脱敏后的结果序列化为不超过 maxBytes（默认 256 KiB）的 JSON。
-// 若超限，则通过二分缩减主列表并在顶层标注 truncated=true 与 truncation_hint（D7）。
+// 若超限，则通过二分缩减主列表并在顶层标注 truncated=true 与 truncation_hint。
 func marshalWithSizeCap(data map[string]any, maxBytes int) (raw json.RawMessage, itemCount int, truncated bool, err error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxResultBytes

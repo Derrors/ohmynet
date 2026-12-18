@@ -385,7 +385,7 @@ func TestApplyInstanceSettingsConcurrentWithMihomoUpdateReset(t *testing.T) {
 		go func() {
 			_, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 				Name:       "test-mihomo",
-				ConfigPath: mihomo.StringOpt(newCfgPath),
+				ConfigPath: mihomo.OptionalString{Set: true, Value: newCfgPath},
 			})
 			resetDone <- err
 		}()
@@ -456,7 +456,7 @@ func TestMihomoUpdateInTxResetAndRollback(t *testing.T) {
 
 		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       "test-mihomo",
-			ReloadPath: mihomo.StringOpt("/etc/mihomo/reloaded.yaml"),
+			ReloadPath: mihomo.OptionalString{Set: true, Value: "/etc/mihomo/reloaded.yaml"},
 		}); err != nil {
 			t.Fatalf("UpdateInstance(reload_path): %v", err)
 		}
@@ -507,7 +507,7 @@ func TestMihomoUpdateInTxResetAndRollback(t *testing.T) {
 		newPath := filepath.Join(t.TempDir(), "should-rollback.yaml")
 		_, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       "test-mihomo",
-			ConfigPath: mihomo.StringOpt(newPath),
+			ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 		})
 		if !errors.Is(err, injectErr) {
 			t.Fatalf("expected injected error, got: %v", err)
@@ -568,7 +568,7 @@ func TestAdvanceProxyApplySHAConcurrentWithMihomoReset(t *testing.T) {
 	// 并发修改 config_path 触发复位，清空 last_apply_sha256 并将 proxy_mode 置为 off。
 	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 		Name:       "test-mihomo",
-		ConfigPath: mihomo.StringOpt(filepath.Join(t.TempDir(), "reset.yaml")),
+		ConfigPath: mihomo.OptionalString{Set: true, Value: filepath.Join(t.TempDir(), "reset.yaml")},
 	}); err != nil {
 		t.Fatalf("UpdateInstance(config_path): %v", err)
 	}
@@ -629,7 +629,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 	go func() {
 		_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       "test-mihomo",
-			ReloadPath: mihomo.StringOpt("/etc/mihomo/reloaded-concurrent.yaml"),
+			ReloadPath: mihomo.OptionalString{Set: true, Value: "/etc/mihomo/reloaded-concurrent.yaml"},
 		})
 		updateDone <- uErr
 	}()
@@ -712,7 +712,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 		go func() {
 			_, uErr := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
 				Name:       instOrig.Name,
-				ReloadPath: mihomo.StringOpt("/etc/mihomo/temp-other.yaml"),
+				ReloadPath: mihomo.OptionalString{Set: true, Value: "/etc/mihomo/temp-other.yaml"},
 			})
 			u1Done <- uErr
 		}()
@@ -726,7 +726,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 		go func() {
 			_, uErr := mihomoSvc2.UpdateInstance(ctx, "admin1", "192.0.2.1", h2.instanceID, mihomo.InstanceInput{
 				Name:       instOrig.Name,
-				ReloadPath: mihomo.StringOpt(instOrig.ReloadPath),
+				ReloadPath: mihomo.OptionalString{Set: true, Value: instOrig.ReloadPath},
 			})
 			u2Done <- uErr
 		}()
@@ -761,7 +761,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
-	h.secretSvc.RegisterRefChecker(h.svc.FindSecretReferences)
+	h.secretSvc.RegisterRefCheckerForTest(h.svc.FindSecretReferences)
 	importAndEnableFull(t, h)
 
 	prev, err := h.svc.PreviewApply(ctx, h.instanceID)
@@ -794,7 +794,7 @@ func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
 	}
 	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 		Name:       instOrig.Name,
-		ConfigPath: mihomo.StringOpt(newPath),
+		ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 	}); err != nil {
 		t.Fatalf("UpdateInstance(config_path): %v", err)
 	}
@@ -896,7 +896,7 @@ func TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate(t *testing.T) {
 	failUpdateTx.Store(true)
 	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 		Name:       instOrig.Name,
-		ConfigPath: mihomo.StringOpt(newPath),
+		ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 	}); err == nil {
 		t.Fatal("expected UpdateInstance(config_path) to fail and roll back")
 	}
@@ -962,7 +962,7 @@ func TestSaveProxyFullApplyStateConcurrentWithMihomoReset(t *testing.T) {
 	}
 	if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 		Name:       instOrig.Name,
-		ConfigPath: mihomo.StringOpt(newPath),
+		ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 	}); err != nil {
 		close(release)
 		t.Fatal(err)
@@ -1253,7 +1253,7 @@ func TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete(t *testing.T) {
 		}
 		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       instOrig.Name,
-			ConfigPath: mihomo.StringOpt(newPath),
+			ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 		}); err != nil {
 			t.Fatalf("UpdateInstance(config_path): %v", err)
 		}
@@ -1303,7 +1303,7 @@ func TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete(t *testing.T) {
 		}
 		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       instOrig.Name,
-			ConfigPath: mihomo.StringOpt(newPath),
+			ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 		}); err != nil {
 			close(release)
 			t.Fatalf("concurrent UpdateInstance(config_path): %v", err)
@@ -1511,7 +1511,7 @@ func TestOnMihomoInstanceUpdatedAcquiresInstanceLockAndProtectsActiveDeployedSec
 	go func() {
 		_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       instOrig.Name,
-			ConfigPath: mihomo.StringOpt(newPath),
+			ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 		})
 		g1Done <- uErr
 	}()
@@ -1762,7 +1762,7 @@ func TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated(t *testing.T) {
 		}
 		if _, err := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 			Name:       instOrig.Name + "-renamed",
-			ConfigPath: mihomo.StringOpt(newPath),
+			ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 		}); err != nil {
 			close(releaseTX1)
 			t.Fatalf("TX2 UpdateInstance(config_path): %v", err)
@@ -1893,7 +1893,7 @@ func TestLateResetNotificationDoesNotClearNewerMemoryApplyWarning(t *testing.T) 
 		go func() {
 			_, uErr := mihomoSvc.UpdateInstance(ctx, "admin1", "192.0.2.1", h.instanceID, mihomo.InstanceInput{
 				Name:       instOrig.Name,
-				ConfigPath: mihomo.StringOpt(newPath),
+				ConfigPath: mihomo.OptionalString{Set: true, Value: newPath},
 			})
 			tx1Done <- uErr
 		}()

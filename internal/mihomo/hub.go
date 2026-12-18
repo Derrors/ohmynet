@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	// ErrorCodeSecretScopeMismatch 标识实例引用的密钥 kind 与 mihomo 不匹配（R2）。
+	// ErrorCodeSecretScopeMismatch 标识实例引用的密钥 kind 与 mihomo 不匹配。
 	ErrorCodeSecretScopeMismatch = "secret_scope_mismatch"
 	// ErrorCodeSecretResolveFailed 标识密钥解析或解密失败。
 	ErrorCodeSecretResolveFailed = "secret_resolve_failed"
@@ -38,9 +38,9 @@ const (
 	DefaultReconnectBase = 5 * time.Second
 	// DefaultReconnectMax 为断线重连最大退避间隔（与 neko-master 一致：60 秒）。
 	DefaultReconnectMax = 60 * time.Second
-	// DefaultHubSnapshotFreshness 为复用 Hub WS 缓存快照的最大鲜度（M4b A1：5 秒）。
+	// DefaultHubSnapshotFreshness 为复用 Hub WS 缓存快照的最大鲜度（5 秒）。
 	DefaultHubSnapshotFreshness = 5 * time.Second
-	// DefaultFallbackConnectionsTTL 为 HTTP 回退快照的每实例缓存时间（M4b A1：10 秒）。
+	// DefaultFallbackConnectionsTTL 为 HTTP 回退快照的每实例缓存时间（10 秒）。
 	DefaultFallbackConnectionsTTL = 10 * time.Second
 )
 
@@ -171,7 +171,7 @@ type Hub struct {
 	fbMu       sync.Mutex
 	fbCache    map[string]fallbackConnCacheEntry
 	fbInflight map[string]*fallbackConnCall
-	fbGen      map[string]uint64 // S3：每实例缓存代数，防止失效后旧飞行请求回写过时快照
+	fbGen      map[string]uint64 // 每实例缓存代数，防止失效后旧飞行请求回写过时快照
 
 	// afterResolveHook 仅供单测在配置解析与登记 activeCancel 之间注入并发通知。
 	afterResolveHook func(instanceID string)
@@ -336,7 +336,7 @@ func (h *Hub) NotifyInstanceChanged(instanceID string) {
 	runner.triggerReload()
 }
 
-// InvalidateConnectionsCache 清除指定实例的 HTTP 连接快照回退缓存并递增代数（S3），
+// InvalidateConnectionsCache 清除指定实例的 HTTP 连接快照回退缓存并递增代数，
 // 防止失效前已在飞行中的旧 controller 请求完成后覆盖新缓存。
 func (h *Hub) InvalidateConnectionsCache(instanceID string) {
 	h.fbMu.Lock()
@@ -346,7 +346,7 @@ func (h *Hub) InvalidateConnectionsCache(instanceID string) {
 	h.fbMu.Unlock()
 }
 
-// GetConnectionsSnapshot 按 M4b A1 回退顺序获取实例连接快照：
+// GetConnectionsSnapshot 按优先级回退顺序获取实例连接快照：
 //  1. Hub 中存在活跃 runner 且最新 WS 快照距今不超过 5 秒：直接复用（零额外请求）；
 //  2. 否则（未开 collect_traffic、runner 重连中或快照已过旧）：通过 ReadOnlyClient 发一次 GET /connections，
 //     每实例缓存 10 秒、并发请求合并（singleflight）、超时 5 秒、响应体上限 16 MiB。
@@ -354,7 +354,7 @@ func (h *Hub) GetConnectionsSnapshot(ctx context.Context, instanceID string) (*S
 	return h.getConnectionsSnapshot(ctx, instanceID, DefaultHubSnapshotFreshness)
 }
 
-// GetConnectionsForDeleteCheck 获取用于 DELETE /connections/{id} 存在性校验的连接快照（A1：允许最多 10 秒过期）。
+// GetConnectionsForDeleteCheck 获取用于 DELETE /connections/{id} 存在性校验的连接快照（允许最多 10 秒过期）。
 func (h *Hub) GetConnectionsForDeleteCheck(ctx context.Context, instanceID string) (*Snapshot, error) {
 	return h.getConnectionsSnapshot(ctx, instanceID, DefaultFallbackConnectionsTTL)
 }

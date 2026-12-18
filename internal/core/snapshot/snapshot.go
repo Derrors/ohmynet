@@ -26,7 +26,7 @@ var (
 	ErrInvalidInput = errors.New("invalid snapshot input")
 	// ErrEncryptionKeyRequired 表示保存或解密加密快照时未提供有效主密钥。
 	ErrEncryptionKeyRequired = errors.New("master key is required for encrypted snapshot")
-	// ErrEncryptedSnapshotDiffForbidden 表示禁止对加密快照执行明文 Diff（M3a §2.4）。
+	// ErrEncryptedSnapshotDiffForbidden 表示禁止对加密快照执行明文 Diff。
 	ErrEncryptedSnapshotDiffForbidden = errors.New("diff is forbidden on encrypted snapshots")
 )
 
@@ -75,12 +75,7 @@ type Service struct {
 	saveMu    sync.Mutex
 }
 
-// NewService 创建快照服务实例（仅支持明文快照；含密快照请使用 NewServiceWithKey）。
-func NewService(app core.App) *Service {
-	return &Service{app: app}
-}
-
-// NewServiceWithKey 创建绑定主密钥的快照服务实例，支持 AES-256-GCM 加密快照（M3a D4）。
+// NewServiceWithKey 创建绑定主密钥的快照服务实例，支持 AES-256-GCM 加密快照。
 func NewServiceWithKey(app core.App, key *secret.MasterKey) *Service {
 	return &Service{
 		app:       app,

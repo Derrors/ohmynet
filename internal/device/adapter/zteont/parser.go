@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	// maxPageStringLen 限制从光猫页面提取的所有字符串字段最大长度（M5 review M7：64 字符）。
+	// maxPageStringLen 限制从光猫页面提取的所有字符串字段最大长度（64 字符）。
 	maxPageStringLen = 64
 )
 
@@ -44,7 +44,7 @@ var (
 	uptimeDHMRe      = regexp.MustCompile(`(?i)(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时|时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分|分钟))?\s*(?:(\d+)\s*(?:seconds?|secs?|s|秒))?`)
 	floatExtract     = regexp.MustCompile(`[-+]?\d+(?:\.\d+)?`)
 
-	// qa.md A1 #3、review-ont-1 #5、qa.md A4 #5、A5 & A6 #3：落盘前强制脱敏的敏感字段名与值形态规则（含 PPPoE 用户名、序列号、LOID、MAC、IP/前缀/网关/DNS）。
+	// 落盘前强制脱敏的敏感字段名与值形态规则（含 PPPoE 用户名、序列号、LOID、MAC、IP/前缀/网关/DNS）。
 	captureSensitiveKeyRe    = regexp.MustCompile(`(?i)pass|pwd|psk|key|secret|token|checktoken|randomnum|username|user_name|pppoe_?user|ppp_?user|pppoe_?name|ppp_?name|dial_?user|broadband_?user|account_?name|login_?user|auth_?user|user_?id|userid|acct|loid|serial|gpon_?sn|pon_?sn|dev_?sn|product_?sn|dev_?id|device_?id|equip_?id|sn$|macaddr|mac_addr|_mac$|^mac$|^ip$|^gua$|wan_?ip|ip_?addr|ipv4|ipv6|gateway|dns|prefix|序列号|设备标识|逻辑标识|宽带账号|宽带用户名|上网账号|接入账号|认证账号|拨号账号|拨号用户名|pppoe账号|pppoe用户名|用户名|mac地址|ip地址|网关|默认网关|前缀`)
 	captureParaPairRe        = regexp.MustCompile(`(?is)(<ParaName>\s*([^<]{1,128}?)\s*</ParaName>\s*<ParaValue>)([^<]*)(</ParaValue>)`)
 	captureXMLTagRe          = regexp.MustCompile(`(?is)<([A-Za-z_][A-Za-z0-9_.:-]{0,127})>([^<]*)</([A-Za-z_][A-Za-z0-9_.:-]{0,127})>`)
@@ -65,10 +65,10 @@ var (
 	captureIPv4LiteralRe     = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	captureIPv6LiteralRe     = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:/\d{1,3})?`)
 
-	// qa.md A5：匹配 /unicom.html 中指向 template.gch 的主内容 iframe（不带 query）。
+	// 匹配 /unicom.html 中指向 template.gch 的主内容 iframe（不带 query）。
 	gchTemplateFrameRe = regexp.MustCompile(`(?is)<iframe\b[^>]*\bsrc\s*=\s*["']/?template\.gch["']`)
 
-	// 经典 .gch（含运营商定制 JS 动态表单）解析正则（review-ont-1 #3）。
+	// 经典 .gch（含运营商定制 JS 动态表单）解析正则。
 	gchJSElemAssignRe = regexp.MustCompile(`(?i)(?:getElementById|getObj)\(\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]\s*\)\s*\.value\s*=\s*['"]([^'"]{0,256})['"]`)
 	gchJSAttrNameRe   = regexp.MustCompile(`(?i)\bname\s*:\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
 	gchHTMLInputNmRe  = regexp.MustCompile(`(?i)<input\b[^>]*\bname\s*=\s*['"]([A-Za-z_][A-Za-z0-9_]{0,63})['"]`)
@@ -101,7 +101,7 @@ func inspectCaptureBody(rawBody []byte) captureBodySignals {
 	}
 }
 
-// hasGCHTemplateFrame 检查 /unicom.html 是否包含指向 template.gch（无 query）的 iframe（qa.md A5）。
+// hasGCHTemplateFrame 检查 /unicom.html 是否包含指向 template.gch（无 query）的 iframe。
 func hasGCHTemplateFrame(body []byte) bool {
 	if len(body) == 0 {
 		return false
@@ -160,7 +160,7 @@ func containsSensitiveLiteral(raw string) bool {
 }
 
 // ScrubCaptureBytes 在将光猫抓取的原始响应写入 .local/ 之前，
-// 按 qa.md A1 #3、review-ont-1 #5、qa.md A4 #5、A5 与 A6 #3 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
+// 将名称匹配敏感规则的 XML、HTML、JSON 与 JS 赋值替换为 `[scrubbed]`。
 // 对非 UTF-8 的 GB2312/GB18030 页面先解码为 UTF-8，确保中文敏感表头（序列号/设备标识/逻辑标识/PPPoE 用户名等）可靠脱敏。
 func ScrubCaptureBytes(raw []byte) []byte {
 	if len(raw) == 0 {
@@ -284,7 +284,7 @@ func ScrubCaptureBytes(raw []byte) []byte {
 		return sub[1] + "[scrubbed]" + sub[4]
 	})
 
-	// qa.md A4 #5、A5 & A6 #3：正文任意位置出现的 MAC、ZTE/OUI 序列号、PPPoE realm 账号、非回环 IPv4 与 IPv6 字面量一律落盘前脱敏。
+	// 正文任意位置出现的 MAC、ZTE/OUI 序列号、PPPoE realm 账号、非回环 IPv4 与 IPv6 字面量一律落盘前脱敏。
 	s = captureMACLiteralRe.ReplaceAllString(s, "[scrubbed-mac]")
 	s = captureZTESNLiteralRe.ReplaceAllString(s, "[scrubbed-sn]")
 	s = captureOUISNLiteralRe.ReplaceAllString(s, "[scrubbed-sn]")
@@ -376,7 +376,7 @@ func ParseLuaXMLParams(data []byte) (map[string]string, error) {
 	return params, nil
 }
 
-// ParseLuaXMLInstances 解析中兴 Lua/XML 响应中的多个 `<Instance>` 块（用于 M10 多 WAN 实例筛选）。
+// ParseLuaXMLInstances 解析中兴 Lua/XML 响应中的多个 `<Instance>` 块（用于多 WAN 实例筛选）。
 // 若响应中不含 `<Instance>` 元素，则回退为单元素扁平映射。
 func ParseLuaXMLInstances(data []byte) ([]map[string]string, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -516,7 +516,7 @@ func parseGCHParamsFromText(text string) map[string]string {
 	return out
 }
 
-// ParseDeviceInfoFromTemplateGCH 按 qa.md A6 #2 从 /template.gch 内嵌 TABLE_DEV 提取白名单设备只读信息：
+// ParseDeviceInfoFromTemplateGCH 从 /template.gch 内嵌 TABLE_DEV 提取白名单设备只读信息：
 // 仅解析型号（Frm_ModelName / var modelName）、软件版本（Frm_SoftwareVer）、硬件版本（Frm_HardwareVer）与 PON 模式（Frm_PonMode）；
 // 严格不解析、不存储 Frm_SerialNumber、运营商、区域码或批次号；uptime 留空。
 func ParseDeviceInfoFromTemplateGCH(data []byte) *adapter.DeviceInfo {
@@ -568,7 +568,7 @@ func ParseDeviceInfoFromTemplateGCH(data []byte) *adapter.DeviceInfo {
 	return info
 }
 
-// gchLoginFormSpec 描述从经典 .gch（含运营商定制 JS 动态表单）登录页解析出的字段与签名模式（review-ont-1 #3）。
+// gchLoginFormSpec 描述从经典 .gch（含运营商定制 JS 动态表单）登录页解析出的字段与签名模式。
 type gchLoginFormSpec struct {
 	UsesSHA256Random bool
 	HasUsernameInput bool
@@ -674,7 +674,7 @@ func evalLockPair(leftStr, op, rightStr string) bool {
 }
 
 // ParseOpticalAndUptimeFromGCH 解析经典/运营商定制 ZTE .gch 上行光模块页（pon_status_link_info_t.gch）：
-//   - 显式依据页面脚本中的 /10000 换算公式解析 RxPower/TxPower（绝不对无公式整数做猜测，遵循 M4）；
+//   - 显式依据页面脚本中的 /10000 换算公式解析 RxPower/TxPower（绝不对无公式整数做猜测）；
 //   - 显式依据表头单位（微伏/微安/度）将供电电压换算为 V、偏置电流换算为 mA；
 //   - 仅读取 LoidState 状态枚举（0/1/2），绝不读取 PonLoid 或 LoidPasswd；
 //   - 若页面处于已注册已认证（LoidState=="2"）且包含 PON 连接时长 Fnt_PonUpTime，一并返回 UptimeStatus。
@@ -769,12 +769,12 @@ func ParseOpticalAndUptimeFromGCH(data []byte) (*adapter.OpticalStatus, *adapter
 	if !foundAny {
 		return nil, uptime, warnings
 	}
-	// 对本次补充解析出的 RxPower/TxPower 再次执行物理范围校验（§4.3 #3）。
+	// 对本次补充解析出的 RxPower/TxPower 再次执行物理范围校验。
 	warnings = append(warnings, adapter.ValidateOpticalRanges(opt)...)
 	return opt, uptime, warnings
 }
 
-// ParseOpticalFromParams 从通用 ZTE 键值表提取光模块与 PON 状态，执行 M4 单位换算、M7 字符串清洗截断与 §4.3 #3 物理范围校验。
+// ParseOpticalFromParams 从通用 ZTE 键值表提取光模块与 PON 状态，执行单位换算、字符串清洗截断与物理范围校验。
 func ParseOpticalFromParams(params map[string]string) (*adapter.OpticalStatus, []string) {
 	if len(params) == 0 {
 		return nil, nil
@@ -840,7 +840,7 @@ func ParseOpticalFromParams(params map[string]string) (*adapter.OpticalStatus, [
 	return st, warnings
 }
 
-// ParseDeviceInfoAndUptimeFromParams 从设备信息页键值表提取型号、固件版本与在线时长（所有字符串经 M7 截断清洗）。
+// ParseDeviceInfoAndUptimeFromParams 从设备信息页键值表提取型号、固件版本与在线时长（所有字符串均经截断清洗）。
 func ParseDeviceInfoAndUptimeFromParams(params map[string]string) (*adapter.DeviceInfo, *adapter.UptimeStatus) {
 	if len(params) == 0 {
 		return nil, nil
@@ -873,10 +873,10 @@ func ParseDeviceInfoAndUptimeFromParams(params map[string]string) (*adapter.Devi
 	return info, up
 }
 
-// ParseWANStatusFromParams 从单个 WAN 实例的键值表严格按白名单提取只读字段（qa.md A6 #3）：
+// ParseWANStatusFromParams 从单个 WAN 实例的键值表严格按白名单提取只读字段：
 // 仅提取连接状态、IPv4/IPv6 地址与前缀、网关、连接类型。
-// M7：不再回退到通用键 "Status"；所有字符串截断至 64 字符并去除控制字符。
-// qa.md A1 #3 & A6 #3：严禁提取或存储 PPPoE 用户名、密码、序列号、LOID、MAC 或 DNS。
+// 不再回退到通用键 "Status"；所有字符串截断至 64 字符并去除控制字符。
+// 严禁提取或存储 PPPoE 用户名、密码、序列号、LOID、MAC 或 DNS。
 func ParseWANStatusFromParams(params map[string]string) *adapter.WANStatus {
 	if len(params) == 0 {
 		return nil
@@ -973,7 +973,7 @@ func MergeWANStatus(base, extra *adapter.WANStatus) *adapter.WANStatus {
 	return out
 }
 
-// ParseWANStatusFromLuaXML 按 M10 规则从 Lua/XML WAN 状态页解析多实例并优先挑选 INTERNET 实例。
+// ParseWANStatusFromLuaXML 从 Lua/XML WAN 状态页解析多实例并优先挑选 INTERNET 实例。
 // 当无法唯一识别 INTERNET 实例或仅存在 TR-069/VOICE/IPTV 等非 INTERNET 实例时，返回 nil 与告警。
 func ParseWANStatusFromLuaXML(data []byte) (*adapter.WANStatus, []string, error) {
 	instances, err := ParseLuaXMLInstances(data)
@@ -994,7 +994,7 @@ func ParseWANStatusFromLuaXML(data []byte) (*adapter.WANStatus, []string, error)
 	return ParseWANStatusFromParams(selected), warnings, nil
 }
 
-// ParseWANStatusFromGCH 按 M10 与 A6 #3 规则从经典 .gch WAN 状态页解析并筛选 INTERNET 实例。
+// ParseWANStatusFromGCH 从经典 .gch WAN 状态页解析并筛选 INTERNET 实例。
 func ParseWANStatusFromGCH(data []byte) (*adapter.WANStatus, []string) {
 	text := decodeONTHTMLToUTF8(data)
 	params := parseGCHParamsFromText(text)
@@ -1204,7 +1204,7 @@ func interpretPONRegistered(raw string) (bool, bool) {
 	}
 }
 
-// parseOpticalPowerDBm 按 M4 规则显式区分 dBm、mW、uW 单位换算：
+// parseOpticalPowerDBm 显式区分 dBm、mW、uW 单位换算：
 //   - 无单位或标注 "dBm"：按 dBm 解析（不做有歧义的 0.1 dBm 整数猜测，超出 [-40, +10] 由 ValidateOpticalRanges 置空告警）；
 //   - 标注 "mW"：按 10*log10(mW) 换算为 dBm（非正值置空并告警）；
 //   - 标注 "uW"/"µW"/"μW"：按 10*log10(uW/1000) 换算为 dBm（非正值置空并告警）；
@@ -1368,7 +1368,7 @@ func parseValidWANIPv6Prefix(raw string) (string, bool) {
 }
 
 func parseValidWANIPv6Gateway(raw string) (string, bool) {
-	// IPv6 网关常为运营商 BRAS 的 link-local 地址（fe80::...），允许合法单播 IPv6（禁止 zone/unspecified/loopback/multicast）。
+	// IPv6 网关常为运营商 BRAS 的 link-local 地址（fe80::/10），允许合法单播 IPv6（禁止 zone/unspecified/loopback/multicast）。
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexByte(s, '/'); idx >= 0 {
 		s = s[:idx]

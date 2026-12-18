@@ -43,7 +43,7 @@ var (
 	ErrSSDPRedirectForbidden = errors.New("HTTP redirects are forbidden for SSDP description GET")
 )
 
-// SSDPStats 记录单轮 SSDP 发现的脱敏统计（含被拒绝的 LOCATION 数量，供 M5 §8 #1 报告使用）。
+// SSDPStats 记录单轮 SSDP 发现的脱敏统计（含被拒绝的 LOCATION 数量）。
 type SSDPStats struct {
 	PacketsReceived   int `json:"packets_received"`
 	UniqueResponders  int `json:"unique_responders"`
@@ -53,7 +53,7 @@ type SSDPStats struct {
 	Observations      int `json:"observations"`
 }
 
-// SSDPDeviceDesc 表示从设备描述 XML 提取的安全只读字段（M5 §3.1 #3）。
+// SSDPDeviceDesc 表示从设备描述 XML 提取的安全只读字段。
 type SSDPDeviceDesc struct {
 	FriendlyName string `json:"friendlyName,omitempty"`
 	Manufacturer string `json:"manufacturer,omitempty"`
@@ -64,7 +64,7 @@ type SSDPDeviceDesc struct {
 
 type ssdpCacheEntry struct {
 	desc      *SSDPDeviceDesc
-	err       error // M13：负缓存（失败结果在 TTL 内不再重复 GET）
+	err       error // 负缓存（失败结果在 TTL 内不再重复 GET）
 	fetchedAt time.Time
 }
 
@@ -130,7 +130,7 @@ func NewSSDPClient(netMgr *netx.Manager, opts SSDPOptions) *SSDPClient {
 	}
 }
 
-// ValidateSSDPLocationStrict 按 M5 §3.1 #3 严格校验 SSDP LOCATION：
+// ValidateSSDPLocationStrict 严格校验 SSDP LOCATION 安全约束：
 //  1. 仅允许 http / https，禁止内嵌凭据；
 //  2. Host 必须是 IP 字面量（拒绝域名/主机名）；
 //  3. LOCATION IP 必须严格等于 UDP 应答发送方 IP；
@@ -337,7 +337,7 @@ func (c *SSDPClient) FetchDescription(ctx context.Context, locURL *url.URL, srcV
 	c.cacheMu.Unlock()
 
 	cacheFailure := func(fetchErr error) (*SSDPDeviceDesc, bool, error) {
-		// M13：仅当非上层 ctx 取消（关机或整轮预算耗尽）时记录 1 小时负缓存，避免坏设备每轮重复 GET。
+		// 仅当非上层 ctx 取消（关机或整轮预算耗尽）时记录 1 小时负缓存，避免坏设备每轮重复 GET。
 		if ctx.Err() == nil {
 			c.putCache(cacheKey, ssdpCacheEntry{err: fetchErr, fetchedAt: now}, now)
 		}
@@ -429,7 +429,7 @@ func (c *SSDPClient) putCache(key string, entry ssdpCacheEntry, now time.Time) {
 	c.cache[key] = entry
 }
 
-// ParseSSDPDeviceXML 从 UPnP/SSDP 设备描述 XML 安全提取基础设备标识字段（S1：过滤 C0/C1 与 DEL 控制字符）。
+// ParseSSDPDeviceXML 从 UPnP/SSDP 设备描述 XML 安全提取基础设备标识字段（过滤 C0/C1 与 DEL 控制字符）。
 func ParseSSDPDeviceXML(data []byte) (*SSDPDeviceDesc, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty ssdp XML")

@@ -16,6 +16,7 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
 	"github.com/Derrors/ohmynet/internal/mihomo/managed"
+	"github.com/Derrors/ohmynet/internal/proxy"
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -582,4 +583,53 @@ type stubFullModeProxyBridge struct {
 
 func (b *stubFullModeProxyBridge) OnManagedDirectRulesChanged(_ context.Context, _, _, _ string, _ bool) (*managed.FullModeOwnerSyncResult, error) {
 	return b.res, b.err
+}
+
+// 用户规则中已存在同值的非托管 DOMAIN,x,DIRECT 时，proxy 编译器与托管编辑器输出保持逐字节一致，full <-> off 互切零 diff。
+func TestFullOffModeSwitchZeroDiffWithUnmanagedDuplicateRule(t *testing.T) {
+	entries := []managed.Entry{{Kind: managed.KindRuleDirect, Value: "nas.example.com", OwnedBy: "exposure:e1", Enabled: true}}
+	offCfg := "rules:\n  - DOMAIN,nas.example.com,DIRECT\n  - MATCH,DIRECT\n"
+	offRes, err := managed.EditConfig([]byte(offCfg), entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offRes.Changes) != 0 {
+		t.Fatalf("expected off-mode managed edit changes=0, got %d", len(offRes.Changes))
+	}
+
+	compiled, err := proxy.Compile(proxy.CompileInput{
+		ManagedDirectRules: []proxy.ManagedDirectRule{
+			{Value: "nas.example.com", OwnedBy: "exposure:e1"},
+		},
+		Rules: []proxy.CompileRuleInput{
+			{ID: "r1", Order: 1, Raw: "DOMAIN,nas.example.com,DIRECT", Enabled: true},
+			{ID: "r2", Order: 2, Raw: "MATCH,DIRECT", Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.Compile failed: %v", err)
+	}
+	hasDupWarn := false
+	for _, w := range compiled.Warnings {
+		if w.Code == "unmanaged_duplicate_skipped" {
+			hasDupWarn = true
+		}
+	}
+	if !hasDupWarn {
+		t.Errorf("expected unmanaged_duplicate_skipped compile warning, got: %+v", compiled.Warnings)
+	}
+	fullReplaced, err := managed.ReplaceTopLevelSections([]byte(offCfg), compiled.Sections, compiled.SectionPresent)
+	if err != nil {
+		t.Fatalf("ReplaceTopLevelSections failed: %v", err)
+	}
+	fullCfg := string(fullReplaced.NewBytes)
+
+	back, err := managed.EditConfig([]byte(fullCfg), entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(offRes.NewBytes) != fullCfg || string(back.NewBytes) != fullCfg || len(back.Changes) != 0 {
+		t.Errorf("full<->off not zero-diff when user rules already contain DOMAIN,x,DIRECT:\noff =%q\nfull=%q\nback=%q (changes=%d)",
+			offRes.NewBytes, fullCfg, back.NewBytes, len(back.Changes))
+	}
 }

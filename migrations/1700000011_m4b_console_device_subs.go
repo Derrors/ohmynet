@@ -15,7 +15,7 @@ func init() {
 
 func upM4bConsoleAndDeviceSubs(app core.App) error {
 	if err := upgradeMihomoInstancesForM4b(app); err != nil {
-		return fmt.Errorf("upgrade %s collection for M4b: %w", collections.CollectionMihomoInstances, err)
+		return fmt.Errorf("upgrade %s collection for console and device subscriptions: %w", collections.CollectionMihomoInstances, err)
 	}
 	if err := createProxyDeviceSubscriptionsCollection(app); err != nil {
 		return fmt.Errorf("create %s collection: %w", collections.CollectionProxyDeviceSubscriptions, err)

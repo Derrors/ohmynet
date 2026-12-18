@@ -1,7 +1,7 @@
 /*
  * Ported from foru17/neko-master@a45e01de4f78 (MIT)
  * Source: apps/web/components/features/stats/table/expanded-details.tsx
- * Adapted: supports device name lookup for associated IPs (M2b §4.3).
+ * Adapted: supports device name lookup for associated IPs.
  */
 
 import {

@@ -70,7 +70,7 @@ func TestBatchBufferMergeAndCrashSafeRetry(t *testing.T) {
 	}
 
 	// 1. 注入事务提交失败 -> 缓冲绝不丢失，数据库 0 行残留！
-	w.SetBeforeCommitHook(func(_ *sql.Tx) error {
+	w.SetBeforeCommitHookForTest(func(_ *sql.Tx) error {
 		return errors.New("injected tx abort")
 	})
 	outFail := buf.Flush(context.Background(), w, "inst-1")
@@ -97,7 +97,7 @@ func TestBatchBufferMergeAndCrashSafeRetry(t *testing.T) {
 	})
 
 	// 2. 故障恢复后重试刷盘 -> 合并后总额 175/300/1 精确落库，缓冲清空。
-	w.SetBeforeCommitHook(nil)
+	w.SetBeforeCommitHookForTest(nil)
 	outOK := buf.Flush(context.Background(), w, "inst-1")
 	if !outOK.TrafficOK || !outOK.CountryOK {
 		t.Fatalf("expected retry flush to succeed, got %+v", outOK)

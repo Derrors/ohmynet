@@ -25,18 +25,18 @@ import (
 )
 
 const (
-	// ConsoleSegmentMaxLen 为控制台路径段（组名、节点名、provider 名、连接 ID）的最大字节长度（§2.2）。
+	// ConsoleSegmentMaxLen 为控制台路径段（组名、节点名、provider 名、连接 ID）的最大字节长度。
 	ConsoleSegmentMaxLen = 256
-	// ConsoleDelayTimeoutMinMS / Max / Default 为测速超时范围（1000–10000 ms，§2.2）。
+	// ConsoleDelayTimeoutMinMS / Max / Default 为测速超时范围（1000–10000 ms）。
 	ConsoleDelayTimeoutMinMS     = 1000
 	ConsoleDelayTimeoutMaxMS     = 10000
 	ConsoleDelayTimeoutDefaultMS = 5000
 
-	// ConsoleMaxConcurrentDelaysPerInstance 为单实例同时允许的最大测速并发数（§2.2）。
+	// ConsoleMaxConcurrentDelaysPerInstance 为单实例同时允许的最大测速并发数。
 	ConsoleMaxConcurrentDelaysPerInstance = 2
-	// ConsoleMaxDelaysPerAdminPerMin 为单个管理员每分钟最多发起的测速次数（§2.2）。
+	// ConsoleMaxDelaysPerAdminPerMin 为单个管理员每分钟最多发起的测速次数。
 	ConsoleMaxDelaysPerAdminPerMin = 30
-	// ConsoleMaxWritesPerAdminPerMin 为单个管理员每分钟最多发起的控制台写操作次数（D1）。
+	// ConsoleMaxWritesPerAdminPerMin 为单个管理员每分钟最多发起的控制台写操作次数。
 	ConsoleMaxWritesPerAdminPerMin = 60
 	// consoleRateWindow 为控制台滑动窗口限速周期。
 	consoleRateWindow = 1 * time.Minute
@@ -47,7 +47,7 @@ const (
 	consoleLogWSReadLimitBytes = 16 * 1024
 )
 
-// ConsoleProxyItem 为经过字段白名单裁剪的控制台代理组/节点视图（§2.1 / D3）。
+// ConsoleProxyItem 为经过字段白名单裁剪的控制台代理组/节点视图。
 // 严禁包含 server、port、password、uuid 等敏感节点定义。
 type ConsoleProxyItem struct {
 	Name     string   `json:"name"`
@@ -69,7 +69,7 @@ type ConsoleProviderItem struct {
 	Proxies     []ConsoleProxyItem `json:"proxies"`
 }
 
-// ConsoleConnectionMetadata 为控制台返回给浏览器的白名单连接元数据（A1：与 traffic 连接 DTO 一致）。
+// ConsoleConnectionMetadata 为控制台返回给浏览器的白名单连接元数据（与 traffic 连接 DTO 一致）。
 type ConsoleConnectionMetadata struct {
 	Network         string `json:"network"`
 	Type            string `json:"type"`
@@ -84,7 +84,7 @@ type ConsoleConnectionMetadata struct {
 	InboundName     string `json:"inbound_name,omitempty"`
 }
 
-// ConsoleConnectionItem 为控制台返回给浏览器的白名单单条连接 DTO（A1）。
+// ConsoleConnectionItem 为控制台返回给浏览器的白名单单条连接 DTO。
 type ConsoleConnectionItem struct {
 	ID          string                    `json:"id"`
 	Metadata    ConsoleConnectionMetadata `json:"metadata"`
@@ -96,7 +96,7 @@ type ConsoleConnectionItem struct {
 	RulePayload string                    `json:"rule_payload,omitempty"`
 }
 
-// ConsoleConnectionsSnapshot 为控制台连接列表响应（A1）。
+// ConsoleConnectionsSnapshot 为控制台连接列表响应。
 type ConsoleConnectionsSnapshot struct {
 	InstanceID    string                  `json:"instance_id"`
 	CapturedAt    string                  `json:"captured_at"`
@@ -106,7 +106,7 @@ type ConsoleConnectionsSnapshot struct {
 	Connections   []ConsoleConnectionItem `json:"connections"`
 }
 
-// ConsoleLogEntry 为经过 URL 脱敏的 mihomo 实时日志条目（§2.1 / §2.3）。
+// ConsoleLogEntry 为经过 URL 脱敏的 mihomo 实时日志条目。
 type ConsoleLogEntry struct {
 	Seq     uint64 `json:"seq"`
 	Time    string `json:"time"`
@@ -120,7 +120,7 @@ type ConsoleLogSubscription interface {
 	Unsubscribe()
 }
 
-// RuntimeConsoleBridge 定义 proxy 控制台访问 mihomo 运行时客户端、连接 Hub 与日志 Hub 的最小接口（D2）。
+// RuntimeConsoleBridge 定义 proxy 控制台访问 mihomo 运行时客户端、连接 Hub 与日志 Hub 的最小接口。
 // 仅由 core/server 注入适配器实现，internal/proxy 绝不导入 internal/mihomo/runtime。
 type RuntimeConsoleBridge interface {
 	GetProxies(ctx context.Context, instanceID string) (map[string]ConsoleProxyItem, error)
@@ -545,7 +545,7 @@ func (s *Service) lookupGroupSpeedtestURL(instanceID, groupName string) string {
 	return ""
 }
 
-// ConsoleGetProxies 获取经过字段白名单裁剪的策略组、节点列表与完整映射（§2.1 / D3）。
+// ConsoleGetProxies 获取经过字段白名单裁剪的策略组、节点列表与完整映射。
 func (s *Service) ConsoleGetProxies(ctx context.Context, instanceID string) (*ConsoleProxiesResponse, error) {
 	inst, err := s.requireConsoleInstance(ctx, instanceID)
 	if err != nil {
@@ -1091,13 +1091,6 @@ func (s *Service) SetConsoleIngressToken(token string) {
 	}
 }
 
-// SetConsoleWSKeepalive 配置控制台日志 WebSocket 服务端 Ping 间隔与 Pong 超时时间。
-func (s *Service) SetConsoleWSKeepalive(pingInterval, pongTimeout time.Duration) {
-	if s.console != nil && s.console.logGuard != nil {
-		s.console.logGuard.SetWSKeepalive(pingInterval, pongTimeout)
-	}
-}
-
 // IssueConsoleLogTicket 为已登录用户签发 30 秒有效、绑定用户与实例的一次性实时日志 WS 票据。
 func (s *Service) IssueConsoleLogTicket(userID, tokenKey, instanceID string) (ConsoleLogTicketResponse, error) {
 	userID = strings.TrimSpace(userID)
@@ -1144,14 +1137,6 @@ func (s *Service) closeConsoleLogsWS() {
 		return
 	}
 	s.console.logGuard.Close()
-}
-
-// SetConsoleWSAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记前注入确定性同步点。
-func (s *Service) SetConsoleWSAfterAcceptHook(fn func(userID string)) {
-	if s.console == nil || s.console.logGuard == nil {
-		return
-	}
-	s.console.logGuard.SetAfterAcceptHook(fn)
 }
 
 // ServeConsoleLogsWS 处理 GET /api/proxy/instances/{id}/console/logs/ws 实时日志 WebSocket 握手与推送。

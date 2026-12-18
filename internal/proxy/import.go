@@ -15,14 +15,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ImportOptions 控制导入现有 mihomo 配置的行为（§6、§4.4）。
+// ImportOptions 控制导入现有 mihomo 配置的行为。
 type ImportOptions struct {
 	// StripForbiddenGroupFields 为 true 时允许剥离策略组中的 interface-name / routing-mark 字段；
-	// 默认 false 时遇到这两个字段立即报错要求用户确认后再删除（§4.4）。
+	// 默认 false 时遇到这两个字段立即报错要求用户确认后再删除。
 	StripForbiddenGroupFields bool `json:"strip_forbidden_group_fields"`
 }
 
-// ImportCounts 记录导入拆解出的各部分条目数（§6 #4）。
+// ImportCounts 记录导入拆解出的各部分条目数。
 type ImportCounts struct {
 	ManualNodes   int `json:"manual_nodes"`
 	Sources       int `json:"sources"`
@@ -32,7 +32,7 @@ type ImportCounts struct {
 	ManagedRules  int `json:"managed_rules"`
 }
 
-// ImportReport 是持久化到 proxy_imports.report 并返回给前端的脱敏导入报告（§6 #4-#5）。
+// ImportReport 是持久化到 proxy_imports.report 并返回给前端的脱敏导入报告。
 type ImportReport struct {
 	SourceSHA256            string           `json:"source_sha256"`
 	Counts                  ImportCounts     `json:"counts"`
@@ -62,7 +62,7 @@ type ImportedSource struct {
 	Order        int
 	RawURL       string         // 仅内存，持久化时存入 kind=proxy 密钥库
 	RawHeaders   map[string]any // 仅内存，持久化时存入 kind=proxy 密钥库
-	RawOptions   map[string]any // passthrough_http 非敏感透传字段（A4 #1）
+	RawOptions   map[string]any // passthrough_http 非敏感透传字段
 	HealthCheck  map[string]any // local_file
 	Override     map[string]any // local_file
 	LocalPath    string         // local_file 原始路径
@@ -111,7 +111,7 @@ type ParsedImportBundle struct {
 	Report            *ImportReport
 }
 
-// ParseConfigForImport 只读拆解一份现有 mihomo config.yaml，并立即编译执行语义往返比较（§6）。
+// ParseConfigForImport 只读拆解一份现有 mihomo config.yaml，并立即编译执行语义往返比较。
 // configDir 用于解析 file 类型 proxy-provider 相对路径、发现未引用 YAML 文件以及检测 git 仓库；
 // 如果 configDir 为空（如纯内存测试），仅跳过磁盘目录扫描。
 func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOptions) (*ParsedImportBundle, error) {
@@ -256,7 +256,7 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 		}
 	}
 
-	// 3. proxy-groups -> 策略组（§4.4 白名单外字段保留到 options 并记录；interface-name/routing-mark 需确认）
+	// 3. proxy-groups -> 策略组（白名单外字段保留到 options 并记录；interface-name/routing-mark 需确认）
 	if val := findYAMLMapValue(root, "proxy-groups"); val != nil && !isYAMLNodeEmptySection(val) {
 		lostComments += countCommentsInSubtree(val, false)
 		if val.Kind != yaml.SequenceNode {
@@ -347,7 +347,7 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 		}
 	}
 
-	// 5. rules -> 规则（跳过带 # ohmynet:managed 标记的条目，§6 #2）
+	// 5. rules -> 规则（跳过带 # ohmynet:managed 标记的条目）
 	if val := findYAMLMapValue(root, "rules"); val != nil && !isYAMLNodeEmptySection(val) {
 		lostComments += countCommentsInSubtree(val, true)
 		if val.Kind != yaml.SequenceNode {
@@ -401,10 +401,10 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 		report.UnreferencedFiles = findUnreferencedYAMLFiles(configDir, referencedPaths)
 	}
 
-	// 提取导入时的键序/空键/标量风格元数据（纯结构，不含敏感值，M4b §4 #1）。
+	// 提取导入时的键序/空键/标量风格元数据（纯结构，不含敏感值）。
 	bundle.Layout = ExtractImportLayout(body)
 
-	// 立即编译并执行语义往返比较（§6 #3）。
+	// 立即编译并执行语义往返比较。
 	compileIn := bundle.ToCompileInput()
 	compiled, err := Compile(compileIn)
 	if err != nil {
@@ -495,7 +495,7 @@ func (b *ParsedImportBundle) ToCompileInput() CompileInput {
 	return in
 }
 
-// validateLocalProviderPath 严格校验 local_file 来源路径（M5）：
+// validateLocalProviderPath 严格校验 local_file 来源路径：
 //   - 禁止空路径、绝对路径与含 .. 越界路径；
 //   - 拒绝文件本身及任意中间目录符号链接逃逸出 configDir（经 EvalSymlinks 验证真实路径位于 realConfigDir 内）；
 //   - 仅允许普通文件，大小不超过 10 MiB。

@@ -37,7 +37,7 @@ import {
   textareaClass,
 } from "./frp-dialog-shared";
 
-// ==================== Podux Import Dialog (§6) ====================
+// ==================== Podux Import Dialog ====================
 
 export interface ImportPoduxDialogProps {
   open: boolean;

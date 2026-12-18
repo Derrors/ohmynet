@@ -17,13 +17,13 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// PairAgent 执行一次性配对：先以 SPKI 固定连接验证 agent 身份再发送配对码，将换取的长期 token 存入密钥库 kind=agent（§3 #2）。
+// PairAgent 执行一次性配对：先以 SPKI 固定连接验证 agent 身份再发送配对码，将换取的长期 token 存入密钥库 kind=agent。
 func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput) (*AgentDTO, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 128 {
 		return nil, fmt.Errorf("%w: agent name is required (max 128 chars)", ErrInvalidInput)
 	}
-	normURL, host, err := ValidateAgentURL(in.URL)
+	normURL, _, err := ValidateAgentURL(in.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +63,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 	frpsCA := strings.TrimSpace(pairResp.AgentInfo.FRPSCACertPEM)
 	if frpsCA != "" {
 		if err := tlsutil.ValidatePublicCertificatePEM(frpsCA); err != nil {
-			// S2: CA 校验失败时主动吊销刚签发的 token，避免 agent 侧残留孤儿客户端。
+			// CA 校验失败时主动吊销刚签发的 token，避免 agent 侧残留孤儿客户端。
 			_ = s.client.RevokeToken(ctx, normURL, normSPKI, pairResp.Token)
 			return nil, fmt.Errorf("agent returned invalid frps CA certificate: %w", err)
 		}
@@ -162,8 +162,7 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		return nil, err
 	}
 
-	// 立即解析 agent 地址并触发 D7 TUN 排除同步（解析失败不阻塞保存）。
-	_ = host
+	// 立即解析 agent 地址并触发 TUN 排除同步（解析失败不阻塞保存）。
 	_ = s.RefreshAgentDNS(ctx, agentRec.Id)
 	if fresh, fErr := s.findAgentRecord(agentRec.Id); fErr == nil {
 		agentRec = fresh
@@ -279,9 +278,7 @@ func (s *Service) UpdateAgent(ctx context.Context, actor, ip, id string, in Upda
 	return &dto, nil
 }
 
-// SaveDesiredFRPSConfig 保存 ohmynet 侧期望的 frps 白名单配置与 auth_token 密钥引用（尚未推送到 agent，需经预览确认与 Apply）。
-
-// RotateToken 执行两阶段 token 换发（Q4 #3）：
+// RotateToken 执行两阶段 token 换发：
 // 1. 调 POST /v1/token/rotate 获取待确认新 token（10 分钟有效，旧 token 仍有效）；
 // 2. 先将新 token 写入密钥库（kind=agent）并记为 pending_token；若写库失败直接返回，旧 token 完好无损；
 // 3. 用新 token 调 POST /v1/token/confirm；成功后切换正式 token 并立即删除旧密钥；
@@ -389,7 +386,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 	return &dto, nil
 }
 
-// DeleteAgent 解除配对并删除 agent 记录（Q4 #1 & §3 #6）：
+// DeleteAgent 解除配对并删除 agent 记录：
 // - 若仍有 frp_servers 关联该 agent，即使 force=true 也必须返回 409 Conflict；
 // - 先尝试在 agent 侧吊销当前 token；agent 不可达时仅当 force=true 允许强制删除；
 // - 清理关联密钥、加密快照与 mihomo agent:<id> TUN 排除条目。
@@ -397,7 +394,7 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
-	// S4: 持有 linkLock 串行化删除检查与 tunnel 关联写入（锁序 agentLock -> serverLock -> linkLock）。
+	// 持有 linkLock 串行化删除检查与 tunnel 关联写入（锁序 agentLock -> serverLock -> linkLock）。
 	unlockLink := s.LockAgentLink(agentID)
 	defer unlockLink()
 
@@ -521,8 +518,6 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	return nil
 }
 
-// PollAllAgents 拉取所有已启用 agent 的 /v1/info 与 /v1/frps/status（§5.3）。
-
 func (s *Service) resolveActiveTokenWithRecoveryLocked(ctx context.Context, rec *core.Record) (string, error) {
 	agentID := rec.Id
 	baseURL := rec.GetString("url")
@@ -621,7 +616,7 @@ func (s *Service) putFRPSConfigWithRecovery(ctx context.Context, rec *core.Recor
 	return resp, nil
 }
 
-// handleAgentCallFailure 区分指纹不符、认证失败与普通离线，并在进入指纹不符/认证失败时写审计（§5.3）。
+// handleAgentCallFailure 区分指纹不符、认证失败与普通离线，并在进入指纹不符/认证失败时写审计。
 func (s *Service) handleAgentCallFailure(ctx context.Context, rec *core.Record, callErr error) {
 	if callErr == nil || ctx.Err() != nil {
 		return

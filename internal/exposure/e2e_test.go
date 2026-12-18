@@ -145,7 +145,7 @@ func signLeafWithRootCA(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.Pri
 	return certPEM, keyPEM
 }
 
-// TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup 实现 M3d §9 #14 进程内端到端测试：
+// TestInProcessE2EFRPProxyV2IPv6DirectBasicAuthLANOnlyAndDeleteCleanup 实现进程内端到端暴露测试：
 //   - 环境全在回环：fake DNS、进程内 CA 签发器、进程内 agentd（内嵌 frps + vhostHTTPSPort）、
 //     真实 frpengine (frpc)、真实 ingress（direct 与 frp PROXY v2 监听均在 127.0.0.1）、真实上游 HTTP 服务；
 //   - frp 策略：经 frps vhostHTTPSPort → frpc → ingress frp 监听（PROXY v2）→ 上游，校验 TLS 信任链与上游看到的 XFF；

@@ -1,4 +1,4 @@
-// Package runtime 提供受白名单严格约束的 mihomo 实时控制台客户端与日志共享 Hub（M4b D1/D2/D3）。
+// Package runtime 提供受白名单严格约束的 mihomo 实时控制台客户端与日志共享 Hub。
 //
 // Runtime client design is adapted in part from neko-cube
 // (https://github.com/serenader2014/neko-cube, commit 1f1b2ba73446, MIT License):
@@ -29,9 +29,9 @@ import (
 )
 
 const (
-	// MaxSegmentLen 为路径段（组名、节点名、provider 名、连接 ID）的最大长度（§2.2）。
+	// MaxSegmentLen 为路径段（组名、节点名、provider 名、连接 ID）的最大长度。
 	MaxSegmentLen = 256
-	// MinDelayTimeoutMS / MaxDelayTimeoutMS 为测速超时范围（1000–10000 ms，§2.2）。
+	// MinDelayTimeoutMS / MaxDelayTimeoutMS 为测速超时范围（1000–10000 ms）。
 	MinDelayTimeoutMS = 1000
 	MaxDelayTimeoutMS = 10000
 	// DefaultDelayTimeoutMS 为未指定时的默认测速超时。
@@ -44,7 +44,7 @@ const (
 )
 
 var (
-	// ErrEndpointForbidden 表示请求的控制器方法或路径不在 M4b 运行时白名单中（D1/D2/§2.2）。
+	// ErrEndpointForbidden 表示请求的控制器方法或路径不在运行时端点白名单中。
 	ErrEndpointForbidden = errors.New("mihomo runtime endpoint is forbidden (not in whitelist)")
 	// ErrInvalidParam 表示运行时请求参数（名称、测速 URL、超时或日志级别）不合法。
 	ErrInvalidParam = errors.New("invalid mihomo runtime parameter")
@@ -52,7 +52,7 @@ var (
 	ErrUpstreamStatus = errors.New("mihomo controller returned error status")
 )
 
-// UpstreamStatusError 表示 mihomo controller 返回非 2xx HTTP 状态及其已脱敏的错误消息（M4b review-1 B1）。
+// UpstreamStatusError 表示 mihomo controller 返回非 2xx HTTP 状态及其已脱敏的错误消息。
 // Message 已经过 core/redact 统一脱敏，绝不含上游订阅 token、凭据或敏感 query 参数。
 type UpstreamStatusError struct {
 	StatusCode int
@@ -73,7 +73,7 @@ func (e *UpstreamStatusError) Unwrap() error {
 	return ErrUpstreamStatus
 }
 
-// ProxyItem 为经过字段白名单裁剪的代理组/节点视图（§2.1 / D3：绝不含 server、port、password、uuid 等敏感定义）。
+// ProxyItem 为经过字段白名单裁剪的代理组/节点视图（绝不含 server、port、password、uuid 等敏感定义）。
 type ProxyItem struct {
 	Name     string   `json:"name"`
 	Type     string   `json:"type"`
@@ -99,7 +99,7 @@ type DelayResult struct {
 	Delay int `json:"delay"`
 }
 
-// Client 为受严格端点白名单保护的 mihomo 运行时客户端（D2）。
+// Client 为受严格端点白名单保护的 mihomo 运行时客户端。
 // 仅本包可构造此客户端，其他模块（如 internal/proxy）须通过注入接口调用。
 type Client struct {
 	netMgr    *netx.Manager
@@ -114,7 +114,7 @@ func NewClient(netMgr *netx.Manager) *Client {
 	return &Client{netMgr: netMgr}
 }
 
-// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误响应中的 URL 与凭据，M4b review-1 B1）。
+// SetRedactKey 注入安装级脱敏 HMAC 密钥（用于脱敏控制器错误响应中的 URL 与凭据）。
 func (c *Client) SetRedactKey(key []byte) {
 	if len(key) == 0 {
 		c.redactKey = nil
@@ -123,7 +123,7 @@ func (c *Client) SetRedactKey(key []byte) {
 	c.redactKey = append([]byte(nil), key...)
 }
 
-// ValidateSegment 校验控制器 URL 路径段（组名、节点名、provider 名、连接 ID，§2.2）：
+// ValidateSegment 校验控制器 URL 路径段（组名、节点名、provider 名、连接 ID）：
 //   - 非空且字节长度 <= 256；
 //   - 禁止路径分隔符（/、\）、路径穿越（..）、已编码斜杠（%2f/%5c）、NUL 与控制字符。
 func ValidateSegment(seg string) error {
@@ -151,7 +151,7 @@ func ValidateSegment(seg string) error {
 	return nil
 }
 
-// ValidateDelayTimeout 校验测速超时在 1000–10000 ms 之间（§2.2）。
+// ValidateDelayTimeout 校验测速超时在 1000–10000 ms 之间。
 func ValidateDelayTimeout(timeoutMS int) (int, error) {
 	if timeoutMS == 0 {
 		return DefaultDelayTimeoutMS, nil
@@ -162,7 +162,7 @@ func ValidateDelayTimeout(timeoutMS int) (int, error) {
 	return timeoutMS, nil
 }
 
-// ValidateLogLevel 校验日志级别只能是 debug / info / warning / error / silent 之一（§2.2）。
+// ValidateLogLevel 校验日志级别只能是 debug / info / warning / error / silent 之一。
 func ValidateLogLevel(level string) (string, error) {
 	lv := strings.ToLower(strings.TrimSpace(level))
 	switch lv {
@@ -173,7 +173,7 @@ func ValidateLogLevel(level string) (string, error) {
 	}
 }
 
-// ValidateRequest 校验 (method, rawPathWithQuery) 是否严格命中 §2.2 运行时端点白名单。
+// ValidateRequest 校验 (method, rawPathWithQuery) 是否严格命中运行时端点白名单。
 // 任何未在白名单中的方法、路径（含 /configs、/restart、/upgrade、/cache、/debug、/dns/query 等）一律拒绝。
 func ValidateRequest(method, rawPathWithQuery string) error {
 	m := strings.ToUpper(strings.TrimSpace(method))
@@ -287,7 +287,7 @@ func validateDelayQueryParams(rawQuery string) error {
 	return nil
 }
 
-// rawProxyPayload 仅反序列化白名单字段，天然丢弃 server、port、password、uuid、cipher 等敏感字段（D3 / §2.1）。
+// rawProxyPayload 仅反序列化白名单字段，天然丢弃 server、port、password、uuid、cipher 等敏感字段。
 type rawProxyPayload struct {
 	Name    string   `json:"name"`
 	Type    string   `json:"type"`
@@ -325,7 +325,7 @@ func (rp rawProxyPayload) toWhitelistedItem(fallbackName, provider string) Proxy
 	}
 }
 
-// sanitizeRuntimeTransportError 将底层 *url.Error / *net.OpError 归一为不含 controller 地址、端口、query 与凭据的固定原因（B1/S4/D3）。
+// sanitizeRuntimeTransportError 将底层 *url.Error / *net.OpError 归一为不含 controller 地址、端口、query 与凭据的固定原因。
 func sanitizeRuntimeTransportError(err error) string {
 	if err == nil {
 		return ""
@@ -378,7 +378,7 @@ func (c *Client) doWhitelistedJSON(
 	if err != nil {
 		return fmt.Errorf("%w: failed to build controller request", ErrInvalidParam)
 	}
-	// B1：发请求前对最终 req.URL 再执行一次白名单校验（方法、去掉 base 前缀后的路径、query 键集合）。
+	// 发请求前对最终 req.URL 再执行一次白名单校验（方法、去掉 base 前缀后的路径、query 键集合）。
 	finalRel, finalQuery, ok := mihomo.ExtractRelativeEndpoint(req.URL, baseEscPrefix)
 	if !ok {
 		return fmt.Errorf("%w: invalid final runtime request URL", ErrEndpointForbidden)

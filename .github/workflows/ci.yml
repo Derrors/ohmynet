@@ -34,10 +34,41 @@ jobs:
         run: make web-install
 
       - name: Lint
-        run: make lint
+        run: |
+          shellcheck tools/ns-run.sh
+          make lint
 
-      - name: Test
-        run: make test
+      - name: Test ns-run.sh (isolated runner self-tests)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+        run: make test-ns-runner
+
+      - name: Test (isolated network namespace)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+        run: ./tools/ns-run.sh make test-app
+
+      - name: Race tests (isolated network namespace)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+        run: |
+          ./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 \
+            ./internal/core/... \
+            ./internal/traffic/... \
+            ./internal/proxy/... \
+            ./internal/exposure/... \
+            ./internal/geoip/... \
+            ./internal/mcp/... \
+            ./internal/tunnel/... \
+            ./internal/device/... \
+            ./internal/netdiag/... \
+            ./internal/agentd/... \
+            ./internal/ingress/... \
+            ./internal/netx/... \
+            ./internal/mihomo/... \
+            ./internal/agent/... \
+            ./internal/acme/... \
+            ./internal/upnp/...
 
       - name: Build linux/amd64 and linux/arm64 (ohmynet + ohmynet-agent)
         run: |

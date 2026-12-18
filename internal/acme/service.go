@@ -70,7 +70,7 @@ type ServiceConfig struct {
 	PlanTTL                  time.Duration
 	RenewBefore              time.Duration
 	RenewCheckInterval       time.Duration
-	InitialRenewDelay        time.Duration // 默认 1 分钟（M5）
+	InitialRenewDelay        time.Duration // 默认 1 分钟
 	PropagationTimeout       time.Duration
 	PollingInterval          time.Duration
 	AuthoritativeDNSOverride string // 测试/隔离环境（如 Pebble challtestsrv）权威 DNS 地址 IP:port
@@ -111,14 +111,15 @@ type Service struct {
 	issueFunc                IssueFunc
 	registerAccountFunc      RegisterAccountFunc
 
-	hookMu                sync.RWMutex
-	onCertUpdated         func(ctx context.Context) error
-	dnsProviderReader     DNSProviderInfoReader
-	ingressHostnameReader IngressHostnameReader
+	hookMu                   sync.RWMutex
+	onCertUpdated            func(ctx context.Context) error
+	onIssueLockContendedHook func(certID string)
+	dnsProviderReader        DNSProviderInfoReader
+	ingressHostnameReader    IngressHostnameReader
 
 	certLocksMu       sync.Mutex
 	certIssueLocks    map[string]*sync.Mutex // 串行化单张证书的签发/续签（跨网络 I/O）
-	certRecordLocks   map[string]*sync.Mutex // 保护单张证书记录的短事务读改写（Update/Delete/Scheduler/ApplyChange，M9）
+	certRecordLocks   map[string]*sync.Mutex // 保护单张证书记录的短事务读改写（Update/Delete/Scheduler/ApplyChange）
 	exportDirConfigMu sync.Mutex             // 串行化证书 export_dir 唯一性校验与落库，防止两张证书并发配置为同一导出目录
 
 	plans *planstore.Store[*pendingIssuePlan]
@@ -415,7 +416,7 @@ func (s *Service) recordLockForCert(certID string) *sync.Mutex {
 	return mu
 }
 
-// ProviderReference 描述引用某 DNS 服务商的 ACME 资源（证书或待清理 TXT），供 ddns 删除前检查（M12）。
+// ProviderReference 描述引用某 DNS 服务商的 ACME 资源（证书或待清理 TXT），供 ddns 删除前执行跨模块引用检查。
 type ProviderReference struct {
 	ID   string
 	Zone string
@@ -423,7 +424,7 @@ type ProviderReference struct {
 	Type string
 }
 
-// FindDNSProviderReferences 检查指定 DNS 服务商是否仍被任何证书或待清理 TXT 引用（M12）。
+// FindDNSProviderReferences 检查指定 DNS 服务商是否仍被任何证书或待清理 TXT 引用。
 func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string) ([]ProviderReference, error) {
 	pid := strings.TrimSpace(providerID)
 	if pid == "" || s.app == nil {
@@ -461,7 +462,7 @@ func (s *Service) FindDNSProviderReferences(_ context.Context, providerID string
 	return refs, nil
 }
 
-// FindSecretReferences 返回引用指定密钥 ID 的 ACME 账户与证书列表（供 secret.Service 删除前检查，S13）。
+// FindSecretReferences 返回引用指定密钥 ID 的 ACME 账户与证书列表（供 secret.Service 删除前检查）。
 func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]string, error) {
 	sid := strings.TrimSpace(secretID)
 	if sid == "" || s.app == nil {

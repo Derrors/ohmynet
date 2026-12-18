@@ -86,7 +86,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.DELETE("/api/mihomo/instances/{id}", s.handleDeleteInstance).Bind(adminOnly)
 	se.Router.POST("/api/mihomo/instances/{id}/test", s.handleTestInstance).Bind(adminOnly)
 
-	// M2b §6：只读 gateway 代理接口（RequireUser，仅 GET，服务端 10s 缓存，剥离敏感字段）
+	// 只读 gateway 代理接口（RequireUser，仅 GET，服务端 10s 缓存，剥离敏感字段）
 	se.Router.GET("/api/mihomo/instances/{id}/gateway/proxies", s.handleGatewayProxies).Bind(userAuth)
 	se.Router.GET("/api/mihomo/instances/{id}/gateway/rules", s.handleGatewayRules).Bind(userAuth)
 	se.Router.GET("/api/mihomo/instances/{id}/gateway/providers/proxies", s.handleGatewayProviderProxies).Bind(userAuth)

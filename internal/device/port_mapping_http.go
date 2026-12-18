@@ -8,7 +8,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// registerPortMappingRoutes 注册 UPnP 端口映射管理 REST 路由（仅管理员，M6b §4）。
+// registerPortMappingRoutes 注册 UPnP 端口映射管理 REST 路由（仅管理员）。
 func (s *Service) registerPortMappingRoutes(se *core.ServeEvent) {
 	adminOnly := auth.RequireRole(auth.RoleAdmin)
 

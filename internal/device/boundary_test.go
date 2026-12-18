@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// TestDeviceModuleDoesNotImportTrafficPackage 覆盖 M5 D10 / §7 #8 模块边界守卫：
+// TestDeviceModuleDoesNotImportTrafficPackage 覆盖设备模块不依赖 traffic 包的架构边界守卫：
 // internal/device 及其全部子包严禁 import internal/traffic 或其存储/查询子包，
 // 仅允许通过最小只读接口接收源 IP 列表。
 func TestDeviceModuleDoesNotImportTrafficPackage(t *testing.T) {
@@ -38,7 +38,7 @@ func TestDeviceModuleDoesNotImportTrafficPackage(t *testing.T) {
 			importPath := strings.Trim(imp.Path.Value, `"`)
 			if importPath == "github.com/Derrors/ohmynet/internal/traffic" ||
 				strings.HasPrefix(importPath, "github.com/Derrors/ohmynet/internal/traffic/") {
-				t.Errorf("M5 D10 violation: %s imports forbidden traffic package %q", path, importPath)
+				t.Errorf("%s imports forbidden traffic package %q", path, importPath)
 			}
 		}
 		return nil
@@ -48,7 +48,7 @@ func TestDeviceModuleDoesNotImportTrafficPackage(t *testing.T) {
 	}
 }
 
-// TestDeviceModuleDoesNotReadNetdiagTablesDirectly 覆盖 M6b §6 / M9 模块边界守卫：
+// TestDeviceModuleDoesNotReadNetdiagTablesDirectly 覆盖设备模块不直接读取 netdiag 表的架构边界守卫：
 // internal/device 及其全部子包（含 adapter/upnpigd）严禁直接读取 netdiag_reports 等 netdiag 数据库集合，
 // 也严禁直接 import internal/netdiag（只读 SSDP/UPnP 能力统一通过 internal/upnp 复用）。
 func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
@@ -90,7 +90,7 @@ func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			if impPath == "github.com/Derrors/ohmynet/internal/netdiag" ||
 				strings.HasPrefix(impPath, "github.com/Derrors/ohmynet/internal/netdiag/") {
-				t.Errorf("M9 boundary violation: %s must not import %q directly (use internal/upnp or NetdiagTopologyProvider)", relSlash, impPath)
+				t.Errorf("module boundary violation: %s must not import %q directly (use internal/upnp or NetdiagTopologyProvider)", relSlash, impPath)
 			}
 		}
 		if isTestFile {
@@ -107,7 +107,7 @@ func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
 					for _, tok := range forbiddenTokens {
 						if strings.Contains(val, tok) {
 							pos := fset.Position(node.Pos())
-							t.Errorf("M6b §6 violation: %s:%d references forbidden netdiag collection %q", relSlash, pos.Line, tok)
+							t.Errorf("%s:%d references forbidden netdiag collection %q", relSlash, pos.Line, tok)
 						}
 					}
 				}
@@ -115,7 +115,7 @@ func TestDeviceModuleDoesNotReadNetdiagTablesDirectly(t *testing.T) {
 				for _, tok := range forbiddenTokens {
 					if node.Sel.Name == tok {
 						pos := fset.Position(node.Pos())
-						t.Errorf("M6b §6 violation: %s:%d references forbidden netdiag symbol %q", relSlash, pos.Line, tok)
+						t.Errorf("%s:%d references forbidden netdiag symbol %q", relSlash, pos.Line, tok)
 					}
 				}
 			}

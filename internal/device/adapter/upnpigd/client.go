@@ -26,24 +26,24 @@ const (
 	// AdapterName 为 UPnP IGD 端口映射适配器标识。
 	AdapterName = "upnp-igd"
 
-	// D2 动作白名单：仅允许以下 4 个端口映射动作，并复用 internal/upnp 的 GetExternalIPAddress。
+	// 动作白名单：仅允许以下 4 个端口映射动作，并复用 internal/upnp 的 GetExternalIPAddress。
 	ActionAddPortMapping              = "AddPortMapping"
 	ActionDeletePortMapping           = "DeletePortMapping"
 	ActionGetSpecificPortMappingEntry = "GetSpecificPortMappingEntry"
 	ActionGetGenericPortMappingEntry  = "GetGenericPortMappingEntry"
 	ActionGetExternalIPAddress        = upnp.ActionGetExternalIPAddress
 
-	// ProtocolTCP 端口映射固定仅支持 TCP（D3）。
+	// ProtocolTCP 端口映射固定仅支持 TCP。
 	ProtocolTCP = "TCP"
 
-	// MinExternalPort / MaxExternalPort 为外部映射端口允许范围（D3：1024–65535）。
+	// MinExternalPort / MaxExternalPort 为外部映射端口允许范围（1024–65535）。
 	MinExternalPort = 1024
 	MaxExternalPort = 65535
 
-	// MaxGenericScanEntries 为孤儿扫描遍历 GetGenericPortMappingEntry 的硬上限（D13：最多 128 条）。
+	// MaxGenericScanEntries 为孤儿扫描遍历 GetGenericPortMappingEntry 的硬上限（最多 128 条）。
 	MaxGenericScanEntries = 128
 
-	// DefaultMinRequestInterval 为同一 IGD 两次 SOAP 请求之间的最小间隔（D13：200 ms）。
+	// DefaultMinRequestInterval 为同一 IGD 两次 SOAP 请求之间的最小间隔（200 ms）。
 	DefaultMinRequestInterval = 200 * time.Millisecond
 	// DefaultSOAPTimeout 为单次 UPnP SOAP 请求超时。
 	DefaultSOAPTimeout = 5 * time.Second
@@ -51,7 +51,7 @@ const (
 	DefaultMaxSOAPResponseBytes int64 = 64 * 1024
 )
 
-// allowedSOAPActions 为 M6b D2 严格动作白名单，在构造 SOAP 请求前强制校验。
+// allowedSOAPActions 为严格动作白名单，在构造 SOAP 请求前强制校验。
 var allowedSOAPActions = map[string]struct{}{
 	ActionAddPortMapping:              {},
 	ActionDeletePortMapping:           {},
@@ -61,17 +61,17 @@ var allowedSOAPActions = map[string]struct{}{
 }
 
 var (
-	// ErrActionNotAllowed 表示尝试调用 D2 白名单之外的 UPnP SOAP 动作（发包前拒绝）。
-	ErrActionNotAllowed = errors.New("upnp soap action is not in M6b D2 whitelist")
+	// ErrActionNotAllowed 表示尝试调用动作白名单之外的 UPnP SOAP 动作（发包前拒绝）。
+	ErrActionNotAllowed = errors.New("upnp soap action is not in allowed port-mapping whitelist")
 	// ErrServiceTypeNotAllowed 表示 IGD 服务类型不属于 WANIPConnection:1/2 或 WANPPPConnection:1。
 	ErrServiceTypeNotAllowed = errors.New("upnp service type is not supported for port mapping")
-	// ErrPortMappingDisabled 表示端口映射全局开关关闭（D6 第二道防线，发包前拒绝）。
+	// ErrPortMappingDisabled 表示端口映射全局开关关闭（第二道防线，发包前拒绝）。
 	ErrPortMappingDisabled = errors.New("port mapping is disabled")
 	// ErrIGDNotFound 表示未在默认网关发现可用 UPnP IGD。
 	ErrIGDNotFound = errors.New("upnp igd not found")
 	// ErrIGDNotGateway 表示应答 SSDP 的设备不是默认网关。
 	ErrIGDNotGateway = errors.New("upnp igd responder is not the default gateway")
-	// ErrPortMappingConflict 表示外部端口已被他人占用（SOAP 718 或 D8 冲突检查）。
+	// ErrPortMappingConflict 表示外部端口已被他人占用（SOAP 718 或映射归属冲突检查）。
 	ErrPortMappingConflict = errors.New("port mapping conflict")
 	// ErrSamePortRequired 表示路由器要求外部端口与内部端口一致（SOAP 724）。
 	ErrSamePortRequired = errors.New("router requires external port to equal internal port")
@@ -83,7 +83,7 @@ var (
 	ErrArrayIndexInvalid = errors.New("port mapping array index invalid")
 	// ErrRouterDenied 表示路由器拒绝或未开启 UPnP 控制（SOAP 606 / 401 / 501）。
 	ErrRouterDenied = errors.New("router denied or disabled UPnP control")
-	// ErrInvalidPort 表示端口超出允许范围或与管理界面端口冲突（D3）。
+	// ErrInvalidPort 表示端口超出允许范围或与管理界面端口冲突。
 	ErrInvalidPort = errors.New("invalid port mapping port")
 	// ErrRedirectNotAllowed 表示 UPnP SOAP 响应返回了被禁止的重定向。
 	ErrRedirectNotAllowed = upnp.ErrRedirectNotAllowed
@@ -91,18 +91,18 @@ var (
 	ErrResponseTooLarge = errors.New("upnp soap response exceeds size limit")
 )
 
-// IsAllowedAction 判断动作名是否在 M6b D2 严格白名单内。
+// IsAllowedAction 判断动作名是否在严格白名单内。
 func IsAllowedAction(action string) bool {
 	_, ok := allowedSOAPActions[action]
 	return ok
 }
 
-// IsWriteAction 判断动作是否属于写路由器状态的 SOAP 动作（须受 D6 全局开关第二道防线保护）。
+// IsWriteAction 判断动作是否属于写路由器状态的 SOAP 动作（须受全局开关第二道防线保护）。
 func IsWriteAction(action string) bool {
 	return action == ActionAddPortMapping || action == ActionDeletePortMapping
 }
 
-// SOAPFaultError 表示规范化后的 UPnP SOAP 故障（仅保留故障码与脱敏短描述，绝不包含原始 XML/HTML，§3 #3）。
+// SOAPFaultError 表示规范化后的 UPnP SOAP 故障（仅保留故障码与脱敏短描述，绝不包含原始 XML/HTML）。
 type SOAPFaultError struct {
 	Action     string
 	Code       int
@@ -128,7 +128,7 @@ func (e *SOAPFaultError) Unwrap() error {
 	return e.Cause
 }
 
-// SOAPCallRecord 记录每次实际发出的 UPnP SOAP 请求元数据（不含敏感正文，供测试与 §8 审计）。
+// SOAPCallRecord 记录每次实际发出的 UPnP SOAP 请求元数据（不含敏感正文，供测试与审计使用）。
 type SOAPCallRecord struct {
 	Action      string `json:"action"`
 	SOAPAction  string `json:"soap_action"`
@@ -150,7 +150,7 @@ type ClientConfig struct {
 	OnSOAPCall         func(SOAPCallRecord)
 }
 
-// Client 是遵循 M6b D1–D4/D6/D13 的 UPnP IGD 端口映射客户端，实现 adapter.PortMapper。
+// Client 是受动作白名单、全局开关和串行限频保护的 UPnP IGD 端口映射客户端，实现 adapter.PortMapper。
 type Client struct {
 	netMgr           *netx.Manager
 	locator          IGDLocator
@@ -164,7 +164,7 @@ type Client struct {
 	hookMu     sync.RWMutex
 	onSOAPCall func(SOAPCallRecord)
 
-	// 串行化对同一 IGD 的 SOAP 请求并维持至少 MinRequestInterval（默认 200ms）间隔（D13）。
+	// 串行化对同一 IGD 的 SOAP 请求并维持至少 MinRequestInterval（默认 200ms）间隔。
 	reqMu       sync.Mutex
 	lastReqByIG map[string]time.Time
 }
@@ -206,13 +206,6 @@ func NewClient(cfg ClientConfig) *Client {
 		onSOAPCall:       cfg.OnSOAPCall,
 		lastReqByIG:      make(map[string]time.Time),
 	}
-}
-
-// SetSOAPCallHook 动态注册 SOAP 请求观测回调（用于测试与 §8 核查）。
-func (c *Client) SetSOAPCallHook(fn func(SOAPCallRecord)) {
-	c.hookMu.Lock()
-	c.onSOAPCall = fn
-	c.hookMu.Unlock()
 }
 
 // Name 实现 adapter.Adapter。
@@ -324,7 +317,7 @@ func (c *Client) GetMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoint, 
 	}, nil
 }
 
-// ListMappings 实现 adapter.PortMapper，遍历 GetGenericPortMappingEntry（硬上限 128 条，D13）。
+// ListMappings 实现 adapter.PortMapper，遍历 GetGenericPortMappingEntry（硬上限 128 条）。
 func (c *Client) ListMappings(ctx context.Context, maxEntries int) ([]adapter.PortMappingEntry, error) {
 	ep, err := c.LocateGateway(ctx)
 	if err != nil {
@@ -370,7 +363,7 @@ func (c *Client) ListMappingsOnEndpoint(ctx context.Context, ep *GatewayEndpoint
 	return entries, nil
 }
 
-// AddMapping 实现 adapter.PortMapper，严格按 D3 固定参数与 D6 全局开关第二道防线写入映射。
+// AddMapping 实现 adapter.PortMapper，严格按固定参数安全约束与全局开关第二道防线写入映射。
 func (c *Client) AddMapping(ctx context.Context, req adapter.PortMappingAddRequest) (*adapter.PortMappingEntry, error) {
 	if err := c.checkWriteEnabled(); err != nil {
 		return nil, err
@@ -382,7 +375,7 @@ func (c *Client) AddMapping(ctx context.Context, req adapter.PortMappingAddReque
 	return c.AddMappingOnEndpoint(ctx, ep, req)
 }
 
-// AddMappingOnEndpoint 在已校验的端点上执行 AddPortMapping（D3 参数固定，D6 再次校验全局开关）。
+// AddMappingOnEndpoint 在已校验的端点上执行 AddPortMapping（固定参数安全约束，并再次校验全局开关）。
 func (c *Client) AddMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoint, req adapter.PortMappingAddRequest) (*adapter.PortMappingEntry, error) {
 	if err := c.checkWriteEnabled(); err != nil {
 		return nil, err
@@ -404,7 +397,7 @@ func (c *Client) AddMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoint, 
 		return nil, fmt.Errorf("%w: gateway endpoint missing physical IPv4 egress address", ErrIGDNotFound)
 	}
 
-	// D3：NewInternalClient 强制取与 IGD 通信的物理网卡 IPv4 源地址，绝不接受调用方或用户输入。
+	// NewInternalClient 强制取与 IGD 通信的物理网卡 IPv4 源地址，绝不接受调用方或用户输入。
 	internalClient := ep.EgressIPv4.Unmap().String()
 	argsXML := fmt.Sprintf(
 		`<NewRemoteHost></NewRemoteHost>`+
@@ -437,7 +430,7 @@ func (c *Client) AddMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoint, 
 	}, nil
 }
 
-// DeleteMapping 实现 adapter.PortMapper，严格受 D6 开关保护；路由器返回 714 时视为删除成功（D8 / §3 #3）。
+// DeleteMapping 实现 adapter.PortMapper，严格受全局开关保护；路由器返回 714 时视为删除成功。
 func (c *Client) DeleteMapping(ctx context.Context, externalPort int) error {
 	if err := c.checkWriteEnabled(); err != nil {
 		return err
@@ -471,9 +464,9 @@ func (c *Client) DeleteMappingOnEndpoint(ctx context.Context, ep *GatewayEndpoin
 }
 
 // CallSOAP 是唯一的 UPnP SOAP 出口，严格执行：
-//  1. D2 动作白名单与服务类型白名单校验（发包前拦截）；
-//  2. D6 写动作二次检查全局开关（发包前拦截）；
-//  3. D13 同 IGD 串行 + >=200ms 最小间隔；
+//  1. 动作白名单与服务类型白名单校验（发包前拦截）；
+//  2. 写动作二次检查全局开关（发包前拦截）；
+//  3. 同 IGD 串行 + >=200ms 最小间隔；
 //  4. 经 netx 绑定源地址发送，禁止重定向，响应体上限 64 KiB，错误码规范化且不含原始 XML/HTML。
 func (c *Client) CallSOAP(ctx context.Context, ep *GatewayEndpoint, action, argsXML string) ([]byte, error) {
 	if !IsAllowedAction(action) {
@@ -494,7 +487,7 @@ func (c *Client) CallSOAP(ctx context.Context, ep *GatewayEndpoint, action, args
 		return nil, errors.New("netx manager is nil")
 	}
 
-	// D13：串行化对同一 IGD 的 SOAP 请求，两次请求至少间隔 minReqInterval（默认 200ms）。
+	// 串行化对同一 IGD 的 SOAP 请求，两次请求至少间隔 minReqInterval（默认 200ms）。
 	igdKey := strings.TrimSpace(ep.LocationHost)
 	if igdKey == "" {
 		igdKey = ep.ControlURL
@@ -616,7 +609,7 @@ func (c *Client) validateExternalPort(port int) error {
 	return nil
 }
 
-// mapSOAPFault 按 M6b §3 #3 映射 UPnP SOAP 错误码并剥离原始 HTML/XML 正文。
+// mapSOAPFault 映射 UPnP SOAP 错误码并剥离原始 HTML/XML 正文。
 func mapSOAPFault(action string, httpStatus int, body []byte) error {
 	codeStr := strings.TrimSpace(upnp.ExtractXMLElement(body, "errorCode"))
 	code, _ := strconv.Atoi(codeStr)
@@ -624,7 +617,7 @@ func mapSOAPFault(action string, httpStatus int, body []byte) error {
 	if rawDesc == "" {
 		rawDesc = strings.TrimSpace(upnp.ExtractXMLElement(body, "faultstring"))
 	}
-	// 仅保留脱敏后的纯短文本描述，绝不透传路由器原始 HTML/XML 全文（§3 #3）。
+	// 仅保留脱敏后的纯短文本描述，绝不透传路由器原始 HTML/XML 全文。
 	shortDesc := redact.SanitizeDisplayString(rawDesc, 128)
 	if strings.ContainsAny(shortDesc, "<>") {
 		shortDesc = ""

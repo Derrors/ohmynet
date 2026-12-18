@@ -24,7 +24,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 
 	se.Router.GET("/api/devices/discovery/settings", s.handleGetDiscoverySettings).Bind(adminOnly)
 	se.Router.PUT("/api/devices/discovery/settings", s.handleUpdateDiscoverySettings).Bind(adminOnly)
-	// S4：发现运行状态包含配置、网卡名与源错误明细，收紧为管理员专用。
+	// 发现运行状态包含配置、网卡名与源错误明细，收紧为管理员专用。
 	se.Router.GET("/api/devices/discovery/status", s.handleGetDiscoveryStatus).Bind(adminOnly)
 	se.Router.POST("/api/devices/discovery/run", s.handleRunDiscovery).Bind(adminOnly)
 
@@ -43,7 +43,7 @@ func (s *Service) RegisterRoutes(se *core.ServeEvent) {
 	se.Router.DELETE("/api/devices/{id}/adapter", s.handleDetachAdapter).Bind(adminOnly)
 	se.Router.POST("/api/devices/{id}/adapter/refresh", s.handleRefreshAdapter).Bind(adminOnly)
 
-	// M6b UPnP 端口映射管理路由（仅管理员，§4）。
+	// UPnP 端口映射管理路由（仅管理员）。
 	s.registerPortMappingRoutes(se)
 }
 
@@ -270,7 +270,7 @@ func (s *Service) handleTopology(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, topo)
 }
 
-// redactAdapterConfigForViewer 按 S9 与 review-ont-1 #4 对非管理员隐藏光猫管理地址、账号与角色，仅保留只读状态与开关信息。
+// redactAdapterConfigForViewer 对非管理员隐藏光猫管理地址、账号与角色，仅保留只读状态与开关信息。
 func redactAdapterConfigForViewer(d *DeviceDTO) {
 	if d == nil || d.AdapterConfig == nil {
 		return

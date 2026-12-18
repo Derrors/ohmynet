@@ -138,7 +138,7 @@ func materializeCommonCerts(dataDir, serverID string, cfg *v1.ClientCommonConfig
 	return nil
 }
 
-// ProxyItem 将显式代理 ID 与其 frp ProxyConfigurer 配对（D2/Q2：插件证书文件名使用显式代理 ID，不从 Name 截取）。
+// ProxyItem 将显式代理 ID 与其 frp ProxyConfigurer 配对（插件证书文件名使用显式代理 ID，不从 Name 截取）。
 type ProxyItem struct {
 	ID     string
 	Name   string

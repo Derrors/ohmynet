@@ -545,6 +545,12 @@ func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
 // startLocalFRPS 在指定回环地址启动进程内真实 frps，并通过 HTTPPlugin 精确统计成功登录次数。
 func startLocalFRPS(t *testing.T, bindAddr, token string) (port int, logins *atomic.Int32) {
 	t.Helper()
+	return startLocalFRPSWithClosedPeer(t, bindAddr, "", token)
+}
+
+// startLocalFRPSWithClosedPeer 启动进程内真实 frps，并在 closedPeerAddr 非空时确保该地址同端口无监听（碰撞时最多重试 16 次，耗尽则 Fatalf）。
+func startLocalFRPSWithClosedPeer(t *testing.T, bindAddr, closedPeerAddr, token string) (port int, logins *atomic.Int32) {
+	t.Helper()
 	var count atomic.Int32
 	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		count.Add(1)
@@ -553,14 +559,25 @@ func startLocalFRPS(t *testing.T, bindAddr, token string) (port int, logins *ato
 	}))
 	t.Cleanup(hookSrv.Close)
 
+	const maxAttempts = 16
 	var svr *frpserver.Service
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		ln, err := net.Listen("tcp4", net.JoinHostPort(bindAddr, "0"))
 		if err != nil {
 			t.Fatalf("allocate port on %s failed: %v", bindAddr, err)
 		}
 		port = ln.Addr().(*net.TCPAddr).Port
 		_ = ln.Close()
+
+		if closedPeerAddr != "" {
+			if conn, derr := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(context.Background(), "tcp4", net.JoinHostPort(closedPeerAddr, fmt.Sprintf("%d", port))); derr == nil {
+				_ = conn.Close()
+				if attempt == maxAttempts-1 {
+					t.Fatalf("peer %s:%d unexpectedly accepting connections after %d attempts", closedPeerAddr, port, maxAttempts)
+				}
+				continue
+			}
+		}
 
 		cfg := &v1.ServerConfig{
 			BindAddr:      bindAddr,
@@ -586,7 +603,7 @@ func startLocalFRPS(t *testing.T, bindAddr, token string) (port int, logins *ato
 		if err == nil {
 			break
 		}
-		if attempt == 4 || !strings.Contains(err.Error(), "address already in use") {
+		if attempt == maxAttempts-1 || !strings.Contains(err.Error(), "address already in use") {
 			t.Fatalf("frpserver.NewService: %v", err)
 		}
 	}
@@ -872,11 +889,7 @@ func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testin
 	t.Run("consecutive connect failures on sticky dead IP rotate to healthy second IP", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		// 仅在 127.0.0.2 监听健康 frps；127.0.0.1 同端口无监听（直接拒绝连接）。
-		port, logins := startLocalFRPS(t, "127.0.0.2", "test-token")
-		if conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(context.Background(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
-			_ = conn.Close()
-			t.Skipf("127.0.0.1:%d unexpectedly accepting connections", port)
-		}
+		port, logins := startLocalFRPSWithClosedPeer(t, "127.0.0.2", "127.0.0.1", "test-token")
 
 		ipDead := netip.MustParseAddr("127.0.0.1")
 		ipLive := netip.MustParseAddr("127.0.0.2")

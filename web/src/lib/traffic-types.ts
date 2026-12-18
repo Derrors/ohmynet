@@ -439,7 +439,7 @@ export interface TrafficStatusResponse {
   ws_clients: number;
 }
 
-// ---------- Device inventory types (M2b §4 / M5 §2) ----------
+// ---------- Device inventory types ----------
 
 export type DeviceKind = "ont" | "router" | "switch" | "host" | "client";
 
@@ -563,7 +563,7 @@ export interface WSTicketResponse {
   expires_in: number;
 }
 
-// ---------- M7 Inbound Traffic types (/api/traffic/inbound/*) ----------
+// ---------- Inbound Traffic types (/api/traffic/inbound/*) ----------
 
 export type InboundWindowPreset = "1h" | "6h" | "24h" | "7d" | "30d";
 export type InboundGranularity = "minute" | "hourly";

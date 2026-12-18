@@ -68,9 +68,9 @@ func countYAMLProviderNodes(raw []byte) int {
 }
 
 const (
-	// ChangeKindProxyFull 表示 M4a 代理全量接管的多文件原子写入变更类型（§5 #1）。
+	// ChangeKindProxyFull 表示代理全量接管的多文件原子写入变更类型。
 	ChangeKindProxyFull = "proxy_full"
-	// ChangeKindProxyRollback 表示从历史快照回滚代理配置的变更类型（A4 #2）。
+	// ChangeKindProxyRollback 表示从历史快照回滚代理配置的变更类型。
 	ChangeKindProxyRollback = "proxy_rollback"
 )
 
@@ -87,12 +87,12 @@ type FullModeOwnerSyncResult struct {
 }
 
 // FullModeProxyBridge 由 core/server 注入，在 proxy_mode=full 时连接 managed.Service 与 proxy.Service，
-// 避免两个模块互相 import 破坏隔离守卫（D2、A5）。
+// 避免两个模块互相 import 破坏隔离守卫。
 type FullModeProxyBridge interface {
 	OnManagedDirectRulesChanged(ctx context.Context, actor, instanceID, owner string, autoApplyOwned bool) (*FullModeOwnerSyncResult, error)
 }
 
-// ProxyFullApplySpec 描述一次经由 mihomo_config Reconciler 执行的多文件写入规范（§5 #1-#4）。
+// ProxyFullApplySpec 描述一次经由 mihomo_config Reconciler 执行的多文件写入规范。
 // 所有文件正文仅驻留内存并在写入前加密归档快照，绝不进入 Change / Audit 明文。
 type ProxyFullApplySpec struct {
 	PlanID                 string
@@ -102,7 +102,7 @@ type ProxyFullApplySpec struct {
 	ExpectedProviderSHA256 map[string]string // Plan 时已存在的 ohmynet-providers/*.yaml 哈希
 	NewConfigBytes         []byte            // 期望写入的 config.yaml 完整字节
 	DesiredProviderFiles   map[string][]byte // 期望存在于 ohmynet-providers/ 下的全部 .yaml 文件
-	ExpectedProviderCounts map[string]int    // 写后校验：每个 ohmynet file provider 期望节点数（§5 #3）
+	ExpectedProviderCounts map[string]int    // 写后校验：每个 ohmynet file provider 期望节点数
 	ExpectedRuleCount      int               // 写后校验：期望 rules 总条数（<0 表示跳过条数校验）
 	SnapshotNote           string
 	AuditAction            string
@@ -140,15 +140,6 @@ type proxyWrittenState struct {
 	writtenConfigSHA   string
 	touchedProviders   []touchedProviderFile
 	beforeSelectors    map[string]string
-}
-
-// SetFileSystem 替换底层文件系统实现（供单元测试验证多文件写入与目录 fsync 顺序及注入写盘故障，§9 #8）。
-func (s *Service) SetFileSystem(fs FileSystem) {
-	if fs == nil {
-		s.fs = osFileSystem{}
-		return
-	}
-	s.fs = fs
 }
 
 // SetFullModeProxyBridge 注入 full 模式下的 proxy 协同桥接（由组合根装配）。
@@ -233,7 +224,7 @@ func (s *Service) ReadConfigAndProviderSHAs(_ context.Context, instanceID string
 	return cfgSHA, provSHAs, nil
 }
 
-// ReadSnapshotBundle 读取并解密属于指定实例的历史快照，自动兼容 M3a 纯文本与 M4a Bundle（A4 #2）。
+// ReadSnapshotBundle 读取并解密属于指定实例的历史快照，自动兼容单文件纯文本快照与多文件 Bundle 快照。
 func (s *Service) ReadSnapshotBundle(ctx context.Context, instanceID, snapshotID string) (*SnapshotBundle, *SnapshotSummary, error) {
 	inst, err := s.findInstanceRecord(instanceID)
 	if err != nil {
@@ -292,7 +283,7 @@ func (s *Service) ListUnknownProviderFiles(ctx context.Context, instanceID strin
 	return ListUnknownProviderDirFiles(s.getFS(), configPath, known)
 }
 
-// ListEnabledDirectRules 只读返回指定实例已启用的 rule_direct 托管条目（供 proxy 编译器使用，proxy 不直接查表，A4 #3）。
+// ListEnabledDirectRules 只读返回指定实例已启用的 rule_direct 托管条目（供 proxy 编译器使用，proxy 不直接查表）。
 func (s *Service) ListEnabledDirectRules(_ context.Context, instanceID string) ([]Entry, error) {
 	entries, err := s.listEntriesByInstance(instanceID)
 	if err != nil {
@@ -469,7 +460,7 @@ func (s *Service) ExecuteProxyFull(ctx context.Context, actor, ip string, spec P
 	return res, execErr
 }
 
-// applyProxyFullChange 在 ApplyChange 中执行 M4a 多文件写入与校验流程（§5 #3）：
+// applyProxyFullChange 在 ApplyChange 中执行代理全量接管的多文件写入与校验流程：
 //  1. 校验 config.yaml 与全部已有 provider 文件哈希（防外部修改 -> 409）；
 //  2. 加密保存多文件 Bundle 快照（含 config.yaml 与当前全部 ohmynet-providers/*.yaml）；
 //  3. 读取重载前 Selector 选择；
@@ -536,7 +527,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		prevManagedSet[fn] = true
 	}
 
-	// 第 2 步：加密保存多文件 Bundle 快照（覆盖 config.yaml + 当前全部托管 provider 文件及管理清单，M9）。
+	// 第 2 步：加密保存多文件 Bundle 快照（覆盖 config.yaml + 当前全部托管 provider 文件及管理清单）。
 	bundleJSON, err := EncodeSnapshotBundleWithManaged(origConfig, origProviders, prevApplyState.ManagedProviderFiles)
 	if err != nil {
 		return fmt.Errorf("encode backup snapshot bundle: %w", err)
@@ -639,7 +630,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		return fmt.Errorf("%w: reload mihomo config: %v", ErrVerifyFailed, rErr)
 	}
 
-	// 第 7 步：写后校验（§5 #3）：校验 ohmynet provider 节点数与 rules 总条数。
+	// 第 7 步：写后校验：校验 ohmynet provider 节点数与 rules 总条数。
 	if len(spec.ExpectedProviderCounts) > 0 {
 		liveProviders, pErr := s.client.GetProxyProviders(ctx, controllerURL, secretPlain)
 		if pErr != nil {
@@ -681,7 +672,7 @@ func (s *Service) applyProxyFullChange(ctx context.Context, c reconcile.Change, 
 		if _, stillNeeded := spec.DesiredProviderFiles[oldName]; stillNeeded {
 			continue
 		}
-		// M9：仅删除 ohmynet 先前写过的托管 provider 文件；用户自行放入 ohmynet-providers/ 的文件一律保留不动。
+		// 仅删除 ohmynet 先前写过的托管 provider 文件；用户自行放入 ohmynet-providers/ 的文件一律保留不动。
 		if !prevManagedSet[oldName] {
 			continue
 		}
@@ -737,9 +728,9 @@ func collectReconcileStepWarnings(res *reconcile.Result) []reconcile.StepWarning
 	return out
 }
 
-// revertProxyFullChange 仅撤销本步实际写过的文件（§5 #3、S3）：
+// revertProxyFullChange 仅撤销本步实际写过的文件：
 //   - 若本步未写任何文件（例如前置哈希检查或首个文件写入前失败），仅在新建了空 provider 目录时清理该空目录，不重载 mihomo；
-//   - 回滚前校验本步写过的 config.yaml 与每个 provider 文件未被外部二次修改（S3）；
+//   - 回滚前校验本步写过的 config.yaml 与每个 provider 文件未被外部二次修改；
 //   - 对本步新建的 provider 文件：直接删除并 fsync 目录；
 //   - 对本步覆盖的 provider 文件和 config.yaml：从加密 Bundle 快照还原旧内容；
 //   - 若确实恢复了磁盘文件，重载 mihomo 一次并恢复 Selector 选择。
@@ -749,7 +740,7 @@ func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenSta
 	}
 	fs := s.getFS()
 	if !st.wroteConfig && len(st.touchedProviders) == 0 {
-		// S3：本步未写任何文件但新建了空的 ohmynet-providers/ 目录时，清理该空目录且不触发重载。
+		// 本步未写任何文件但新建了空的 ohmynet-providers/ 目录时，清理该空目录且不触发重载。
 		if st.createdProviderDir {
 			if rmErr := fs.Remove(st.providerDir); rmErr == nil {
 				_ = fs.SyncDir(filepath.Dir(st.providerDir))
@@ -782,7 +773,7 @@ func (s *Service) revertProxyFullChange(ctx context.Context, st *proxyWrittenSta
 		}
 	}
 
-	// S3：核对本步写过的每个 provider 文件同样未被外部二次修改。
+	// 核对本步写过的每个 provider 文件同样未被外部二次修改。
 	for _, tp := range st.touchedProviders {
 		curProv, err := fs.ReadFile(tp.fullPath)
 		if err != nil {

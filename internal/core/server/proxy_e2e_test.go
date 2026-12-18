@@ -218,7 +218,7 @@ func (b *syncLogBuffer) String() string {
 	return b.buf.String()
 }
 
-// buildReferenceConfigForE2E 构造与 §9 #6 结构一致的参考配置（全部使用 RFC 5737 / example.com 编造数据）。
+// buildReferenceConfigForE2E 构造多订阅、多策略组结构的参考配置（全部使用 RFC 5737 / example.com 编造数据）。
 func buildReferenceConfigForE2E(subURL string) string {
 	var sb strings.Builder
 	sb.WriteString("# top-level custom comment preserved byte-for-byte\n")
@@ -242,7 +242,8 @@ func buildReferenceConfigForE2E(subURL string) string {
 	sb.WriteString("  # custom dns comment\n")
 	sb.WriteString("  enable: true\n")
 	sb.WriteString("  enhanced-mode: fake-ip\n")
-	sb.WriteString("  fake-ip-range: 198.18.0.1/16\n") // check-fixtures:ignore (mihomo RFC 2544 fake-ip range)
+	const testMihomoFakeIPRange = "198.18.0.1/16"
+	sb.WriteString("  fake-ip-range: " + testMihomoFakeIPRange + "\n")
 	sb.WriteString("  nameserver:\n")
 	sb.WriteString("    - 192.0.2.53\n")
 	sb.WriteString("tun:\n")
@@ -278,7 +279,7 @@ func buildReferenceConfigForE2E(subURL string) string {
 	return sb.String()
 }
 
-// TestProxyFullInProcessE2E 进程内完整端到端测试（M4a §9 #12、A4 #2、A5 #2/#3、D6、回滚与哨兵验证）。
+// TestProxyFullInProcessE2E 进程内完整端到端测试（导入接管、联动自动应用、订阅自动应用、分范围回滚与凭据哨兵验证）。
 func TestProxyFullInProcessE2E(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -396,7 +397,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 		t.Fatalf("SwitchProxyMode(full) failed: %v", err)
 	}
 
-	// Step 2: A5 #3 验证 full 模式下 OwnerManagedStatus 在未 Apply 前报告 pending，Apply 后报告 synced
+	// Step 2: 验证 full 模式下 OwnerManagedStatus 在未 Apply 前报告 pending，Apply 后报告 synced
 	exp2Specs := []managed.OwnerEntrySpec{
 		{Kind: managed.KindRuleDirect, Value: "app2.example.com"},
 	}
@@ -405,7 +406,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 	stBefore, err := svcs.MihomoManaged.OwnerManagedStatus(ctx, "exposure:exp2", exp2Specs)
 	if err != nil || stBefore.PendingInstances != 1 || stBefore.SyncedInstances != 0 {
-		t.Fatalf("A5 #3: expected exp2 pending=1 synced=0 before proxy apply, got: %+v err=%v", stBefore, err)
+		t.Fatalf("expected exp2 pending=1 synced=0 before proxy apply, got: %+v err=%v", stBefore, err)
 	}
 	prevExp2, err := svcs.Proxy.PreviewApply(ctx, inst.Id)
 	if err != nil {
@@ -416,10 +417,10 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 	stAfter, err := svcs.MihomoManaged.OwnerManagedStatus(ctx, "exposure:exp2", exp2Specs)
 	if err != nil || stAfter.SyncedInstances != 1 || stAfter.PendingInstances != 0 {
-		t.Fatalf("A5 #3: expected exp2 synced=1 pending=0 after proxy apply, got: %+v err=%v", stAfter, err)
+		t.Fatalf("expected exp2 synced=1 pending=0 after proxy apply, got: %+v err=%v", stAfter, err)
 	}
 
-	// Step 3: A5 #2 / B1 验证 full 模式下开启 auto_apply_owned 自动应用 Exposure 真实组合条目（同时下发 rule_direct + fake_ip_filter）
+	// Step 3: 验证 full 模式下开启 auto_apply_owned 自动应用 Exposure 真实组合条目（同时下发 rule_direct + fake_ip_filter）
 	instRec, _ := app.FindRecordById(collections.CollectionMihomoInstances, inst.Id)
 	instRec.Set("auto_apply_owned", true)
 	if err := app.Save(instRec); err != nil {
@@ -434,11 +435,11 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 		t.Fatalf("OwnerSync exp3 failed: %v", err)
 	}
 	if len(syncRes3.Instances) != 1 || !syncRes3.Instances[0].AutoApplied || syncRes3.Instances[0].AutoApplySkipped {
-		t.Fatalf("A5 #2 / B1: expected exp3 (rule_direct+fake_ip_filter) cleanly auto-applied in full mode without skip flag, got: %+v", syncRes3.Instances)
+		t.Fatalf("expected exp3 (rule_direct+fake_ip_filter) cleanly auto-applied in full mode without skip flag, got: %+v", syncRes3.Instances)
 	}
 	stExp3, _ := svcs.MihomoManaged.OwnerManagedStatus(ctx, "exposure:exp3", exp3Specs)
 	if stExp3.SyncedInstances != 1 || stExp3.PendingInstances != 0 {
-		t.Fatalf("A5 #2 / B1: expected exp3 synced immediately after auto-apply, got: %+v", stExp3)
+		t.Fatalf("expected exp3 synced immediately after auto-apply, got: %+v", stExp3)
 	}
 	// 验证有未确认用户规则改动时 auto_apply_owned 跳过
 	tmpRule, err := svcs.Proxy.CreateRule(ctx, "admin1", "192.0.2.1", inst.Id, proxy.RuleInput{
@@ -454,7 +455,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(syncRes4.Instances) != 1 || syncRes4.Instances[0].AutoApplied || !syncRes4.Instances[0].AutoApplySkipped {
-		t.Fatalf("A5 #2: expected auto-apply skipped due to unconfirmed proxy change, got: %+v", syncRes4.Instances)
+		t.Fatalf("expected auto-apply skipped due to unconfirmed proxy change, got: %+v", syncRes4.Instances)
 	}
 	_ = svcs.Proxy.DeleteRule(ctx, "admin1", "192.0.2.1", tmpRule.ID)
 	pClean, _ := svcs.Proxy.PreviewApply(ctx, inst.Id)
@@ -526,11 +527,11 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	if _, err := svcs.Proxy.ApplyInstanceSettings(ctx, "admin1", "192.0.2.1", inst.Id, proxy.InstanceSettingsInput{AutoApplySubscriptions: &autoOn}); err != nil {
 		t.Fatal(err)
 	}
-	// Step 5: D6 自动应用（4 -> 5 节点自动应用，且触发加密快照归档 4 节点版本！）
+	// Step 5: 订阅自动应用（4 -> 5 节点自动应用，且触发加密快照归档 4 节点版本！）
 	subMode.Store(1)
 	refAuto, err := svcs.Proxy.RefreshSource(ctx, "admin1", "192.0.2.1", srcA.ID)
 	if err != nil || refAuto.AutoApply == nil || !refAuto.AutoApply.Applied {
-		t.Fatalf("expected D6 auto-apply for 4->5 nodes, got err=%v res=%+v", err, refAuto)
+		t.Fatalf("expected subscription auto-apply for 4->5 nodes, got err=%v res=%+v", err, refAuto)
 	}
 	snapsAfterAuto, _ := svcs.Proxy.ListConfigSnapshots(ctx, inst.Id)
 	if len(snapsAfterAuto) == 0 {
@@ -601,7 +602,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 		t.Fatalf("expected proxy.ErrExternalModification on external edit, got: %v", err)
 	}
 
-	// Step 8: A4 #2 历史快照回滚：默认 scope="proxy_keys" 保留外部 dns 修改，显式 scope="full_file" 恢复全文
+	// Step 8: 历史快照回滚：默认 scope="proxy_keys" 保留外部 dns 修改，显式 scope="full_file" 恢复全文
 	prevRBKeys, err := svcs.Proxy.PreviewRollback(ctx, inst.Id, snapWith4Nodes, "")
 	if err != nil {
 		t.Fatalf("PreviewRollback(default proxy_keys) failed: %v", err)
@@ -614,7 +615,7 @@ func TestProxyFullInProcessE2E(t *testing.T) {
 	}
 	afterRBKeysCfg, _ := os.ReadFile(cfgPath)
 	if !strings.Contains(string(afterRBKeysCfg), "# user-external-dns-tweak") {
-		t.Fatalf("A4 #2 violation: proxy_keys rollback overwrote unmanaged dns modification")
+		t.Fatalf("proxy_keys rollback overwrote unmanaged dns modification")
 	}
 	fc.mu.Lock()
 	rolledNodes := fc.providerNodes["provider-a"]

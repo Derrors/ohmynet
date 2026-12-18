@@ -55,7 +55,15 @@ type IssueRequest struct {
 
 func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr error) {
 	issueMu := s.issueLockForCert(certID)
-	issueMu.Lock()
+	if !issueMu.TryLock() {
+		s.hookMu.RLock()
+		contendedFn := s.onIssueLockContendedHook
+		s.hookMu.RUnlock()
+		if contendedFn != nil {
+			contendedFn(certID)
+		}
+		issueMu.Lock()
+	}
 	defer issueMu.Unlock()
 	defer func() {
 		// 若签发失败（非跳过），在仍持有签发锁时执行一次受管导出残留恢复：
@@ -188,7 +196,7 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 	}
 
 	// Phase 3（持记录锁重读最新记录）：防止覆盖签发期间对 export_dir/deploy_ingress 的修改，并在证书已被删除时避免写入孤儿私钥。
-	// R2 裁定：比较 domains、key_type、account 三个字段，签发期间任一字段被改过时不把状态写成 valid，而是保持 pending。
+	// 比较 domains、key_type、account 三个字段，签发期间任一字段被改过时不把状态写成 valid，而是保持 pending。
 	recMu.Lock()
 	freshRec, err := s.findCertRecord(certID)
 	if err != nil {
@@ -227,7 +235,7 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 	freshRec.Set("fail_count", 0)
 	freshRec.Set("next_attempt_at", "")
 	if err := s.app.Save(freshRec); err != nil {
-		// 写库失败，清理本次未引用的新私钥，并恢复状态避免一直停在 renewing（S8）
+		// 写库失败，清理本次未引用的新私钥，并恢复状态避免一直停在 renewing
 		_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", newKeyMeta.ID)
 		recMu.Unlock()
 		s.recordIssueFailureByID(certID, now, fmt.Errorf("persist issued certificate: %w", err))
@@ -237,7 +245,7 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 	exportDir := strings.TrimSpace(freshRec.GetString("export_dir"))
 	recMu.Unlock()
 
-	// 写库成功后清理旧私钥（freshRec 已指向 newKeyMeta.ID，不会触发 S13 引用拦截）
+	// 写库成功后清理旧私钥（freshRec 已指向 newKeyMeta.ID，不会触发密钥引用拦截）
 	if oldKeyID != "" && oldKeyID != newKeyMeta.ID {
 		_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", oldKeyID)
 	}
@@ -372,14 +380,14 @@ func (s *Service) CleanupAllPendingTXT(ctx context.Context) int {
 	return s.cleanupPendingTXTBefore(ctx, time.Time{})
 }
 
-// CleanupStartupPendingTXT 供进程启动时补清上次异常中断残留的 TXT 记录（M3a review-3 建议 2）：
+// CleanupStartupPendingTXT 供进程启动时补清上次异常中断残留的 TXT 记录：
 // 1. 仅清理创建时间早于进程启动时刻 cutoff 的记录，防止启动 goroutine 与首个并发签发请求竞态；
 // 2. 对每张关联证书先 TryLock 签发锁，锁被占用说明正在签发中，直接跳过。
 func (s *Service) CleanupStartupPendingTXT(ctx context.Context, cutoff time.Time) int {
 	return s.cleanupPendingTXTBefore(ctx, cutoff)
 }
 
-// CleanupStalePendingTXT 供 12 小时定时巡检调用（R1）：
+// CleanupStalePendingTXT 供 12 小时定时巡检调用：
 // 1. 仅清理创建时间早于 propagationTimeout + 5 分钟的陈旧记录；
 // 2. 对每张关联证书先 TryLock 签发锁，锁被占用说明正在签发中，直接跳过，绝不误删进行中的 DNS-01 挑战 TXT。
 func (s *Service) CleanupStalePendingTXT(ctx context.Context) int {
@@ -564,7 +572,7 @@ func (s *Service) recordIssueFailureByID(certID string, now time.Time, issueErr 
 	rec.Set("next_attempt_at", nextAt)
 	rec.Set("last_error", truncateError(issueErr.Error(), 2048))
 
-	// R2 裁定：
+	// 状态收敛规则：
 	// - 若现有证书仍在有效期内且叶子证书 SAN 完整覆盖当前配置的全部 domains（例如续签或仅改 key_type/account 失败），保持 valid；
 	// - 若现有证书有效但不覆盖修改后的 domains，保持 pending，绝不得写回 valid；
 	// - 若已过期置为 expired；从未签发成功过置为 failed。

@@ -207,14 +207,9 @@ func (s *WSServer) SetIngressToken(token string) {
 	s.guard.SetIngressToken(token)
 }
 
-// SetKeepalive 配置服务端 WebSocket Ping 间隔与 Pong 超时时间。
-func (s *WSServer) SetKeepalive(pingInterval, pongTimeout time.Duration) {
-	s.guard.SetWSKeepalive(pingInterval, pongTimeout)
-}
-
-// SetAfterAcceptHook 仅供测试在 websocket.Accept 完成、连接尚未登记前注入确定性同步点。
-func (s *WSServer) SetAfterAcceptHook(fn func(userID string)) {
-	s.guard.SetAfterAcceptHook(fn)
+// GuardForTest 仅供跨包测试访问底层 streamguard 实例以注入确定性同步点。
+func (s *WSServer) GuardForTest() *streamguard.Guard {
+	return s.guard
 }
 
 // IssueTicket 为已登录用户签发 30 秒有效、绑定当前 tokenKey 的一次性 WebSocket 握手票据。

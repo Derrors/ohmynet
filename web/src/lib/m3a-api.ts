@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
 import { APIError, request as m3aRequest } from "./http-client";
 
-// ---------- Shared Structured Warnings (M3a M13) ----------
+// ---------- Shared Structured Warnings ----------
 
 export interface WarningItem {
   code: string;
@@ -84,7 +84,7 @@ export function formatReconcileError(
   };
 }
 
-// ---------- Mihomo Managed Config Types (M3a §2) ----------
+// ---------- Mihomo Managed Config Types ----------
 
 export type ManagedEntryKind =
   | "rule_direct"
@@ -216,7 +216,7 @@ export interface ReconcileExecutionResult {
   error?: string;
 }
 
-// ---------- ACME Types (M3a §3) ----------
+// ---------- ACME Types ----------
 
 export type ACMECAType = "letsencrypt" | "letsencrypt_staging" | "custom";
 export type ACMEKeyType = "ec256" | "ec384" | "rsa2048" | "rsa4096";
@@ -306,7 +306,7 @@ export interface CertificateDeleteResponse {
   warnings?: WarningItem[];
 }
 
-// ---------- Ingress Types (M3a §4) ----------
+// ---------- Ingress Types ----------
 
 export type IngressAccessMode = "public" | "basic_auth" | "lan_only";
 export type IngressCertStatus = "valid" | "expiring" | "missing" | "expired";

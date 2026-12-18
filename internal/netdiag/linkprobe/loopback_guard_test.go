@@ -4,9 +4,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Derrors/ohmynet/internal/netx"
+	"github.com/Derrors/ohmynet/internal/testutil/netxguard"
 )
 
 func TestMain(m *testing.M) {
-	os.Exit(netx.RunWithLoopbackDialGuardForTest(m, "internal/netdiag/linkprobe"))
+	os.Exit(netxguard.RunWithLoopbackDialGuardForTest(m, "internal/netdiag/linkprobe"))
 }

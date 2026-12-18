@@ -35,7 +35,7 @@ func buildTestZip(t *testing.T, entries map[string]string) []byte {
 	return buf.Bytes()
 }
 
-// TestImportPreviewNeverEchoesSecretsAndStripsPoduxSuffix 覆盖 M3b §6、Q2、Q3。
+// TestImportPreviewNeverEchoesSecretsAndStripsPoduxSuffix 覆盖导入预览脱敏、podux 后缀剥离与凭据提取。
 func TestImportPreviewNeverEchoesSecretsAndStripsPoduxSuffix(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
@@ -222,8 +222,8 @@ bindPort = 6101
 	}
 }
 
-// TestImportQ1UnsupportedAutoDisabled 验证 M3b Q1 & §6 不支持项导入自动禁用。
-func TestImportQ1UnsupportedAutoDisabled(t *testing.T) {
+// TestImportUnsupportedFeaturesAutoDisabled 验证不支持项在导入时自动禁用。
+func TestImportUnsupportedFeaturesAutoDisabled(t *testing.T) {
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -495,14 +495,14 @@ func TestImportZipSecurityAndExportImportRoundTrip(t *testing.T) {
 	checkSecret("visitor.secret_key", impVisitors[0].SecretKey, visSKVal)
 }
 
-// TestImportPlaintextSecretGuardAndZipPrivateKeyRejection 回归 review-1 B4、B5：
-//   - B4：导入路径对 server/proxy/visitor 走与 API 相同的明文凭据守卫（metadatas.token、oidc additionalEndpointParams、
+// TestImportPlaintextSecretGuardAndZipPrivateKeyRejection 回归：
+//   - 导入路径对 server/proxy/visitor 走与 API 相同的明文凭据守卫（metadatas.token、oidc additionalEndpointParams、
 //     requestHeaders.set.Authorization、plugin.requestHeaders.set.X-Api-Token），不通过的对象不导入且在预览标明原因，绝不回显哨兵；
-//   - B5：zip 中 certFile / trustedCaFile / plugin.crtPath 指向私钥文件时被拒绝入库，且 DTO 与脱敏导出纵深脱敏私钥 PEM。
+//   - zip 中 certFile / trustedCaFile / plugin.crtPath 指向私钥文件时被拒绝入库，且 DTO 与脱敏导出纵深脱敏私钥 PEM。
 func TestImportPlaintextSecretGuardAndZipPrivateKeyRejection(t *testing.T) {
 	const sentinel = "IMPORT-GUARD-SENTINEL-999"
 
-	t.Run("B4 server metadatas.token rejected in preview and confirm without sentinel leak", func(t *testing.T) {
+	t.Run("server metadatas.token rejected in preview and confirm without sentinel leak", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		src := `
@@ -522,24 +522,24 @@ token = "abc"
 		}
 		pvJSON, _ := json.Marshal(pv)
 		if strings.Contains(string(pvJSON), sentinel) {
-			t.Fatalf("B4: preview leaked sentinel: %s", string(pvJSON))
+			t.Fatalf("preview leaked sentinel: %s", string(pvJSON))
 		}
 		if !pv.Server.WillReject || len(pv.Server.RejectReasons) == 0 {
-			t.Fatalf("B4: expected server marked WillReject in preview, got %+v", pv.Server)
+			t.Fatalf("expected server marked WillReject in preview, got %+v", pv.Server)
 		}
 		_, err = env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(src), "frpc.toml", tunnel.ImportConfirmOptions{})
 		if err == nil {
-			t.Fatalf("B4: expected confirm to reject server with plaintext metadatas.token")
+			t.Fatalf("expected confirm to reject server with plaintext metadatas.token")
 		}
 		if strings.Contains(err.Error(), sentinel) {
-			t.Fatalf("B4: confirm error leaked sentinel: %v", err)
+			t.Fatalf("confirm error leaked sentinel: %v", err)
 		}
 		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
-			t.Fatalf("B4: rejected server must not be saved to DB, got %d", len(recs))
+			t.Fatalf("rejected server must not be saved to DB, got %d", len(recs))
 		}
 	})
 
-	t.Run("B4 OIDC additionalEndpointParams secrets rejected", func(t *testing.T) {
+	t.Run("OIDC additionalEndpointParams secrets rejected", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		src := `
@@ -561,18 +561,18 @@ api_secret = "` + sentinel + `-APISEC"
 			t.Fatal(err)
 		}
 		if !pv.Server.WillReject {
-			t.Fatalf("B4: expected OIDC server with plaintext additionalEndpointParams marked WillReject")
+			t.Fatalf("expected OIDC server with plaintext additionalEndpointParams marked WillReject")
 		}
 		_, err = env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(src), "frpc.toml", tunnel.ImportConfirmOptions{})
 		if err == nil || strings.Contains(err.Error(), sentinel) {
-			t.Fatalf("B4: expected clean rejection without sentinel, got %v", err)
+			t.Fatalf("expected clean rejection without sentinel, got %v", err)
 		}
 		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
-			t.Fatalf("B4: expected 0 server records in DB, got %d", len(recs))
+			t.Fatalf("expected 0 server records in DB, got %d", len(recs))
 		}
 	})
 
-	t.Run("B4 valid server imports clean proxy while rejecting proxies with nested plaintext headers", func(t *testing.T) {
+	t.Run("valid server imports clean proxy while rejecting proxies with nested plaintext headers", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		src := `
@@ -613,30 +613,30 @@ localAddr = "127.0.0.1:443"
 		}
 		pvJSON, _ := json.Marshal(pv)
 		if strings.Contains(string(pvJSON), sentinel) {
-			t.Fatalf("B4: preview leaked sentinel")
+			t.Fatalf("preview leaked sentinel")
 		}
 		if pv.Proxies[0].WillReject || !pv.Proxies[1].WillReject || !pv.Proxies[2].WillReject {
-			t.Fatalf("B4: unexpected preview reject flags: %+v", pv.Proxies)
+			t.Fatalf("unexpected preview reject flags: %+v", pv.Proxies)
 		}
 		res, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(src), "frpc.toml", tunnel.ImportConfirmOptions{})
 		if err != nil {
 			t.Fatalf("confirm with clean server + rejected proxies failed: %v", err)
 		}
 		if res.ProxiesCreated != 1 || res.ProxiesRejected != 2 {
-			t.Fatalf("B4: expected 1 created and 2 rejected proxies, got %+v", res)
+			t.Fatalf("expected 1 created and 2 rejected proxies, got %+v", res)
 		}
 		pRecs, _ := env.app.FindAllRecords(collections.CollectionFRPProxies)
 		if len(pRecs) != 1 || pRecs[0].GetString("name") != "clean-tcp" {
-			t.Fatalf("B4: expected only clean-tcp stored, got %d records", len(pRecs))
+			t.Fatalf("expected only clean-tcp stored, got %d records", len(pRecs))
 		}
 		for _, r := range pRecs {
 			if strings.Contains(r.GetString("options")+r.GetString("plugin"), sentinel) {
-				t.Fatalf("B4: plaintext sentinel stored in DB")
+				t.Fatalf("plaintext sentinel stored in DB")
 			}
 		}
 	})
 
-	t.Run("B5 zip certFile/trustedCaFile/plugin.crtPath pointing to private key rejected and DTO/export redacts defense-in-depth", func(t *testing.T) {
+	t.Run("zip certFile/trustedCaFile/plugin.crtPath pointing to private key rejected and DTO/export redacts defense-in-depth", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
 		keyPEM := "-----BEGIN PRIVATE KEY-----\n" + sentinel + "\n-----END PRIVATE KEY-----"
@@ -660,13 +660,13 @@ crtPath = "certs/key.pem"
 			t.Fatal(err)
 		}
 		if !pv.Server.WillReject || !pv.Proxies[0].WillReject {
-			t.Fatalf("B5: expected server and proxy marked WillReject for private key in cert files, got srv=%+v prx=%+v", pv.Server, pv.Proxies[0])
+			t.Fatalf("expected server and proxy marked WillReject for private key in cert files, got srv=%+v prx=%+v", pv.Server, pv.Proxies[0])
 		}
 		if _, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", zb, "x.zip", tunnel.ImportConfirmOptions{}); err == nil {
-			t.Fatalf("B5: expected confirm to reject zip with private key in certFile/trustedCaFile")
+			t.Fatalf("expected confirm to reject zip with private key in certFile/trustedCaFile")
 		}
 		if recs, _ := env.app.FindAllRecords(collections.CollectionFRPServers); len(recs) != 0 {
-			t.Fatalf("B5: rejected zip server must not be stored in DB")
+			t.Fatalf("rejected zip server must not be stored in DB")
 		}
 
 		// 纵深防御：即使历史 DB 中被直接写入私钥到公开列，GetServer / ListProxies / 非含凭据导出也必须脱敏为 <redacted>
@@ -694,12 +694,12 @@ crtPath = "certs/key.pem"
 
 		gotSrv, _ := env.tunnelSvc.GetServer(ctx, srv.ID)
 		if strings.Contains(gotSrv.TLSTrustedCA, sentinel) || gotSrv.TLSTrustedCA != frpengine.RedactedValue {
-			t.Fatalf("B5 defense: GetServer leaked private key in TLSTrustedCA: %q", gotSrv.TLSTrustedCA)
+			t.Fatalf("TLS PEM defense: GetServer leaked private key in TLSTrustedCA: %q", gotSrv.TLSTrustedCA)
 		}
 		gotProxies, _ := env.tunnelSvc.ListProxies(ctx, srv.ID)
 		pb, _ := json.Marshal(gotProxies)
 		if strings.Contains(string(pb), sentinel) {
-			t.Fatalf("B5 defense: ListProxies leaked private key: %s", string(pb))
+			t.Fatalf("TLS PEM defense: ListProxies leaked private key: %s", string(pb))
 		}
 		expOut, err := env.tunnelSvc.ExportServerToml(ctx, "viewer", "127.0.0.1", srv.ID, false)
 		if err != nil {
@@ -707,21 +707,21 @@ crtPath = "certs/key.pem"
 		}
 		eb, _ := json.Marshal(expOut)
 		if strings.Contains(string(eb), sentinel) {
-			t.Fatalf("B5 defense: redacted export leaked private key: %s", string(eb))
+			t.Fatalf("TLS PEM defense: redacted export leaked private key: %s", string(eb))
 		}
 	})
 }
 
-// TestImportZipSymlinkM1CaseM7SuffixQ5TLSS7Skip 回归 review-1 M1、M2、M7、Q5 #4、S7：
-//   - M1：导入中 plugin.LocalAddr 大小写变体域名必须自动禁用并标注原因；
-//   - M2：zip 中符号链接条目（fs.ModeSymlink）必须被拒绝；
-//   - M7：混合命名（如 ssh-homeassistant01 与 ssh）不得误剥离 podux 后缀；
-//   - Q5 #4：开启 TLS 但无 CA 时导入设为禁用且 tls_insecure_skip_verify=false，预览注明原因；
-//   - S7：skip 模式仅名称+地址+端口全相同时才复用，名称冲突但地址不同时报错拒绝。
-func TestImportZipSymlinkM1CaseM7SuffixQ5TLSS7Skip(t *testing.T) {
+// TestImportZipSymlinkCaseSuffixTLSAndSkipConflict 验证：
+//   - 导入中 plugin.LocalAddr 大小写变体域名必须自动禁用并标注原因；
+//   - zip 中符号链接条目（fs.ModeSymlink）必须被拒绝；
+//   - 混合命名（如 ssh-homeassistant01 与 ssh）不得误剥离 podux 后缀；
+//   - 开启 TLS 但无 CA 时导入设为禁用且 tls_insecure_skip_verify=false，预览注明原因；
+//   - skip 模式仅名称+地址+端口全相同时才复用，名称冲突但地址不同时报错拒绝。
+func TestImportZipSymlinkCaseSuffixTLSAndSkipConflict(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("M2 zip symlink entry rejected", func(t *testing.T) {
+	t.Run("zip symlink entry rejected", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
@@ -733,11 +733,11 @@ func TestImportZipSymlinkM1CaseM7SuffixQ5TLSS7Skip(t *testing.T) {
 		_, _ = w2.Write([]byte("/etc/passwd"))
 		_ = zw.Close()
 		if _, err := env.tunnelSvc.PreviewPoduxImport(ctx, buf.Bytes(), "symlink.zip"); err == nil {
-			t.Fatalf("M2: expected zip symlink entry rejected")
+			t.Fatalf("expected zip symlink entry rejected")
 		}
 	})
 
-	t.Run("M1 import plugin LocalAddr case variant auto-disabled", func(t *testing.T) {
+	t.Run("import plugin LocalAddr case variant auto-disabled", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		src := `
 serverAddr = "198.51.100.10"
@@ -756,18 +756,18 @@ LocalAddr = "internal.example.com:443"
 			t.Fatal(err)
 		}
 		if len(pv.Proxies) != 1 || !pv.Proxies[0].WillDisable {
-			t.Fatalf("M1: expected proxy with LocalAddr domain to be auto-disabled in preview, got %+v", pv.Proxies)
+			t.Fatalf("expected proxy with LocalAddr domain to be auto-disabled in preview, got %+v", pv.Proxies)
 		}
 		res, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(src), "frpc.toml", tunnel.ImportConfirmOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if res.ProxiesDisabled != 1 {
-			t.Fatalf("M1: expected 1 disabled proxy on confirm, got %+v", res)
+			t.Fatalf("expected 1 disabled proxy on confirm, got %+v", res)
 		}
 	})
 
-	t.Run("M7 mixed names never falsely strip podux suffix", func(t *testing.T) {
+	t.Run("mixed names never falsely strip podux suffix", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		src := `
 serverAddr = "198.51.100.10"
@@ -786,10 +786,10 @@ remotePort = 6001
 `
 		pv, err := env.tunnelSvc.PreviewPoduxImport(ctx, []byte(src), "frpc.toml")
 		if err != nil {
-			t.Fatalf("M7: mixed names should preview cleanly without false duplicate conflict, got %v", err)
+			t.Fatalf("mixed names should preview cleanly without false duplicate conflict, got %v", err)
 		}
 		if len(pv.Proxies) != 2 || pv.Proxies[0].Name != "ssh-homeassistant01" || pv.Proxies[1].Name != "ssh" {
-			t.Fatalf("M7: expected original names preserved, got %+v", pv.Proxies)
+			t.Fatalf("expected original names preserved, got %+v", pv.Proxies)
 		}
 		hasKeptWarn := false
 		for _, w := range pv.Warnings {
@@ -798,11 +798,11 @@ remotePort = 6001
 			}
 		}
 		if !hasKeptWarn {
-			t.Fatalf("M7: expected WarnPoduxSuffixKept warning in preview, got %+v", pv.Warnings)
+			t.Fatalf("expected WarnPoduxSuffixKept warning in preview, got %+v", pv.Warnings)
 		}
 	})
 
-	t.Run("Q5 #4 import TLS enabled without CA disables server and keeps tls_insecure_skip_verify false", func(t *testing.T) {
+	t.Run("#4 import TLS enabled without CA disables server and keeps tls_insecure_skip_verify false", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		src := "serverAddr = \"198.51.100.10\"\nserverPort = 7000\n" // frp 默认 TLS enable=true 且无 CA
 		pv, err := env.tunnelSvc.PreviewPoduxImport(ctx, []byte(src), "frpc.toml")
@@ -810,7 +810,7 @@ remotePort = 6001
 			t.Fatal(err)
 		}
 		if !pv.Server.WillDisable {
-			t.Fatalf("Q5 #4: expected TLS-without-CA server marked WillDisable in preview")
+			t.Fatalf("expected TLS-without-CA server marked WillDisable in preview")
 		}
 		hasCAMissingWarn := false
 		for _, w := range pv.Warnings {
@@ -819,7 +819,7 @@ remotePort = 6001
 			}
 		}
 		if !hasCAMissingWarn {
-			t.Fatalf("Q5 #4: expected WarnTLSCAMissing warning, got %+v", pv.Warnings)
+			t.Fatalf("expected WarnTLSCAMissing warning, got %+v", pv.Warnings)
 		}
 		res, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(src), "frpc.toml", tunnel.ImportConfirmOptions{AutoStart: true})
 		if err != nil {
@@ -827,11 +827,11 @@ remotePort = 6001
 		}
 		got, _ := env.tunnelSvc.GetServer(ctx, res.ServerID)
 		if got.Enabled || got.AutoStart || got.TLSInsecureSkipVerify {
-			t.Fatalf("Q5 #4: expected disabled, auto_start=false, tls_insecure_skip_verify=false, got %+v", got)
+			t.Fatalf("expected disabled, auto_start=false, tls_insecure_skip_verify=false, got %+v", got)
 		}
 	})
 
-	t.Run("S7 skip mode rejects name conflict with different address/port", func(t *testing.T) {
+	t.Run("skip mode rejects name conflict with different address/port", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		base := "serverAddr = \"198.51.100.10\"\nserverPort = 7000\n[transport.tls]\nenable = false\n"
 		if _, err := env.tunnelSvc.ConfirmPoduxImport(ctx, "admin", "127.0.0.1", []byte(base), "a.toml", tunnel.ImportConfirmOptions{
@@ -844,7 +844,7 @@ remotePort = 6001
 			ConflictMode:       tunnel.ConflictSkip,
 			ServerNameOverride: "edge-vps",
 		}); !errors.Is(err, tunnel.ErrConflict) {
-			t.Fatalf("S7: expected ErrConflict when skip mode matches name only with different addr/port, got %v", err)
+			t.Fatalf("expected ErrConflict when skip mode matches name only with different addr/port, got %v", err)
 		}
 	})
 }

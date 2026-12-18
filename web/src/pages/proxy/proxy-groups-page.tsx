@@ -164,7 +164,7 @@ export function ProxyGroupsPage() {
         .map((s) => s.trim())
         .filter(Boolean);
 
-      // 仅发送 §4.4 白名单选项字段
+      // 仅发送允许的白名单选项字段
       const options: Record<string, unknown> = {};
       if (form.optUrl.trim()) options.url = form.optUrl.trim();
       if (form.optInterval.trim()) {
@@ -621,7 +621,7 @@ export function ProxyGroupsPage() {
               />
             </div>
 
-            {/* 白名单选项 (§4.4) */}
+            {/* 白名单选项 */}
             <Card className="bg-muted/20">
               <CardHeader className="py-2.5 px-3">
                 <CardTitle className="text-xs">

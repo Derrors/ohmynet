@@ -16,9 +16,9 @@ import (
 	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 )
 
-// TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy 覆盖 M5 §7 #5 / C3 / §3.2：
+// TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy 覆盖：
 //  1. 总开关默认关闭，关闭时不发送任何报文；
-//  2. 设置 active_interval_sec < 60s 被拒绝（D5 硬下限）；
+//  2. 设置 active_interval_sec < 60s 被拒绝（主动查询间隔硬下限）；
 //  3. 可注入时钟下，主动查询（mDNS+SSDP）每分钟最多 1 次；
 //  4. 单个来源报错不阻断其余来源；
 //  5. 每轮 debug 汇总日志绝不含任何 MAC 或 IP 明细。
@@ -87,7 +87,7 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 	// 1. 默认总开关为关闭
 	st := svc.GetDiscoverySettings()
 	if st.Enabled {
-		t.Fatalf("C3 violation: discovery master switch must default to false")
+		t.Fatalf("discovery master switch must default to false")
 	}
 	if _, err := svc.RunDiscoveryTick(ctx, true); !errors.Is(err, device.ErrDiscoveryDisabled) {
 		t.Fatalf("expected ErrDiscoveryDisabled when disabled, got %v", err)
@@ -96,12 +96,12 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 		t.Fatalf("expected 0 packets/calls when master switch is off")
 	}
 
-	// 2. D5 硬下限：active_interval_sec < 60 被拒绝
+	// 2. 主动查询间隔硬下限：active_interval_sec < 60 被拒绝
 	badSt := st
 	badSt.Enabled = true
 	badSt.ActiveIntervalSec = 30
 	if _, err := svc.UpdateDiscoverySettings(ctx, "admin1", "192.0.2.1", badSt); !errors.Is(err, device.ErrInvalidInput) {
-		t.Fatalf("D5 violation: expected error for active_interval_sec=30, got %v", err)
+		t.Fatalf("expected error for active_interval_sec=30, got %v", err)
 	}
 
 	// 开启发现（active_interval_sec=300）
@@ -126,17 +126,17 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 		t.Fatalf("expected mdns=1 ssdp=1, got %d/%d", mdnsCalls.Load(), ssdpCalls.Load())
 	}
 
-	// 4. 30 秒后再次手动触发：D5 拦截主动查询（mDNS/SSDP 计数仍为 1），neighbor 仍正常运行
+	// 4. 30 秒后再次手动触发：频率保护拦截主动查询（mDNS/SSDP 计数仍为 1），neighbor 仍正常运行
 	advance(30 * time.Second)
 	sum2, err := svc.RunDiscoveryTick(ctx, true)
 	if err != nil {
 		t.Fatalf("RunDiscoveryTick 2: %v", err)
 	}
 	if sum2.ActiveQueried || !sum2.ActiveRateLimited {
-		t.Fatalf("D5: expected second run within 60s to rate-limit active queries, got %+v", sum2)
+		t.Fatalf("expected second run within 60s to rate-limit active queries, got %+v", sum2)
 	}
 	if mdnsCalls.Load() != 1 || ssdpCalls.Load() != 1 || neighborCalls.Load() != 2 {
-		t.Fatalf("D5: active calls must stay 1, neighbor=2, got mdns=%d ssdp=%d neigh=%d",
+		t.Fatalf("active calls must stay 1, neighbor=2, got mdns=%d ssdp=%d neigh=%d",
 			mdnsCalls.Load(), ssdpCalls.Load(), neighborCalls.Load())
 	}
 
@@ -150,10 +150,10 @@ func TestDiscoveryRateLimitMasterSwitchFaultIsolationAndLogPrivacy(t *testing.T)
 		t.Fatalf("expected active query allowed after 65s, sum=%+v mdns=%d ssdp=%d", sum3, mdnsCalls.Load(), ssdpCalls.Load())
 	}
 
-	// 6. 验证每轮汇总 debug 日志不含任何 MAC 或 IP 明细（§3.2）
+	// 6. 验证每轮汇总 debug 日志不含任何 MAC 或 IP 明细
 	logs := logBuf.String()
 	if strings.Contains(logs, sentinelMAC) || strings.Contains(logs, sentinelIP) {
-		t.Fatalf("§3.2 violation: discovery summary debug log leaked MAC or IP:\n%s", logs)
+		t.Fatalf("discovery summary debug log leaked MAC or IP:\n%s", logs)
 	}
 }
 
@@ -161,7 +161,7 @@ func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 	t.Parallel()
 	env := setupDeviceTestEnv(t)
 
-	// S4：viewer 不可读写发现设置、状态（含网卡名与错误明细）或触发发现
+	// viewer 不可读写发现设置、状态（含网卡名与错误明细）或触发发现
 	if r := env.doReq(http.MethodGet, "/api/devices/discovery/settings", env.viewerTok, ""); r.Code != http.StatusForbidden {
 		t.Fatalf("viewer GET discovery settings expected 403, got %d", r.Code)
 	}
@@ -172,7 +172,7 @@ func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 		t.Fatalf("viewer POST discovery run expected 403, got %d", r.Code)
 	}
 	if r := env.doReq(http.MethodGet, "/api/devices/discovery/status", env.viewerTok, ""); r.Code != http.StatusForbidden {
-		t.Fatalf("viewer GET discovery status expected 403 (S4), got %d %s", r.Code, r.Body.String())
+		t.Fatalf("viewer GET discovery status expected 403, got %d %s", r.Code, r.Body.String())
 	}
 
 	// admin 可读写设置与状态

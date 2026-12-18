@@ -663,7 +663,7 @@ func readImportRequest(e *core.RequestEvent) ([]byte, string, ImportConfirmOptio
 		return data, filename, opts, nil
 	}
 
-	// JSON 载荷（适用于直接粘贴 frpc.toml 文本；M3：使用与 BodyLimit 一致的上限，超限明确报体积超限而非 invalid JSON）
+	// JSON 载荷（适用于直接粘贴 frpc.toml 文本；使用与 BodyLimit 一致的上限，超限明确报体积超限而非 invalid JSON）
 	body, err := io.ReadAll(io.LimitReader(e.Request.Body, maxRequestBodyBytes+1))
 	if err != nil {
 		var maxErr *http.MaxBytesError

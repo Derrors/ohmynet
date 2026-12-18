@@ -472,7 +472,7 @@ func TestRepositoryFullDimensionsAndRuleChainFlowDAG(t *testing.T) {
 	}
 }
 
-// TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow 验证 M9（全量 /ips 展开短链）与 S8（NFKC 规则流向标签规范化）。
+// TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow 验证全量 /ips 展开短链与 NFKC 规则流向标签规范化。
 func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
 	ctx := context.Background()
 	db, err := storage.Open(":memory:")
@@ -481,7 +481,7 @@ func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
 	}
 	defer db.Close()
 
-	// 1. M9: ip_stats 存的是短链 "NodeUS" + rule "Proxy"，rule_chain_traffic 中存有完整链 "NodeUS > AutoUS > Proxy"。
+	// 1. ip_stats 存的是短链 "NodeUS" + rule "Proxy"，rule_chain_traffic 中存有完整链 "NodeUS > AutoUS > Proxy"。
 	if _, err := db.WriteDB().Exec(`
 		INSERT INTO ip_stats (instance_id, ip, domains, total_upload, total_download, total_connections, last_seen, chains, rules)
 		VALUES ('inst-1', '203.0.113.42', 'app.example.com', 100, 2000, 3, '2026-12-10T00:00:00Z', 'NodeUS', 'Proxy')
@@ -504,7 +504,7 @@ func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
 		t.Fatalf("expected all-time /ips to expand short chain to full chain, got %v", page.Data[0].Chains)
 	}
 
-	// 2. S8: 全角字符 "Ｐｒｏｘｙ" 经 NFKC 规范化后与 "Proxy" 等价，建图时不应重复拆成两个节点。
+	// 2. 全角字符 "Ｐｒｏｘｙ" 经 NFKC 规范化后与 "Proxy" 等价，建图时不应重复拆成两个节点。
 	if _, err := db.WriteDB().Exec(`
 		INSERT INTO rule_chain_traffic (instance_id, rule, chain, total_upload, total_download, total_connections, last_seen)
 		VALUES ('inst-1', 'Proxy', 'NodeJP > Ｐｒｏｘｙ', 50, 500, 1, '2026-12-10T00:00:00Z')

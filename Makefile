@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo "dev")
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_TIME ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -9,7 +9,10 @@ LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
 	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test lint dev clean
+.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test test-ns-runner test-app lint lint-deadcode dev clean
+
+LINT_MODFILE ?= $(CURDIR)/tools/lint/go.mod
+DEADCODE_DIR ?= .
 
 web/node_modules: web/package.json web/pnpm-lock.yaml
 	cd web && pnpm install --frozen-lockfile
@@ -45,9 +48,57 @@ build-agent-arm64:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent-linux-arm64 ./cmd/ohmynet-agent
 
-test: web/node_modules
-	CGO_ENABLED=0 go test -count=1 ./...
+test-ns-runner:
+	CGO_ENABLED=0 go test -count=1 ./tools
+
+test-app: web/node_modules
+	@set -euo pipefail; \
+	pkgs=$$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools'); \
+	CGO_ENABLED=0 go test -count=1 $$pkgs
 	cd web && pnpm test
+
+test: test-ns-runner test-app
+
+lint-deadcode:
+	@set -euo pipefail; \
+	if ! dead=$$(cd "$(DEADCODE_DIR)" && CGO_ENABLED=0 go tool -modfile="$(LINT_MODFILE)" deadcode -test ./...); then \
+		exit 1; \
+	fi; \
+	if [ -n "$$dead" ]; then \
+		echo "The following Go functions are unreachable (deadcode -test ./...):"; \
+		echo "$$dead"; \
+		exit 1; \
+	fi
+	@set -euo pipefail; \
+	allowed=$$(printf '%s\n' \
+		'internal/agentd/state.go: unreachable func: StateStore.RotateFRPSCACertForTest' \
+		'internal/netx/dial_guard.go: unreachable func: SetOutboundDialGuardForTest' \
+		'internal/traffic/importer/importer.go: unreachable func: SetStageHooksForTest'); \
+	if ! dead_prod=$$(cd "$(DEADCODE_DIR)" && CGO_ENABLED=0 go tool -modfile="$(LINT_MODFILE)" deadcode ./...); then \
+		exit 1; \
+	fi; \
+	unexpected=""; \
+	while IFS= read -r line; do \
+		[ -z "$$line" ] && continue; \
+		norm=$$(printf '%s' "$$line" | sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/'); \
+		file=$${norm%%:*}; \
+		dir=$${file%/*}; \
+		case "$$dir" in \
+			internal/testutil/igdmock|internal/testutil/netxguard|internal/testutil/pbtest) continue ;; \
+		esac; \
+		case "$$norm" in \
+			*ForTest) ;; \
+			*) unexpected="$${unexpected}$${line}"$$'\n'; continue ;; \
+		esac; \
+		if ! printf '%s\n' "$$allowed" | grep -Fxq -- "$$norm"; then \
+			unexpected="$${unexpected}$${line}"$$'\n'; \
+		fi; \
+	done <<< "$$dead_prod"; \
+	if [ -n "$$unexpected" ]; then \
+		echo "The following Go functions are unreachable from production binaries (deadcode ./...):"; \
+		printf '%s' "$$unexpected"; \
+		exit 1; \
+	fi
 
 lint: web/node_modules
 	@set -euo pipefail; \
@@ -61,13 +112,9 @@ lint: web/node_modules
 	CGO_ENABLED=0 go -C tools/lint mod tidy -diff
 	CGO_ENABLED=0 go vet ./...
 	CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod staticcheck ./...
-	@set -euo pipefail; \
-	dead=$$(CGO_ENABLED=0 go tool -modfile=tools/lint/go.mod deadcode -test ./...); \
-	if [ -n "$$dead" ]; then \
-		echo "The following Go functions are unreachable (deadcode -test):"; \
-		echo "$$dead"; \
-		exit 1; \
-	fi
+	$(MAKE) --no-print-directory lint-deadcode
+	bash -n tools/ns-run.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tools/ns-run.sh; fi
 	CGO_ENABLED=0 go run ./tools/check-fixtures .
 	cd web && pnpm typecheck && pnpm lint
 

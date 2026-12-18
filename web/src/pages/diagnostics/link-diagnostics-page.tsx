@@ -616,7 +616,7 @@ export function LinkDiagnosticsPage() {
         </div>
       </div>
 
-      {/* Top diagnosis banner (S2: localized via code + rule + proxy_uncompared) */}
+      {/* Top diagnosis banner (localized via code + rule + proxy_uncompared) */}
       {diag && tone && (
         <Card className={cn("border", tone.border, tone.bg)}>
           <CardHeader className="pb-2">
@@ -684,7 +684,7 @@ export function LinkDiagnosticsPage() {
         </Card>
       )}
 
-      {/* ICMP host capability banner when unavailable (D6) */}
+      {/* ICMP host capability banner when unavailable */}
       {status && !icmpCap.available && (
         <div
           role="note"
@@ -970,7 +970,7 @@ export function LinkDiagnosticsPage() {
           </CardHeader>
 
           <CardContent className="space-y-6">
-            {/* M1 proxy connect_ms explanation */}
+            {/* Proxy connect_ms explanation */}
             {activeDetailPath === "proxy" && (
               <div className="rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
                 {t("linkDiag.detail.proxyConnectNote")}

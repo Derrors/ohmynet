@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// CheckUnprivilegedICMP 检测当前 Linux 内核是否允许非特权 ICMP datagram ping socket（M6a D6/A4）。
+// CheckUnprivilegedICMP 检测当前 Linux 内核是否允许非特权 ICMP datagram ping socket。
 // 严禁使用 SOCK_RAW，严禁修改 sysctl，不申请 CAP_NET_RAW。
 func CheckUnprivilegedICMP() ICMPCapability {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.IPPROTO_ICMP)
@@ -33,7 +33,7 @@ func CheckUnprivilegedICMP() ICMPCapability {
 	return ICMPCapability{Available: true}
 }
 
-// PingICMP 使用绑定物理出口源地址的 Linux 非特权 ICMP datagram socket 发送单次 Echo Request 并等待 Echo Reply（M6a D6/A4）。
+// PingICMP 使用绑定物理出口源地址的 Linux 非特权 ICMP datagram socket 发送单次 Echo Request 并等待 Echo Reply。
 // 仅走 direct 路径，绝不使用 SOCK_RAW 或修改 sysctl。
 func (m *Manager) PingICMP(ctx context.Context, targetIP netip.Addr, timeout time.Duration, checkTargetIP func(netip.Addr) error) (time.Duration, int, error) {
 	ip, err := validateICMPTarget(targetIP, checkTargetIP)

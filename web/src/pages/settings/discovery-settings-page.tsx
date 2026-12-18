@@ -81,7 +81,7 @@ export function DiscoverySettingsPage() {
     enabled: isAdmin,
   });
 
-  // M6b §5：UPnP 端口映射全局设置、受管映射与孤儿扫描
+  // UPnP 端口映射全局设置、受管映射与孤儿扫描
   const pmSettingsQuery = useQuery({
     queryKey: ["devices", "port-mapping", "settings"],
     queryFn: () => deviceApi.getPortMappingSettings(),
@@ -516,7 +516,7 @@ export function DiscoverySettingsPage() {
         </form>
       )}
 
-      {/* M6b §5 / D6：UPnP 端口映射全局设置、二次确认开关、租期与孤儿扫描 */}
+      {/* UPnP 端口映射全局设置、二次确认开关、租期与孤儿扫描 */}
       <Card data-testid="port-mapping-settings-card">
         <CardHeader>
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -730,7 +730,7 @@ export function DiscoverySettingsPage() {
         </CardContent>
       </Card>
 
-      {/* M6b D6：开启 UPnP 端口映射开关二次确认弹窗 */}
+      {/* 开启 UPnP 端口映射开关二次确认弹窗 */}
       <AlertDialog open={pmConfirmOpen} onOpenChange={setPmConfirmOpen}>
         <AlertDialogContent data-testid="port-mapping-confirm-dialog">
           <AlertDialogHeader>

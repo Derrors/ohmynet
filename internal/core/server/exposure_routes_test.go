@@ -12,12 +12,12 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
-// TestM3dExposureRoutesRBACAndFakeDebugRouteDisabled 验证 M3d 路由 RBAC、基本 CRUD 与默认禁用 fake 调试路由（A1）：
+// TestExposureRoutesRBACAndFakeDebugRouteDisabled 验证 exposure 路由 RBAC、基本 CRUD 与默认禁用 fake 调试路由：
 // - viewer 可读 GET /api/services、/api/exposures、/api/exposures/orphans；
 // - viewer 调用所有写/Plan/Apply/健康刷新/孤儿清理接口返回 403；
 // - admin 可创建/更新/删除 Service；
-// - 默认 EnableFakeDNS=false 时 /api/ddns/fake/records 与 /api/ddns/fake/fault 返回 404（A1）。
-func TestM3dExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
+// - 默认 EnableFakeDNS=false 时 /api/ddns/fake/records 与 /api/ddns/fake/fault 返回 404。
+func TestExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
 	t.Parallel()
 	app, _, mux := setupServerTestEnv(t)
 
@@ -106,7 +106,7 @@ func TestM3dExposureRoutesRBACAndFakeDebugRouteDisabled(t *testing.T) {
 		t.Fatalf("admin DELETE /api/services/%s expected 200, got %d (%s)", created.ID, delRec.Code, delRec.Body.String())
 	}
 
-	// 4. 默认 EnableFakeDNS=false 时，fake 调试接口绝不注册，返回 404（A1）
+	// 4. 默认 EnableFakeDNS=false 时，fake 调试接口绝不注册，返回 404
 	for _, ep := range []struct {
 		method string
 		path   string

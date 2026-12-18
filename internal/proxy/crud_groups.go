@@ -171,7 +171,7 @@ func (s *Service) ReorderGroups(ctx context.Context, actor, ip, instanceID strin
 	return s.reorderRecords(ctx, actor, ip, instanceID, col, "proxy.group.reorder", orderedIDs)
 }
 
-// PreviewGroupMembers 按 use + filter + exclude_filter 计算策略组实际会匹配到的节点名列表（供 UI 组预览，§8）。
+// PreviewGroupMembers 按 use + filter + exclude_filter 计算策略组实际会匹配到的节点名列表（供 UI 组预览）。
 func (s *Service) PreviewGroupMembers(ctx context.Context, instanceID string, useSources []string, filter, excludeFilter string) ([]string, error) {
 	if _, err := s.getInstance(ctx, instanceID); err != nil {
 		return nil, err

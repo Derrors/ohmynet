@@ -10,7 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// RoundTripDiffItem 描述导入后往返编译比较中发现的单条差异（值均脱敏，§6 #3）。
+// RoundTripDiffItem 描述导入后往返编译比较中发现的单条差异（值均脱敏）。
 type RoundTripDiffItem struct {
 	Kind     string `json:"kind"` // managed_comments_lost | file_provider_path_migrated | managed_rule_position | value_mismatch | missing_key | extra_key | sequence_mismatch | provider_content_mismatch
 	Path     string `json:"path"`
@@ -19,14 +19,14 @@ type RoundTripDiffItem struct {
 	Compiled string `json:"compiled,omitempty"`
 }
 
-// RoundTripResult 表示导入后编译结果与原配置文件 5 个接管键的语义往返比较结论（§6 #3）。
+// RoundTripResult 表示导入后编译结果与原配置文件 5 个接管键的语义往返比较结论。
 type RoundTripResult struct {
 	Equivalent      bool                `json:"equivalent"`
 	AllowedDiffs    []RoundTripDiffItem `json:"allowed_diffs,omitempty"`
 	DisallowedDiffs []RoundTripDiffItem `json:"disallowed_diffs,omitempty"`
 }
 
-// CompareImportRoundTrip 对原配置文件 5 个受管键与编译结果做 YAML 树级语义比较（§6 #3）：
+// CompareImportRoundTrip 对原配置文件 5 个受管键与编译结果做 YAML 树级语义比较：
 //   - 允许的差异严格限定为三类：
 //     1. 接管键内部的注释丢失（由 lostCommentCount 记入 AllowedDiffs）；
 //     2. file 类型 proxy-provider 的 path 改为 ./ohmynet-providers/<id>.yaml，且节点内容逐节点语义一致；
@@ -440,7 +440,7 @@ func isWeakNumericField(fieldName string) bool {
 	return false
 }
 
-// weakNumericFieldEqual 兼容 mihomo 对 port: "8389" 等带引号数字字段的弱类型解析（M4b S9）。
+// weakNumericFieldEqual 兼容 mihomo 对 port: "8389" 等带引号数字字段的弱类型解析。
 func weakNumericFieldEqual(path string, a, b *yaml.Node) bool {
 	if a == nil || b == nil || a.Kind != yaml.ScalarNode || b.Kind != yaml.ScalarNode {
 		return false

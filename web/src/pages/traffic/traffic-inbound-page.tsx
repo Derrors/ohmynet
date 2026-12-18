@@ -190,7 +190,7 @@ export function TrafficInboundPage() {
     retry: false,
   });
 
-  // 缓存最近一次接口返回的小时保留天数，即使切换窗口失败也能正确置灰超限选项（M7 R1 M2）。
+  // 缓存最近一次接口返回的小时保留天数，即使切换窗口失败也能正确置灰超限选项。
   const latestRetentionHourly =
     summaryQuery.data?.retention_hourly_days ??
     exposuresQuery.data?.retention_hourly_days ??
@@ -326,7 +326,7 @@ export function TrafficInboundPage() {
         </div>
       </div>
 
-      {/* Top-level error banner when any inbound query fails (M7 R1 M2) */}
+      {/* Top-level error banner when any inbound query fails */}
       {firstError && (
         <ErrorNotice
           testId="inbound-error-banner"
@@ -334,7 +334,7 @@ export function TrafficInboundPage() {
         />
       )}
 
-      {/* Independent Semantics & Non-Summing Notices (M7 D6 §7 #4) */}
+      {/* Independent Semantics & Non-Summing Notices */}
       <div
         className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-950 dark:text-sky-200 space-y-1.5"
         data-testid="inbound-semantics-notice"
@@ -438,7 +438,7 @@ export function TrafficInboundPage() {
                   </div>
                 </div>
 
-                {/* S3: Unmatched is a subset of direct + frp above, shown separately */}
+                {/* Unmatched is a subset of direct + frp above, shown separately */}
                 <div
                   className="rounded-md bg-muted/35 border border-border/50 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                   data-testid="inbound-unmatched-subset"

@@ -30,7 +30,7 @@ var (
 	ErrZoneNotFound = errors.New("dns zone not found")
 	// ErrRecordNotFound 表示远端服务商未找到目标 DNS 记录。
 	ErrRecordNotFound = errors.New("dns record not found")
-	// ErrRecordIDRequired 表示删除远端 DNS 记录时必须提供明确的记录 ID，禁止按名称盲删（M3d B1）。
+	// ErrRecordIDRequired 表示删除远端 DNS 记录时必须提供明确的记录 ID，禁止按名称盲删。
 	ErrRecordIDRequired = errors.New("dns record ID is required for delete")
 )
 
@@ -63,7 +63,7 @@ type TXTProvider interface {
 	RemoveTXT(ctx context.Context, zone, fqdn, value string) error
 }
 
-// ZoneLister 是供 Exposure 与服务商表单读取该账号下所管理域名列表的可选扩展接口（M3d A1）。
+// ZoneLister 是供 Exposure 与服务商表单读取该账号下所管理域名列表的可选扩展接口。
 type ZoneLister interface {
 	ListZones(ctx context.Context) ([]string, error)
 }
@@ -98,7 +98,7 @@ func NormalizeZones(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// MatchLongestZone 在给定 zone 列表中按最长后缀匹配目标 hostname，返回匹配的 zone 与是否命中（M3d §2.2 / A1）。
+// MatchLongestZone 在给定 zone 列表中按最长后缀匹配目标 hostname，返回匹配的 zone 与是否命中。
 func MatchLongestZone(hostname string, zones []string) (string, bool) {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
 	if h == "" {

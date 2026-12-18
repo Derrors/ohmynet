@@ -26,7 +26,7 @@ import (
 	_ "modernc.org/sqlite" // 复用 PocketBase 已依赖的唯一纯 Go SQLite 驱动（CGO_ENABLED=0）
 )
 
-// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version（v2 仅在 M7 新增 4 张入站统计表，不改动 v1 任何表与索引）。
+// CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version（v2 新增 4 张入站统计表，不改动 v1 任何表与索引）。
 const CurrentSchemaVersion = 2
 
 // DB 封装独立的 traffic.db 读写连接与写序列化保护。
@@ -194,14 +194,6 @@ func (d *DB) WithWriteTxCommit(ctx context.Context, fn func(tx *sql.Tx) error, c
 		return fmt.Errorf("commit traffic.db tx: %w", err)
 	}
 	return nil
-}
-
-// Vacuum 在写锁保护下执行 SQLite VACUUM 回收空间（仅供离线或手动维护调用，日常定时清理避免在写锁下全库重写）。
-func (d *DB) Vacuum(ctx context.Context) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	_, err := d.writeDB.ExecContext(ctx, `VACUUM`)
-	return err
 }
 
 // IncrementalVacuum 在写锁下执行 PRAGMA incremental_vacuum(pages)，在开启 INCREMENTAL auto_vacuum 时
