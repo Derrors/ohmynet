@@ -4288,4 +4288,85 @@ func TestConnectionStartNumericBoundaryAndActiveContinuity(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("wire_json_number_and_string_start_share_identity", func(t *testing.T) {
+		ctx := context.Background()
+		baseNow := time.Unix(1_760_000_000, 0).UTC()
+
+		unmarshalFrame := func(t *testing.T, raw string) *mihomo.ConnectionsData {
+			t.Helper()
+			var data mihomo.ConnectionsData
+			if err := json.Unmarshal([]byte(raw), &data); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			return &data
+		}
+
+		t.Run("fractional_seconds_number_and_string_not_split", func(t *testing.T) {
+			instID := "inst-wire-frac-sec"
+			rtStore := realtime.NewStore(60, quietLogger())
+			col := collector.New(collector.Options{
+				InstanceID: instID,
+				Writer:     &hookCommitWriter{},
+				Realtime:   rtStore,
+				Logger:     quietLogger(),
+				Clock:      func() time.Time { return baseNow },
+			})
+			defer col.Stop(ctx)
+
+			// Frame 1: 真实 JSON 裸小数秒 1760000001.25，累计 100 -> 100/0/1。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-wire","start":1760000001.25,"upload":100,"download":0,"metadata":{"host":"wire.example.com","destinationIP":"192.0.2.11"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 100 || sd != 0 || sc != 1 {
+				t.Fatalf("frame 1 SummaryDelta = %d/%d/%d, want 100/0/1", su, sd, sc)
+			}
+
+			// Frame 2: 同连接以等值字符串 "1760000001.25" 上报累计 160 -> 必须识别为同一连接仅补 +60，总计 160/0/1（绝非 260/0/2）。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-wire","start":"1760000001.25","upload":160,"download":0,"metadata":{"host":"wire.example.com","destinationIP":"192.0.2.11"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 0 || sc != 1 {
+				t.Fatalf("frame 2 (string matching wire number) SummaryDelta = %d/%d/%d, want 160/0/1", su, sd, sc)
+			}
+
+			// Frame 3: 裸小数 1760000001.250 累计 180 -> 同一连接 +20 -> 180/0/1。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-wire","start":1760000001.250,"upload":180,"download":0,"metadata":{"host":"wire.example.com","destinationIP":"192.0.2.11"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 180 || sd != 0 || sc != 1 {
+				t.Fatalf("frame 3 (trailing zero fractional number) SummaryDelta = %d/%d/%d, want 180/0/1", su, sd, sc)
+			}
+
+			// Frame 4: 真实不同的合法小数秒 1760000002.75 累计 30 -> 确认新连接全计 -> 210/0/2。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-wire","start":1760000002.75,"upload":30,"download":0,"metadata":{"host":"wire.example.com","destinationIP":"192.0.2.11"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 210 || sd != 0 || sc != 2 {
+				t.Fatalf("frame 4 (genuinely different fractional Start) SummaryDelta = %d/%d/%d, want 210/0/2", su, sd, sc)
+			}
+		})
+
+		t.Run("integer_milliseconds_and_abnormal_wire_numbers", func(t *testing.T) {
+			instID := "inst-wire-ms"
+			rtStore := realtime.NewStore(60, quietLogger())
+			col := collector.New(collector.Options{
+				InstanceID: instID,
+				Writer:     &hookCommitWriter{},
+				Realtime:   rtStore,
+				Logger:     quietLogger(),
+				Clock:      func() time.Time { return baseNow },
+			})
+			defer col.Stop(ctx)
+
+			// 整数毫秒裸数字与同值字符串等价。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":1760000001250,"upload":100,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":"1760000001250","upload":140,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			// 夹杂 JSON 裸异常数值 0.0001 与 1e20 不得拆分原连接。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":0.0001,"upload":150,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":1e20,"upload":155,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":1760000001250,"upload":160,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 0 || sc != 1 {
+				t.Fatalf("wire integer ms + abnormal numbers SummaryDelta = %d/%d/%d, want 160/0/1", su, sd, sc)
+			}
+
+			// 真正不同的毫秒整数 Start -> 新连接 +40 -> 200/0/2。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":1760000009999,"upload":40,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 200 || sd != 0 || sc != 2 {
+				t.Fatalf("wire genuinely different ms Start SummaryDelta = %d/%d/%d, want 200/0/2", su, sd, sc)
+			}
+		})
+	})
 }

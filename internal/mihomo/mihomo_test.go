@@ -211,6 +211,68 @@ func TestConnectionUnmarshalNormalizesStashCountersAndNumericIDs(t *testing.T) {
 	}
 }
 
+// TestConnectionUnmarshalPreservesNumericStartPrecision 验证 JSON 裸数字 start 保留亚秒小数与大整数精度，
+// 避免与同内容字符串在下游归一化时出现偏差或提前舍入溢出。
+func TestConnectionUnmarshalPreservesNumericStartPrecision(t *testing.T) {
+	cases := []struct {
+		name    string
+		rawJSON string
+		want    string
+	}{
+		{
+			name:    "fractional_seconds_number",
+			rawJSON: `{"id":"c1","start":1760000001.25}`,
+			want:    "1760000001.25",
+		},
+		{
+			name:    "fractional_seconds_string",
+			rawJSON: `{"id":"c1","start":"1760000001.25"}`,
+			want:    "1760000001.25",
+		},
+		{
+			name:    "integer_ms_number",
+			rawJSON: `{"id":"c1","start":1760000001250}`,
+			want:    "1760000001250",
+		},
+		{
+			name:    "tiny_positive_number_not_rounded_to_zero_string",
+			rawJSON: `{"id":"c1","start":0.0001}`,
+			want:    "0.0001",
+		},
+		{
+			name:    "overflow_number_not_wrapped_to_negative_int64",
+			rawJSON: `{"id":"c1","start":1e20}`,
+			want:    "1e20",
+		},
+		{
+			name:    "zero_number_ignored",
+			rawJSON: `{"id":"c1","start":0}`,
+			want:    "",
+		},
+		{
+			name:    "negative_number_ignored",
+			rawJSON: `{"id":"c1","start":-10}`,
+			want:    "",
+		},
+		{
+			name:    "null_and_non_number_ignored",
+			rawJSON: `{"id":"c1","start":false}`,
+			want:    "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var conn mihomo.Connection
+			if err := json.Unmarshal([]byte(tc.rawJSON), &conn); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.rawJSON, err)
+			}
+			if conn.Start != tc.want {
+				t.Fatalf("%s: Connection.Start = %q, want %q", tc.name, conn.Start, tc.want)
+			}
+		})
+	}
+}
+
 type staticConfigResolver struct {
 	mu   sync.RWMutex
 	cfgs map[string]*mihomo.ConnectionConfig

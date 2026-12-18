@@ -9,8 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -237,9 +237,17 @@ func parseFlexibleStart(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &str); err == nil {
 		return str
 	}
-	var num float64
-	if err := json.Unmarshal(raw, &num); err == nil && !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 {
-		return strconv.FormatInt(int64(math.Round(num)), 10)
+	var num json.Number
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err == nil {
+		if _, extraErr := dec.Token(); extraErr == io.EOF {
+			// 仅保留单一合法正有限 JSON 数字的原始十进制文本（保留小数秒与大整数精度），
+			// 与字符串形式统一交由下游 ParseConnectionStartMS 执行同口径有界归一化。
+			if f, fErr := num.Float64(); fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+				return num.String()
+			}
+		}
 	}
 	return ""
 }
