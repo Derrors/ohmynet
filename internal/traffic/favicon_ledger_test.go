@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1526,6 +1527,301 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 			}
 		}
 		svc2.Stop()
+	})
+}
+
+func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSameProvider(t *testing.T) {
+	newStubServer := func(t *testing.T, payload []byte) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+
+	pngA := append([]byte(nil), testValidPNG...)
+	pngB := append(append([]byte(nil), testValidPNG...), byte('B'))
+
+	t.Run("switch_A_to_B_cancels_queued_before_upstream_start_via_service_settings", func(t *testing.T) {
+		srvA, hitsA := newStubServer(t, pngA)
+		srvB, hitsB := newStubServer(t, pngB)
+
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+		now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+		svc, err := NewService(ServiceConfig{
+			DBPath:      filepath.Join(t.TempDir(), "traffic.db"),
+			DataRootDir: t.TempDir(),
+			Clock:       func() time.Time { return now },
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				NetMgr:        netMgr,
+				Now:           func() time.Time { return now },
+				FaviconIMBase: srvA.URL,
+				GoogleBase:    srvB.URL,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Stop()
+
+		// 预热 B 命名空间缓存，随后切换到 A：确认 A->B 无需清空 B 的独立命名空间缓存。
+		sB := svc.GetSettings().Settings
+		sB.FaviconProvider = FaviconProviderGoogle
+		if _, err := svc.UpdateSettings(context.Background(), "admin", "192.0.2.1", sB); err != nil {
+			t.Fatalf("enable B: %v", err)
+		}
+		if res, err := svc.FetchFavicon(context.Background(), "prewarmed-b.example.com"); err != nil || !bytes.Equal(res.Data, pngB) {
+			t.Fatalf("warm B failed: res=%+v err=%v", res, err)
+		}
+		if hitsB.Load() != 1 {
+			t.Fatalf("expected 1 hit on B during warm, got %d", hitsB.Load())
+		}
+
+		sA := svc.GetSettings().Settings
+		sA.FaviconProvider = FaviconProviderFaviconIM
+		if _, err := svc.UpdateSettings(context.Background(), "admin", "192.0.2.1", sA); err != nil {
+			t.Fatalf("switch to A: %v", err)
+		}
+
+		// 在已登记单飞但尚未发起上游请求的屏障处暂停发往 A 的请求。
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var hooked atomic.Bool
+		svc.favicon.beforeUpstreamStartHook = func() {
+			if hooked.CompareAndSwap(false, true) {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+
+		type fetchOutcome struct {
+			res *FaviconResult
+			err error
+		}
+		oldReqDone := make(chan fetchOutcome, 1)
+		go func() {
+			res, fErr := svc.FetchFavicon(context.Background(), "queued-old.example.com")
+			oldReqDone <- fetchOutcome{res: res, err: fErr}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for queued A request at beforeUpstreamStartHook")
+		}
+
+		// 切换启用服务商 A -> B；配置与新代次原子生效并取消旧代上下文。
+		if _, err := svc.UpdateSettings(context.Background(), "admin", "192.0.2.1", sB); err != nil {
+			close(release)
+			t.Fatalf("switch A -> B: %v", err)
+		}
+		close(release)
+
+		oldOut := <-oldReqDone
+		if !errors.Is(oldOut.err, ErrFaviconDisabled) || oldOut.res != nil {
+			t.Fatalf("expected queued request for previous provider A to be cancelled, got res=%+v err=%v", oldOut.res, oldOut.err)
+		}
+		if hitsA.Load() != 0 {
+			t.Fatalf("previous provider A must not be contacted after A->B switch, got %d hits", hitsA.Load())
+		}
+
+		// 切换至 B 后：原 B 命名空间缓存保持可复用（不因 A->B 强清），且新域名走 B。
+		if res, err := svc.FetchFavicon(context.Background(), "prewarmed-b.example.com"); err != nil || !res.FromCache || !bytes.Equal(res.Data, pngB) {
+			t.Fatalf("expected B namespace cache retained after A->B switch, got res=%+v err=%v", res, err)
+		}
+		if res, err := svc.FetchFavicon(context.Background(), "fresh-b.example.com"); err != nil || res.FromCache || !bytes.Equal(res.Data, pngB) {
+			t.Fatalf("expected fresh domain fetched from B, got res=%+v err=%v", res, err)
+		}
+		if hitsA.Load() != 0 || hitsB.Load() != 2 {
+			t.Fatalf("unexpected upstream hit counts: A=%d (want 0), B=%d (want 2)", hitsA.Load(), hitsB.Load())
+		}
+	})
+
+	t.Run("switch_A_to_B_at_disk_read_and_registration_barriers", func(t *testing.T) {
+		srvA, hitsA := newStubServer(t, pngA)
+		srvB, hitsB := newStubServer(t, pngB)
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+		now := time.Date(2026, 12, 19, 14, 10, 0, 0, time.UTC)
+
+		p := newFaviconProxy(FaviconProxyOptions{
+			CacheDir:      filepath.Join(t.TempDir(), "favicons"),
+			NetMgr:        netMgr,
+			Now:           func() time.Time { return now },
+			FaviconIMBase: srvA.URL,
+			GoogleBase:    srvB.URL,
+		})
+		defer p.Stop()
+
+		if err := p.SetProvider(FaviconProviderFaviconIM); err != nil {
+			t.Fatalf("SetProvider A: %v", err)
+		}
+		// 1. 读盘屏障：先为 A 写入磁盘缓存，在 readFileFn 期间切换 A->B，旧代不得返回 A 缓存也不得拨号 A。
+		p.writeDiskCache(FaviconProviderFaviconIM, "disk-switch.example.com", pngA, "image/png", p.clearGen.Load())
+		readEntered := make(chan struct{}, 1)
+		readRelease := make(chan struct{})
+		origRead := p.readFileFn
+		var pausedRead atomic.Bool
+		p.readFileFn = func(name string) ([]byte, error) {
+			if strings.HasSuffix(name, ".meta") && pausedRead.CompareAndSwap(false, true) {
+				readEntered <- struct{}{}
+				<-readRelease
+			}
+			return origRead(name)
+		}
+		diskDone := make(chan error, 1)
+		go func() {
+			_, err := p.Fetch(context.Background(), "", "disk-switch.example.com")
+			diskDone <- err
+		}()
+		select {
+		case <-readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for disk read barrier")
+		}
+		if err := p.SetProvider(FaviconProviderGoogle); err != nil {
+			close(readRelease)
+			t.Fatalf("SetProvider B during disk read: %v", err)
+		}
+		close(readRelease)
+		if err := <-diskDone; !errors.Is(err, ErrFaviconDisabled) {
+			t.Fatalf("expected stale disk read during A->B switch rejected with ErrFaviconDisabled, got %v", err)
+		}
+		if hitsA.Load() != 0 {
+			t.Fatalf("expected 0 hits on A after disk-read barrier switch, got %d", hitsA.Load())
+		}
+		p.readFileFn = origRead
+
+		// 2. 登记单飞前屏障（afterDiskMissHook）：切回 A 发起 miss，在登记前切换 A->B，旧请求必须被拒绝且零命中 A。
+		if err := p.SetProvider(FaviconProviderFaviconIM); err != nil {
+			t.Fatalf("SetProvider A(2): %v", err)
+		}
+		missEntered := make(chan struct{}, 1)
+		missRelease := make(chan struct{})
+		var pausedMiss atomic.Bool
+		p.afterDiskMissHook = func() {
+			if pausedMiss.CompareAndSwap(false, true) {
+				missEntered <- struct{}{}
+				<-missRelease
+			}
+		}
+		regDone := make(chan error, 1)
+		go func() {
+			_, err := p.Fetch(context.Background(), "", "reg-switch.example.com")
+			regDone <- err
+		}()
+		select {
+		case <-missEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for registration barrier")
+		}
+		if err := p.SetProvider(FaviconProviderGoogle); err != nil {
+			close(missRelease)
+			t.Fatalf("SetProvider B during registration: %v", err)
+		}
+		close(missRelease)
+		if err := <-regDone; !errors.Is(err, ErrFaviconDisabled) {
+			t.Fatalf("expected stale request at registration barrier rejected with ErrFaviconDisabled, got %v", err)
+		}
+		if hitsA.Load() != 0 {
+			t.Fatalf("expected 0 hits on A after registration barrier switch, got %d", hitsA.Load())
+		}
+		p.afterDiskMissHook = nil
+
+		// 切换到 B 后新请求正常命中 B。
+		if res, err := p.Fetch(context.Background(), "", "after-barriers.example.com"); err != nil || !bytes.Equal(res.Data, pngB) {
+			t.Fatalf("expected fetch under B to succeed, got res=%+v err=%v", res, err)
+		}
+		if hitsB.Load() != 1 {
+			t.Fatalf("expected 1 hit on B, got %d", hitsB.Load())
+		}
+	})
+
+	t.Run("resave_same_provider_does_not_interrupt_inflight_request", func(t *testing.T) {
+		srvA, hitsA := newStubServer(t, pngA)
+		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
+		now := time.Date(2026, 12, 19, 14, 20, 0, 0, time.UTC)
+
+		svc, err := NewService(ServiceConfig{
+			DBPath:      filepath.Join(t.TempDir(), "traffic.db"),
+			DataRootDir: t.TempDir(),
+			Clock:       func() time.Time { return now },
+			UserLookup:  func(string) (string, bool, error) { return "", true, nil },
+			FaviconOptions: &FaviconProxyOptions{
+				NetMgr:        netMgr,
+				Now:           func() time.Time { return now },
+				FaviconIMBase: srvA.URL,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Stop()
+
+		sA := svc.GetSettings().Settings
+		sA.FaviconProvider = FaviconProviderFaviconIM
+		if _, err := svc.UpdateSettings(context.Background(), "admin", "192.0.2.1", sA); err != nil {
+			t.Fatalf("enable A: %v", err)
+		}
+		genBefore := svc.favicon.clearGen.Load()
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var paused atomic.Bool
+		svc.favicon.beforeUpstreamStartHook = func() {
+			if paused.CompareAndSwap(false, true) {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+
+		type fetchOutcome struct {
+			res *FaviconResult
+			err error
+		}
+		done := make(chan fetchOutcome, 1)
+		go func() {
+			res, fErr := svc.FetchFavicon(context.Background(), "same-provider.example.com")
+			done <- fetchOutcome{res: res, err: fErr}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting at beforeUpstreamStartHook")
+		}
+
+		// 重复保存相同服务商（仅调整其他无关配置项）：不得递增代次，不得打断在途请求。
+		sameA := svc.GetSettings().Settings
+		sameA.RetentionMinuteDays = 10
+		if _, err := svc.UpdateSettings(context.Background(), "admin", "192.0.2.1", sameA); err != nil {
+			close(release)
+			t.Fatalf("re-save same provider: %v", err)
+		}
+		if gotGen := svc.favicon.clearGen.Load(); gotGen != genBefore {
+			close(release)
+			t.Fatalf("re-saving same provider unexpectedly bumped clearGen from %d to %d", genBefore, gotGen)
+		}
+		close(release)
+
+		out := <-done
+		if out.err != nil || out.res == nil || !bytes.Equal(out.res.Data, pngA) {
+			t.Fatalf("re-saving same provider interrupted valid fetch: res=%+v err=%v", out.res, out.err)
+		}
+		if hitsA.Load() != 1 {
+			t.Fatalf("expected exactly 1 upstream hit on A, got %d", hitsA.Load())
+		}
+		// 同一服务商磁盘缓存正常复用。
+		if res, err := svc.FetchFavicon(context.Background(), "same-provider.example.com"); err != nil || !res.FromCache {
+			t.Fatalf("expected cache reuse under same provider, got res=%+v err=%v", res, err)
+		}
+		if hitsA.Load() != 1 {
+			t.Fatalf("expected no second upstream hit on cached domain, got %d", hitsA.Load())
+		}
 	})
 }
 

@@ -425,19 +425,31 @@ func (p *faviconProxy) disableSyncLocked() {
 
 // setEnabledProviderSync 供 Service.UpdateSettings 在确认旧缓存已彻底清理并持久化设置后，
 // 在持有 s.settingsMu 写锁期间原子发布已启用的服务商（零磁盘 I/O）。
+// 当服务商实际发生变化（如 A -> B 或 off -> B）时同步推进代次并取消旧代上下文，
+// 使旧服务商已登记但尚未发出的请求无法继续拨号；重复保存相同服务商不打断在途请求。
 func (p *faviconProxy) setEnabledProviderSync(provider string) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	if prov != FaviconProviderFaviconIM && prov != FaviconProviderGoogle {
 		prov = FaviconProviderOff
 	}
 	p.mu.Lock()
-	p.configuredProvider = prov
+	if p.configuredProvider != prov {
+		p.configuredProvider = prov
+		p.advanceGenerationLocked()
+	}
 	p.mu.Unlock()
 }
 
 // EnsureClearCompleted 在启用代理前同步确认不存在未完成的待清理意图（绕过读/写路径的退避窗口立即重试）。
 // 若此前关闭或重启前的缓存清理仍因目录 I/O 故障失败，则返回错误并保持待清理屏障生效，绝不越过失败清理采纳旧文件。
 func (p *faviconProxy) EnsureClearCompleted() error {
+	p.diskMu.RLock()
+	if p.clearMarkerChecked && !p.clearPending && !p.clearPendingAtomic.Load() {
+		p.diskMu.RUnlock()
+		return nil
+	}
+	p.diskMu.RUnlock()
+
 	p.diskMu.Lock()
 	if p.clearPendingAtomic.Load() && !p.clearPending {
 		p.clearPending = true
@@ -468,7 +480,9 @@ func (p *faviconProxy) EnsureClearCompleted() error {
 // SetProvider 原子更新生效的网站图标服务商配置：
 //   - 切换为 off 时同步递增 clearGen、取消旧代上下文、清空失败冷却与在途单飞表，并标记 clearPending=true，
 //     使持久 off 状态即使在只读缓存目录无法写入 .clear-pending 时仍能在重启与再次启用前保证彻底补清理；
-//   - 切换为启用服务商前必须先完成全部待清理工作，若清理仍失败则拒绝启用并返回 ErrFaviconClearPending。
+//   - 切换为启用服务商前必须先完成全部待清理工作，若清理仍失败则拒绝启用并返回 ErrFaviconClearPending；
+//   - 启用服务商实际变化（如 A -> B）同样推进代次并取消旧代上下文，阻止旧代未发请求继续发往旧服务商；
+//     重复设置相同服务商不打断在途请求与缓存复用。
 func (p *faviconProxy) SetProvider(provider string) error {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	if prov != FaviconProviderFaviconIM && prov != FaviconProviderGoogle {
@@ -489,7 +503,10 @@ func (p *faviconProxy) SetProvider(provider string) error {
 		return fmt.Errorf("%w: %w", ErrFaviconClearPending, err)
 	}
 	p.mu.Lock()
-	p.configuredProvider = prov
+	if p.configuredProvider != prov {
+		p.configuredProvider = prov
+		p.advanceGenerationLocked()
+	}
 	p.mu.Unlock()
 	return nil
 }
