@@ -287,11 +287,26 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
-    // 2. 仅保存无关设置（保持同一已启用 favicon_provider="faviconim" 且非 pending）：绝不得作废在途图标请求。
+    // 2. 实际修改无关设置（累计保留天数 90 → 91）并保存，保持同一已启用 favicon_provider="faviconim" 且非 pending：
+    //    断言 PUT 实际携带变更字段且 provider 未变，同时绝不作废在途图标请求。
+    const cumulativeInput = document.getElementById(
+      "retention-cumulative-days",
+    ) as HTMLInputElement | null;
+    expect(cumulativeInput).not.toBeNull();
+    expect(cumulativeInput!.value).toBe("90");
+    fireEvent.change(cumulativeInput!, { target: { value: "91" } });
+    expect(cumulativeInput!.value).toBe("91");
+
     fireEvent.click(saveBtn);
     await waitFor(() => {
       expect(updateSpy).toHaveBeenCalledTimes(1);
     });
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        retention_cumulative_days: 91,
+        favicon_provider: "faviconim",
+      }),
+    );
 
     // 3. 放行原在途响应：应成功缓存并渲染，且全程仅发起 1 次图标请求（不留占位图、不无谓重拉）。
     resolveIcon(

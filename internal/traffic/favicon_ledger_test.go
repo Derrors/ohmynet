@@ -3265,15 +3265,29 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				if err != nil {
 					t.Fatalf("NewService: %v", err)
 				}
-				// 先注册 Stop、后注册屏障清理：LIFO 确保任意失败分支先放行屏障并等待并发确认协程退出，再 Stop 服务。
+				// 在单个有序 defer 中先释放屏障并有界等待并发确认协程退出，再 Stop 服务：
+				// 既保证任意提前失败分支不会自死锁，也防止回调之外的异常回归把局部超时拖成整包超时。
 				var confirmStarted atomic.Bool
 				confirmExited := make(chan struct{})
-				defer svc.Stop()
 				defer func() {
 					barrierArmed.Store(false)
 					unlock()
-					if confirmStarted.Load() {
-						<-confirmExited
+					exitedBeforeStop := !confirmStarted.Load()
+					if !exitedBeforeStop {
+						select {
+						case <-confirmExited:
+							exitedBeforeStop = true
+						case <-time.After(2 * time.Second):
+							t.Errorf("%s: cleanup timed out waiting for EnsureClearCompleted goroutine before Stop", mode)
+						}
+					}
+					svc.Stop()
+					if !exitedBeforeStop {
+						select {
+						case <-confirmExited:
+						case <-time.After(2 * time.Second):
+							t.Errorf("%s: EnsureClearCompleted goroutine remained blocked after Stop", mode)
+						}
 					}
 				}()
 				mux := buildMux(t, app, svc)
