@@ -778,6 +778,77 @@ func TestRealtimeStoreClockCorrectionEvictsFutureBucketsAtCapacity(t *testing.T)
 	})
 }
 
+// TestRealtimeShortClockRollbackEvictsFutureTrendWithoutCapacityPressure 验证未触发容量上限时，
+// 小于窗口宽度（例如 10 分钟 < 180 分钟）的真实时钟回拨仍会立即淘汰超前未来分钟桶，
+// 且校时后迟到的未来样本不会重新引入未来趋势点，同时保持摘要精确与本地日桶展示正常。
+func TestRealtimeShortClockRollbackEvictsFutureTrendWithoutCapacityPressure(t *testing.T) {
+	const instID = "inst-short-rollback"
+	store := NewStore(180, newQuietLogger())
+	var clockMu sync.Mutex
+	curClock := time.Date(2026, 12, 19, 12, 0, 10, 0, time.UTC)
+	store.SetClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curClock
+	})
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		curClock = ts
+		clockMu.Unlock()
+	}
+
+	// 1. 时钟处于 12:00，写入 13/27。
+	t1200 := curClock
+	store.RecordTraffic(instID, TrafficMeta{Domain: "skew.example.com", Upload: 13, Download: 27}, 1, t1200.UnixMilli())
+
+	// 2. 时钟短回拨 10 分钟至 11:50（远小于 180 分钟窗口，且仅 2 个桶未达容量上限），写入 50/70。
+	t1150 := time.Date(2026, 12, 19, 11, 50, 10, 0, time.UTC)
+	setClock(t1150)
+	store.RecordTraffic(instID, TrafficMeta{Domain: "real.example.com", Upload: 50, Download: 70}, 1, t1150.UnixMilli())
+
+	trend := store.MergeTrend(instID, nil, 60, 1, t1150.UnixMilli(), 0)
+	wantTrend := []TrafficTrendPoint{{Time: "2026-12-19T11:50:00", Upload: 50, Download: 70}}
+	if !reflect.DeepEqual(trend, wantTrend) {
+		t.Fatalf("MergeTrend after 10m rollback mismatch (future point leaked?):\ngot:  %+v\nwant: %+v", trend, wantTrend)
+	}
+	up, down := store.TodayDelta(instID, t1150)
+	if up != 50 || down != 70 {
+		t.Fatalf("TodayDelta after 10m rollback = (%d,%d), want (50,70)", up, down)
+	}
+
+	// 3. 校时后时钟仍停在 11:50，若迟到一条 12:00 未来样本，绝不得重新引入 12:00 未来点。
+	store.RecordTraffic(instID, TrafficMeta{Domain: "late-skew.example.com", Upload: 9, Download: 11}, 1, t1200.UnixMilli())
+	trendAfterLate := store.MergeTrend(instID, nil, 60, 1, t1150.UnixMilli(), 0)
+	if !reflect.DeepEqual(trendAfterLate, wantTrend) {
+		t.Fatalf("late future sample re-introduced future point:\ngot:  %+v\nwant: %+v", trendAfterLate, wantTrend)
+	}
+
+	// Summary 仍完整记录全部累计流量（13+50+9=72, 27+70+11=108）。
+	su, sd, sc := store.SummaryDelta(instID)
+	if su != 72 || sd != 108 || sc != 3 {
+		t.Fatalf("SummaryDelta mismatch = (%d,%d,%d), want (72,108,3)", su, sd, sc)
+	}
+
+	// 4. 时钟自然前进至 12:00 后，新写入的 111/222 正常重建 12:00 桶；
+	//    本地时区日桶（UTC+8）与 UTC 趋势均保持精确。
+	t1200Real := time.Date(2026, 12, 19, 12, 0, 20, 0, time.UTC)
+	setClock(t1200Real)
+	store.RecordTraffic(instID, TrafficMeta{Domain: "new.example.com", Upload: 111, Download: 222}, 1, t1200Real.UnixMilli())
+	trendNow := store.MergeTrend(instID, nil, 60, 1, t1200Real.UnixMilli(), 0)
+	wantNow := []TrafficTrendPoint{
+		{Time: "2026-12-19T11:50:00", Upload: 50, Download: 70},
+		{Time: "2026-12-19T12:00:00", Upload: 111, Download: 222},
+	}
+	if !reflect.DeepEqual(trendNow, wantNow) {
+		t.Fatalf("MergeTrend after advancing back to 12:00 mismatch:\ngot:  %+v\nwant: %+v", trendNow, wantNow)
+	}
+	localDaily := store.MergeTrend(instID, nil, 1440, 1440, t1200Real.UnixMilli(), 480)
+	wantLocal := []TrafficTrendPoint{{Time: "2026-12-18T16:00:00", Upload: 161, Download: 292}}
+	if !reflect.DeepEqual(localDaily, wantLocal) {
+		t.Fatalf("local daily trend mismatch:\ngot:  %+v\nwant: %+v", localDaily, wantLocal)
+	}
+}
+
 func BenchmarkRecordTrafficSameMinuteHotPath(b *testing.B) {
 	for _, numBuckets := range []int{60, 1440} {
 		b.Run(fmt.Sprintf("buckets_%d", numBuckets), func(b *testing.B) {

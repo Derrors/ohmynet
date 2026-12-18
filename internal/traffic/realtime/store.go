@@ -22,6 +22,9 @@ type minuteBucket struct {
 	upload      int64
 	download    int64
 	lastUpdated int64
+	gen         uint64
+	minTSMS     int64
+	maxTSMS     int64
 }
 
 type proxyDelta struct {
@@ -95,12 +98,14 @@ type trafficEpoch struct {
 	minutes map[string]*minuteBucket
 	// 热路径分钟键缓存与保留窗口水位，随 trafficEpoch 整体替换（ClearTraffic）自动复位；
 	// 仅缓存 UTC 分钟键字符串而不缓存 *minuteBucket 指针，避免向已被减量删除或淘汰的桶写入。
-	lastMinuteUnix     int64
-	lastMinuteKey      string
-	highWaterMinute    int64
-	hasHighWaterMinute bool
-	lastPrunedWaterMin int64
-	hasPrunedWaterMin  bool
+	lastMinuteUnix      int64
+	lastMinuteKey       string
+	highWaterMinute     int64
+	hasHighWaterMinute  bool
+	lastPrunedWaterMin  int64
+	hasPrunedWaterMin   bool
+	rollbackGuardActive bool
+	nextMinuteGen       uint64
 
 	domains            map[string]*domainDelta
 	ips                map[string]*ipDelta
@@ -126,6 +131,7 @@ type instanceDeltas struct {
 func newTrafficEpoch() *trafficEpoch {
 	return &trafficEpoch{
 		minutes:       make(map[string]*minuteBucket),
+		nextMinuteGen: 1,
 		domains:       make(map[string]*domainDelta),
 		ips:           make(map[string]*ipDelta),
 		proxies:       make(map[string]*proxyDelta),
@@ -260,14 +266,29 @@ func (s *Store) getOrCreateLocked(instanceID string) *instanceDeltas {
 
 // RecordTraffic 将一次未刷盘的连接增量写入内存实时视图，并对每个子 map 施加严格硬上限保护。
 func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections int64, tsMS int64) {
+	s.recordTrafficWithRef(instanceID, meta, connections, tsMS, time.Time{})
+}
+
+// RecordTrafficTracked 写入一次未刷盘的连接增量，并返回该样本实际归属的存活分钟桶代次（0 表示未落入任何存活分钟桶）。
+// 若提供非零 refNow，则在校时回拨检测时以 refNow 作为参考墙钟（否则使用 Store 自身时钟），
+// 同分钟热路径不触发墙钟读取与全表扫描。
+func (s *Store) RecordTrafficTracked(instanceID string, meta TrafficMeta, connections int64, tsMS int64, refNow time.Time) uint64 {
+	return s.recordTrafficWithRef(instanceID, meta, connections, tsMS, refNow)
+}
+
+func (s *Store) recordTrafficWithRef(instanceID string, meta TrafficMeta, connections int64, tsMS int64, refNow time.Time) uint64 {
 	if meta.Upload <= 0 && meta.Download <= 0 {
-		return
+		return 0
 	}
 	if connections < 0 {
 		connections = 0
 	}
 	if tsMS <= 0 {
-		tsMS = s.now().UTC().UnixMilli()
+		if !refNow.IsZero() {
+			tsMS = refNow.UTC().UnixMilli()
+		} else {
+			tsMS = s.now().UTC().UnixMilli()
+		}
 	}
 	t := time.UnixMilli(tsMS).UTC()
 	iso := normalize.FormatCanonicalUTC(t)
@@ -288,249 +309,324 @@ func (s *Store) RecordTraffic(instanceID string, meta TrafficMeta, connections i
 	inst := s.getOrCreateLocked(instanceID)
 	lim := s.limits
 
-	// Summary
-	inst.summary.upload += meta.Upload
-	inst.summary.download += meta.Download
-	inst.summary.connections += connections
-	inst.summary.lastUpdated = tsMS
+	applyNonMinuteTrafficLocked(inst.trafficEpoch, lim, meta, connections, tsMS, iso, fullChain, finalProxy, ruleName)
 
-	// Minute bucket：同一分钟复用已格式化的 UTC 键，仅在保留窗口前移或新建桶触发容量上限时执行清理。
-	var minuteKey string
-	if inst.lastMinuteKey != "" && inst.lastMinuteUnix == minuteSec {
-		minuteKey = inst.lastMinuteKey
-	} else {
-		minuteKey = normalize.ToMinuteKey(time.Unix(minuteSec, 0).UTC())
-		inst.lastMinuteUnix = minuteSec
-		inst.lastMinuteKey = minuteKey
-	}
+	// Minute bucket：同分钟热路径（minuteSec == highWaterMinute）复用已格式化的 UTC 键，零墙钟调用与零全表扫描。
+	// 当样本早于历史高水位时检测墙钟：无论回拨幅度是否超过窗口宽度，只要 highWaterMinute > nowMin 且样本处于合法当前/过去时间，
+	// 立即回调高水位、激活回拨保护并一次性淘汰超前未来桶；回拨保护激活后，后续迟到的未来偏斜样本不再入桶或推高水位。
 	clockCorrected := false
-	if inst.hasHighWaterMinute {
-		cutoffSec := inst.highWaterMinute - int64(s.maxMinutes)*60
-		if minuteSec < cutoffSec {
-			// 仅当样本即将被历史高水位窗口拒绝时检查当前墙钟：
-			// 若高水位严格超前于当前墙钟，说明宿主机时钟从过快向回校正，将高水位回调至当前墙钟，
-			// 允许校正后的真实采样进入对应分钟桶并一次性淘汰范围外（含未来偏斜）分钟桶；
-			// 若高水位未超前于墙钟，则按乱序过期事件拒绝。
-			nowMin := s.nowLocked().UTC().Truncate(time.Minute).Unix()
-			if inst.highWaterMinute > nowMin {
-				if minuteSec > nowMin {
-					inst.highWaterMinute = minuteSec
-				} else {
-					inst.highWaterMinute = nowMin
-				}
-				inst.hasPrunedWaterMin = false
-				clockCorrected = true
+	windowAdvanced := false
+	futureRejected := false
+
+	if inst.hasHighWaterMinute && minuteSec == inst.highWaterMinute {
+		// 热路径：保持高水位不变，直接写入对应分钟桶。
+	} else if inst.hasHighWaterMinute && minuteSec < inst.highWaterMinute {
+		var nowMin int64
+		if !refNow.IsZero() {
+			nowMin = refNow.UTC().Truncate(time.Minute).Unix()
+		} else {
+			nowMin = s.nowLocked().UTC().Truncate(time.Minute).Unix()
+		}
+		if inst.highWaterMinute > nowMin && minuteSec <= nowMin {
+			inst.highWaterMinute = nowMin
+			inst.hasPrunedWaterMin = false
+			inst.rollbackGuardActive = true
+			clockCorrected = true
+		} else if inst.rollbackGuardActive && minuteSec > nowMin {
+			futureRejected = true
+		}
+	} else {
+		if inst.rollbackGuardActive {
+			var nowMin int64
+			if !refNow.IsZero() {
+				nowMin = refNow.UTC().Truncate(time.Minute).Unix()
+			} else {
+				nowMin = s.nowLocked().UTC().Truncate(time.Minute).Unix()
+			}
+			if minuteSec > nowMin {
+				futureRejected = true
 			}
 		}
+		if !futureRejected {
+			windowAdvanced = true
+			inst.highWaterMinute = minuteSec
+			inst.hasHighWaterMinute = true
+		}
 	}
-	windowAdvanced := !inst.hasHighWaterMinute || minuteSec > inst.highWaterMinute
-	if windowAdvanced {
-		inst.highWaterMinute = minuteSec
-		inst.hasHighWaterMinute = true
+
+	if futureRejected {
+		return 0
 	}
+
+	var bucketGen uint64
 	cutoffSec := inst.highWaterMinute - int64(s.maxMinutes)*60
 	if minuteSec >= cutoffSec {
+		var minuteKey string
+		if inst.lastMinuteKey != "" && inst.lastMinuteUnix == minuteSec {
+			minuteKey = inst.lastMinuteKey
+		} else {
+			minuteKey = normalize.ToMinuteKey(time.Unix(minuteSec, 0).UTC())
+			inst.lastMinuteUnix = minuteSec
+			inst.lastMinuteKey = minuteKey
+		}
 		mb := inst.minutes[minuteKey]
 		isNewBucket := mb == nil
 		if isNewBucket {
-			mb = &minuteBucket{}
+			gen := inst.nextMinuteGen
+			if gen == 0 {
+				gen = 1
+			}
+			inst.nextMinuteGen = gen + 1
+			mb = &minuteBucket{
+				gen:     gen,
+				minTSMS: tsMS,
+				maxTSMS: tsMS,
+			}
 			inst.minutes[minuteKey] = mb
+		} else {
+			if mb.minTSMS == 0 || tsMS < mb.minTSMS {
+				mb.minTSMS = tsMS
+			}
+			if tsMS > mb.maxTSMS {
+				mb.maxTSMS = tsMS
+			}
 		}
 		mb.upload += meta.Upload
 		mb.download += meta.Download
 		mb.lastUpdated = tsMS
+		bucketGen = mb.gen
 		if clockCorrected || (windowAdvanced && len(inst.minutes) > 1) || (isNewBucket && len(inst.minutes) > lim.maxMinuteBuckets) {
 			s.pruneOldBucketsLocked(inst.trafficEpoch, inst.highWaterMinute)
+			if cur := inst.minutes[minuteKey]; cur == nil || cur.gen != bucketGen {
+				bucketGen = 0
+			}
 		}
 	} else if clockCorrected {
 		// 即使本样本仍早于回调后的新窗口下界，也立即淘汰超前未来桶，避免后续新样本触发容量上限时误删当前有效分钟。
 		s.pruneOldBucketsLocked(inst.trafficEpoch, inst.highWaterMinute)
 	}
+	return bucketGen
+}
+
+func applyNonMinuteTrafficLocked(
+	epoch *trafficEpoch,
+	lim storeLimits,
+	meta TrafficMeta,
+	connections int64,
+	tsMS int64,
+	iso string,
+	fullChain string,
+	finalProxy string,
+	ruleName string,
+) {
+	// Summary
+	epoch.summary.upload += meta.Upload
+	epoch.summary.download += meta.Download
+	epoch.summary.connections += connections
+	if tsMS > epoch.summary.lastUpdated {
+		epoch.summary.lastUpdated = tsMS
+	}
 
 	// Domain
 	weight := meta.Upload + meta.Download
 	if meta.Domain != "" {
-		dd := inst.domains[meta.Domain]
+		dd := epoch.domains[meta.Domain]
 		isNew := dd == nil
 		if isNew {
 			dd = &domainDelta{domain: meta.Domain}
-			inst.domains[meta.Domain] = dd
+			epoch.domains[meta.Domain] = dd
 		}
 		dd.totalUpload += meta.Upload
 		dd.totalDownload += meta.Download
 		dd.totalConnections += connections
-		dd.lastSeen = iso
+		if iso > dd.lastSeen {
+			dd.lastSeen = iso
+		}
 		dd.ips.add(meta.IP, weight, lim.maxNestedSetEntries)
 		dd.rules.add(ruleName, weight, lim.maxNestedSetEntries)
 		dd.chains.add(fullChain, weight, lim.maxNestedSetEntries)
-		if isNew && len(inst.domains) > lim.maxDomains {
-			evictMap(inst.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+		if isNew && len(epoch.domains) > lim.maxDomains {
+			evictMap(epoch.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
 	}
 
 	// IP
 	if meta.IP != "" {
-		id := inst.ips[meta.IP]
+		id := epoch.ips[meta.IP]
 		isNew := id == nil
 		if isNew {
 			id = &ipDelta{ip: meta.IP}
-			inst.ips[meta.IP] = id
+			epoch.ips[meta.IP] = id
 		}
 		id.totalUpload += meta.Upload
 		id.totalDownload += meta.Download
 		id.totalConnections += connections
-		id.lastSeen = iso
+		if iso > id.lastSeen {
+			id.lastSeen = iso
+		}
 		id.domains.add(meta.Domain, weight, lim.maxNestedSetEntries)
 		id.chains.add(fullChain, weight, lim.maxNestedSetEntries)
 		id.rules.add(ruleName, weight, lim.maxNestedSetEntries)
-		if isNew && len(inst.ips) > lim.maxIPs {
-			evictMap(inst.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+		if isNew && len(epoch.ips) > lim.maxIPs {
+			evictMap(epoch.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
 	}
 
 	// Proxy
-	pd := inst.proxies[fullChain]
+	pd := epoch.proxies[fullChain]
 	isNewProxy := pd == nil
 	if isNewProxy {
 		pd = &proxyDelta{chain: fullChain}
-		inst.proxies[fullChain] = pd
+		epoch.proxies[fullChain] = pd
 	}
 	pd.totalUpload += meta.Upload
 	pd.totalDownload += meta.Download
 	pd.totalConnections += connections
-	pd.lastSeen = iso
-	if isNewProxy && len(inst.proxies) > lim.maxProxies {
-		evictMap(inst.proxies, lim.maxProxies, func(v *proxyDelta) int64 { return v.totalUpload + v.totalDownload })
+	if iso > pd.lastSeen {
+		pd.lastSeen = iso
+	}
+	if isNewProxy && len(epoch.proxies) > lim.maxProxies {
+		evictMap(epoch.proxies, lim.maxProxies, func(v *proxyDelta) int64 { return v.totalUpload + v.totalDownload })
 	}
 
 	// Rule & RuleChain
 	if ruleName != "" {
-		rd := inst.rules[ruleName]
+		rd := epoch.rules[ruleName]
 		isNewRule := rd == nil
 		if isNewRule {
 			rd = &ruleDelta{rule: ruleName}
-			inst.rules[ruleName] = rd
+			epoch.rules[ruleName] = rd
 		}
 		rd.finalProxy = finalProxy
 		rd.totalUpload += meta.Upload
 		rd.totalDownload += meta.Download
 		rd.totalConnections += connections
-		rd.lastSeen = iso
-		if isNewRule && len(inst.rules) > lim.maxRules {
-			evictMap(inst.rules, lim.maxRules, func(v *ruleDelta) int64 { return v.totalUpload + v.totalDownload })
+		if iso > rd.lastSeen {
+			rd.lastSeen = iso
+		}
+		if isNewRule && len(epoch.rules) > lim.maxRules {
+			evictMap(epoch.rules, lim.maxRules, func(v *ruleDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
 
 		rcKey := ruleName + "\x00" + fullChain
-		rcd := inst.ruleChains[rcKey]
+		rcd := epoch.ruleChains[rcKey]
 		isNewRC := rcd == nil
 		if isNewRC {
 			rcd = &ruleChainDelta{rule: ruleName, chain: fullChain}
-			inst.ruleChains[rcKey] = rcd
+			epoch.ruleChains[rcKey] = rcd
 		}
 		rcd.totalUpload += meta.Upload
 		rcd.totalDownload += meta.Download
 		rcd.totalConnections += connections
-		rcd.lastSeen = iso
-		if isNewRC && len(inst.ruleChains) > lim.maxRuleChains {
-			evictMap(inst.ruleChains, lim.maxRuleChains, func(v *ruleChainDelta) int64 { return v.totalUpload + v.totalDownload })
+		if iso > rcd.lastSeen {
+			rcd.lastSeen = iso
+		}
+		if isNewRC && len(epoch.ruleChains) > lim.maxRuleChains {
+			evictMap(epoch.ruleChains, lim.maxRuleChains, func(v *ruleChainDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
 	}
 
 	// Device & Device × Domain / IP
 	if meta.SourceIP != "" {
-		dev := inst.devices[meta.SourceIP]
+		dev := epoch.devices[meta.SourceIP]
 		isNewDev := dev == nil
 		if isNewDev {
 			dev = &deviceDelta{sourceIP: meta.SourceIP}
-			inst.devices[meta.SourceIP] = dev
+			epoch.devices[meta.SourceIP] = dev
 		}
 		dev.totalUpload += meta.Upload
 		dev.totalDownload += meta.Download
 		dev.totalConnections += connections
-		dev.lastSeen = iso
-		if isNewDev && len(inst.devices) > lim.maxDeviceSources {
-			evictMap(inst.devices, lim.maxDeviceSources, func(v *deviceDelta) int64 { return v.totalUpload + v.totalDownload })
+		if iso > dev.lastSeen {
+			dev.lastSeen = iso
+		}
+		if isNewDev && len(epoch.devices) > lim.maxDeviceSources {
+			evictMap(epoch.devices, lim.maxDeviceSources, func(v *deviceDelta) int64 { return v.totalUpload + v.totalDownload })
 		}
 
 		if meta.Domain != "" {
-			sub := inst.deviceDomains[meta.SourceIP]
+			sub := epoch.deviceDomains[meta.SourceIP]
 			isNewOuter := sub == nil
 			if isNewOuter {
 				sub = make(map[string]*domainDelta)
-				inst.deviceDomains[meta.SourceIP] = sub
+				epoch.deviceDomains[meta.SourceIP] = sub
 			}
 			dd := sub[meta.Domain]
 			isNewInner := dd == nil
 			if isNewInner {
 				dd = &domainDelta{domain: meta.Domain}
 				sub[meta.Domain] = dd
-				inst.totalDeviceDomains++
+				epoch.totalDeviceDomains++
 			}
 			dd.totalUpload += meta.Upload
 			dd.totalDownload += meta.Download
 			dd.totalConnections += connections
-			dd.lastSeen = iso
+			if iso > dd.lastSeen {
+				dd.lastSeen = iso
+			}
 			dd.ips.add(meta.IP, weight, lim.maxNestedSetEntries)
 			dd.rules.add(ruleName, weight, lim.maxNestedSetEntries)
 			dd.chains.add(fullChain, weight, lim.maxNestedSetEntries)
 
-			if isNewOuter && len(inst.deviceDomains) > lim.maxDeviceSources {
-				removed := evictOuterMap(inst.deviceDomains, lim.maxDeviceSources, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
-				inst.totalDeviceDomains -= removed
-				if inst.totalDeviceDomains < 0 {
-					inst.totalDeviceDomains = 0
+			if isNewOuter && len(epoch.deviceDomains) > lim.maxDeviceSources {
+				removed := evictOuterMap(epoch.deviceDomains, lim.maxDeviceSources, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+				epoch.totalDeviceDomains -= removed
+				if epoch.totalDeviceDomains < 0 {
+					epoch.totalDeviceDomains = 0
 				}
 			}
 			if isNewInner && len(sub) > lim.maxDeviceDetailEntries {
 				removed := evictMap(sub, lim.maxDeviceDetailEntries, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
-				inst.totalDeviceDomains -= removed
-				if inst.totalDeviceDomains < 0 {
-					inst.totalDeviceDomains = 0
+				epoch.totalDeviceDomains -= removed
+				if epoch.totalDeviceDomains < 0 {
+					epoch.totalDeviceDomains = 0
 				}
 			}
-			if isNewInner && inst.totalDeviceDomains > lim.maxTotalDeviceDetails {
-				inst.totalDeviceDomains = evictGlobalNestedMap(inst.deviceDomains, lim.maxTotalDeviceDetails, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
+			if isNewInner && epoch.totalDeviceDomains > lim.maxTotalDeviceDetails {
+				epoch.totalDeviceDomains = evictGlobalNestedMap(epoch.deviceDomains, lim.maxTotalDeviceDetails, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
 			}
 		}
 
 		if meta.IP != "" {
-			sub := inst.deviceIPs[meta.SourceIP]
+			sub := epoch.deviceIPs[meta.SourceIP]
 			isNewOuter := sub == nil
 			if isNewOuter {
 				sub = make(map[string]*ipDelta)
-				inst.deviceIPs[meta.SourceIP] = sub
+				epoch.deviceIPs[meta.SourceIP] = sub
 			}
 			id := sub[meta.IP]
 			isNewInner := id == nil
 			if isNewInner {
 				id = &ipDelta{ip: meta.IP}
 				sub[meta.IP] = id
-				inst.totalDeviceIPs++
+				epoch.totalDeviceIPs++
 			}
 			id.totalUpload += meta.Upload
 			id.totalDownload += meta.Download
 			id.totalConnections += connections
-			id.lastSeen = iso
+			if iso > id.lastSeen {
+				id.lastSeen = iso
+			}
 			id.domains.add(meta.Domain, weight, lim.maxNestedSetEntries)
 			id.chains.add(fullChain, weight, lim.maxNestedSetEntries)
 			id.rules.add(ruleName, weight, lim.maxNestedSetEntries)
 
-			if isNewOuter && len(inst.deviceIPs) > lim.maxDeviceSources {
-				removed := evictOuterMap(inst.deviceIPs, lim.maxDeviceSources, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
-				inst.totalDeviceIPs -= removed
-				if inst.totalDeviceIPs < 0 {
-					inst.totalDeviceIPs = 0
+			if isNewOuter && len(epoch.deviceIPs) > lim.maxDeviceSources {
+				removed := evictOuterMap(epoch.deviceIPs, lim.maxDeviceSources, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+				epoch.totalDeviceIPs -= removed
+				if epoch.totalDeviceIPs < 0 {
+					epoch.totalDeviceIPs = 0
 				}
 			}
 			if isNewInner && len(sub) > lim.maxDeviceDetailEntries {
 				removed := evictMap(sub, lim.maxDeviceDetailEntries, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
-				inst.totalDeviceIPs -= removed
-				if inst.totalDeviceIPs < 0 {
-					inst.totalDeviceIPs = 0
+				epoch.totalDeviceIPs -= removed
+				if epoch.totalDeviceIPs < 0 {
+					epoch.totalDeviceIPs = 0
 				}
 			}
-			if isNewInner && inst.totalDeviceIPs > lim.maxTotalDeviceDetails {
-				inst.totalDeviceIPs = evictGlobalNestedMap(inst.deviceIPs, lim.maxTotalDeviceDetails, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
+			if isNewInner && epoch.totalDeviceIPs > lim.maxTotalDeviceDetails {
+				epoch.totalDeviceIPs = evictGlobalNestedMap(epoch.deviceIPs, lim.maxTotalDeviceDetails, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 			}
 		}
 	}
@@ -596,6 +692,204 @@ func (s *Store) ClearTraffic(instanceID string) {
 	s.notifyCleared(instanceID)
 }
 
+// ReplaceTraffic 在单次写锁内以全新 trafficEpoch 原子替换指定实例的实时流量增量，并按与顺序无关的两阶段窗口规则
+// 重放刷盘期间剩余的待落库增量：
+//   - 所有正增量均无损计入 summary 与各维度表；
+//   - 分钟桶仅接纳不晚于参考时刻 refNow 且落于最新有效窗口内的样本，避免无序重放重新引入未来偏斜点或挤掉当前有效分钟；
+//   - 返回与 deltas 一一对应的存活分钟桶代次切片（0 表示未落入存活分钟桶），供调用方同步缓冲归属代次。
+func (s *Store) ReplaceTraffic(instanceID string, deltas []TrafficDelta, refNow time.Time) []uint64 {
+	if len(deltas) == 0 {
+		s.ClearTraffic(instanceID)
+		return nil
+	}
+
+	type preparedDelta struct {
+		valid      bool
+		meta       TrafficMeta
+		conns      int64
+		tsMS       int64
+		iso        string
+		minuteSec  int64
+		fullChain  string
+		finalProxy string
+		ruleName   string
+	}
+
+	fallbackNow := refNow
+	if fallbackNow.IsZero() {
+		fallbackNow = s.now()
+	}
+	fallbackNowUTC := fallbackNow.UTC()
+	fallbackNowMS := fallbackNowUTC.UnixMilli()
+
+	prepped := make([]preparedDelta, len(deltas))
+	for i, d := range deltas {
+		if d.Meta.Upload <= 0 && d.Meta.Download <= 0 {
+			continue
+		}
+		conns := d.Connections
+		if conns < 0 {
+			conns = 0
+		}
+		tsMS := d.TimestampMS
+		if tsMS <= 0 {
+			tsMS = fallbackNowMS
+		}
+		t := time.UnixMilli(tsMS).UTC()
+		chains := normalize.NormalizeChains(d.Meta.Chains)
+		prepped[i] = preparedDelta{
+			valid:      true,
+			meta:       d.Meta,
+			conns:      conns,
+			tsMS:       tsMS,
+			iso:        normalize.FormatCanonicalUTC(t),
+			minuteSec:  t.Truncate(time.Minute).Unix(),
+			fullChain:  normalize.FullChain(chains, "DIRECT"),
+			finalProxy: normalize.FinalProxy(chains),
+			ruleName: normalize.BuildRuleName(normalize.RuleNameInput{
+				Rule:        d.Meta.Rule,
+				RulePayload: d.Meta.RulePayload,
+				Chains:      chains,
+			}),
+		}
+	}
+
+	assignedGens := make([]uint64, len(deltas))
+
+	s.mu.Lock()
+	inst := s.byInstance[instanceID]
+	prevRollbackActive := false
+	if inst != nil {
+		prevRollbackActive = inst.rollbackGuardActive
+	}
+
+	nowMin := fallbackNowUTC.Truncate(time.Minute).Unix()
+	if refNow.IsZero() {
+		nowMin = s.nowLocked().UTC().Truncate(time.Minute).Unix()
+	}
+
+	enforceFutureCap := !refNow.IsZero() || prevRollbackActive
+	if !enforceFutureCap {
+		hasLE := false
+		hasGT := false
+		for i := range prepped {
+			if !prepped[i].valid {
+				continue
+			}
+			if prepped[i].minuteSec <= nowMin {
+				hasLE = true
+			} else {
+				hasGT = true
+			}
+			if hasLE && hasGT {
+				enforceFutureCap = true
+				break
+			}
+		}
+	}
+
+	nextEpoch := newTrafficEpoch()
+	lim := s.limits
+
+	eligible := make([]bool, len(deltas))
+	var (
+		hasEligible bool
+		maxValidMin int64
+		sawFuture   bool
+	)
+	for i := range prepped {
+		p := &prepped[i]
+		if !p.valid {
+			continue
+		}
+		applyNonMinuteTrafficLocked(nextEpoch, lim, p.meta, p.conns, p.tsMS, p.iso, p.fullChain, p.finalProxy, p.ruleName)
+		if enforceFutureCap && p.minuteSec > nowMin {
+			sawFuture = true
+			continue
+		}
+		eligible[i] = true
+		if !hasEligible || p.minuteSec > maxValidMin {
+			maxValidMin = p.minuteSec
+			hasEligible = true
+		}
+	}
+
+	nextEpoch.rollbackGuardActive = prevRollbackActive || sawFuture
+	if hasEligible {
+		nextEpoch.highWaterMinute = maxValidMin
+		nextEpoch.hasHighWaterMinute = true
+		nextEpoch.lastPrunedWaterMin = maxValidMin
+		nextEpoch.hasPrunedWaterMin = true
+
+		cutoffSec := maxValidMin - int64(s.maxMinutes)*60
+		entryMinuteKeys := make([]string, len(deltas))
+		for i := range prepped {
+			if !eligible[i] {
+				continue
+			}
+			p := &prepped[i]
+			if p.minuteSec < cutoffSec {
+				continue
+			}
+			var mk string
+			if nextEpoch.lastMinuteKey != "" && nextEpoch.lastMinuteUnix == p.minuteSec {
+				mk = nextEpoch.lastMinuteKey
+			} else {
+				mk = normalize.ToMinuteKey(time.Unix(p.minuteSec, 0).UTC())
+				nextEpoch.lastMinuteUnix = p.minuteSec
+				nextEpoch.lastMinuteKey = mk
+			}
+			mb := nextEpoch.minutes[mk]
+			if mb == nil {
+				gen := nextEpoch.nextMinuteGen
+				if gen == 0 {
+					gen = 1
+				}
+				nextEpoch.nextMinuteGen = gen + 1
+				mb = &minuteBucket{
+					gen:     gen,
+					minTSMS: p.tsMS,
+					maxTSMS: p.tsMS,
+				}
+				nextEpoch.minutes[mk] = mb
+			} else {
+				if mb.minTSMS == 0 || p.tsMS < mb.minTSMS {
+					mb.minTSMS = p.tsMS
+				}
+				if p.tsMS > mb.maxTSMS {
+					mb.maxTSMS = p.tsMS
+				}
+			}
+			mb.upload += p.meta.Upload
+			mb.download += p.meta.Download
+			if p.tsMS > mb.lastUpdated {
+				mb.lastUpdated = p.tsMS
+			}
+			entryMinuteKeys[i] = mk
+		}
+		if len(nextEpoch.minutes) > lim.maxMinuteBuckets {
+			evictOldestMinuteBuckets(nextEpoch.minutes, lim.maxMinuteBuckets)
+		}
+		for i, mk := range entryMinuteKeys {
+			if mk == "" {
+				continue
+			}
+			if mb := nextEpoch.minutes[mk]; mb != nil {
+				assignedGens[i] = mb.gen
+			}
+		}
+	}
+
+	if inst == nil {
+		inst = s.getOrCreateLocked(instanceID)
+	}
+	inst.trafficEpoch = nextEpoch
+	s.mu.Unlock()
+
+	s.notifyCleared(instanceID)
+	return assignedGens
+}
+
 // ClearCountries 清空实例的国家维度未刷盘增量并触发通知（O(1) 替换 countryEpoch 隔离已钉住读视图）。
 func (s *Store) ClearCountries(instanceID string) {
 	s.mu.Lock()
@@ -615,10 +909,16 @@ func (s *Store) ClearInstance(instanceID string) {
 }
 
 // TrafficDelta 表示一条用于批量同步扣减实时增量的流量记录。
+// 当 HasMinuteBucketGen 为真时，仅当目标分钟桶当前代次与 MinuteBucketGen 一致时才扣减 MinuteUpload/MinuteDownload，
+// 防止因校时、过期或容量淘汰已离开分钟桶的旧缓冲项在后续裁剪时误扣重建的同名分钟桶。
 type TrafficDelta struct {
-	Meta        TrafficMeta
-	Connections int64
-	TimestampMS int64
+	Meta               TrafficMeta
+	Connections        int64
+	TimestampMS        int64
+	HasMinuteBucketGen bool
+	MinuteBucketGen    uint64
+	MinuteUpload       int64
+	MinuteDownload     int64
 }
 
 func subClamp(cur, delta int64) int64 {
@@ -660,10 +960,24 @@ func (s *Store) SubtractTrafficBatch(instanceID string, deltas []TrafficDelta) {
 		if d.TimestampMS > 0 {
 			minuteKey := normalize.ToMinuteKey(time.UnixMilli(d.TimestampMS).UTC())
 			if mb := inst.minutes[minuteKey]; mb != nil {
-				mb.upload = subClamp(mb.upload, meta.Upload)
-				mb.download = subClamp(mb.download, meta.Download)
-				if mb.upload == 0 && mb.download == 0 {
-					delete(inst.minutes, minuteKey)
+				if d.HasMinuteBucketGen {
+					if d.MinuteBucketGen != 0 && mb.gen == d.MinuteBucketGen {
+						subUp, subDown := d.MinuteUpload, d.MinuteDownload
+						if subUp == 0 && subDown == 0 {
+							subUp, subDown = meta.Upload, meta.Download
+						}
+						mb.upload = subClamp(mb.upload, subUp)
+						mb.download = subClamp(mb.download, subDown)
+						if mb.upload == 0 && mb.download == 0 {
+							delete(inst.minutes, minuteKey)
+						}
+					}
+				} else if d.TimestampMS >= mb.minTSMS && d.TimestampMS <= mb.maxTSMS {
+					mb.upload = subClamp(mb.upload, meta.Upload)
+					mb.download = subClamp(mb.download, meta.Download)
+					if mb.upload == 0 && mb.download == 0 {
+						delete(inst.minutes, minuteKey)
+					}
 				}
 			}
 		}

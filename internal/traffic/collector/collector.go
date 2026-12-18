@@ -280,9 +280,10 @@ func New(opts Options) *Collector {
 	if opts.Realtime != nil {
 		rt := opts.Realtime
 		instID := opts.InstanceID
-		bb.SetOnTrafficEvicted(func(evicted []writer.TrafficUpdate) {
+		bb.SetOnTrafficEvictedDetailed(func(evicted []buffer.EvictedTraffic) {
 			deltas := make([]realtime.TrafficDelta, 0, len(evicted))
-			for _, upd := range evicted {
+			for _, ev := range evicted {
+				upd := ev.Update
 				deltas = append(deltas, realtime.TrafficDelta{
 					Meta: realtime.TrafficMeta{
 						Domain:      upd.Domain,
@@ -294,8 +295,12 @@ func New(opts Options) *Collector {
 						Upload:      upd.Upload,
 						Download:    upd.Download,
 					},
-					Connections: writer.NormalizeConnections(upd.Connections),
-					TimestampMS: upd.TimestampMS,
+					Connections:        writer.NormalizeConnections(upd.Connections),
+					TimestampMS:        upd.TimestampMS,
+					HasMinuteBucketGen: true,
+					MinuteBucketGen:    ev.MinuteGen,
+					MinuteUpload:       ev.MinuteUpload,
+					MinuteDownload:     ev.MinuteDownload,
 				})
 			}
 			rt.SubtractTrafficBatch(instID, deltas)
@@ -966,10 +971,11 @@ func (c *Collector) recordDelta(
 		TimestampMS: nowMS,
 	}
 
-	var onAdded func(writer.TrafficUpdate)
+	var onAdded func(writer.TrafficUpdate) uint64
 	if c.realtime != nil {
-		onAdded = func(_ writer.TrafficUpdate) {
-			c.realtime.RecordTraffic(c.instanceID, realtime.TrafficMeta{
+		refNow := time.UnixMilli(nowMS).UTC()
+		onAdded = func(_ writer.TrafficUpdate) uint64 {
+			return c.realtime.RecordTrafficTracked(c.instanceID, realtime.TrafficMeta{
 				Domain:      domain,
 				IP:          ip,
 				SourceIP:    sourceIP,
@@ -978,10 +984,10 @@ func (c *Collector) recordDelta(
 				RulePayload: rulePayload,
 				Upload:      upload,
 				Download:    download,
-			}, connections, nowMS)
+			}, connections, nowMS, refNow)
 		}
 	}
-	c.batchBuffer.AddWithHook(c.instanceID, upd, onAdded)
+	c.batchBuffer.AddWithMinuteHook(c.instanceID, upd, onAdded)
 }
 
 func addGeoAgg(m map[string]*geoTrafficAgg, ip string, up, down, conns int64) {
@@ -1182,20 +1188,29 @@ func (c *Collector) FlushNow(ctx context.Context) buffer.FlushOutcome {
 			CommitLock: c.commitLock,
 		}
 		if c.realtime != nil {
-			hooks.OnTrafficCommitted = func(remaining []writer.TrafficUpdate) {
-				c.realtime.ClearTraffic(c.instanceID)
-				for _, upd := range remaining {
-					c.realtime.RecordTraffic(c.instanceID, realtime.TrafficMeta{
-						Domain:      upd.Domain,
-						IP:          upd.IP,
-						SourceIP:    upd.SourceIP,
-						Chains:      upd.Chains,
-						Rule:        upd.Rule,
-						RulePayload: upd.RulePayload,
-						Upload:      upd.Upload,
-						Download:    upd.Download,
-					}, writer.NormalizeConnections(upd.Connections), upd.TimestampMS)
+			hooks.OnTrafficCommittedTracked = func(remaining []writer.TrafficUpdate) []uint64 {
+				if len(remaining) == 0 {
+					c.realtime.ClearTraffic(c.instanceID)
+					return nil
 				}
+				deltas := make([]realtime.TrafficDelta, len(remaining))
+				for i, upd := range remaining {
+					deltas[i] = realtime.TrafficDelta{
+						Meta: realtime.TrafficMeta{
+							Domain:      upd.Domain,
+							IP:          upd.IP,
+							SourceIP:    upd.SourceIP,
+							Chains:      upd.Chains,
+							Rule:        upd.Rule,
+							RulePayload: upd.RulePayload,
+							Upload:      upd.Upload,
+							Download:    upd.Download,
+						},
+						Connections: writer.NormalizeConnections(upd.Connections),
+						TimestampMS: upd.TimestampMS,
+					}
+				}
+				return c.realtime.ReplaceTraffic(c.instanceID, deltas, c.clock())
 			}
 			hooks.OnCountryCommitted = func(remaining []buffer.GeoResult) {
 				c.realtime.ClearCountries(c.instanceID)

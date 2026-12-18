@@ -195,6 +195,7 @@ func (s *Store) evictFutureSkewBucketsAtCapLocked(epoch *trafficEpoch) {
 	epoch.highWaterMinute = nowMin
 	epoch.lastPrunedWaterMin = nowMin
 	epoch.hasPrunedWaterMin = true
+	epoch.rollbackGuardActive = true
 }
 
 func evictOldestMinuteBuckets(minutes map[string]*minuteBucket, maxEntries int) {

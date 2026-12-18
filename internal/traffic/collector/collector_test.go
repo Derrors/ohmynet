@@ -7,6 +7,7 @@ package collector_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1969,6 +1970,309 @@ func TestCollectorEvictedBaselineRequiresContinuousPresenceWithoutStart(t *testi
 		}
 		if up != 125 || down != 60 || conns != 1 {
 			t.Fatalf("expected known same-Start connection to reuse baseline = 125/60/1, got %d/%d/%d", up, down, conns)
+		}
+	})
+}
+
+type failingTrafficWriter struct {
+	err error
+}
+
+func (f failingTrafficWriter) WriteTrafficBatch(context.Context, string, []writer.TrafficUpdate) error {
+	return f.err
+}
+
+func (f failingTrafficWriter) WriteCountryBatch(context.Context, string, []writer.CountryUpdate) error {
+	return f.err
+}
+
+type hookCommitWriter struct {
+	onCommit func(commit func() error) error
+}
+
+func (h *hookCommitWriter) WriteTrafficBatch(context.Context, string, []writer.TrafficUpdate) error {
+	return nil
+}
+
+func (h *hookCommitWriter) WriteCountryBatch(context.Context, string, []writer.CountryUpdate) error {
+	return nil
+}
+
+func (h *hookCommitWriter) WriteTrafficBatchWithCommit(_ context.Context, _ string, _ []writer.TrafficUpdate, commitFn func(commit func() error) error) error {
+	if h.onCommit != nil {
+		if err := h.onCommit(func() error { return nil }); err != nil {
+			return err
+		}
+	}
+	return commitFn(func() error { return nil })
+}
+
+func (h *hookCommitWriter) WriteCountryBatchWithCommit(_ context.Context, _ string, _ []writer.CountryUpdate, commitFn func(commit func() error) error) error {
+	return commitFn(func() error { return nil })
+}
+
+// TestCollectorClockRollbackMinuteAttributionAndFlushReplay 验证：
+//  1. 未来分钟桶被校时淘汰后，时钟再次到达该分钟重建新桶；缓冲单分钟部分裁剪旧项（含旧代独享键与跨代合并同键）
+//     绝不得扣减新分钟桶中的真实流量，同时保持 Summary 与其他维度与缓冲一致；
+//  2. 刷盘提交成功后的剩余项重放在任意随机顺序下均不重新引入未来分钟点，也不挤占或扣掉当前有效分钟值。
+func TestCollectorClockRollbackMinuteAttributionAndFlushReplay(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pruned_skew_contribution_does_not_debit_replacement_minute", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			rollback time.Duration
+		}{
+			{name: "short_10m_rollback", rollback: 10 * time.Minute},
+			{name: "large_4h_rollback", rollback: 4 * time.Hour},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var clockMu sync.Mutex
+				tTarget := time.Date(2026, 12, 19, 12, 0, 5, 0, time.UTC)
+				curNow := tTarget
+				nowFn := func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return curNow
+				}
+				setNow := func(ts time.Time) {
+					clockMu.Lock()
+					curNow = ts
+					clockMu.Unlock()
+				}
+
+				rtStore := realtime.NewStore(180, quietLogger())
+				rtStore.SetClock(nowFn)
+				col := collector.New(collector.Options{
+					InstanceID:         "inst-skew-debit",
+					Writer:             failingTrafficWriter{err: errors.New("simulated db down")},
+					Realtime:           rtStore,
+					Logger:             quietLogger(),
+					Clock:              nowFn,
+					MaxBufferEntries:   2,
+					FlushMaxBufferSize: 10000,
+				})
+				defer col.Stop(ctx)
+
+				// 1. 时钟 12:00:05，写入旧偏斜项 13/27（驻留缓冲与分钟桶 12:00）。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "skew-1", Upload: 13, Download: 27, Metadata: mihomo.ConnectionMetadata{Host: "skew.example.com", DestinationIP: "203.0.113.1"}},
+					},
+				})
+
+				// 2. 时钟回拨（短回拨 10m 或长回拨 4h），写入当前项 5/5 -> 立即淘汰 12:00 未来桶（此时 13/27 仍在缓冲中）。
+				tBack := tTarget.Add(-tc.rollback).Truncate(time.Minute)
+				setNow(tBack)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "mid-1", Upload: 5, Download: 5, Metadata: mihomo.ConnectionMetadata{Host: "mid.example.com", DestinationIP: "203.0.113.2"}},
+					},
+				})
+				if up, down := rtStore.TodayDelta("inst-skew-debit", nowFn()); up != 5 || down != 5 {
+					t.Fatalf("after %v rollback expected TodayDelta=(5,5), got (%d,%d)", tc.rollback, up, down)
+				}
+
+				// 3. 时钟自然到达 12:00:10，重建 12:00 桶写入 111/222（同时缓冲超限 3>2 整批淘汰最旧分钟 tBack）。
+				setNow(time.Date(2026, 12, 19, 12, 0, 10, 0, time.UTC))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "real-1", Upload: 111, Download: 222, Metadata: mihomo.ConnectionMetadata{Host: "real.example.com", DestinationIP: "203.0.113.3"}},
+					},
+				})
+				// 此时缓冲中仅剩 12:00 分钟的 2 条记录：skew-1(ts=12:00:05, 13/27) 与 real-1(ts=12:00:10, 111/222)。
+				// 再于 12:00:15 写入第 3 条 real-2(10/20)，触发单分钟部分裁剪，仅淘汰最早的 skew-1(13/27)！
+				setNow(time.Date(2026, 12, 19, 12, 0, 15, 0, time.UTC))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "real-2", Upload: 10, Download: 20, Metadata: mihomo.ConnectionMetadata{Host: "real2.example.com", DestinationIP: "203.0.113.4"}},
+					},
+				})
+
+				// 12:00 替换桶必须保留完整的 111+10 / 222+20 = 121/242，绝不能被旧 13/27 扣成 108/215。
+				trend := rtStore.MergeTrend("inst-skew-debit", nil, 60, 1, nowFn().UnixMilli(), 0)
+				if len(trend) != 1 || trend[0].Time != "2026-12-19T12:00:00" || trend[0].Upload != 121 || trend[0].Download != 242 {
+					t.Fatalf("replacement minute bucket debited by pruned pre-rollback contribution: got %+v, want 121/242", trend)
+				}
+				// Summary 同样精确反映缓冲中剩余的 2 条（121/242/2），旧 skew-1 的 13/27 已从 summary/domain 正确扣除。
+				su, sd, sc := rtStore.SummaryDelta("inst-skew-debit")
+				if su != 121 || sd != 242 || sc != 2 {
+					t.Fatalf("SummaryDelta mismatch after partial trim: got (%d,%d,%d), want (121,242,2)", su, sd, sc)
+				}
+			})
+		}
+	})
+
+	t.Run("same_key_merged_across_rollback_partial_trim_only_subtracts_current_bucket_share", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			rollback time.Duration
+		}{
+			{name: "short_10m_rollback", rollback: 10 * time.Minute},
+			{name: "large_4h_rollback", rollback: 4 * time.Hour},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var clockMu sync.Mutex
+				tTarget := time.Date(2026, 12, 19, 12, 0, 5, 0, time.UTC)
+				curNow := tTarget
+				nowFn := func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return curNow
+				}
+				setNow := func(ts time.Time) {
+					clockMu.Lock()
+					curNow = ts
+					clockMu.Unlock()
+				}
+
+				rtStore := realtime.NewStore(180, quietLogger())
+				rtStore.SetClock(nowFn)
+				col := collector.New(collector.Options{
+					InstanceID:         "inst-same-key",
+					Writer:             failingTrafficWriter{err: errors.New("simulated db down")},
+					Realtime:           rtStore,
+					Logger:             quietLogger(),
+					Clock:              nowFn,
+					MaxBufferEntries:   2,
+					FlushMaxBufferSize: 10000,
+				})
+				defer col.Stop(ctx)
+
+				sharedMeta := mihomo.ConnectionMetadata{Host: "same.example.com", DestinationIP: "203.0.113.10"}
+
+				// 1. 偏斜 12:00:05 写入 same.example.com (13/27)。
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "s1", Upload: 13, Download: 27, Metadata: sharedMeta},
+					},
+				})
+				// 2. 回拨淘汰 12:00 桶。
+				setNow(tTarget.Add(-tc.rollback).Truncate(time.Minute))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "m1", Upload: 5, Download: 5, Metadata: mihomo.ConnectionMetadata{Host: "mid.example.com", DestinationIP: "203.0.113.11"}},
+					},
+				})
+				// 3. 时钟到达 12:00:10，完全相同的维度键再次写入 111/222（缓冲内合并为 124/249，新 12:00 桶仅含 111/222）。
+				setNow(time.Date(2026, 12, 19, 12, 0, 10, 0, time.UTC))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "s2", Upload: 111, Download: 222, Metadata: sharedMeta},
+					},
+				})
+				// 4. 同分钟 12:00:12 写入另一条 keep1(100/200) -> 回拨分钟被整分钟淘汰，此时 12:00 桶为 211/422（same 111/222 + keep1 100/200）。
+				setNow(time.Date(2026, 12, 19, 12, 0, 12, 0, time.UTC))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "k1", Upload: 100, Download: 200, Metadata: mihomo.ConnectionMetadata{Host: "keep1.example.com", DestinationIP: "203.0.113.12"}},
+					},
+				})
+				// 5. 同分钟 12:00:15 写入 keep2(50/60) -> 触发单分钟部分裁剪，淘汰最早的 same.example.com（缓冲总计 124/249，
+				//    其中仅 111/222 贡献于当前 12:00 桶），12:00 桶必须精确剩 150/260（100+50 / 200+60），而非 137/233！
+				setNow(time.Date(2026, 12, 19, 12, 0, 15, 0, time.UTC))
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "k2", Upload: 50, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "keep2.example.com", DestinationIP: "203.0.113.13"}},
+					},
+				})
+
+				trend := rtStore.MergeTrend("inst-same-key", nil, 60, 1, nowFn().UnixMilli(), 0)
+				if len(trend) != 1 || trend[0].Upload != 150 || trend[0].Download != 260 {
+					t.Fatalf("same-key cross-generation trim over-debited replacement minute: got %+v, want 150/260", trend)
+				}
+				su, sd, sc := rtStore.SummaryDelta("inst-same-key")
+				if su != 150 || sd != 260 || sc != 2 {
+					t.Fatalf("SummaryDelta mismatch: got (%d,%d,%d), want (150,260,2)", su, sd, sc)
+				}
+			})
+		}
+	})
+
+	t.Run("unordered_flush_replay_after_rollback_never_reintroduces_future_or_evicts_current", func(t *testing.T) {
+		// 重复 20 轮覆盖 Go map 迭代的任意重放顺序（先偏斜后当前 / 先当前后偏斜），并同时覆盖短回拨(+10m)与长回拨(+4h)。
+		for iter := 0; iter < 20; iter++ {
+			skewOffset := 10 * time.Minute
+			if iter%2 == 1 {
+				skewOffset = 4 * time.Hour
+			}
+
+			var clockMu sync.Mutex
+			tReal := time.Date(2026, 12, 19, 11, 50, 0, 0, time.UTC)
+			tSkew := tReal.Add(skewOffset)
+			curNow := tReal.Add(-time.Minute)
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curNow
+			}
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				curNow = ts
+				clockMu.Unlock()
+			}
+
+			rtStore := realtime.NewStore(180, quietLogger())
+			rtStore.SetClock(nowFn)
+			var col *collector.Collector
+			hw := &hookCommitWriter{}
+			hw.onCommit = func(commit func() error) error {
+				// 刷盘提交前窗口内先后到达：偏斜未来流量（tSkew）随后回拨至真实时刻（tReal）到达真实流量。
+				setNow(tSkew)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "rem-skew", Upload: 13, Download: 27, Metadata: mihomo.ConnectionMetadata{Host: "rem-skew.example.com", DestinationIP: "203.0.113.21"}},
+					},
+				})
+				setNow(tReal)
+				col.ProcessSnapshot(&mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "rem-real", Upload: 111, Download: 222, Metadata: mihomo.ConnectionMetadata{Host: "rem-real.example.com", DestinationIP: "203.0.113.22"}},
+					},
+				})
+				return commit()
+			}
+
+			col = collector.New(collector.Options{
+				InstanceID:         "inst-replay",
+				Writer:             hw,
+				Realtime:           rtStore,
+				Logger:             quietLogger(),
+				Clock:              nowFn,
+				MaxBufferEntries:   100,
+				FlushMaxBufferSize: 10000,
+			})
+
+			// 种子一条待刷盘流量触发 FlushNow。
+			col.ProcessSnapshot(&mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "seed-flush", Upload: 1, Download: 2, Metadata: mihomo.ConnectionMetadata{Host: "seed.example.com", DestinationIP: "203.0.113.20"}},
+				},
+			})
+			out := col.FlushNow(ctx)
+			if !out.TrafficOK {
+				col.Stop(ctx)
+				t.Fatalf("iter %d: FlushNow failed: %v", iter, out.TrafficErr)
+			}
+
+			// 无论 remaining 内部 map 迭代顺序如何，重放后趋势与 TodayDelta 都只能包含当前真实分钟 tReal(111/222)，
+			// 绝不得重新引入未来点 tSkew，也不得因 tSkew 淘汰 tReal。
+			trend := rtStore.MergeTrend("inst-replay", nil, 60, 1, tReal.UnixMilli(), 0)
+			if len(trend) != 1 || trend[0].Time != "2026-12-19T11:50:00" || trend[0].Upload != 111 || trend[0].Download != 222 {
+				col.Stop(ctx)
+				t.Fatalf("iter %d (skew=%v): unordered flush replay corrupted trend: got %+v, want [11:50 111/222]", iter, skewOffset, trend)
+			}
+			up, down := rtStore.TodayDelta("inst-replay", tReal)
+			if up != 111 || down != 222 {
+				col.Stop(ctx)
+				t.Fatalf("iter %d (skew=%v): TodayDelta=%d/%d, want 111/222", iter, skewOffset, up, down)
+			}
+			su, sd, sc := rtStore.SummaryDelta("inst-replay")
+			if su != 124 || sd != 249 || sc != 2 {
+				col.Stop(ctx)
+				t.Fatalf("iter %d: SummaryDelta=%d/%d/%d, want 124/249/2", iter, su, sd, sc)
+			}
+			col.Stop(ctx)
 		}
 	})
 }

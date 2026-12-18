@@ -64,30 +64,46 @@ const (
 	defaultDropLogInterval = 30 * time.Second
 )
 
+// EvictedTraffic 表示因触及缓冲硬上限而被驱逐的条目及其最后归属的实时分钟桶代次与贡献字节。
+type EvictedTraffic struct {
+	Update         writer.TrafficUpdate
+	MinuteGen      uint64
+	MinuteUpload   int64
+	MinuteDownload int64
+}
+
+type bufferedEntry struct {
+	upd        writer.TrafficUpdate
+	minuteGen  uint64
+	minuteUp   int64
+	minuteDown int64
+}
+
 // BatchBuffer 在内存中按分钟桶与全维度键聚合待刷盘的流量增量与国家增量。
 // 刷盘时使用 swap-and-restore：若落库事务失败，未提交的批次会无损合并回内存缓冲，等待下次重试；
 // 当缓冲达到硬容量上限时，优先按最旧分钟桶驱逐并记录去重告警。
 type BatchBuffer struct {
-	mu               sync.Mutex
-	entries          map[string]writer.TrafficUpdate
-	minuteIndex      map[string]map[string]struct{}
-	geoQueue         map[string]GeoResult
-	maxEntries       int
-	maxGeoEntries    int
-	trafficDropped   int64
-	droppedSinceLog  int64
-	lastDropLog      time.Time
-	dropLogInterval  time.Duration
-	clock            func() time.Time
-	logger           *slog.Logger
-	geoDropped       int64
-	onTrafficEvicted func(evicted []writer.TrafficUpdate)
+	mu                       sync.Mutex
+	entries                  map[string]bufferedEntry
+	minuteIndex              map[string]map[string]struct{}
+	geoQueue                 map[string]GeoResult
+	maxEntries               int
+	maxGeoEntries            int
+	trafficDropped           int64
+	droppedSinceLog          int64
+	lastDropLog              time.Time
+	dropLogInterval          time.Duration
+	clock                    func() time.Time
+	logger                   *slog.Logger
+	geoDropped               int64
+	onTrafficEvicted         func(evicted []writer.TrafficUpdate)
+	onTrafficEvictedDetailed func(evicted []EvictedTraffic)
 }
 
 // New 创建空批量缓冲器。
 func New() *BatchBuffer {
 	return &BatchBuffer{
-		entries:         make(map[string]writer.TrafficUpdate),
+		entries:         make(map[string]bufferedEntry),
 		minuteIndex:     make(map[string]map[string]struct{}),
 		geoQueue:        make(map[string]GeoResult),
 		maxEntries:      DefaultMaxTrafficEntries,
@@ -106,6 +122,30 @@ func (b *BatchBuffer) SetOnTrafficEvicted(fn func(evicted []writer.TrafficUpdate
 	b.mu.Unlock()
 }
 
+// SetOnTrafficEvictedDetailed 注册携带分钟桶代次与归属字节的同步驱逐回调（在持有缓冲锁期间触发），
+// 供调用方在扣减汇总与维度表的同时按桶代次精确维护实时分钟桶，防止旧代次项误扣重建桶。
+func (b *BatchBuffer) SetOnTrafficEvictedDetailed(fn func(evicted []EvictedTraffic)) {
+	b.mu.Lock()
+	b.onTrafficEvictedDetailed = fn
+	b.mu.Unlock()
+}
+
+func (b *BatchBuffer) notifyTrafficEvictedLocked(evicted []EvictedTraffic) {
+	if len(evicted) == 0 {
+		return
+	}
+	if b.onTrafficEvictedDetailed != nil {
+		b.onTrafficEvictedDetailed(evicted)
+	}
+	if b.onTrafficEvicted != nil {
+		raw := make([]writer.TrafficUpdate, len(evicted))
+		for i, ev := range evicted {
+			raw[i] = ev.Update
+		}
+		b.onTrafficEvicted(raw)
+	}
+}
+
 // SetMaxEntries 配置流量缓冲的硬容量上限。
 func (b *BatchBuffer) SetMaxEntries(n int) {
 	if n <= 0 {
@@ -114,9 +154,7 @@ func (b *BatchBuffer) SetMaxEntries(n int) {
 	b.mu.Lock()
 	b.maxEntries = n
 	evicted := b.evictOldestMinutesLocked()
-	if len(evicted) > 0 && b.onTrafficEvicted != nil {
-		b.onTrafficEvicted(evicted)
-	}
+	b.notifyTrafficEvictedLocked(evicted)
 	b.mu.Unlock()
 }
 
@@ -162,6 +200,19 @@ func (b *BatchBuffer) Add(instanceID string, upd writer.TrafficUpdate) {
 // AddWithHook 在持有缓冲锁期间写入流量增量并执行可选同步回调（例如同步写入 realtime.Store），
 // 与 FlushWithHooks 的清空重放配合，保证刷盘并发窗口内既不漏记也不重复计数。
 func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate)) {
+	var hook func(writer.TrafficUpdate) uint64
+	if onAdded != nil {
+		hook = func(u writer.TrafficUpdate) uint64 {
+			onAdded(u)
+			return 0
+		}
+	}
+	b.AddWithMinuteHook(instanceID, upd, hook)
+}
+
+// AddWithMinuteHook 在持有缓冲锁期间执行可选同步回调并记录其返回的分钟桶代次（0 表示未归属任何桶），
+// 随后将流量增量与该代次的分钟贡献原子合并进缓冲并按需触发硬上限裁剪。
+func (b *BatchBuffer) AddWithMinuteHook(instanceID string, upd writer.TrafficUpdate, onAdded func(writer.TrafficUpdate) uint64) {
 	tsMS := upd.TimestampMS
 	if tsMS <= 0 {
 		tsMS = time.Now().UTC().UnixMilli()
@@ -175,36 +226,56 @@ func (b *BatchBuffer) AddWithHook(instanceID string, upd writer.TrafficUpdate, o
 	key := makeEntryKey(instanceID, minuteKey, upd.Domain, upd.IP, upd.Chain, fullChain, upd.Rule, upd.RulePayload, upd.SourceIP)
 
 	b.mu.Lock()
-	b.mergeNoEvictLocked(key, minuteKey, upd)
+	var minuteGen uint64
 	if onAdded != nil {
-		onAdded(upd)
+		minuteGen = onAdded(upd)
 	}
+	ent := bufferedEntry{upd: upd, minuteGen: minuteGen}
+	if minuteGen != 0 {
+		ent.minuteUp = upd.Upload
+		ent.minuteDown = upd.Download
+	}
+	b.mergeBufferedEntryLocked(key, minuteKey, ent)
 	evicted := b.evictOldestMinutesLocked()
-	if len(evicted) > 0 && b.onTrafficEvicted != nil {
-		b.onTrafficEvicted(evicted)
-	}
+	b.notifyTrafficEvictedLocked(evicted)
 	b.mu.Unlock()
 }
 
-func (b *BatchBuffer) mergeNoEvictLocked(key, minuteKey string, upd writer.TrafficUpdate) {
+func (b *BatchBuffer) mergeBufferedEntryLocked(key, minuteKey string, incoming bufferedEntry) {
 	if existing, ok := b.entries[key]; ok {
-		existing.Upload += upd.Upload
-		existing.Download += upd.Download
-		existingConns := writer.NormalizeConnections(existing.Connections) + writer.NormalizeConnections(upd.Connections)
-		existing.Connections = writer.Int64Ptr(existingConns)
-		if upd.TimestampMS > existing.TimestampMS {
-			existing.TimestampMS = upd.TimestampMS
+		existing.upd.Upload += incoming.upd.Upload
+		existing.upd.Download += incoming.upd.Download
+		existingConns := writer.NormalizeConnections(existing.upd.Connections) + writer.NormalizeConnections(incoming.upd.Connections)
+		existing.upd.Connections = writer.Int64Ptr(existingConns)
+		if incoming.upd.TimestampMS > existing.upd.TimestampMS {
+			existing.upd.TimestampMS = incoming.upd.TimestampMS
+		}
+		if incoming.minuteGen != 0 {
+			switch {
+			case existing.minuteGen == incoming.minuteGen:
+				existing.minuteUp += incoming.minuteUp
+				existing.minuteDown += incoming.minuteDown
+			case incoming.minuteGen > existing.minuteGen:
+				existing.minuteGen = incoming.minuteGen
+				existing.minuteUp = incoming.minuteUp
+				existing.minuteDown = incoming.minuteDown
+			}
 		}
 		b.entries[key] = existing
 		return
 	}
-	cp := upd
-	if len(upd.Chains) > 0 {
-		cp.Chains = append([]string(nil), upd.Chains...)
+	cp := incoming.upd
+	if len(incoming.upd.Chains) > 0 {
+		cp.Chains = append([]string(nil), incoming.upd.Chains...)
 	}
-	conns := writer.NormalizeConnections(upd.Connections)
+	conns := writer.NormalizeConnections(incoming.upd.Connections)
 	cp.Connections = writer.Int64Ptr(conns)
-	b.entries[key] = cp
+	b.entries[key] = bufferedEntry{
+		upd:        cp,
+		minuteGen:  incoming.minuteGen,
+		minuteUp:   incoming.minuteUp,
+		minuteDown: incoming.minuteDown,
+	}
 	if minuteKey == "" {
 		minuteKey = extractEntryMinuteKey(key, cp)
 	}
@@ -230,13 +301,13 @@ func extractEntryMinuteKey(key string, upd writer.TrafficUpdate) string {
 	return normalize.ToMinuteKey(time.UnixMilli(upd.TimestampMS).UTC())
 }
 
-func (b *BatchBuffer) evictOldestMinutesLocked() []writer.TrafficUpdate {
+func (b *BatchBuffer) evictOldestMinutesLocked() []EvictedTraffic {
 	if b.maxEntries <= 0 || len(b.entries) <= b.maxEntries {
 		return nil
 	}
 
 	var (
-		evicted        []writer.TrafficUpdate
+		evicted        []EvictedTraffic
 		droppedNow     int64
 		lastEvictedMin string
 	)
@@ -258,8 +329,13 @@ func (b *BatchBuffer) evictOldestMinutesLocked() []writer.TrafficUpdate {
 			// 多分钟存在时直接按分钟索引整批丢弃最旧分钟桶，摊还复杂度 O(1)。
 			lastEvictedMin = oldestMin
 			for k := range bucket {
-				if upd, ok := b.entries[k]; ok {
-					evicted = append(evicted, upd)
+				if ent, ok := b.entries[k]; ok {
+					evicted = append(evicted, EvictedTraffic{
+						Update:         ent.upd,
+						MinuteGen:      ent.minuteGen,
+						MinuteUpload:   ent.minuteUp,
+						MinuteDownload: ent.minuteDown,
+					})
 					delete(b.entries, k)
 					droppedNow++
 				}
@@ -276,8 +352,8 @@ func (b *BatchBuffer) evictOldestMinutesLocked() []writer.TrafficUpdate {
 		}
 		items := make([]kv, 0, len(bucket))
 		for k := range bucket {
-			if upd, ok := b.entries[k]; ok {
-				items = append(items, kv{key: k, ts: upd.TimestampMS})
+			if ent, ok := b.entries[k]; ok {
+				items = append(items, kv{key: k, ts: ent.upd.TimestampMS})
 			}
 		}
 		sort.Slice(items, func(i, j int) bool {
@@ -301,8 +377,13 @@ func (b *BatchBuffer) evictOldestMinutesLocked() []writer.TrafficUpdate {
 		lastEvictedMin = oldestMin
 		for i := 0; i < trimCount; i++ {
 			k := items[i].key
-			if upd, ok := b.entries[k]; ok {
-				evicted = append(evicted, upd)
+			if ent, ok := b.entries[k]; ok {
+				evicted = append(evicted, EvictedTraffic{
+					Update:         ent.upd,
+					MinuteGen:      ent.minuteGen,
+					MinuteUpload:   ent.minuteUp,
+					MinuteDownload: ent.minuteDown,
+				})
 				delete(b.entries, k)
 				droppedNow++
 			}
@@ -441,7 +522,7 @@ func (b *BatchBuffer) HasPending() bool {
 // Clear 清空内存缓冲。
 func (b *BatchBuffer) Clear() {
 	b.mu.Lock()
-	b.entries = make(map[string]writer.TrafficUpdate)
+	b.entries = make(map[string]bufferedEntry)
 	b.minuteIndex = make(map[string]map[string]struct{})
 	b.geoQueue = make(map[string]GeoResult)
 	b.mu.Unlock()
@@ -453,21 +534,56 @@ func (b *BatchBuffer) Clear() {
 type FlushHooks struct {
 	// CommitLock 在提交 DB 事务与清理实时增量期间持有（通常为按实例的写锁），
 	// 使并发查询在「读 DB + 读实时增量」时绝不会观测到半提交状态。
-	CommitLock         func() (unlock func())
-	OnTrafficCommitted func(remaining []writer.TrafficUpdate)
-	OnCountryCommitted func(remaining []GeoResult)
+	CommitLock                func() (unlock func())
+	OnTrafficCommitted        func(remaining []writer.TrafficUpdate)
+	OnTrafficCommittedTracked func(remaining []writer.TrafficUpdate) []uint64
+	OnCountryCommitted        func(remaining []GeoResult)
 }
 
-func (b *BatchBuffer) fireTrafficCommitted(cb func(remaining []writer.TrafficUpdate)) {
+func (b *BatchBuffer) hasTrafficCommittedHook(hooks FlushHooks) bool {
+	return hooks.OnTrafficCommittedTracked != nil || hooks.OnTrafficCommitted != nil
+}
+
+func (b *BatchBuffer) fireTrafficCommitted(hooks FlushHooks) {
 	b.mu.Lock()
-	var remaining []writer.TrafficUpdate
-	if len(b.entries) > 0 {
-		remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
-		for _, upd := range b.entries {
-			remaining = append(remaining, upd)
+	if hooks.OnTrafficCommittedTracked != nil {
+		var keys []string
+		var remaining []writer.TrafficUpdate
+		if len(b.entries) > 0 {
+			keys = make([]string, 0, len(b.entries))
+			remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
+			for k, ent := range b.entries {
+				keys = append(keys, k)
+				remaining = append(remaining, ent.upd)
+			}
 		}
+		assignedGens := hooks.OnTrafficCommittedTracked(remaining)
+		for i, k := range keys {
+			ent := b.entries[k]
+			if i < len(assignedGens) && assignedGens[i] != 0 {
+				ent.minuteGen = assignedGens[i]
+				ent.minuteUp = ent.upd.Upload
+				ent.minuteDown = ent.upd.Download
+			} else {
+				ent.minuteGen = 0
+				ent.minuteUp = 0
+				ent.minuteDown = 0
+			}
+			b.entries[k] = ent
+		}
+		b.mu.Unlock()
+		return
 	}
-	cb(remaining)
+	if hooks.OnTrafficCommitted != nil {
+		var remaining []writer.TrafficUpdate
+		if len(b.entries) > 0 {
+			remaining = make([]writer.TrafficUpdate, 0, len(b.entries))
+			for _, ent := range b.entries {
+				remaining = append(remaining, ent.upd)
+			}
+		}
+		hooks.OnTrafficCommitted(remaining)
+	}
 	b.mu.Unlock()
 }
 
@@ -494,10 +610,10 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 	// 原子摘取当前待刷盘快照，避免阻塞采集循环写入新数据。
 	// 空映射时不保留底层引用，避免解锁后新写入与 taken* 共享同一 map 引发数据竞争与重复刷盘。
 	b.mu.Lock()
-	var takenEntries map[string]writer.TrafficUpdate
+	var takenEntries map[string]bufferedEntry
 	if len(b.entries) > 0 {
 		takenEntries = b.entries
-		b.entries = make(map[string]writer.TrafficUpdate)
+		b.entries = make(map[string]bufferedEntry)
 		b.minuteIndex = make(map[string]map[string]struct{})
 	}
 	var takenGeo map[string]GeoResult
@@ -516,7 +632,8 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 		updates := make([]writer.TrafficUpdate, 0, len(takenEntries))
 		domains := make(map[string]struct{})
 		rules := make(map[string]struct{})
-		for _, upd := range takenEntries {
+		for _, ent := range takenEntries {
+			upd := ent.upd
 			updates = append(updates, upd)
 			if upd.Domain != "" {
 				domains[upd.Domain] = struct{}{}
@@ -538,7 +655,8 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 
 		var err error
 		hookRan := false
-		if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hooks.OnTrafficCommitted != nil) {
+		hasCommitHook := b.hasTrafficCommittedHook(hooks)
+		if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hasCommitHook) {
 			err = cw.WriteTrafficBatchWithCommit(ctx, instanceID, updates, func(commit func() error) error {
 				if hooks.CommitLock != nil {
 					unlock := hooks.CommitLock()
@@ -547,8 +665,8 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 				if cErr := commit(); cErr != nil {
 					return cErr
 				}
-				if hooks.OnTrafficCommitted != nil {
-					b.fireTrafficCommitted(hooks.OnTrafficCommitted)
+				if hasCommitHook {
+					b.fireTrafficCommitted(hooks)
 				}
 				hookRan = true
 				return nil
@@ -562,21 +680,19 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 			out.TrafficErr = err
 			// 写失败：先全量无损合并回缓冲，再统一执行一次按分钟索引的超限裁剪与实时同步扣减。
 			b.mu.Lock()
-			for k, upd := range takenEntries {
-				b.mergeNoEvictLocked(k, "", upd)
+			for k, ent := range takenEntries {
+				b.mergeBufferedEntryLocked(k, "", ent)
 			}
 			evicted := b.evictOldestMinutesLocked()
-			if len(evicted) > 0 && b.onTrafficEvicted != nil {
-				b.onTrafficEvicted(evicted)
-			}
+			b.notifyTrafficEvictedLocked(evicted)
 			b.mu.Unlock()
-		} else if !hookRan && hooks.OnTrafficCommitted != nil {
+		} else if !hookRan && hasCommitHook {
 			if hooks.CommitLock != nil {
 				unlock := hooks.CommitLock()
-				b.fireTrafficCommitted(hooks.OnTrafficCommitted)
+				b.fireTrafficCommitted(hooks)
 				unlock()
 			} else {
-				b.fireTrafficCommitted(hooks.OnTrafficCommitted)
+				b.fireTrafficCommitted(hooks)
 			}
 		}
 	}
