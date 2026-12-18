@@ -3207,14 +3207,16 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				var readDirCalls atomic.Int32
 				var barrierArmed atomic.Bool
 				entered := make(chan struct{})
+				exited := make(chan struct{})
 				release := make(chan struct{})
 				var releaseOnce sync.Once
 				unlock := func() { releaseOnce.Do(func() { close(release) }) }
-				defer unlock()
 				var hookedOnce sync.Once
+				var exitedOnce sync.Once
 				var observedOutcome atomic.Int32
 
-				// 在构造期、任何后台恢复协程启动之前安装确认屏障包装器，杜绝运行期并发改写函数字段。
+				// 在构造期、任何后台恢复协程启动之前安装确认屏障包装器，杜绝运行期并发改写函数字段；
+				// 同时响应 ctx.Done() 并在 defer 中严格按 LIFO 顺序先解除屏障、再 Stop 服务，防止失败路径自死锁。
 				svc, err := NewService(ServiceConfig{
 					App:         app,
 					DataRootDir: rootDir,
@@ -3235,9 +3237,14 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 								if !barrierArmed.Load() {
 									return orig(ctx, expectedEpoch)
 								}
+								defer exitedOnce.Do(func() { close(exited) })
 								if mode == "new_disable_before_confirm_callback" {
 									hookedOnce.Do(func() { close(entered) })
-									<-release
+									select {
+									case <-release:
+									case <-ctx.Done():
+										return clearConfirmFailed, ctx.Err()
+									}
 									out, cErr := orig(ctx, expectedEpoch)
 									observedOutcome.Store(int32(out))
 									return out, cErr
@@ -3245,7 +3252,11 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 								out, cErr := orig(ctx, expectedEpoch)
 								observedOutcome.Store(int32(out))
 								hookedOnce.Do(func() { close(entered) })
-								<-release
+								select {
+								case <-release:
+								case <-ctx.Done():
+									return clearConfirmFailed, ctx.Err()
+								}
 								return out, cErr
 							}
 						},
@@ -3254,7 +3265,17 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				if err != nil {
 					t.Fatalf("NewService: %v", err)
 				}
+				// 先注册 Stop、后注册屏障清理：LIFO 确保任意失败分支先放行屏障并等待并发确认协程退出，再 Stop 服务。
+				var confirmStarted atomic.Bool
+				confirmExited := make(chan struct{})
 				defer svc.Stop()
+				defer func() {
+					barrierArmed.Store(false)
+					unlock()
+					if confirmStarted.Load() {
+						<-confirmExited
+					}
+				}()
 				mux := buildMux(t, app, svc)
 
 				if rec := doJSON(mux, tok, http.MethodPut, "/api/traffic/settings", `{"favicon_provider":"faviconim"}`); rec.Code != http.StatusOK {
@@ -3290,7 +3311,9 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				barrierArmed.Store(true)
 
 				confirmDone := make(chan error, 1)
+				confirmStarted.Store(true)
 				go func() {
+					defer close(confirmExited)
 					confirmDone <- svc.favicon.EnsureClearCompleted()
 				}()
 
@@ -3304,8 +3327,13 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				svc.favicon.disableSyncLocked()
 				svc.persistFaviconClearIntent(context.Background())
 
-				// 4. 放行旧确认并等待返回；EnsureClearCompleted 亦不得对已被取代的确认返回 nil。
+				// 4. 放行旧确认并等待回调离开屏障与 EnsureClearCompleted 返回；EnsureClearCompleted 亦不得对已被取代的确认返回 nil。
 				unlock()
+				select {
+				case <-exited:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s: confirmation callback did not exit after barrier release", mode)
+				}
 				var ensureErr error
 				select {
 				case ensureErr = <-confirmDone:
@@ -3421,17 +3449,13 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("ledger_rebuild_superseded_by_newer_disable_rejects_write_and_returns_not_loaded", func(t *testing.T) {
-		for _, hasMarker := range []bool{true, false} {
-			name := "scan_finds_marker"
-			if !hasMarker {
-				name = "normal_ledger_scan"
-			}
-			t.Run(name, func(t *testing.T) {
+		for _, mode := range []string{"normal_ledger_scan", "scan_finds_marker", "pending_clear_in_write", "provider_switch_during_ledger_scan"} {
+			t.Run(mode, func(t *testing.T) {
 				cacheDir := filepath.Join(t.TempDir(), "favicons")
 				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if hasMarker {
+				if mode == "scan_finds_marker" {
 					if err := os.WriteFile(filepath.Join(cacheDir, faviconClearMarkerName), []byte("pending\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -3439,6 +3463,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 
 				var p *faviconProxy
 				var readDirCount atomic.Int32
+				var eventFired atomic.Bool
 				p = newFaviconProxy(FaviconProxyOptions{
 					CacheDir:       cacheDir,
 					clearRetryBase: 10 * time.Second,
@@ -3446,33 +3471,68 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 					readDirFn: func(dir string) ([]os.DirEntry, error) {
 						ents, err := os.ReadDir(dir)
 						n := readDirCount.Add(1)
-						if (hasMarker && n == 2) || (!hasMarker && n == 1) {
-							// 账本重建 / 内嵌物理清理扫描过程中发布更新一轮关闭意图。
-							p.disableSyncLocked()
+						shouldTrigger := (mode == "scan_finds_marker" && n == 2) ||
+							(mode != "scan_finds_marker" && n == 1)
+						if shouldTrigger && eventFired.CompareAndSwap(false, true) {
+							// 在 writeDiskCache 通过入口代次门控之后、目录扫描/内嵌物理清理过程中推进逻辑代次，
+							// 专门验证账本恢复后的最终落盘前门控与物理取代判定。
+							if mode == "provider_switch_during_ledger_scan" {
+								p.setEnabledProviderSync(FaviconProviderGoogle)
+							} else {
+								p.disableSyncLocked()
+							}
 						}
 						return ents, err
 					},
 				})
 				defer p.Stop()
 
-				// 跳过初始 checkClearMarkerLocked 直接测试 ensureLedgerLoadedLocked 发现标记/普通扫描被取代。
+				if mode == "provider_switch_during_ledger_scan" {
+					p.setEnabledProviderSync(FaviconProviderFaviconIM)
+				}
+
+				// 构造与真实调用一致的当前有效代次：让 writeDiskCache 真实通过入口门控并进入目录扫描/物理清理路径。
 				p.diskMu.Lock()
 				p.clearMarkerChecked = true
-				loaded, _ := p.ensureLedgerLoadedLocked()
+				if mode == "pending_clear_in_write" {
+					p.advanceDiskClearIntentLocked()
+				}
 				p.diskMu.Unlock()
+				curGen := p.clearGen.Load()
 
-				if loaded {
-					t.Fatalf("%s: ensureLedgerLoadedLocked returned loaded=true despite newer disable intent during scan", name)
+				domain := "mid-scan-write-" + mode + ".example.com"
+				p.writeDiskCache(FaviconProviderFaviconIM, domain, testValidPNG, "image/png", curGen)
+
+				if !eventFired.Load() {
+					t.Fatalf("%s: writeDiskCache did not reach readDirFn after passing entry gate", mode)
 				}
-				if !p.ClearPending() || !p.ClearIntentPending() {
-					t.Fatalf("%s: expected ClearPending & ClearIntentPending true after superseded ledger scan", name)
+				p.diskMu.RLock()
+				ledgerLoaded := p.ledgerLoaded
+				p.diskMu.RUnlock()
+				if mode == "provider_switch_during_ledger_scan" {
+					// 同启用目录切换 provider 时账本重建允许成功，但写盘前统一代次门控仍须阻断旧 provider 落盘。
+					if !ledgerLoaded {
+						t.Fatalf("%s: expected ledgerLoaded=true for enabled provider switch without disable", mode)
+					}
+					if p.ClearPending() || p.ClearIntentPending() {
+						t.Fatalf("%s: unexpected ClearPending=%v ClearIntentPending=%v on enabled provider switch",
+							mode, p.ClearPending(), p.ClearIntentPending())
+					}
+				} else {
+					if ledgerLoaded {
+						t.Fatalf("%s: ledgerLoaded became true despite newer disable intent during writeDiskCache scan", mode)
+					}
+					if !p.ClearPending() || !p.ClearIntentPending() {
+						t.Fatalf("%s: expected ClearPending & ClearIntentPending true after superseded writeDiskCache scan", mode)
+					}
 				}
 
-				// 紧接着旧代写盘请求绝不得向磁盘写入新文件。
-				p.writeDiskCache(FaviconProviderFaviconIM, "superseded-write.example.com", testValidPNG, "image/png", 0)
-				stem := faviconCacheStem(FaviconProviderFaviconIM, "superseded-write.example.com")
+				stem := faviconCacheStem(FaviconProviderFaviconIM, domain)
 				if _, statErr := os.Stat(filepath.Join(cacheDir, stem+".bin")); !errors.Is(statErr, os.ErrNotExist) {
-					t.Fatalf("%s: superseded writeDiskCache unexpectedly wrote cache file: statErr=%v", name, statErr)
+					t.Fatalf("%s: post-ledger gate failed to block .bin write after mid-scan generation advance: statErr=%v", mode, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(cacheDir, stem+".meta")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("%s: post-ledger gate failed to block .meta write after mid-scan generation advance: statErr=%v", mode, statErr)
 				}
 			})
 		}
