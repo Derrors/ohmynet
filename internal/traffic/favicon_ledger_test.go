@@ -3205,6 +3205,16 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 				netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
 
 				var readDirCalls atomic.Int32
+				var barrierArmed atomic.Bool
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				unlock := func() { releaseOnce.Do(func() { close(release) }) }
+				defer unlock()
+				var hookedOnce sync.Once
+				var observedOutcome atomic.Int32
+
+				// 在构造期、任何后台恢复协程启动之前安装确认屏障包装器，杜绝运行期并发改写函数字段。
 				svc, err := NewService(ServiceConfig{
 					App:         app,
 					DataRootDir: rootDir,
@@ -3219,6 +3229,25 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 						readDirFn: func(name string) ([]os.DirEntry, error) {
 							readDirCalls.Add(1)
 							return os.ReadDir(name)
+						},
+						confirmClearWrap: func(orig func(context.Context, uint64) (clearConfirmOutcome, error)) func(context.Context, uint64) (clearConfirmOutcome, error) {
+							return func(ctx context.Context, expectedEpoch uint64) (clearConfirmOutcome, error) {
+								if !barrierArmed.Load() {
+									return orig(ctx, expectedEpoch)
+								}
+								if mode == "new_disable_before_confirm_callback" {
+									hookedOnce.Do(func() { close(entered) })
+									<-release
+									out, cErr := orig(ctx, expectedEpoch)
+									observedOutcome.Store(int32(out))
+									return out, cErr
+								}
+								out, cErr := orig(ctx, expectedEpoch)
+								observedOutcome.Store(int32(out))
+								hookedOnce.Do(func() { close(entered) })
+								<-release
+								return out, cErr
+							}
 						},
 					},
 				})
@@ -3235,7 +3264,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 					t.Fatalf("warm cache: %d %s", rec.Code, rec.Body.String())
 				}
 
-				// 1. 阻断首次确认写，让上一轮物理清理完成并停留在 clearConfirmPending=true（长退避不自动触发）。
+				// 1. 阻断首次确认写，让上一轮物理清理完成并停留在 clearConfirmPending=true。
 				if err := svc.DB().WithWriteTx(context.Background(), func(tx *sql.Tx) error {
 					_, err := tx.Exec(`CREATE TRIGGER test_block_old_confirm_meta_clear BEFORE DELETE ON traffic_meta WHEN OLD.key = 'favicon_clear_pending' BEGIN SELECT RAISE(ABORT, 'simulated confirm block'); END;`)
 					return err
@@ -3256,31 +3285,9 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 					t.Fatalf("drop trigger: %v", err)
 				}
 
-				// 2. 在下一轮旧确认回调前后安装确定性屏障，记录旧确认期间不得重扫目录且不得擦掉新关闭意图。
+				// 2. 开启预先安装的确认屏障（零函数字段改写），验证旧确认期间不得重扫目录且不得擦掉新关闭意图。
 				scansBeforeConfirm := readDirCalls.Load()
-				entered := make(chan struct{})
-				release := make(chan struct{})
-				var releaseOnce sync.Once
-				unlock := func() { releaseOnce.Do(func() { close(release) }) }
-				defer unlock()
-
-				origConfirm := svc.favicon.confirmClearFn
-				var hookedOnce sync.Once
-				var observedOutcome atomic.Int32
-				svc.favicon.confirmClearFn = func(ctx context.Context, expectedEpoch uint64) (clearConfirmOutcome, error) {
-					if mode == "new_disable_before_confirm_callback" {
-						hookedOnce.Do(func() { close(entered) })
-						<-release
-						out, cErr := origConfirm(ctx, expectedEpoch)
-						observedOutcome.Store(int32(out))
-						return out, cErr
-					}
-					out, cErr := origConfirm(ctx, expectedEpoch)
-					observedOutcome.Store(int32(out))
-					hookedOnce.Do(func() { close(entered) })
-					<-release
-					return out, cErr
-				}
+				barrierArmed.Store(true)
 
 				confirmDone := make(chan error, 1)
 				go func() {
@@ -3333,8 +3340,8 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 					t.Fatalf("%s: old confirmation prematurely cleared visible CacheClearPending: %+v", mode, cfg)
 				}
 
-				// 6. 恢复原确认函数并执行新关闭的 ClearCache，验证同代清理与确认最终正常收敛。
-				svc.favicon.confirmClearFn = origConfirm
+				// 6. 解除屏障并执行新关闭的 ClearCache，验证同代清理与确认最终正常收敛。
+				barrierArmed.Store(false)
 				if err := svc.favicon.ClearCache(); err != nil {
 					t.Fatalf("%s: final ClearCache for new disable: %v", mode, err)
 				}
@@ -3346,6 +3353,194 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 					t.Fatalf("%s: expected traffic_meta=false after final ClearCache, got %v err=%v", mode, dbPending, err)
 				}
 			})
+		}
+	})
+
+	t.Run("older_physical_clear_superseded_by_newer_disable_returns_pending_not_nil", func(t *testing.T) {
+		for _, withConfirm := range []bool{false, true} {
+			name := "without_confirm_cb"
+			if withConfirm {
+				name = "with_confirm_cb"
+			}
+			t.Run(name, func(t *testing.T) {
+				cacheDir := filepath.Join(t.TempDir(), "favicons")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				stem := faviconCacheStem(FaviconProviderFaviconIM, "superseded-clear.example.com")
+				if err := os.WriteFile(filepath.Join(cacheDir, stem+".bin"), testValidPNG, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				metaBytes, _ := json.Marshal(faviconCacheMeta{ContentType: "image/png", CachedAt: time.Now().Unix()})
+				if err := os.WriteFile(filepath.Join(cacheDir, stem+".meta"), metaBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var p *faviconProxy
+				var injectOnce atomic.Bool
+				injectOnce.Store(true)
+				p = newFaviconProxy(FaviconProxyOptions{
+					CacheDir:       cacheDir,
+					clearRetryBase: 10 * time.Second,
+					clearRetryMax:  30 * time.Second,
+					readDirFn: func(dir string) ([]os.DirEntry, error) {
+						ents, err := os.ReadDir(dir)
+						if injectOnce.CompareAndSwap(true, false) {
+							// 在目录枚举过程中同步发布更新一轮关闭意图：早期物理清理不得返回 nil。
+							p.disableSyncLocked()
+						}
+						return ents, err
+					},
+				})
+				if withConfirm {
+					p.confirmClearFn = func(context.Context, uint64) (clearConfirmOutcome, error) {
+						return clearConfirmDone, nil
+					}
+				}
+				defer p.Stop()
+
+				err := p.ClearCache()
+				if !errors.Is(err, ErrFaviconClearPending) {
+					t.Fatalf("%s: superseded ClearCache returned err=%v, want ErrFaviconClearPending", name, err)
+				}
+				if !p.ClearPending() || !p.ClearIntentPending() {
+					t.Fatalf("%s: expected newer disable intent to remain pending after superseded ClearCache: pending=%v intent=%v",
+						name, p.ClearPending(), p.ClearIntentPending())
+				}
+
+				// 随后执行新一轮干净 ClearCache 必须正常收敛并返回 nil。
+				if err := p.ClearCache(); err != nil {
+					t.Fatalf("%s: follow-up clean ClearCache failed: %v", name, err)
+				}
+				if p.ClearPending() || p.ClearIntentPending() {
+					t.Fatalf("%s: expected converged after follow-up ClearCache: pending=%v intent=%v",
+						name, p.ClearPending(), p.ClearIntentPending())
+				}
+			})
+		}
+	})
+
+	t.Run("ledger_rebuild_superseded_by_newer_disable_rejects_write_and_returns_not_loaded", func(t *testing.T) {
+		for _, hasMarker := range []bool{true, false} {
+			name := "scan_finds_marker"
+			if !hasMarker {
+				name = "normal_ledger_scan"
+			}
+			t.Run(name, func(t *testing.T) {
+				cacheDir := filepath.Join(t.TempDir(), "favicons")
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if hasMarker {
+					if err := os.WriteFile(filepath.Join(cacheDir, faviconClearMarkerName), []byte("pending\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				var p *faviconProxy
+				var readDirCount atomic.Int32
+				p = newFaviconProxy(FaviconProxyOptions{
+					CacheDir:       cacheDir,
+					clearRetryBase: 10 * time.Second,
+					clearRetryMax:  30 * time.Second,
+					readDirFn: func(dir string) ([]os.DirEntry, error) {
+						ents, err := os.ReadDir(dir)
+						n := readDirCount.Add(1)
+						if (hasMarker && n == 2) || (!hasMarker && n == 1) {
+							// 账本重建 / 内嵌物理清理扫描过程中发布更新一轮关闭意图。
+							p.disableSyncLocked()
+						}
+						return ents, err
+					},
+				})
+				defer p.Stop()
+
+				// 跳过初始 checkClearMarkerLocked 直接测试 ensureLedgerLoadedLocked 发现标记/普通扫描被取代。
+				p.diskMu.Lock()
+				p.clearMarkerChecked = true
+				loaded, _ := p.ensureLedgerLoadedLocked()
+				p.diskMu.Unlock()
+
+				if loaded {
+					t.Fatalf("%s: ensureLedgerLoadedLocked returned loaded=true despite newer disable intent during scan", name)
+				}
+				if !p.ClearPending() || !p.ClearIntentPending() {
+					t.Fatalf("%s: expected ClearPending & ClearIntentPending true after superseded ledger scan", name)
+				}
+
+				// 紧接着旧代写盘请求绝不得向磁盘写入新文件。
+				p.writeDiskCache(FaviconProviderFaviconIM, "superseded-write.example.com", testValidPNG, "image/png", 0)
+				stem := faviconCacheStem(FaviconProviderFaviconIM, "superseded-write.example.com")
+				if _, statErr := os.Stat(filepath.Join(cacheDir, stem+".bin")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("%s: superseded writeDiskCache unexpectedly wrote cache file: statErr=%v", name, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("refreshed_expired_read_cannot_deliver_hit_when_disabled_during_recheck", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "favicons")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		domain := "expired-recheck.example.com"
+		stem := faviconCacheStem(FaviconProviderFaviconIM, domain)
+		binPath := filepath.Join(cacheDir, stem+".bin")
+		metaPath := filepath.Join(cacheDir, stem+".meta")
+
+		// 1. 预置一条已过期缓存。
+		expiredMeta, _ := json.Marshal(faviconCacheMeta{
+			ContentType: "image/png",
+			CachedAt:    now.Add(-48 * time.Hour).Unix(),
+		})
+		if err := os.WriteFile(binPath, testValidPNG, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metaPath, expiredMeta, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var p *faviconProxy
+		var armDisableOnBinRecheck atomic.Bool
+		var disableTriggered atomic.Bool
+		p = newFaviconProxy(FaviconProxyOptions{
+			CacheDir:       cacheDir,
+			Now:            func() time.Time { return now },
+			CacheTTL:       24 * time.Hour,
+			clearRetryBase: 10 * time.Second,
+			clearRetryMax:  30 * time.Second,
+			readFileFn: func(path string) ([]byte, error) {
+				data, err := os.ReadFile(path)
+				if armDisableOnBinRecheck.Load() && path == binPath && disableTriggered.CompareAndSwap(false, true) {
+					// 在过期删除前的二次读取中同步停用代理（推进 clearGen 与 clearIntentEpoch）。
+					p.disableSyncLocked()
+				}
+				return data, err
+			},
+		})
+		defer p.Stop()
+		if err := p.SetProvider(FaviconProviderFaviconIM); err != nil {
+			t.Fatalf("SetProvider: %v", err)
+		}
+
+		// 2. 初始读命中过期后在进入 handleExpiredReadDiskCache 前覆盖为新鲜缓存，并在二次读取 .bin 时触发禁用。
+		p.beforeExpireDeleteHook = func() {
+			freshMeta, _ := json.Marshal(faviconCacheMeta{
+				ContentType: "image/png",
+				CachedAt:    now.Unix(),
+			})
+			_ = os.WriteFile(metaPath, freshMeta, 0o600)
+			_ = os.WriteFile(binPath, testValidPNG, 0o600)
+			armDisableOnBinRecheck.Store(true)
+		}
+
+		res, err := p.Fetch(context.Background(), "", domain)
+		if !disableTriggered.Load() {
+			t.Fatal("expected disable to be triggered during expired recheck read")
+		}
+		if !errors.Is(err, ErrFaviconDisabled) || res != nil {
+			t.Fatalf("refreshed expired read delivered stale hit after disable: res=%+v err=%v, want ErrFaviconDisabled", res, err)
 		}
 	})
 }

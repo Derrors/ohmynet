@@ -589,6 +589,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		commitStates:         make(map[string]*instanceCommitState),
 	}
 	svc.favicon.confirmClearFn = svc.clearFaviconMetaIfDone
+	if cfg.FaviconOptions != nil && cfg.FaviconOptions.confirmClearWrap != nil {
+		svc.favicon.confirmClearFn = cfg.FaviconOptions.confirmClearWrap(svc.favicon.confirmClearFn)
+	}
 	svc.favicon.onRecoverySettled = svc.resumeStartupFaviconIfUnchanged
 	dbClearPending, pendingErr := db.GetFaviconClearPending(context.Background())
 	if pendingErr != nil {
