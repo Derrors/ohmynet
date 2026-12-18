@@ -3283,6 +3283,75 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 		}
 	})
 
+	t.Run("missing_metadata_to_sequenced_recovery_does_not_reuse_evicted_counters", func(t *testing.T) {
+		rtStore := realtime.NewStore(60, quietLogger())
+		sub := newFakeHubSub()
+		col := collector.New(collector.Options{
+			InstanceID:           "inst-meta-recover",
+			Writer:               &hookCommitWriter{},
+			Realtime:             rtStore,
+			Logger:               quietLogger(),
+			Clock:                func() time.Time { return baseNow },
+			MaxActiveConnections: 1,
+		})
+		defer col.Stop(ctx)
+
+		frameDone := make(chan struct{}, 6)
+		col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+		col.Start(sub)
+
+		// Frame 1 无生产者元数据：逐出无 Start 的 conn-a (100/50)，保留 conn-z (10/10) -> 110/60/2。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID: "inst-meta-recover",
+			ReceivedAt: baseNow,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 100, Download: 50, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+					{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "unsequenced frame 1")
+
+		// Frame 2 恢复携带生产者序号 (Session=1, Seq=1)：从无序号帧切回有序号帧不可凭本地顺序视作连续，必须保守重基线。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-meta-recover",
+			ReceivedAt:  baseNow.Add(time.Second),
+			SessionID:   1,
+			CompleteSeq: 1,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 125, Download: 60, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "sequenced frame 2")
+
+		if got := col.Status().BaselinedConnections; got != 1 {
+			t.Fatalf("expected BaselinedConnections=1 on unsequenced->sequenced transition, got %d", got)
+		}
+		if su, sd, sc := rtStore.SummaryDelta("inst-meta-recover"); su != 110 || sd != 60 || sc != 2 {
+			t.Fatalf("SummaryDelta on unsequenced->sequenced transition = %d/%d/%d, want 110/60/2", su, sd, sc)
+		}
+
+		// Frame 3 (Session=1, Seq=2)：连续有序号帧继续增长 20/30 -> 130/90/2。
+		sub.deliver(mihomo.Snapshot{
+			InstanceID:  "inst-meta-recover",
+			ReceivedAt:  baseNow.Add(2 * time.Second),
+			SessionID:   1,
+			CompleteSeq: 2,
+			Data: &mihomo.ConnectionsData{
+				Connections: []mihomo.Connection{
+					{ID: "conn-a", Upload: 145, Download: 90, Metadata: mihomo.ConnectionMetadata{Host: "x.example.com", DestinationIP: "192.0.2.1"}},
+				},
+			},
+		})
+		waitDone(t, frameDone, "sequenced frame 3")
+		if su, sd, sc := rtStore.SummaryDelta("inst-meta-recover"); su != 130 || sd != 90 || sc != 2 {
+			t.Fatalf("SummaryDelta after continuous sequenced growth = %d/%d/%d, want 130/90/2", su, sd, sc)
+		}
+	})
+
 	t.Run("gap_rebaseline_preserves_never_counted_and_already_counted_semantics", func(t *testing.T) {
 		t.Run("never_counted_evicted_connection_counts_on_first_confirmed_delta", func(t *testing.T) {
 			rtStore := realtime.NewStore(60, quietLogger())
@@ -3460,6 +3529,74 @@ func TestCollectorHubDroppedAbsenceFrameDoesNotReuseStartlessEvictedCounters(t *
 			waitDone(t, frameDone, "frame 4")
 			if su, sd, sc := rtStore.SummaryDelta("inst-gap-counted"); su != 130 || sd != 90 || sc != 2 {
 				t.Fatalf("after growth of already-counted evicted conn SummaryDelta = %d/%d/%d, want 130/90/2", su, sd, sc)
+			}
+		})
+
+		t.Run("already_counted_evicted_connection_reappearing_at_zero_does_not_double_count", func(t *testing.T) {
+			rtStore := realtime.NewStore(60, quietLogger())
+			sub := newFakeHubSub()
+			col := collector.New(collector.Options{
+				InstanceID:           "inst-gap-counted-zero",
+				Writer:               &hookCommitWriter{},
+				Realtime:             rtStore,
+				Logger:               quietLogger(),
+				Clock:                func() time.Time { return baseNow },
+				MaxActiveConnections: 1,
+			})
+			defer col.Stop(ctx)
+
+			frameDone := make(chan struct{}, 8)
+			col.SetSnapshotHooksForTest(nil, func() { frameDone <- struct{}{} })
+			col.Start(sub)
+
+			// Frame 1 (Seq=1): conn-a (100/0, counted=true) 被逐出，conn-z (10/10, counted=true) 保留 -> 110/10/2。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted-zero",
+				ReceivedAt:  baseNow,
+				SessionID:   1,
+				CompleteSeq: 1,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 100, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "zero-reappear.example.com", DestinationIP: "192.0.2.1"}},
+						{ID: "conn-z", Upload: 10, Download: 10, Metadata: mihomo.ConnectionMetadata{Host: "stay.example.com", DestinationIP: "192.0.2.2"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 1")
+
+			// Frame 3 (Seq=3 缺帧): conn-a 以 0/0 重现（无双向回退或新 Start 证据），仅建 0/0 基线并保留 counted=true。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted-zero",
+				ReceivedAt:  baseNow.Add(2 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 3,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 0, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "zero-reappear.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 3")
+
+			if got := col.Status().BaselinedConnections; got != 1 {
+				t.Fatalf("expected BaselinedConnections=1 after gap 0/0 rebaseline, got %d", got)
+			}
+
+			// Frame 4 (Seq=4): conn-a 上行确认增量 20/0 -> 保持前次已计数状态不重计，应为 130/10/2。
+			sub.deliver(mihomo.Snapshot{
+				InstanceID:  "inst-gap-counted-zero",
+				ReceivedAt:  baseNow.Add(3 * time.Second),
+				SessionID:   1,
+				CompleteSeq: 4,
+				Data: &mihomo.ConnectionsData{
+					Connections: []mihomo.Connection{
+						{ID: "conn-a", Upload: 20, Download: 0, Metadata: mihomo.ConnectionMetadata{Host: "zero-reappear.example.com", DestinationIP: "192.0.2.1"}},
+					},
+				},
+			})
+			waitDone(t, frameDone, "frame 4")
+			if su, sd, sc := rtStore.SummaryDelta("inst-gap-counted-zero"); su != 130 || sd != 10 || sc != 2 {
+				t.Fatalf("after 0/0 gap rebaseline + 20/0 growth SummaryDelta = %d/%d/%d, want 130/10/2", su, sd, sc)
 			}
 		})
 	})

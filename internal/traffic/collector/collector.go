@@ -521,6 +521,10 @@ func (c *Collector) processHubSnapshot(snap mihomo.Snapshot) {
 			if snap.SessionID != c.lastProducerSession || snap.CompleteSeq != c.lastProducerSeq+1 {
 				streamGap = true
 			}
+		} else if c.snapshotSeq > 0 {
+			// 从无生产者序号元数据帧（或重订阅前的旧帧）恢复到有序号帧时，
+			// 不能仅凭本地已消费序号视作与上一帧连续，必须推进断档。
+			streamGap = true
 		}
 		c.hasProducerMeta = true
 		c.lastProducerSession = snap.SessionID
@@ -771,9 +775,9 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 					counted = conn.Upload > 0 || conn.Download > 0
 				case evictedAmbiguous:
 					// 将「身份不可确认」与「前次是否曾计连接数」严格分离：
-					// 前次逐出记忆明确为未计数（counted=false）时，本次仅建立字节基线并保留 counted=false，
-					// 待后续首次观测到可确认增量时补计 1 次连接；前次已计过且当前有流量则保持不重计。
-					counted = evictedPrev.counted && (conn.Upload > 0 || conn.Download > 0)
+					// 保留逐出记忆最后已知的 counted 状态——前次明确未计数（false）待首次确认增量补计 1 次，
+					// 前次已计过（true）即使缺帧重现基线归零（0/0）也保持已计数不重计，仅在具备可信新连接证据时解除。
+					counted = evictedPrev.counted
 				default:
 					counted = false
 				}
