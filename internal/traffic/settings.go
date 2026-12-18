@@ -25,6 +25,8 @@ const (
 	minRetentionDays  = 1
 	maxMinuteDays     = 90
 	maxHourlyDays     = 365
+	minCumulativeDays = 0
+	maxCumulativeDays = 3650
 	defaultMMDBSubdir = "geoip"
 	trafficDBFilename = "traffic.db"
 )
@@ -58,10 +60,12 @@ func (e *MissingMMDBError) Unwrap() error {
 }
 
 // Settings 定义通过 /api/traffic/settings 管理的流量保留与 GeoIP 配置。
-// 注意：MaxMind License Key 仅保存密钥库 ID（geoip_maxmind_license_secret），绝不保存明文。
+// 注意：MaxMind License Key 仅保存密钥库 ID（geoip_maxmind_license_secret），绝不保存明文；
+// retention_cumulative_days 不使用 omitempty，以确保显式 0（永久保留）在落库与响应中完整保留。
 type Settings struct {
 	RetentionMinuteDays       int    `json:"retention_minute_days"`
 	RetentionHourlyDays       int    `json:"retention_hourly_days"`
+	RetentionCumulativeDays   int    `json:"retention_cumulative_days"`
 	AutoCleanup               bool   `json:"auto_cleanup"`
 	GeoIPMode                 string `json:"geoip_mode"`
 	GeoIPMMDBDir              string `json:"geoip_mmdb_dir"`
@@ -82,30 +86,32 @@ type SettingsResponse struct {
 	GeoIPStatus geoip.Status `json:"geoip_status"`
 }
 
-// DefaultSettings 返回默认配置（7 天分钟级 / 30 天小时级 / local_first / 自动下载关闭）。
+// DefaultSettings 返回默认配置（7 天分钟级 / 30 天小时级 / 90 天累计保留 / local_first / 自动下载关闭）。
 func DefaultSettings(dataRootDir string) Settings {
 	defaultDir := ""
 	if dataRootDir != "" {
 		defaultDir = filepath.Join(dataRootDir, defaultMMDBSubdir)
 	}
 	return Settings{
-		RetentionMinuteDays: retention.DefaultMinuteRetentionDays,
-		RetentionHourlyDays: retention.DefaultHourlyRetentionDays,
-		AutoCleanup:         true,
-		GeoIPMode:           geoip.ModeLocalFirst,
-		GeoIPMMDBDir:        defaultDir,
-		GeoIPOnlineAPIURL:   geoip.DefaultOnlineAPIURL,
-		GeoIPAutoDownload:   false,
-		GeoIPDownloadSource: geoip.DownloadSourceMaxMind,
-		FaviconProvider:     FaviconProviderOff,
+		RetentionMinuteDays:     retention.DefaultMinuteRetentionDays,
+		RetentionHourlyDays:     retention.DefaultHourlyRetentionDays,
+		RetentionCumulativeDays: retention.DefaultCumulativeRetentionDays,
+		AutoCleanup:             true,
+		GeoIPMode:               geoip.ModeLocalFirst,
+		GeoIPMMDBDir:            defaultDir,
+		GeoIPOnlineAPIURL:       geoip.DefaultOnlineAPIURL,
+		GeoIPAutoDownload:       false,
+		GeoIPDownloadSource:     geoip.DownloadSourceMaxMind,
+		FaviconProvider:         FaviconProviderOff,
 	}
 }
 
 func (s Settings) toRetentionConfig() retention.Config {
 	return retention.Config{
-		MinuteDays:  s.RetentionMinuteDays,
-		HourlyDays:  s.RetentionHourlyDays,
-		AutoCleanup: s.AutoCleanup,
+		MinuteDays:     s.RetentionMinuteDays,
+		HourlyDays:     s.RetentionHourlyDays,
+		CumulativeDays: s.RetentionCumulativeDays,
+		AutoCleanup:    s.AutoCleanup,
 	}
 }
 
@@ -139,6 +145,9 @@ func normalizeAndValidateSettings(in Settings, defaultMMDBDir string) (Settings,
 	}
 	if in.RetentionHourlyDays < in.RetentionMinuteDays {
 		return in, fmt.Errorf("%w: retention_hourly_days must be >= retention_minute_days", ErrInvalidSettings)
+	}
+	if in.RetentionCumulativeDays < minCumulativeDays || in.RetentionCumulativeDays > maxCumulativeDays {
+		return in, fmt.Errorf("%w: retention_cumulative_days must be between %d and %d", ErrInvalidSettings, minCumulativeDays, maxCumulativeDays)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(in.GeoIPMode))
@@ -230,21 +239,41 @@ func (s Settings) maskedForResponse() Settings {
 	return out
 }
 
+type storedTrafficSettings struct {
+	Settings
+	RetentionCumulativeDays *int `json:"retention_cumulative_days"`
+}
+
 func loadSettingsFromApp(app core.App, dataRootDir string, logger *slog.Logger) Settings {
 	def := DefaultSettings(dataRootDir)
 	if app == nil {
 		return def
 	}
-	stored, found, err := settings.Get[Settings](app, SettingsKey)
+	raw, found, err := settings.Get[storedTrafficSettings](app, SettingsKey)
 	if err != nil || !found {
 		return def
 	}
-	// 补齐新增或缺失字段的默认值
+	stored := raw.Settings
+	if logger == nil {
+		logger = slog.Default()
+	}
+	// 补齐新增或缺失字段的默认值；区分旧主库缺失 retention_cumulative_days（默认 90）与显式保存的 0（永久保留）。
 	if stored.RetentionMinuteDays <= 0 {
 		stored.RetentionMinuteDays = def.RetentionMinuteDays
 	}
 	if stored.RetentionHourlyDays <= 0 {
 		stored.RetentionHourlyDays = def.RetentionHourlyDays
+	}
+	if raw.RetentionCumulativeDays == nil {
+		stored.RetentionCumulativeDays = def.RetentionCumulativeDays
+	} else if *raw.RetentionCumulativeDays < minCumulativeDays || *raw.RetentionCumulativeDays > maxCumulativeDays {
+		logger.Warn("stored retention_cumulative_days out of valid range; falling back to default",
+			"stored", *raw.RetentionCumulativeDays,
+			"default", def.RetentionCumulativeDays,
+		)
+		stored.RetentionCumulativeDays = def.RetentionCumulativeDays
+	} else {
+		stored.RetentionCumulativeDays = *raw.RetentionCumulativeDays
 	}
 	if stored.GeoIPMode == "" {
 		stored.GeoIPMode = def.GeoIPMode
@@ -263,9 +292,6 @@ func loadSettingsFromApp(app core.App, dataRootDir string, logger *slog.Logger) 
 	}
 
 	// 加载存量设置时执行同样的 URL 安全校验；不通过时记录告警（脱敏 URL，不落凭据）并在 GET 响应中打码。
-	if logger == nil {
-		logger = slog.Default()
-	}
 	for _, chk := range []struct {
 		field     string
 		val       string

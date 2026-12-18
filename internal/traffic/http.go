@@ -3,7 +3,9 @@
 package traffic
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -612,12 +614,43 @@ func (s *Service) handleGetSettings(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, s.GetSettings())
 }
 
+type optionalInt struct {
+	present bool
+	value   int
+}
+
+func (o *optionalInt) UnmarshalJSON(data []byte) error {
+	o.present = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] == '"' || trimmed[0] == '{' || trimmed[0] == '[' || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("%w: retention_cumulative_days must be an integer between %d and %d", ErrInvalidSettings, minCumulativeDays, maxCumulativeDays)
+	}
+	v, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return fmt.Errorf("%w: retention_cumulative_days must be an integer between %d and %d", ErrInvalidSettings, minCumulativeDays, maxCumulativeDays)
+	}
+	o.value = v
+	return nil
+}
+
+type updateSettingsRequest struct {
+	Settings
+	RetentionCumulativeDays optionalInt `json:"retention_cumulative_days"`
+}
+
 func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
-	var in Settings
-	if err := e.BindBody(&in); err != nil {
+	var req updateSettingsRequest
+	if err := e.BindBody(&req); err != nil {
+		if errors.Is(err, ErrInvalidSettings) {
+			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 	}
-	res, err := s.UpdateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
+	in := req.Settings
+	if req.RetentionCumulativeDays.present {
+		in.RetentionCumulativeDays = req.RetentionCumulativeDays.value
+	}
+	res, err := s.updateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in, req.RetentionCumulativeDays.present)
 	if err != nil {
 		var mmdbErr *MissingMMDBError
 		if errors.As(err, &mmdbErr) {

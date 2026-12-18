@@ -147,8 +147,9 @@ type Service struct {
 	ws        *WSServer
 	favicon   *faviconProxy
 
-	settingsMu sync.RWMutex
-	settings   Settings
+	settingsWriteMu sync.Mutex
+	settingsMu      sync.RWMutex
+	settings        Settings
 
 	colMu      sync.Mutex
 	started    bool
@@ -882,6 +883,19 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 
 // UpdateSettings 校验、持久化并热应用流量与 GeoIP 设置，同时写入审计日志。
 func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in Settings) (SettingsResponse, error) {
+	return s.updateSettings(ctx, actor, sourceIP, in, true)
+}
+
+func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in Settings, cumulativeProvided bool) (SettingsResponse, error) {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	if !cumulativeProvided {
+		s.settingsMu.RLock()
+		in.RetentionCumulativeDays = s.settings.RetentionCumulativeDays
+		s.settingsMu.RUnlock()
+	}
+
 	norm, err := normalizeAndValidateSettings(in, s.defaultMMDBDir)
 	if err != nil {
 		return SettingsResponse{}, err
@@ -927,12 +941,13 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 			Result: audit.ResultOK,
 			IP:     sourceIP,
 			Detail: map[string]any{
-				"retention_minute_days": norm.RetentionMinuteDays,
-				"retention_hourly_days": norm.RetentionHourlyDays,
-				"auto_cleanup":          norm.AutoCleanup,
-				"geoip_mode":            norm.GeoIPMode,
-				"geoip_auto_download":   norm.GeoIPAutoDownload,
-				"favicon_provider":      norm.FaviconProvider,
+				"retention_minute_days":     norm.RetentionMinuteDays,
+				"retention_hourly_days":     norm.RetentionHourlyDays,
+				"retention_cumulative_days": norm.RetentionCumulativeDays,
+				"auto_cleanup":              norm.AutoCleanup,
+				"geoip_mode":                norm.GeoIPMode,
+				"geoip_auto_download":       norm.GeoIPAutoDownload,
+				"favicon_provider":          norm.FaviconProvider,
 			},
 		})
 	}

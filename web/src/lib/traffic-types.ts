@@ -373,6 +373,7 @@ export interface GeoIPStatus {
 export interface TrafficSettings {
   retention_minute_days: number;
   retention_hourly_days: number;
+  retention_cumulative_days: number;
   auto_cleanup: boolean;
   geoip_mode: GeoIPMode;
   geoip_mmdb_dir: string;

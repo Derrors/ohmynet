@@ -107,7 +107,8 @@ export function TrafficSettingsPage() {
   // Local editable form state synced from server settings
   const [form, setForm] = React.useState<TrafficSettings>({
     retention_minute_days: 7,
-    retention_hourly_days: 90,
+    retention_hourly_days: 30,
+    retention_cumulative_days: 90,
     auto_cleanup: true,
     geoip_mode: "local_first",
     geoip_mmdb_dir: "",
@@ -121,6 +122,8 @@ export function TrafficSettingsPage() {
     geoip_custom_country_url: "",
     favicon_provider: "off",
   });
+  // 使用受控字符串保存累计天数输入，避免清空或输入 "0" 时被 falsy 回退覆盖。
+  const [cumulativeDaysInput, setCumulativeDaysInput] = React.useState("90");
   const [initialized, setInitialized] = React.useState(false);
   const [saveError, setSaveError] = React.useState("");
 
@@ -131,9 +134,11 @@ export function TrafficSettingsPage() {
   React.useEffect(() => {
     const data = settingsQuery.data;
     if (!data || initialized) return;
+    const cumulativeDays = data.retention_cumulative_days ?? 90;
     setForm({
       retention_minute_days: data.retention_minute_days,
       retention_hourly_days: data.retention_hourly_days,
+      retention_cumulative_days: cumulativeDays,
       auto_cleanup: data.auto_cleanup,
       geoip_mode: data.geoip_mode,
       geoip_mmdb_dir: data.geoip_mmdb_dir,
@@ -147,6 +152,7 @@ export function TrafficSettingsPage() {
       geoip_custom_country_url: data.geoip_custom_country_url || "",
       favicon_provider: data.favicon_provider || "off",
     });
+    setCumulativeDaysInput(String(cumulativeDays));
     setInitialized(true);
   }, [settingsQuery.data, initialized]);
 
@@ -155,9 +161,11 @@ export function TrafficSettingsPage() {
       trafficApi.updateTrafficSettings(body),
     onSuccess: (updated) => {
       setSaveError("");
+      const cumulativeDays = updated.retention_cumulative_days ?? 90;
       setForm({
         retention_minute_days: updated.retention_minute_days,
         retention_hourly_days: updated.retention_hourly_days,
+        retention_cumulative_days: cumulativeDays,
         auto_cleanup: updated.auto_cleanup,
         geoip_mode: updated.geoip_mode,
         geoip_mmdb_dir: updated.geoip_mmdb_dir,
@@ -172,6 +180,7 @@ export function TrafficSettingsPage() {
         geoip_custom_country_url: updated.geoip_custom_country_url || "",
         favicon_provider: updated.favicon_provider || "off",
       });
+      setCumulativeDaysInput(String(cumulativeDays));
       clearFaviconMemoryCache();
       void queryClient.invalidateQueries({ queryKey: ["traffic", "settings"] });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
@@ -212,7 +221,23 @@ export function TrafficSettingsPage() {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setSaveError("");
-    saveMutation.mutate(form);
+    const trimmed = cumulativeDaysInput.trim();
+    const parsedCumulative = trimmed === "" ? NaN : Number(trimmed);
+    if (
+      !/^\d+$/.test(trimmed) ||
+      !Number.isInteger(parsedCumulative) ||
+      parsedCumulative < 0 ||
+      parsedCumulative > 3650
+    ) {
+      const msg = t("settings.traffic.cumulativeDaysInvalid");
+      setSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+    saveMutation.mutate({
+      ...form,
+      retention_cumulative_days: parsedCumulative,
+    });
   };
 
   if (!isAdmin) {
@@ -406,7 +431,7 @@ export function TrafficSettingsPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="retention-minute-days">
                     {t("settings.traffic.minuteDays")}
@@ -443,7 +468,34 @@ export function TrafficSettingsPage() {
                     }
                   />
                 </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="retention-cumulative-days">
+                    {t("settings.traffic.cumulativeDays")}
+                  </Label>
+                  <Input
+                    id="retention-cumulative-days"
+                    type="number"
+                    min={0}
+                    max={3650}
+                    step={1}
+                    value={cumulativeDaysInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCumulativeDaysInput(raw);
+                      const trimmed = raw.trim();
+                      if (/^\d+$/.test(trimmed)) {
+                        setForm((prev) => ({
+                          ...prev,
+                          retention_cumulative_days: Number(trimmed),
+                        }));
+                      }
+                    }}
+                  />
+                </div>
               </div>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.traffic.cumulativeDaysHint")}
+              </p>
 
               <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
                 <Label htmlFor="auto-cleanup" className="cursor-pointer">

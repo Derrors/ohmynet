@@ -260,7 +260,7 @@ ssh user@example.com 'cd ~/ohmynet-test && sudo docker compose -p ohmynet-test d
 
 ### 8.1 从 neko-master 历史库导入（`import-neko`）
 
-> **重要安全警告**：**严禁将 `--from` 直接指向正在运行的 `neko-master` 数据库文件**。必须先停止 `neko-master`，或先用 `cp` 同时复制 `stats.db`、`stats.db-wal` 和 `stats.db-shm` 到静态快照目录并对副本执行完整性校验后再导入。作为纵深防御，`ohmynet traffic import-neko` 内部还会把源文件只读暂存到目标数据目录下的 `<dir>/.import-tmp-*`（避免占用小型 tmpfs），在复制前后比对 `db` 和 `-wal` 的 `stat`（size、mtime、inode，不一致重试最多 3 次，仍不一致则报错）并执行 `PRAGMA integrity_check`；同时导入全过程持有 `<dir>/.ohmynet.lock` 排他锁（防止 `ohmynet serve` 运行中导入或在导入中途启动）；共享缓存表 `geoip_cache`/`asn_cache` 使用 `INSERT OR IGNORE`，不覆盖目标库已有缓存。
+> **重要安全警告**：**严禁将 `--from` 直接指向正在运行的 `neko-master` 数据库文件**。必须先停止 `neko-master`，或先用 `cp` 同时复制 `stats.db`、`stats.db-wal` 和 `stats.db-shm` 到静态快照目录并对副本执行完整性校验后再导入。作为纵深防御，`ohmynet traffic import-neko` 内部还会把源文件只读暂存到目标数据目录下的 `<dir>/.import-tmp-*`（避免占用小型 tmpfs），在复制前后比对 `db` 和 `-wal` 的 `stat`（size、mtime、inode，不一致重试最多 3 次，仍不一致则报错）并执行 `PRAGMA integrity_check`；同时导入全过程持有 `<dir>/.ohmynet.lock` 排他锁（防止 `ohmynet serve` 运行中导入或在导入中途启动）；共享缓存表 `geoip_cache` 使用 `INSERT OR IGNORE` 不覆盖目标库已有缓存（目标库已退役独立 `asn_cache` 表；若源库包含 `asn_cache`，仅只读补齐新导入 `geoip_cache` 行的缺失 ASN 字段，不导入纯 ASN 行）；累计表与 `rule_proxy_map` 的 `last_seen` 统一规整为规范 UTC，缺失或损坏时间赋予导入时刻一次性宽限。
 
 ```bash
 # 1. 复制完整 WAL 文件三件套到独立副本目录

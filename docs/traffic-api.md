@@ -20,7 +20,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **响应附加字段** | 概览无 `activeConnections`；单规则流向无 `maxLayer`/`layer` | `GET /api/traffic/summary` 附带 `activeConnections`（当前追踪活动连接数）；规则流向图节点含 `layer`、顶层含 `maxLayer` | 便于前端直接渲染连接数与多层流向图，向后兼容 |
 | **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（与 neko-master 行为保持一致，库中排在后续页但有实时增量的键会以增量值注入第 0 页，不影响落库准确性）；字符串排序与并列次序采用 Go UTF-8 字节序 | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
 | **实时 IP 的 `domains` 占位值** | 实时层当域名为空时会向 IP 的 `domains` 列表加入 `"unknown"` | 实时层忽略空域名，不写入 `"unknown"`（与数据库 `ip_stats` 表保持一致） | 避免未刷盘期间出现与落库后不一致的 `"unknown"` 占位域名 |
-| **分层保留清理与空间回收** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次（覆盖出站表与入站分钟/小时表）；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），配合保留期时间索引、被动 WAL checkpoint、`PRAGMA auto_vacuum = INCREMENTAL` 增量空间回收与 `PRAGMA optimize`，替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟并稳定回收已删除页面，避免大批量清理阻塞采集刷盘 |
+| **分层保留清理与空间回收** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次（覆盖出站时序表、入站分钟/小时表以及 13 张累计计数表 + `rule_proxy_map` 关系表，并独立收敛磁盘 `geoip_cache`）；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），配合保留期时间索引、被动 WAL checkpoint、`PRAGMA auto_vacuum = INCREMENTAL` 增量空间回收与 `PRAGMA optimize`，替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟并稳定回收已删除页面，避免大批量清理阻塞采集刷盘；累计行按 `last_seen` 清理（默认 90 天，`0` 永久），不改变已启用的时序保留期 |
 | **采样间隔与入站维度** | 固定 1000 ms，仅统计经 mihomo 的出站流量 | 受管 mihomo 实例支持 `sample_interval_ms` 两档可选（默认 `1000` ms，可选 `500` ms 以提升短连接捕获率）；另新增独立入站流量统计（`ingress` + 内嵌 `frpc`，`/api/traffic/inbound/*`），绝不持久化访客 IP | 覆盖出站与家庭服务入站两个方向，且口径严格分离 |
 | **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；超限时驱逐最旧一条并记录被驱逐 ID（带代数的有界 FIFO），若该连接仍存活再次出现时按基线处理不重复计数；累计驱逐次数通过 `/api/traffic/status` 的 `capacity_evictions` 暴露 | 防止异常洪峰下内存无限增长，同时避免被驱逐长连接重复计入累计流量 |
 | **`connection_logs` 废弃表** | schema 仍保留旧表，已停写，`/connections` 返回 `[]` | `traffic.db` 不创建 `connection_logs` 表，亦不保留 `/api/traffic/connections` 空桩接口 | 避免维护已废弃表结构与无用空接口 |
@@ -41,7 +41,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 ### 2.2 时间范围参数（`start`、`end`）
 
-- 两者同时省略：查询全量累计表（`domain_stats`、`ip_stats`、`proxy_stats` 等），并自动合并内存实时未刷盘增量。
+- 两者同时省略：查询累计统计表（`domain_stats`、`ip_stats`、`proxy_stats`、`rule_stats`、`country_stats`、`device_stats`、`device_domain_stats`、`device_ip_stats`、`domain_proxy_stats`、`ip_proxy_stats`、`rule_chain_traffic`、`rule_domain_traffic`、`rule_ip_traffic` 及 `rule_proxy_map`），并自动合并内存实时未刷盘增量。无时间范围查询返回当前**保留行的历史累计值**（并非滚动最近 N 天的流量）：仅当某一行最后活动时间（`last_seen`）严格早于累计保留截止点（默认 90 天，`0` 表示永久）时整行清理，仍活跃的行不会扣减早期流量。
 - 两者同时提供：必须为合法 ISO 8601 / RFC3339 时间且 `start <= end`，否则返回 `400 Bad Request`。仅传其一返回 `400`。
 - **事实表自动路由**：
   - 跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）：读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`。
@@ -354,6 +354,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 {
   "retention_minute_days": 7,
   "retention_hourly_days": 30,
+  "retention_cumulative_days": 90,
   "auto_cleanup": true,
   "geoip_mode": "local_first",
   "geoip_mmdb_dir": "/app/data/geoip",
@@ -378,8 +379,11 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 }
 ```
 
-- 校验规则：
-  - `retention_minute_days` ∈ `[1, 90]`，`retention_hourly_days` ∈ `[1, 365]`，且 `retention_hourly_days >= retention_minute_days`。
+- 校验规则与保留语义：
+  - `retention_minute_days` ∈ `[1, 90]`（默认 `7`），`retention_hourly_days` ∈ `[1, 365]`（默认 `30`），且 `retention_hourly_days >= retention_minute_days`。
+  - `retention_cumulative_days` ∈ `[0, 3650]`（整数，默认 `90`，与分钟/小时级保留期独立）：按各行 `last_seen` 严格早于截止点清理 13 张累计计数表与 `rule_proxy_map` 关系表（每条 `(instance_id, rule, proxy)` 独立记录 `last_seen`，同规则下多个出口可分别过期）；设为 `0` 表示永久保留累计行，不影响已启用的分钟/小时级时序清理；`auto_cleanup=false` 时不自动清理任何时序或累计统计表。旧版主库 JSON 缺失该字段时首次加载默认 `90`；显式保存 `0` 重启后仍为 `0`；旧客户端 `PUT` 省略该字段时保留当前值（不因零值误设为永久或改回默认）。修改设置即时热生效，不隐式同步执行长时间全库清理。
+  - **GeoIP 磁盘缓存（`geoip_cache`）**：按 IP 合并批量落盘，独立于上述流量保留设置，采用内部有界上限（30 天、最多 100,000 个 IP，先清过期再按 `(queried_at ASC, ip ASC)` 淘汰最旧）；已退役只写不读的 `asn_cache` 表，ASN 字段统一归入 `geoip_cache`。缓存缺失仅导致当次展示暂无归属信息，不影响统计行留存，也不会在 `local` 模式下触发在线查询。
+  - **历史导入（`ohmynet traffic import-neko`）**：源库保持严格只读；若源库含旧 `asn_cache`，仅用于补齐新导入 `geoip_cache` 行的缺失 ASN/机构名（不覆写目标已有缓存，不导入纯 ASN 行）；导入的累计表与 `rule_proxy_map` 时间统一规整为规范 UTC，缺失/NULL/损坏时间及旧版无时间列的映射边赋予本次导入时刻的一次性宽限。
   - 切换 `geoip_mode` 为 `"local"` 时，若 `geoip_mmdb_dir` 缺少必需的 MMDB 文件，返回 `400 Bad Request` 与 `missing_mmdb_files` 列表；切换生效后立即清空在途与排队的在线查询。
   - `geoip_online_api_url` 与自定义 MMDB 下载 URL 严禁包含 userinfo（`user:pass@`）或凭据查询参数（按精确参数名或 `_`/`-` 分词匹配 `token`/`key`/`secret`/`license`/`auth`/`password`/`sig` 等，避免误伤 `design`/`author` 等无害参数）；自定义下载源仅允许 `https://`；若历史配置中存在不安全 URL，启动加载时会输出告警且在 GET 响应中自动打码。
   - `geoip_maxmind_license_secret` 仅保存密钥库记录 ID（且密钥 `kind` 必须为 `geoip` 或 `maxmind`），不接受也不保存明文 License Key；删除该密钥前会经 `FindSecretReferences` 阻断引用删除。全部 14 种密钥库 `kind` 枚举请参见 [docs/development.md](development.md)。
