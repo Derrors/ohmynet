@@ -60,7 +60,7 @@ function collectTsFiles(dir, out = []) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       collectTsFiles(full, out);
-    } else if (/\.(ts|tsx)$/.test(entry.name)) {
+    } else if (/\.(ts|tsx|d\.mts)$/.test(entry.name)) {
       out.push(full);
     }
   }
@@ -400,12 +400,12 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
 
   /** @type {Map<string, { name: string, line: number, isTypeOnly: boolean, reExportTarget?: { target: string, origName: string } }>} */
   const exportsMap = new Map();
-  /** @type {Array<{ target: string, symbols: Set<string>, kind: string }>} */
+  /** @type {Array<{ target: string, symbols: Set<string>, kind: string, evaluatesTarget: boolean }>} */
   const imports = [];
   /** @type {Array<{ target: string }>} */
   const starReExports = [];
 
-  function addImport(specifier, symbols, kind) {
+  function addImport(specifier, symbols, kind, evaluatesTarget) {
     const target = resolveInternalModule(
       specifier,
       absPath,
@@ -413,8 +413,60 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
       srcRoot,
     );
     if (!target) return null;
-    imports.push({ target, symbols: new Set(symbols), kind });
+    imports.push({
+      target,
+      symbols: new Set(symbols),
+      kind,
+      evaluatesTarget,
+    });
     return target;
+  }
+
+  function recordImportDeclaration(stmt, scopeNode) {
+    if (!ts.isStringLiteral(stmt.moduleSpecifier)) return;
+    const spec = stmt.moduleSpecifier.text;
+    const clause = stmt.importClause;
+    if (!clause) {
+      // 副作用导入 import "./mod"
+      addImport(spec, [], "side-effect", true);
+      return;
+    }
+    const syms = new Set();
+    let hasValueBinding = false;
+    if (clause.name) {
+      syms.add("default");
+      if (!clause.isTypeOnly) hasValueBinding = true;
+    }
+    const bindings = clause.namedBindings;
+    if (bindings) {
+      if (ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          syms.add(el.propertyName ? el.propertyName.text : el.name.text);
+          if (!clause.isTypeOnly && !el.isTypeOnly) {
+            hasValueBinding = true;
+          }
+        }
+      } else if (ts.isNamespaceImport(bindings)) {
+        if (!clause.isTypeOnly) hasValueBinding = true;
+        const access = collectMemberAccesses(
+          scopeNode,
+          bindings.name.text,
+          bindings.name,
+        );
+        if (access.wildcard) {
+          syms.add("*");
+        } else {
+          for (const m of access.members) syms.add(m);
+        }
+      }
+    }
+    const isPureTypeImport = clause.isTypeOnly || !hasValueBinding;
+    addImport(
+      spec,
+      syms,
+      isPureTypeImport ? "import-type" : "import",
+      !isPureTypeImport,
+    );
   }
 
   function addExport(name, node, isTypeOnly, reExportTarget = undefined) {
@@ -430,34 +482,8 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
 
   for (const stmt of sf.statements) {
     // 1. 静态 import
-    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-      const spec = stmt.moduleSpecifier.text;
-      const clause = stmt.importClause;
-      if (!clause) {
-        // 副作用导入 import "./mod"
-        addImport(spec, [], "side-effect");
-        continue;
-      }
-      const syms = new Set();
-      if (clause.name) {
-        syms.add("default");
-      }
-      const bindings = clause.namedBindings;
-      if (bindings) {
-        if (ts.isNamedImports(bindings)) {
-          for (const el of bindings.elements) {
-            syms.add(el.propertyName ? el.propertyName.text : el.name.text);
-          }
-        } else if (ts.isNamespaceImport(bindings)) {
-          const access = collectMemberAccesses(sf, bindings.name.text, bindings.name);
-          if (access.wildcard) {
-            syms.add("*");
-          } else {
-            for (const m of access.members) syms.add(m);
-          }
-        }
-      }
-      addImport(spec, syms, clause.isTypeOnly ? "import-type" : "import");
+    if (ts.isImportDeclaration(stmt)) {
+      recordImportDeclaration(stmt, sf);
       continue;
     }
 
@@ -475,8 +501,14 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
         // export * from "./mod"
         if (target) {
           starReExports.push({ target });
-          // 保留文件可达边，具体符号沿 starReExports 按需传播
-          imports.push({ target, symbols: new Set(), kind: "export-star" });
+          // 区分运行时模块求值边与符号消费：仅当非 type-only 且当前模块被求值时传播模块求值，
+          // 具体导出符号仍由下游消费者按需沿 starReExports 传播。
+          imports.push({
+            target,
+            symbols: new Set(),
+            kind: "export-star",
+            evaluatesTarget: !stmt.isTypeOnly,
+          });
         }
       } else if (ts.isNamespaceExport(stmt.exportClause)) {
         // export * as ns from "./mod"
@@ -488,7 +520,12 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
           target ? { target, origName: "*" } : undefined,
         );
         if (target) {
-          imports.push({ target, symbols: new Set(), kind: "export-ns" });
+          imports.push({
+            target,
+            symbols: new Set(),
+            kind: "export-ns",
+            evaluatesTarget: !stmt.isTypeOnly,
+          });
         }
       } else if (ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
@@ -502,7 +539,16 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
           );
         }
         if (target) {
-          imports.push({ target, symbols: new Set(), kind: "re-export" });
+          const hasRuntimeReExport =
+            !stmt.isTypeOnly &&
+            (stmt.exportClause.elements.length === 0 ||
+              stmt.exportClause.elements.some((el) => !el.isTypeOnly));
+          imports.push({
+            target,
+            symbols: new Set(),
+            kind: "re-export",
+            evaluatesTarget: hasRuntimeReExport,
+          });
         }
       }
       continue;
@@ -543,8 +589,15 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
     }
   }
 
-  // 扫描 AST 中的动态 import() 与 import("./mod").Type
+  // 扫描 AST 中的动态 import()、import("./mod").Type 以及 declare module 块内 import
   function visitExpr(node) {
+    if (ts.isModuleBlock(node)) {
+      for (const stmt of node.statements) {
+        if (ts.isImportDeclaration(stmt)) {
+          recordImportDeclaration(stmt, node);
+        }
+      }
+    }
     if (
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
@@ -552,7 +605,7 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
       ts.isStringLiteralLike(node.arguments[0])
     ) {
       const syms = inferDynamicImportSymbols(node);
-      addImport(node.arguments[0].text, syms, "dynamic-import");
+      addImport(node.arguments[0].text, syms, "dynamic-import", true);
     } else if (
       ts.isImportTypeNode(node) &&
       ts.isLiteralTypeNode(node.argument) &&
@@ -569,7 +622,7 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
           if (ts.isIdentifier(left)) sym = left.text;
         }
       }
-      addImport(spec, [sym], "import-type-node");
+      addImport(spec, [sym], "import-type-node", false);
     }
     ts.forEachChild(node, visitExpr);
   }
@@ -586,12 +639,19 @@ function parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions) {
 
 /**
  * 在解析后的模块图上执行从指定入口集合出发的按需可达性分析。
+ * 区分：
+ * - reachableFiles：类型或运行时可达的模块集合（含 ambient 类型入口引用的目标模块）；
+ * - evaluatedFiles：在运行时会被实际求值的模块集合（仅沿非 type-only 边传播，
+ *   可让 `export * from "./setup"` 这类副作用求值链标记目标文件可达，但不将其导出标记为已使用）；
+ * - usedSymbols：被真实消费者按需消费的导出符号集合。
  */
-function traceReachability(entryFiles, modules) {
+function traceReachability(evaluatedEntries, modules, typeOnlyEntries = []) {
   const reachableFiles = new Set();
+  const evaluatedFiles = new Set();
   /** @type {Map<string, Set<string>>} */
   const usedSymbols = new Map();
   const fileQueue = [];
+  const evalQueue = [];
   /** @type {Array<{ file: string, symbol: string }>} */
   const symbolQueue = [];
 
@@ -599,6 +659,14 @@ function traceReachability(entryFiles, modules) {
     if (!modules.has(absPath) || reachableFiles.has(absPath)) return;
     reachableFiles.add(absPath);
     fileQueue.push(absPath);
+  }
+
+  function markEvaluated(absPath) {
+    if (!modules.has(absPath)) return;
+    markFile(absPath);
+    if (evaluatedFiles.has(absPath)) return;
+    evaluatedFiles.add(absPath);
+    evalQueue.push(absPath);
   }
 
   function markSymbol(absPath, symbol) {
@@ -614,18 +682,26 @@ function traceReachability(entryFiles, modules) {
     symbolQueue.push({ file: absPath, symbol });
   }
 
-  for (const entry of entryFiles) {
+  for (const entry of evaluatedEntries) {
+    markEvaluated(entry);
+  }
+  for (const entry of typeOnlyEntries) {
     markFile(entry);
   }
 
-  while (fileQueue.length > 0 || symbolQueue.length > 0) {
+  while (
+    fileQueue.length > 0 ||
+    evalQueue.length > 0 ||
+    symbolQueue.length > 0
+  ) {
     while (fileQueue.length > 0) {
       const curr = fileQueue.shift();
       const mod = modules.get(curr);
       if (!mod) continue;
+      const isEval = evaluatedFiles.has(curr);
       for (const imp of mod.imports) {
         // re-export 语句本身不提前拉活源文件的具体符号，只由真实消费者按需驱动；
-        // 但常规 import / dynamic-import / side-effect import 立即标记目标文件与对应符号。
+        // 其模块求值边在 evalQueue 中仅当当前模块会被求值且为非 type-only 时传播。
         if (
           imp.kind === "re-export" ||
           imp.kind === "export-star" ||
@@ -633,10 +709,28 @@ function traceReachability(entryFiles, modules) {
         ) {
           continue;
         }
+        if (imp.kind === "side-effect" && !isEval) {
+          continue;
+        }
         markFile(imp.target);
+        if (isEval && imp.evaluatesTarget) {
+          markEvaluated(imp.target);
+        }
         for (const sym of imp.symbols) {
           markSymbol(imp.target, sym);
         }
+      }
+    }
+
+    while (evalQueue.length > 0) {
+      const curr = evalQueue.shift();
+      const mod = modules.get(curr);
+      if (!mod) continue;
+      for (const imp of mod.imports) {
+        if (!imp.evaluatesTarget) continue;
+        // 运行时求值边（含非 type-only 的 side-effect / import / dynamic-import / re-export / export *）：
+        // 仅将目标模块记为已求值（可达），绝不将目标模块的导出符号标记为已使用。
+        markEvaluated(imp.target);
       }
     }
 
@@ -672,7 +766,7 @@ function traceReachability(entryFiles, modules) {
     }
   }
 
-  return { reachableFiles, usedSymbols };
+  return { reachableFiles, evaluatedFiles, usedSymbols };
 }
 
 function hasExportThroughStar(mod, symbol, modules, seen) {
@@ -696,6 +790,8 @@ export function analyzeUnused(options = {}) {
 
   const allFiles = collectTsFiles(srcRoot);
   const ambientFiles = [];
+  const prodAmbientEntries = [];
+  const testAmbientEntries = [];
   const testEntries = [];
   const sourceFiles = [];
 
@@ -711,6 +807,11 @@ export function analyzeUnused(options = {}) {
     const rel = toPosixRel(webRoot, absPath);
     if (isAmbientFileRel(rel)) {
       ambientFiles.push(rel);
+      if (rel.startsWith("src/test/")) {
+        testAmbientEntries.push(absPath);
+      } else {
+        prodAmbientEntries.push(absPath);
+      }
       continue;
     }
     sourceFiles.push(absPath);
@@ -721,7 +822,11 @@ export function analyzeUnused(options = {}) {
 
   /** @type {Map<string, ReturnType<typeof parseModuleInfo>>} */
   const modules = new Map();
-  for (const absPath of sourceFiles) {
+  for (const absPath of [
+    ...sourceFiles,
+    ...prodAmbientEntries,
+    ...testAmbientEntries,
+  ]) {
     modules.set(
       absPath,
       parseModuleInfo(absPath, webRoot, srcRoot, compilerOptions),
@@ -739,8 +844,12 @@ export function analyzeUnused(options = {}) {
     extraProdEntries.push(viteConfigPath);
   }
 
-  const prod = traceReachability(extraProdEntries, modules);
-  const test = traceReachability(testEntries, modules);
+  const prod = traceReachability(
+    extraProdEntries,
+    modules,
+    prodAmbientEntries,
+  );
+  const test = traceReachability(testEntries, modules, testAmbientEntries);
 
   const testEntrySet = new Set(testEntries);
   const prodEntrySet = new Set(extraProdEntries);
@@ -798,8 +907,9 @@ export function analyzeUnused(options = {}) {
       if (prodEntrySet.has(absPath) && exp.name === "default") {
         continue;
       }
+      const isTestUsed = testSyms.has("*") || testSyms.has(exp.name);
       const wlKey = `${rel}::${exp.name}`;
-      if (whitelist.has(wlKey)) {
+      if (isTestUsed && whitelist.has(wlKey)) {
         usedWhitelistKeys.add(wlKey);
         continue;
       }
@@ -809,7 +919,7 @@ export function analyzeUnused(options = {}) {
         line: exp.line,
         isTypeOnly: exp.isTypeOnly,
       };
-      if (testSyms.has("*") || testSyms.has(exp.name)) {
+      if (isTestUsed) {
         testOnlyExports.push(entry);
       } else {
         unusedExports.push(entry);
@@ -866,7 +976,7 @@ function main() {
     for (const k of result.invalidWhitelistEntries) console.error(`  - ${k}`);
   }
   if (result.staleWhitelistEntries.length > 0) {
-    console.error("[check-unused] Stale whitelist entries (delete them; symbol is missing or now used in production):");
+    console.error("[check-unused] Stale whitelist entries (delete them; symbol is missing, has no test consumer, or is now used in production):");
     for (const k of result.staleWhitelistEntries) console.error(`  - ${k}`);
   }
   if (result.unreachableFiles.length > 0) {
