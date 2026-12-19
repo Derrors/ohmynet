@@ -8,7 +8,6 @@ import type {
   FRPTunnelPlanStepResult,
 } from "@/lib/tunnel-api";
 
-export const SECRET_NONE = "__none__";
 export const AGENT_NONE = "__none__";
 
 export interface FormatTunnelAPIErrorOptions {

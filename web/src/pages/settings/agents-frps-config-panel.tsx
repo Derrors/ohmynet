@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { type SecretMetadata } from "@/lib/api";
 import { agentApi, type AgentDTO, type FRPSConfig } from "@/lib/agent-api";
 import { formatApiError } from "@/lib/format-api-error";
+import { SECRET_NONE } from "@/lib/secrets-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,7 +31,6 @@ import {
   formatAllowPorts,
   LOG_LEVELS,
   parseAllowPorts,
-  SECRET_NONE,
 } from "./agents-helpers";
 
 interface AgentsFRPSConfigPanelProps {

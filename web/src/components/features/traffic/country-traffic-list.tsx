@@ -16,20 +16,7 @@ interface CountryTrafficListProps {
   sortBy?: "traffic" | "connections";
 }
 
-const CONTINENT_COLORS: Record<string, string> = {
-  AS: "#F59E0B",
-  NA: "#3B82F6",
-  EU: "#8B5CF6",
-  SA: "#10B981",
-  AF: "#EF4444",
-  OC: "#06B6D4",
-  LOCAL: "#6B7280",
-  Unknown: "#9CA3AF",
-};
-
-function getContinentColor(continent: string): string {
-  return CONTINENT_COLORS[continent] || CONTINENT_COLORS.Unknown;
-}
+import { getContinentColor } from "@/lib/stats-utils";
 
 export function CountryTrafficList({
   data,

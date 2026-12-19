@@ -15,9 +15,9 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { SECRET_NONE, secretsQueryOptions } from "@/lib/secrets-queries";
 import { trafficApi } from "@/lib/traffic-api";
 import {
   FAVICON_CONFIG_QUERY_KEY,
@@ -63,8 +63,6 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 
-const SECRET_NONE = "__none__";
-
 function faviconProviderLabel(provider: FaviconProvider): string {
   if (provider === "faviconim") return "favicon.im";
   if (provider === "google") return "Google Favicon (google.com/s2/favicons)";
@@ -93,11 +91,7 @@ export function TrafficSettingsPage() {
     refetchInterval: 10_000,
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const geoipSecrets = React.useMemo(
     () =>

@@ -14,15 +14,21 @@ import {
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
 import {
   agentApi,
   type AgentDTO,
   type AgentSnapshotMetadata,
   type FRPSPlanPreview,
 } from "@/lib/agent-api";
+import {
+  agentsQueryOptions,
+  getAgentSnapshotsQueryKey,
+  invalidateAgentsQuery,
+} from "@/lib/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
+import { invalidateTunnelServersQuery } from "@/lib/tunnel-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -58,16 +64,9 @@ export function AgentsSettingsPage() {
     React.useState<FRPSPlanPreview | null>(null);
   const [configResetSignal, setConfigResetSignal] = React.useState(0);
 
-  const agentsQuery = useQuery({
-    queryKey: ["agents"],
-    queryFn: () => agentApi.list(),
-    refetchInterval: 30_000,
-  });
+  const agentsQuery = useQuery(agentsQueryOptions({ refetchInterval: 30_000 }));
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-  });
+  const secretsQuery = useQuery(secretsQueryOptions());
 
   const agents = React.useMemo(
     () => agentsQuery.data?.items ?? [],
@@ -94,19 +93,14 @@ export function AgentsSettingsPage() {
   );
 
   const snapshotsQuery = useQuery({
-    queryKey: ["agent-snapshots", selectedId],
+    queryKey: getAgentSnapshotsQueryKey(selectedId),
     queryFn: () => agentApi.listSnapshots(selectedId!),
     enabled: Boolean(selectedId),
   });
 
   const invalidateAgents = () => {
-    void queryClient.invalidateQueries({ queryKey: ["agents"] });
-    if (selectedId) {
-      void queryClient.invalidateQueries({
-        queryKey: ["agent-snapshots", selectedId],
-      });
-    }
-    void queryClient.invalidateQueries({ queryKey: ["tunnel", "servers"] });
+    void invalidateAgentsQuery(queryClient, selectedId);
+    void invalidateTunnelServersQuery(queryClient);
   };
 
   const pollMutation = useMutation({

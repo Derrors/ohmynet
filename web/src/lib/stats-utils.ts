@@ -3,6 +3,8 @@
  * Source: apps/web/lib/stats-utils.ts
  */
 
+import { stripLeadingFlagEmoji } from "./country-code";
+
 export const COLORS = [
   "#3B82F6",
   "#8B5CF6",
@@ -74,6 +76,62 @@ export function getIPColor(ip: string) {
     hash = ip.charCodeAt(i) + ((hash << 5) - hash);
   }
   return ICON_COLORS[Math.abs(hash) % ICON_COLORS.length];
+}
+
+export const CONTINENT_COLORS: Record<string, string> = {
+  AS: "#F59E0B",
+  NA: "#3B82F6",
+  EU: "#8B5CF6",
+  SA: "#10B981",
+  AF: "#EF4444",
+  OC: "#06B6D4",
+  LOCAL: "#6B7280",
+  Unknown: "#9CA3AF",
+};
+
+export function getContinentColor(continent: string): string {
+  return CONTINENT_COLORS[continent] || CONTINENT_COLORS.Unknown;
+}
+
+export interface SimplifyProxyNameOptions {
+  /** 是否去除开头国旗 emoji（代理详情视图用于避免与独立国旗组件重复） */
+  stripLeadingFlag?: boolean;
+  /** 空名称兜底值（代理详情视图用 "DIRECT"，概览榜单默认保持 ""） */
+  emptyFallback?: string;
+  /** 是否去除外层数组引号包裹 `["name"]` */
+  unwrapBrackets?: boolean;
+}
+
+export function normalizeProxyName(
+  name: string,
+  unwrapBrackets = true,
+): string {
+  let normalized = name.trim();
+  if (unwrapBrackets) {
+    normalized = normalized.replace(/^\["?/, "").replace(/"?\]$/, "").trim();
+  }
+  const parts = normalized
+    .split(">")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts[0] || normalized;
+}
+
+export function simplifyProxyName(
+  name: string,
+  options?: SimplifyProxyNameOptions,
+): string {
+  if (!name) {
+    return options?.emptyFallback ?? "";
+  }
+  const normalized = normalizeProxyName(
+    name,
+    options?.unwrapBrackets ?? false,
+  );
+  const result = options?.stripLeadingFlag
+    ? stripLeadingFlagEmoji(normalized)
+    : normalized;
+  return result || options?.emptyFallback || "";
 }
 
 export function getPageNumbers(

@@ -28,6 +28,7 @@ import {
 } from "@/lib/proxy-api";
 import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
+import { formatBytes } from "@/lib/utils";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -75,16 +76,11 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx++;
-  }
-  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+function formatQuotaBytes(bytes?: number): string {
+  return formatBytes(bytes ?? 0, 2, {
+    padDecimals: true,
+    clampNegativeToZero: true,
+  });
 }
 
 function formatExpire(unixSec?: number): string {
@@ -549,8 +545,8 @@ export function ProxySourcesPage() {
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-muted-foreground">
                         <span>
-                          {t("proxy.sources.traffic")}: {formatBytes(used)} /{" "}
-                          {formatBytes(total)} ({pct}%)
+                          {t("proxy.sources.traffic")}: {formatQuotaBytes(used)} /{" "}
+                          {formatQuotaBytes(total)} ({pct}%)
                         </span>
                         <span>
                           {t("proxy.sources.expire")}:{" "}

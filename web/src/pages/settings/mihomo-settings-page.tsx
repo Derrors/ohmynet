@@ -19,9 +19,9 @@ import {
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
 import { trafficApi } from "@/lib/traffic-api";
 import {
   MIHOMO_INSTANCES_QUERY_KEY,
@@ -96,11 +96,7 @@ export function MihomoSettingsPage() {
     refetchInterval: 10_000,
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const managedStatusQuery = useQuery({
     queryKey: ["mihomo", "managed", "status"],

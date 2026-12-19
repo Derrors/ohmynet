@@ -235,4 +235,59 @@ describe("DDNSPage", () => {
     expect(msg).not.toContain("acme_certificate");
     expect(msg).not.toContain("DDNS 记录");
   });
+
+  it("does not prefetch secrets for viewer role while still loading read-only DDNS lists", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "viewer-tok");
+    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(api, "me").mockResolvedValue({
+      id: "u2",
+      email: "viewer@example.com",
+      name: "Viewer",
+      role: "viewer",
+    });
+    vi.spyOn(api, "ddnsMeta").mockResolvedValue({
+      fake_provider_enabled: false,
+      provider_types: ["cloudflare", "aliyun"],
+      ip_source_kinds: ["interface"],
+    });
+    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "ddnsListRecords").mockResolvedValue({
+      items: [
+        {
+          id: "rec-v1",
+          provider: "p1",
+          zone: "example.com",
+          name: "view.example.com",
+          type: "AAAA",
+          source: "s1",
+          ttl: 300,
+          proxied: false,
+          owned_by: "",
+          enabled: true,
+          verify_ns: false,
+          last_ip: "2001:db8:1::2",
+          last_sync: "2026-12-09T14:55:00Z",
+          last_error: "",
+          remote_id: "rem-1",
+          next_retry_at: "",
+          fail_count: 0,
+          created: "2026-12-09T14:55:00Z",
+          updated: "2026-12-09T14:55:00Z",
+        },
+      ],
+    });
+    const listSecretsSpy = vi.spyOn(api, "listSecrets").mockResolvedValue({
+      items: [],
+    });
+
+    await i18n.changeLanguage("zh");
+    renderDDNS();
+
+    await waitFor(() => {
+      expect(screen.getAllByText("view.example.com").length).toBeGreaterThan(0);
+    });
+    expect(listSecretsSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText("新建记录")).not.toBeInTheDocument();
+  });
 });

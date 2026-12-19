@@ -17,9 +17,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
 import {
   m3aApi,
   type IngressAccessMode,
@@ -136,11 +136,7 @@ export function IngressPage() {
     queryFn: () => m3aApi.listIngressRoutes(),
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const basicAuthSecrets = React.useMemo(
     () =>

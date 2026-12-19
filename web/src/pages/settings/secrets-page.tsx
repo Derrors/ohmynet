@@ -13,6 +13,11 @@ import { toast } from "sonner";
 import { api, type SecretMetadata } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { healthQueryOptions } from "@/lib/health-queries";
+import {
+  invalidateSecretsQuery,
+  secretsQueryOptions,
+} from "@/lib/secrets-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,17 +97,10 @@ export function SecretsPage() {
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
   const isAdmin = user?.role === "admin";
 
-  const healthQuery = useQuery({
-    queryKey: ["health"],
-    queryFn: () => api.health(),
-    retry: 1,
-  });
+  const healthQuery = useQuery(healthQueryOptions({ retry: 1 }));
   const keyMismatch = Boolean(healthQuery.data?.data?.secrets_key_mismatch);
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-  });
+  const secretsQuery = useQuery(secretsQueryOptions());
 
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<SecretMetadata | null>(null);
@@ -144,7 +142,7 @@ export function SecretsPage() {
   const createMutation = useMutation({
     mutationFn: api.createSecret,
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.createdToast"));
       setDialogOpen(false);
     },
@@ -167,7 +165,7 @@ export function SecretsPage() {
       };
     }) => api.updateSecret(id, body),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.updatedToast"));
       setDialogOpen(false);
     },
@@ -179,7 +177,7 @@ export function SecretsPage() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.deleteSecret(id),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.deletedToast"));
       setDeleting(null);
     },

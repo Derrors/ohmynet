@@ -15,6 +15,7 @@ import {
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
 import { cn } from "@/lib/utils";
 import type { DDNSTab } from "./ddns-helpers";
 import {
@@ -61,10 +62,7 @@ export function DDNSPage() {
     queryKey: ["ddns", "records"],
     queryFn: () => api.ddnsListRecords(),
   });
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const providers = providersQuery.data?.items ?? [];
   const sources = sourcesQuery.data?.items ?? [];

@@ -24,10 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Favicon } from "@/components/common/favicon";
 import { CountryFlag } from "@/components/common/country-flag";
-import {
-  extractCountryCodeFromText,
-  stripLeadingFlagEmoji,
-} from "@/lib/country-code";
+import { extractCountryCodeFromText } from "@/lib/country-code";
 import {
   InsightChartSkeleton,
   InsightThreePanelSkeleton,
@@ -44,7 +41,13 @@ import {
   getProxyIPsQueryKey,
 } from "@/lib/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/query-config";
-import { COLORS, type PageSize } from "@/lib/stats-utils";
+import {
+  COLORS,
+  normalizeProxyName,
+  simplifyProxyName as simplifyProxyNameBase,
+  type PageSize,
+} from "@/lib/stats-utils";
+import { renderTrafficBarLabel } from "./traffic-bar-label";
 import type {
   DeviceDTO,
   ProxyStats,
@@ -66,54 +69,18 @@ const PROXY_Y_TICK = { fontSize: 11 };
 const PROXY_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 const PROXY_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
-function normalizeProxyName(name: string): string {
-  const normalized = name
-    .trim()
-    .replace(/^\["?/, "")
-    .replace(/"?\]$/, "");
-  const parts = normalized
-    .split(">")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return parts[0] || normalized;
-}
-
 function simplifyProxyName(name: string): string {
-  if (!name) return "DIRECT";
-  return stripLeadingFlagEmoji(normalizeProxyName(name));
+  return simplifyProxyNameBase(name, {
+    unwrapBrackets: true,
+    stripLeadingFlag: true,
+    emptyFallback: "DIRECT",
+  });
 }
 
 function getProxyCountryCode(name: string): string {
   const cleaned = normalizeProxyName(name);
   if (cleaned === "DIRECT" || cleaned === "Direct") return "DIRECT";
   return extractCountryCodeFromText(cleaned) ?? "UNKNOWN";
-}
-
-function renderBarLabel(props: {
-  x?: number | string;
-  y?: number | string;
-  width?: number | string;
-  height?: number | string;
-  value?: number | string | boolean | null;
-}) {
-  const x = Number(props.x ?? 0);
-  const y = Number(props.y ?? 0);
-  const width = Number(props.width ?? 0);
-  const height = Number(props.height ?? 0);
-  const value = Number(props.value ?? 0);
-  return (
-    <text
-      x={x + width + 6}
-      y={y + height / 2}
-      fill="currentColor"
-      fontSize={11}
-      dominantBaseline="central"
-      textAnchor="start"
-      style={{ fontVariantNumeric: "tabular-nums" }}
-    >
-      {formatBytes(value, 0)}
-    </text>
-  );
 }
 
 export function InteractiveProxyStats({
@@ -647,7 +614,7 @@ export function InteractiveProxyStats({
                       <LabelList
                         dataKey="total"
                         position="right"
-                        content={renderBarLabel}
+                        content={renderTrafficBarLabel}
                       />
                     </Bar>
                   </BarChart>

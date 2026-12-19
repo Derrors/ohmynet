@@ -8,6 +8,7 @@ import {
 import { toast } from "sonner";
 import type { SecretMetadata } from "@/lib/api";
 import type { AgentDTO } from "@/lib/agent-api";
+import { SECRET_NONE } from "@/lib/secrets-queries";
 import {
   tunnelApi,
   type FRPServerDTO,
@@ -34,7 +35,6 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   formatTunnelAPIError,
-  SECRET_NONE,
   AGENT_NONE,
   extractHostFromAgentURL,
   SERVER_PROTOCOLS,

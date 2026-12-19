@@ -83,32 +83,7 @@ const DEVICE_Y_TICK = { fontSize: 11 };
 const DEVICE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 const DEVICE_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
-function renderBarLabel(props: {
-  x?: number | string;
-  y?: number | string;
-  width?: number | string;
-  height?: number | string;
-  value?: number | string | boolean | null;
-}) {
-  const x = Number(props.x ?? 0);
-  const y = Number(props.y ?? 0);
-  const width = Number(props.width ?? 0);
-  const height = Number(props.height ?? 0);
-  const value = Number(props.value ?? 0);
-  return (
-    <text
-      x={x + width + 6}
-      y={y + height / 2}
-      fill="currentColor"
-      fontSize={11}
-      dominantBaseline="central"
-      textAnchor="start"
-      style={{ fontVariantNumeric: "tabular-nums" }}
-    >
-      {formatBytes(value, 0)}
-    </text>
-  );
-}
+import { renderTrafficBarLabel } from "./traffic-bar-label";
 
 export function InteractiveDeviceStats({
   data,
@@ -729,7 +704,7 @@ export function InteractiveDeviceStats({
                       <LabelList
                         dataKey="total"
                         position="right"
-                        content={renderBarLabel}
+                        content={renderTrafficBarLabel}
                       />
                     </Bar>
                   </BarChart>

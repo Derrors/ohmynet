@@ -11,10 +11,26 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export function formatBytes(bytes: number, decimals = 2): string {
+export interface FormatBytesOptions {
+  /** 是否保留固定小数位（如 1.50 GB），字节级（B）仍显示整数 */
+  padDecimals?: boolean;
+  /** 是否将负数视作 0 B（适用于配额/用量展示） */
+  clampNegativeToZero?: boolean;
+  /** 当换算后的数值达到该阈值时省略小数位（如 100 表示 >=100 时取整） */
+  dropDecimalsAt?: number;
+}
+
+export function formatBytes(
+  bytes: number,
+  decimals = 2,
+  options?: FormatBytesOptions,
+): string {
   const normalizedBytes = Number(bytes);
   if (!Number.isFinite(normalizedBytes) || normalizedBytes === 0) return "0 B";
-  if (normalizedBytes < 0) return `-${formatBytes(-normalizedBytes, decimals)}`;
+  if (normalizedBytes < 0) {
+    if (options?.clampNegativeToZero) return "0 B";
+    return `-${formatBytes(-normalizedBytes, decimals, options)}`;
+  }
 
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
@@ -26,8 +42,17 @@ export function formatBytes(bytes: number, decimals = 2): string {
   const unit = sizes[i] ?? "B";
   const scaled = normalizedBytes / Math.pow(k, i);
   const safeScaled = Number.isFinite(scaled) ? scaled : 0;
+  const effectiveDecimals =
+    i === 0 ||
+    (options?.dropDecimalsAt !== undefined &&
+      safeScaled >= options.dropDecimalsAt)
+      ? 0
+      : dm;
 
-  return `${parseFloat(safeScaled.toFixed(dm))} ${unit}`;
+  if (options?.padDecimals) {
+    return `${safeScaled.toFixed(effectiveDecimals)} ${unit}`;
+  }
+  return `${parseFloat(safeScaled.toFixed(effectiveDecimals))} ${unit}`;
 }
 
 export function formatNumber(num: number): string {
@@ -80,8 +105,22 @@ export function formatBytesPerSecond(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`;
 }
 
-export function formatTimestamp(value: string, locale = "zh-CN"): string {
-  if (!value) return "-";
+export interface FormatTimestampOptions {
+  /** 空值或命中 unknownValues 时的占位符，默认 "-" */
+  emptyFallback?: string;
+  /** 视为未知时间的字面量集合（如 ["unknown"]） */
+  unknownValues?: readonly string[];
+}
+
+export function formatTimestamp(
+  value?: string | null,
+  locale = "zh-CN",
+  options?: FormatTimestampOptions,
+): string {
+  const emptyFallback = options?.emptyFallback ?? "-";
+  if (!value || options?.unknownValues?.includes(value)) {
+    return emptyFallback;
+  }
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return new Intl.DateTimeFormat(locale, {

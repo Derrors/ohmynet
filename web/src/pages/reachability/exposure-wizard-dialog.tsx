@@ -15,7 +15,8 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { formatApiError } from "@/lib/format-api-error";
 import { m3aApi } from "@/lib/m3a-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
+import { tunnelServersQueryOptions } from "@/lib/tunnel-queries";
 import {
   exposureApi,
   type ConflictItem,
@@ -234,11 +235,9 @@ export function ExposureWizardDialog({
       (s.kind === "interface" || s.kind === "static"),
   );
 
-  const { data: frpServersRes } = useQuery({
-    queryKey: ["tunnel", "servers"],
-    queryFn: () => tunnelApi.listServers(),
-    enabled: open,
-  });
+  const { data: frpServersRes } = useQuery(
+    tunnelServersQueryOptions({ enabled: open }),
+  );
   const frpServers = frpServersRes?.items ?? [];
 
   const { data: acmeAccountsRes } = useQuery({
@@ -248,11 +247,7 @@ export function ExposureWizardDialog({
   });
   const acmeAccounts = acmeAccountsRes?.items ?? [];
 
-  const { data: secretsRes } = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: open,
-  });
+  const { data: secretsRes } = useQuery(secretsQueryOptions({ enabled: open }));
   const basicAuthSecrets = (secretsRes?.items ?? []).filter(
     (s) => s.kind === "basic_auth",
   );

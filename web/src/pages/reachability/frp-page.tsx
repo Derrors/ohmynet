@@ -26,11 +26,16 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
-import { agentApi } from "@/lib/agent-api";
+import { APIError } from "@/lib/api";
+import { agentsQueryOptions } from "@/lib/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatM3aWarning } from "@/lib/m3a-api";
+import { secretsQueryOptions } from "@/lib/secrets-queries";
+import {
+  TUNNEL_QUERY_PREFIX,
+  tunnelServersQueryOptions,
+} from "@/lib/tunnel-queries";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
 import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
@@ -94,11 +99,9 @@ export function FRPPage() {
   const queryClient = useQueryClient();
   const isAdmin = user?.role === "admin";
 
-  const serversQuery = useQuery({
-    queryKey: ["tunnel", "servers"],
-    queryFn: () => tunnelApi.listServers(),
-    refetchInterval: 10_000,
-  });
+  const serversQuery = useQuery(
+    tunnelServersQueryOptions({ refetchInterval: 10_000 }),
+  );
 
   const managedStatusQuery = useQuery({
     queryKey: ["mihomo", "managed", "status"],
@@ -106,17 +109,9 @@ export function FRPPage() {
     refetchInterval: 15_000,
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
-  const agentsQuery = useQuery({
-    queryKey: ["agents"],
-    queryFn: () => agentApi.list(),
-    enabled: isAdmin,
-  });
+  const agentsQuery = useQuery(agentsQueryOptions({ enabled: isAdmin }));
 
   const agents = React.useMemo(
     () => agentsQuery.data?.items ?? [],
@@ -265,7 +260,7 @@ export function FRPPage() {
   }, [selectedServerId]);
 
   const invalidateAll = () => {
-    void queryClient.invalidateQueries({ queryKey: ["tunnel"] });
+    void queryClient.invalidateQueries({ queryKey: TUNNEL_QUERY_PREFIX });
     void queryClient.invalidateQueries({
       queryKey: ["mihomo", "managed", "status"],
     });

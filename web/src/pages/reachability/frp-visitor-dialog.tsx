@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { SecretMetadata } from "@/lib/api";
+import { SECRET_NONE } from "@/lib/secrets-queries";
 import {
   tunnelApi,
   type FRPVisitorDTO,
@@ -32,7 +33,6 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   formatTunnelAPIError,
-  SECRET_NONE,
   VISITOR_TYPES,
 } from "./frp-dialog-shared";
 

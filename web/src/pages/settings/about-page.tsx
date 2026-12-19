@@ -15,6 +15,7 @@ import {
 import { api, type UpdateStatus } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { formatApiError } from "@/lib/format-api-error";
+import { formatTimestamp as formatSharedTimestamp } from "@/lib/utils";
 import {
   Card,
   CardContent,
@@ -25,11 +26,11 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
-function formatTimestamp(ts?: string): string {
-  if (!ts || ts === "unknown") return "—";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return ts;
-  return d.toLocaleString();
+function formatAboutTimestamp(ts: string | undefined, locale: string): string {
+  return formatSharedTimestamp(ts, locale, {
+    emptyFallback: "—",
+    unknownValues: ["unknown"],
+  });
 }
 
 function buildUpgradeCommand(status: UpdateStatus): {
@@ -54,7 +55,8 @@ function buildUpgradeCommand(status: UpdateStatus): {
 }
 
 export function AboutPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
   const [copied, setCopied] = useState(false);
 
   const { data, isLoading, error } = useQuery({
@@ -138,7 +140,7 @@ export function AboutPage() {
                 {t("settings.about.buildTime")}
               </span>
               <span className="font-mono text-xs" data-testid="about-build-time">
-                {formatTimestamp(data.build_time)}
+                {formatAboutTimestamp(data.build_time, locale)}
               </span>
             </div>
             <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
@@ -211,7 +213,7 @@ export function AboutPage() {
               </span>
               <span className="font-mono text-xs" data-testid="about-checked-at">
                 {data.checked_at
-                  ? formatTimestamp(data.checked_at)
+                  ? formatAboutTimestamp(data.checked_at, locale)
                   : t("settings.about.neverChecked")}
               </span>
             </div>
@@ -307,7 +309,7 @@ export function AboutPage() {
                 {t("settings.about.lastApplyTime")}
               </span>
               <span className="font-mono text-xs">
-                {formatTimestamp(data.last_apply_at)}
+                {formatAboutTimestamp(data.last_apply_at, locale)}
               </span>
             </div>
             <div className="flex items-center justify-between border-b border-border/50 pb-2">

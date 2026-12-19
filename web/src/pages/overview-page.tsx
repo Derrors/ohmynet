@@ -19,6 +19,7 @@ import {
 import { api, getSystemDNSStatus } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
+import { healthQueryOptions } from "@/lib/health-queries";
 import { m3aApi } from "@/lib/m3a-api";
 import {
   getSavedTrafficInstanceId,
@@ -26,7 +27,7 @@ import {
   selectDefaultMihomoInstance,
 } from "@/lib/mihomo-queries";
 import { trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { tunnelServersQueryOptions } from "@/lib/tunnel-queries";
 import { useManagedDevices } from "@/lib/use-devices";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { getSummaryQueryKey } from "@/lib/stats-query-keys";
@@ -64,11 +65,7 @@ export function OverviewPage() {
   const locale = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
   const canQueryAuth = Boolean(user);
 
-  const healthQuery = useQuery({
-    queryKey: ["health"],
-    queryFn: () => api.health(),
-    retry: 1,
-  });
+  const healthQuery = useQuery(healthQueryOptions({ retry: 1 }));
 
   const updateStatusQuery = useQuery({
     queryKey: ["system-update-status"],
@@ -86,13 +83,13 @@ export function OverviewPage() {
     retry: false,
   });
 
-  const tunnelsQuery = useQuery({
-    queryKey: ["tunnel", "servers"],
-    queryFn: () => tunnelApi.listServers(),
-    enabled: canQueryAuth,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const tunnelsQuery = useQuery(
+    tunnelServersQueryOptions({
+      enabled: canQueryAuth,
+      staleTime: 30_000,
+      retry: false,
+    }),
+  );
 
   const certsQuery = useQuery({
     queryKey: ["acme", "certificates"],
