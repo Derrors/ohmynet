@@ -401,81 +401,19 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 		}
 	}
 
-	// 在凭据/字段校验前统一按去下划线/连字符并转小写规整键名，防止大小写变体绕过 localAddr/crtPath 等校验。
-	var err error
-	if len(out.Transport) > 0 {
-		out.Transport, err = frpengine.CanonicalizeTransportMap(out.Transport)
-		if err != nil {
-			return out, fmt.Errorf("%w: transport: %v", ErrInvalidInput, err)
-		}
-	}
-	if len(out.Plugin) > 0 {
-		out.Plugin, err = frpengine.CanonicalizePluginMap(out.Plugin)
-		if err != nil {
-			return out, fmt.Errorf("%w: plugin: %v", ErrInvalidInput, err)
-		}
-	}
-	if len(out.HealthCheck) > 0 {
-		out.HealthCheck, err = frpengine.CanonicalizeHealthCheckMap(out.HealthCheck)
-		if err != nil {
-			return out, fmt.Errorf("%w: health_check: %v", ErrInvalidInput, err)
-		}
-	}
-	if len(out.Options) > 0 {
-		out.Options, err = frpengine.CanonicalizeOptionsMap(out.Options)
-		if err != nil {
-			return out, fmt.Errorf("%w: options: %v", ErrInvalidInput, err)
-		}
-	}
-
-	// 严禁 JSON 字段携带明文凭据（不回显哨兵值，API 与导入共享同一校验）
-	if err := checkNoPlaintextSecretsInJSON("transport", out.Transport); err != nil {
+	if err := canonicalizeAndCheckProxyMaps(&out); err != nil {
 		return out, err
 	}
-	if err := checkNoPlaintextSecretsInJSON("plugin", out.Plugin); err != nil {
+	if err := validateProxyPluginMap(out.Plugin, enabled, fromImport); err != nil {
 		return out, err
 	}
-	if err := checkNoPlaintextSecretsInJSON("health_check", out.HealthCheck); err != nil {
-		return out, err
-	}
-	if err := checkNoPlaintextSecretsInJSON("options", out.Options); err != nil {
-		return out, err
-	}
-
-	// 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径；crtPath 只接受 CERTIFICATE PEM
-	if len(out.Plugin) > 0 {
-		if rawType, ok := out.Plugin["type"].(string); ok && strings.TrimSpace(rawType) != "" {
-			pt := strings.ToLower(strings.TrimSpace(rawType))
-			out.Plugin["type"] = pt
-			if !frpengine.AllStoredPlugins[pt] {
-				return out, fmt.Errorf("%w: unsupported plugin type %q", ErrInvalidInput, pt)
-			}
-			if pt == "static_file" && (!fromImport || enabled) {
-				lp, _ := out.Plugin["localPath"].(string)
-				lp = strings.TrimSpace(lp)
-				if lp == "" || !filepath.IsAbs(lp) {
-					return out, fmt.Errorf("%w: static_file plugin requires an absolute localPath", ErrInvalidInput)
-				}
-			}
-		}
-		if rawAddr, ok := out.Plugin["localAddr"].(string); ok && strings.TrimSpace(rawAddr) != "" && (!fromImport || enabled) {
-			if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
-				return out, fmt.Errorf("%w: plugin.localAddr: %v", ErrInvalidInput, err)
-			}
-		}
-		if rawCrt, ok := out.Plugin["crtPath"].(string); ok && strings.Contains(strings.ToUpper(rawCrt), "-----BEGIN") {
-			if err := checkNoPrivateKeyInPublicPEM("plugin.crtPath", rawCrt); err != nil {
-				return out, err
-			}
-		}
-	}
-
 	if enabled {
 		if reason := proxyUnsupportedReason(out.ProxyType, out.LocalIP, out.Plugin); reason != "" {
 			return out, fmt.Errorf("%w: %s", ErrUnsupportedAtRuntime, reason)
 		}
 	}
 
+	var err error
 	// 校验全部 4 个代理凭据引用
 	if out.SecretKey, err = s.validateFRPSecretRef(ctx, "secret_key", out.SecretKey); err != nil {
 		return out, err
@@ -492,30 +430,114 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 
 	// 若未启用（或属于运行期禁用但保留模型的类型），跳过运行期 frp 校验；否则用 BuildProxyConfig 做完整结构校验
 	if enabled {
-		spec := frpengine.ProxySpec{
-			ID:             "validate",
-			Name:           out.Name,
-			ProxyType:      out.ProxyType,
-			LocalIP:        out.LocalIP,
-			LocalPort:      out.LocalPort,
-			RemotePort:     out.RemotePort,
-			Subdomain:      out.Subdomain,
-			CustomDomains:  out.CustomDomains,
-			Transport:      out.Transport,
-			Plugin:         out.Plugin,
-			AllowUsers:     out.AllowUsers,
-			HealthCheck:    out.HealthCheck,
-			Options:        out.Options,
-			SecretKey:      placeholderIfSet(out.SecretKey),
-			HTTPPassword:   placeholderIfSet(out.HTTPPassword),
-			PluginPassword: placeholderIfSet(out.PluginPassword),
-			PluginTLSKey:   placeholderIfSet(out.PluginTLSKey),
-		}
-		if _, err := frpengine.BuildProxyConfig(spec); err != nil {
-			return out, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		if err := validateEnabledProxyBuild(out); err != nil {
+			return out, err
 		}
 	}
 
+	initEmptyProxyInputCollections(&out)
+	return out, nil
+}
+
+// canonicalizeAndCheckProxyMaps 在凭据/字段校验前统一按去下划线/连字符并转小写规整键名，
+// 防止大小写变体绕过 localAddr/crtPath 等校验，并严禁 JSON 字段携带明文凭据。
+func canonicalizeAndCheckProxyMaps(out *ProxyInput) error {
+	var err error
+	if len(out.Transport) > 0 {
+		out.Transport, err = frpengine.CanonicalizeTransportMap(out.Transport)
+		if err != nil {
+			return fmt.Errorf("%w: transport: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.Plugin) > 0 {
+		out.Plugin, err = frpengine.CanonicalizePluginMap(out.Plugin)
+		if err != nil {
+			return fmt.Errorf("%w: plugin: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.HealthCheck) > 0 {
+		out.HealthCheck, err = frpengine.CanonicalizeHealthCheckMap(out.HealthCheck)
+		if err != nil {
+			return fmt.Errorf("%w: health_check: %v", ErrInvalidInput, err)
+		}
+	}
+	if len(out.Options) > 0 {
+		out.Options, err = frpengine.CanonicalizeOptionsMap(out.Options)
+		if err != nil {
+			return fmt.Errorf("%w: options: %v", ErrInvalidInput, err)
+		}
+	}
+	if err := checkNoPlaintextSecretsInJSON("transport", out.Transport); err != nil {
+		return err
+	}
+	if err := checkNoPlaintextSecretsInJSON("plugin", out.Plugin); err != nil {
+		return err
+	}
+	if err := checkNoPlaintextSecretsInJSON("health_check", out.HealthCheck); err != nil {
+		return err
+	}
+	return checkNoPlaintextSecretsInJSON("options", out.Options)
+}
+
+// validateProxyPluginMap 校验插件字段：localAddr 仅接受 IP/localhost；static_file localPath 必须绝对路径；crtPath 只接受 CERTIFICATE PEM。
+func validateProxyPluginMap(plugin map[string]any, enabled, fromImport bool) error {
+	if len(plugin) == 0 {
+		return nil
+	}
+	if rawType, ok := plugin["type"].(string); ok && strings.TrimSpace(rawType) != "" {
+		pt := strings.ToLower(strings.TrimSpace(rawType))
+		plugin["type"] = pt
+		if !frpengine.AllStoredPlugins[pt] {
+			return fmt.Errorf("%w: unsupported plugin type %q", ErrInvalidInput, pt)
+		}
+		if pt == "static_file" && (!fromImport || enabled) {
+			lp, _ := plugin["localPath"].(string)
+			lp = strings.TrimSpace(lp)
+			if lp == "" || !filepath.IsAbs(lp) {
+				return fmt.Errorf("%w: static_file plugin requires an absolute localPath", ErrInvalidInput)
+			}
+		}
+	}
+	if rawAddr, ok := plugin["localAddr"].(string); ok && strings.TrimSpace(rawAddr) != "" && (!fromImport || enabled) {
+		if err := frpengine.ValidateLocalAddr(rawAddr); err != nil {
+			return fmt.Errorf("%w: plugin.localAddr: %v", ErrInvalidInput, err)
+		}
+	}
+	if rawCrt, ok := plugin["crtPath"].(string); ok && strings.Contains(strings.ToUpper(rawCrt), "-----BEGIN") {
+		if err := checkNoPrivateKeyInPublicPEM("plugin.crtPath", rawCrt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateEnabledProxyBuild(out ProxyInput) error {
+	spec := frpengine.ProxySpec{
+		ID:             "validate",
+		Name:           out.Name,
+		ProxyType:      out.ProxyType,
+		LocalIP:        out.LocalIP,
+		LocalPort:      out.LocalPort,
+		RemotePort:     out.RemotePort,
+		Subdomain:      out.Subdomain,
+		CustomDomains:  out.CustomDomains,
+		Transport:      out.Transport,
+		Plugin:         out.Plugin,
+		AllowUsers:     out.AllowUsers,
+		HealthCheck:    out.HealthCheck,
+		Options:        out.Options,
+		SecretKey:      placeholderIfSet(out.SecretKey),
+		HTTPPassword:   placeholderIfSet(out.HTTPPassword),
+		PluginPassword: placeholderIfSet(out.PluginPassword),
+		PluginTLSKey:   placeholderIfSet(out.PluginTLSKey),
+	}
+	if _, err := frpengine.BuildProxyConfig(spec); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return nil
+}
+
+func initEmptyProxyInputCollections(out *ProxyInput) {
 	if out.CustomDomains == nil {
 		out.CustomDomains = []string{}
 	}
@@ -534,7 +556,6 @@ func (s *Service) validateProxyInputCore(ctx context.Context, in ProxyInput, ena
 	if out.Options == nil {
 		out.Options = map[string]any{}
 	}
-	return out, nil
 }
 
 func (s *Service) findProxyRecord(id string) (*core.Record, error) {

@@ -198,6 +198,14 @@ func (s *Service) ListAgentTCPProxyTargets(_ context.Context) ([]AgentTCPProxyTa
 	return out, nil
 }
 
+type agentReloadTask struct {
+	serverID         string
+	addrChanged      bool
+	prevIPs          []string
+	appliedAutoStart bool
+	curStatus        string
+}
+
 // OnAgentFRPSConfigApplied 在 agent 的 frps 配置 Apply/Revert 成功或 frps CA 变化后，
 // 自动同步所有关联 frp_servers 的派生字段（同时更新期望列与已发布 applied 中对应的派生字段），
 // 仅热重载派生变更而不顺带发布其他手动待发布修改。
@@ -211,13 +219,6 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 		return
 	}
 
-	type agentReloadTask struct {
-		serverID         string
-		addrChanged      bool
-		prevIPs          []string
-		appliedAutoStart bool
-		curStatus        string
-	}
 	reloadTasks := make(map[string]agentReloadTask)
 
 	// 按 agentID 串行化配置解析与写库（锁序：agentSyncLock < serverLock < publishMu），
@@ -239,137 +240,18 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 			break
 		}
 		for _, srv := range srvs {
-			desiredLinked := strings.TrimSpace(srv.GetString("agent")) == cleanID
-			appliedPrev, prevErr := decodeAppliedServer(srv)
-			if prevErr != nil {
-				s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", prevErr)
+			task, needReload := s.syncSingleServerFromAgent(srv, cleanID, spec)
+			if !needReload {
 				continue
 			}
-			appliedLinked := appliedPrev != nil && appliedPrev.Agent == cleanID
-			if !desiredLinked && !appliedLinked {
-				continue
-			}
-
-			unlock := s.lockServer(srv.Id)
-			if s.deferAgentSyncIfServerPublishing(srv.Id, cleanID) {
-				unlock()
-				continue
-			}
-			fresh, fErr := s.findServerRecord(srv.Id)
-			if fErr != nil {
-				unlock()
-				continue
-			}
-			desiredLinked = strings.TrimSpace(fresh.GetString("agent")) == cleanID
-			curApplied, curErr := decodeAppliedServer(fresh)
-			if curErr != nil {
-				unlock()
-				s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", curErr)
-				continue
-			}
-			appliedLinked = curApplied != nil && curApplied.Agent == cleanID
-			if !desiredLinked && !appliedLinked {
-				unlock()
-				continue
-			}
-
-			const maxServerTLSTrustedCABytes = 65536
-			if len(spec.FRPSCACertPEM) > maxServerTLSTrustedCABytes {
-				s.logger.Warn("agent frps CA cert exceeds frp_servers.tls_trusted_ca 64 KiB limit; skipping hot-sync",
-					"server_id", fresh.Id, "agent_id", cleanID, "bytes", len(spec.FRPSCACertPEM))
-				unlock()
-				continue
-			}
-
-			cols := make(map[string]any)
-			if desiredLinked {
-				tr := decodeTransportSpec(fresh)
-				tlsOn := true
-				tr.TLS.Enable = &tlsOn
-				tr.TLS.ServerName = spec.FRPSServerName
-				syncedDesired := desiredServerConfigFromRecord(fresh)
-				syncedDesired.ServerAddr = spec.ServerAddr
-				syncedDesired.ServerPort = spec.ServerPort
-				syncedDesired.AuthMethod = "token"
-				syncedDesired.AuthSecret = spec.AuthSecretID
-				syncedDesired.TLSTrustedCA = spec.FRPSCACertPEM
-				syncedDesired.TLSInsecureSkipVerify = false
-				syncedDesired.Transport = tr
-				if _, encErr := encodeAppliedJSON(normalizeAppliedServer(syncedDesired)); encErr != nil {
-					s.logger.Warn("synced desired frp_server config exceeds applied JSON limit; skipping hot-sync",
-						"server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
-					unlock()
-					continue
-				}
-				cols["server_addr"] = spec.ServerAddr
-				cols["server_port"] = spec.ServerPort
-				cols["auth_method"] = "token"
-				cols["auth_secret"] = spec.AuthSecretID
-				cols["tls_trusted_ca"] = spec.FRPSCACertPEM
-				cols["tls_insecure_skip_verify"] = false
-				cols["transport"] = mustJSON(tr)
-			}
-
-			prevIPs := decodeStringSlice(fresh, "resolved_ips")
-			addrChanged := false
-			appliedEnabled := false
-			appliedAutoStart := false
-			if appliedLinked {
-				addrChanged = !strings.EqualFold(strings.TrimSpace(curApplied.ServerAddr), spec.ServerAddr)
-				updatedApplied := *curApplied
-				tlsOn := true
-				updatedApplied.ServerAddr = spec.ServerAddr
-				updatedApplied.ServerPort = spec.ServerPort
-				updatedApplied.AuthMethod = "token"
-				updatedApplied.AuthSecret = spec.AuthSecretID
-				updatedApplied.TLSTrustedCA = spec.FRPSCACertPEM
-				updatedApplied.TLSInsecureSkipVerify = false
-				updatedApplied.Transport.TLS.Enable = &tlsOn
-				updatedApplied.Transport.TLS.ServerName = spec.FRPSServerName
-				updatedApplied = normalizeAppliedServer(updatedApplied)
-				encodedApplied, encErr := encodeAppliedJSON(updatedApplied)
-				if encErr != nil {
-					s.logger.Warn("encode synced frp_server applied config failed", "server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
-					unlock()
-					continue
-				}
-				cols["applied"] = encodedApplied
-				if addrChanged {
-					cols["resolved_ips"] = "[]"
-					cols["resolved_at"] = ""
-				}
-				appliedEnabled = updatedApplied.Enabled
-				appliedAutoStart = updatedApplied.AutoStart
-			}
-
-			if len(cols) == 0 {
-				unlock()
-				continue
-			}
-			if uErr := updateServerColsTx(s.app, fresh.Id, cols); uErr != nil {
-				s.logger.Warn("sync linked frp_server from agent failed", "server_id", fresh.Id, "agent_id", cleanID, "error", uErr)
-				unlock()
-				continue
-			}
-			curStatus := fresh.GetString("status")
-			unlock()
-
-			if appliedLinked && appliedEnabled {
-				prevTask, exists := reloadTasks[fresh.Id]
-				if !exists {
-					reloadTasks[fresh.Id] = agentReloadTask{
-						serverID:         fresh.Id,
-						addrChanged:      addrChanged,
-						prevIPs:          prevIPs,
-						appliedAutoStart: appliedAutoStart,
-						curStatus:        curStatus,
-					}
-				} else {
-					prevTask.addrChanged = prevTask.addrChanged || addrChanged
-					prevTask.appliedAutoStart = appliedAutoStart
-					prevTask.curStatus = curStatus
-					reloadTasks[fresh.Id] = prevTask
-				}
+			prevTask, exists := reloadTasks[task.serverID]
+			if !exists {
+				reloadTasks[task.serverID] = task
+			} else {
+				prevTask.addrChanged = prevTask.addrChanged || task.addrChanged
+				prevTask.appliedAutoStart = task.appliedAutoStart
+				prevTask.curStatus = task.curStatus
+				reloadTasks[task.serverID] = prevTask
 			}
 		}
 
@@ -383,6 +265,138 @@ func (s *Service) OnAgentFRPSConfigApplied(ctx context.Context, agentID string) 
 	}
 	unlockAgent()
 
+	s.executeAgentReloadTasks(ctx, reloadTasks)
+}
+
+func (s *Service) syncSingleServerFromAgent(srv *core.Record, cleanID string, spec *AgentLinkedServerSpec) (agentReloadTask, bool) {
+	desiredLinked := strings.TrimSpace(srv.GetString("agent")) == cleanID
+	appliedPrev, prevErr := decodeAppliedServer(srv)
+	if prevErr != nil {
+		s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", prevErr)
+		return agentReloadTask{}, false
+	}
+	appliedLinked := appliedPrev != nil && appliedPrev.Agent == cleanID
+	if !desiredLinked && !appliedLinked {
+		return agentReloadTask{}, false
+	}
+
+	unlock := s.lockServer(srv.Id)
+	defer unlock()
+
+	if s.deferAgentSyncIfServerPublishing(srv.Id, cleanID) {
+		return agentReloadTask{}, false
+	}
+	fresh, fErr := s.findServerRecord(srv.Id)
+	if fErr != nil {
+		return agentReloadTask{}, false
+	}
+	desiredLinked = strings.TrimSpace(fresh.GetString("agent")) == cleanID
+	curApplied, curErr := decodeAppliedServer(fresh)
+	if curErr != nil {
+		s.logger.Error("skip agent hot-sync on server with corrupt applied JSON", "server_id", srv.Id, "error", curErr)
+		return agentReloadTask{}, false
+	}
+	appliedLinked = curApplied != nil && curApplied.Agent == cleanID
+	if !desiredLinked && !appliedLinked {
+		return agentReloadTask{}, false
+	}
+
+	const maxServerTLSTrustedCABytes = 65536
+	if len(spec.FRPSCACertPEM) > maxServerTLSTrustedCABytes {
+		s.logger.Warn("agent frps CA cert exceeds frp_servers.tls_trusted_ca 64 KiB limit; skipping hot-sync",
+			"server_id", fresh.Id, "agent_id", cleanID, "bytes", len(spec.FRPSCACertPEM))
+		return agentReloadTask{}, false
+	}
+
+	prevIPs := decodeStringSlice(fresh, "resolved_ips")
+	cols, addrChanged, appliedEnabled, appliedAutoStart, ok := s.buildAgentSyncedServerCols(
+		fresh, cleanID, spec, desiredLinked, appliedLinked, curApplied,
+	)
+	if !ok || len(cols) == 0 {
+		return agentReloadTask{}, false
+	}
+	if uErr := updateServerColsTx(s.app, fresh.Id, cols); uErr != nil {
+		s.logger.Warn("sync linked frp_server from agent failed", "server_id", fresh.Id, "agent_id", cleanID, "error", uErr)
+		return agentReloadTask{}, false
+	}
+	if !appliedLinked || !appliedEnabled {
+		return agentReloadTask{}, false
+	}
+	return agentReloadTask{
+		serverID:         fresh.Id,
+		addrChanged:      addrChanged,
+		prevIPs:          prevIPs,
+		appliedAutoStart: appliedAutoStart,
+		curStatus:        fresh.GetString("status"),
+	}, true
+}
+
+func (s *Service) buildAgentSyncedServerCols(
+	fresh *core.Record,
+	cleanID string,
+	spec *AgentLinkedServerSpec,
+	desiredLinked, appliedLinked bool,
+	curApplied *AppliedServerConfig,
+) (cols map[string]any, addrChanged, appliedEnabled, appliedAutoStart, ok bool) {
+	cols = make(map[string]any)
+	if desiredLinked {
+		tr := decodeTransportSpec(fresh)
+		tlsOn := true
+		tr.TLS.Enable = &tlsOn
+		tr.TLS.ServerName = spec.FRPSServerName
+		syncedDesired := desiredServerConfigFromRecord(fresh)
+		syncedDesired.ServerAddr = spec.ServerAddr
+		syncedDesired.ServerPort = spec.ServerPort
+		syncedDesired.AuthMethod = "token"
+		syncedDesired.AuthSecret = spec.AuthSecretID
+		syncedDesired.TLSTrustedCA = spec.FRPSCACertPEM
+		syncedDesired.TLSInsecureSkipVerify = false
+		syncedDesired.Transport = tr
+		if _, encErr := encodeAppliedJSON(normalizeAppliedServer(syncedDesired)); encErr != nil {
+			s.logger.Warn("synced desired frp_server config exceeds applied JSON limit; skipping hot-sync",
+				"server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
+			return nil, false, false, false, false
+		}
+		cols["server_addr"] = spec.ServerAddr
+		cols["server_port"] = spec.ServerPort
+		cols["auth_method"] = "token"
+		cols["auth_secret"] = spec.AuthSecretID
+		cols["tls_trusted_ca"] = spec.FRPSCACertPEM
+		cols["tls_insecure_skip_verify"] = false
+		cols["transport"] = mustJSON(tr)
+	}
+
+	if appliedLinked {
+		addrChanged = !strings.EqualFold(strings.TrimSpace(curApplied.ServerAddr), spec.ServerAddr)
+		updatedApplied := *curApplied
+		tlsOn := true
+		updatedApplied.ServerAddr = spec.ServerAddr
+		updatedApplied.ServerPort = spec.ServerPort
+		updatedApplied.AuthMethod = "token"
+		updatedApplied.AuthSecret = spec.AuthSecretID
+		updatedApplied.TLSTrustedCA = spec.FRPSCACertPEM
+		updatedApplied.TLSInsecureSkipVerify = false
+		updatedApplied.Transport.TLS.Enable = &tlsOn
+		updatedApplied.Transport.TLS.ServerName = spec.FRPSServerName
+		updatedApplied = normalizeAppliedServer(updatedApplied)
+		encodedApplied, encErr := encodeAppliedJSON(updatedApplied)
+		if encErr != nil {
+			s.logger.Warn("encode synced frp_server applied config failed", "server_id", fresh.Id, "agent_id", cleanID, "error", encErr)
+			return nil, false, false, false, false
+		}
+		cols["applied"] = encodedApplied
+		if addrChanged {
+			cols["resolved_ips"] = "[]"
+			cols["resolved_at"] = ""
+		}
+		appliedEnabled = updatedApplied.Enabled
+		appliedAutoStart = updatedApplied.AutoStart
+	}
+
+	return cols, addrChanged, appliedEnabled, appliedAutoStart, true
+}
+
+func (s *Service) executeAgentReloadTasks(ctx context.Context, reloadTasks map[string]agentReloadTask) {
 	for _, task := range reloadTasks {
 		if task.addrChanged {
 			s.clearLastTargetIP(task.serverID)

@@ -260,6 +260,12 @@ func (s *Service) validateServerDesiredState(ctx context.Context, dbApp core.App
 	return nil
 }
 
+type invalidServerPreviewInfo struct {
+	name string
+	op   string
+	err  error
+}
+
 // PreviewPendingChanges 扫描全部（或指定）服务器的待发布手动 frp 变更，校验期望状态并生成待确认 Plan。
 //   - 单服务器预览时，校验失败直接返回错误；
 //   - 全量预览时，若单台服务器校验失败，在对应 ServerPlanPreview.ValidationError 中报告，其余合法服务器仍可正常预览并生成可执行 Plan。
@@ -268,24 +274,9 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 		return nil, err
 	}
 	scopeID := strings.TrimSpace(serverID)
-	var srvIDs []string
-	if scopeID != "" {
-		if _, err := s.findServerRecord(scopeID); err != nil {
-			return nil, err
-		}
-		srvIDs = []string{scopeID}
-	} else {
-		col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
-		if err != nil {
-			return nil, err
-		}
-		var recs []*core.Record
-		if err := s.app.RecordQuery(col).OrderBy("id ASC").All(&recs); err != nil {
-			return nil, err
-		}
-		for _, r := range recs {
-			srvIDs = append(srvIDs, r.Id)
-		}
+	srvIDs, err := s.resolvePendingPreviewServerIDs(scopeID)
+	if err != nil {
+		return nil, err
 	}
 
 	planID := "tun_" + core.GenerateDefaultRandomId()
@@ -293,162 +284,20 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 		ID:     planID,
 		Source: ModuleName,
 	}
-	previews := make([]ServerPlanPreview, 0)
-	fingerprints := make(map[string]serverFingerprints)
-	affectedIDs := make([]string, 0)
-	var warnings []string
 
-	// 先筛选本次预览真正包含待发布变更的服务器集合。
-	validSet := make(map[string]bool, len(srvIDs))
-	pendingIDs := make([]string, 0, len(srvIDs))
-	for _, sid := range srvIDs {
-		unlock := s.lockServer(sid)
-		srv, err := s.findServerRecord(sid)
-		if err != nil {
-			unlock()
-			if errors.Is(err, ErrNotFound) && scopeID == "" {
-				continue
-			}
-			return nil, err
-		}
-		proxies, err := s.listProxyRecords(sid)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		visitors, err := s.listVisitorRecords(sid)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		cnt, err := countServerPendingChanges(srv, proxies, visitors)
-		unlock()
-		if err != nil {
-			return nil, err
-		}
-		if cnt > 0 {
-			validSet[sid] = true
-			pendingIDs = append(pendingIDs, sid)
-		}
+	validSet, pendingIDs, err := s.filterPendingPreviewServerIDs(srvIDs, scopeID)
+	if err != nil {
+		return nil, err
 	}
 
-	// 迭代收敛合法服务器集合：全量预览中若有服务器校验失败，将其移出 validSet 后重新评估其余服务器
-	// （被排除的服务器在跨服务器冲突校验中按其已发布 applied 状态参与计算）。
-	type invalidServerInfo struct {
-		name string
-		op   string
-		err  error
-	}
-	invalidServers := make(map[string]invalidServerInfo)
-	for {
-		removedAny := false
-		for _, sid := range pendingIDs {
-			if !validSet[sid] {
-				continue
-			}
-			unlock := s.lockServer(sid)
-			srv, err := s.findServerRecord(sid)
-			if err != nil {
-				unlock()
-				if errors.Is(err, ErrNotFound) && scopeID == "" {
-					delete(validSet, sid)
-					removedAny = true
-					continue
-				}
-				return nil, err
-			}
-			proxies, err := s.listProxyRecords(sid)
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			visitors, err := s.listVisitorRecords(sid)
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			vErr := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors, validSet)
-			srvName := srv.GetString("name")
-			srvOp := reconcile.OpUpdate
-			if srv.GetBool("pending_delete") {
-				srvOp = reconcile.OpDelete
-			} else if ap, _ := decodeAppliedServer(srv); ap == nil {
-				srvOp = reconcile.OpCreate
-			}
-			unlock()
-			if vErr != nil {
-				if scopeID != "" || errors.Is(vErr, ErrCorruptAppliedState) {
-					return nil, vErr
-				}
-				delete(validSet, sid)
-				invalidServers[sid] = invalidServerInfo{name: srvName, op: srvOp, err: vErr}
-				removedAny = true
-			}
-		}
-		if !removedAny {
-			break
-		}
+	invalidServers, err := s.convergeValidPreviewServers(ctx, pendingIDs, validSet, scopeID)
+	if err != nil {
+		return nil, err
 	}
 
-	for _, sid := range pendingIDs {
-		if inv, bad := invalidServers[sid]; bad {
-			safeMsg := redact.TextWithKey(nil, inv.err.Error())
-			previews = append(previews, ServerPlanPreview{
-				ServerID:        sid,
-				ServerName:      inv.name,
-				Op:              inv.op,
-				Items:           []TunnelDiffItem{},
-				ValidationError: safeMsg,
-			})
-			continue
-		}
-		if !validSet[sid] {
-			continue
-		}
-		unlock := s.lockServer(sid)
-		srv, err := s.findServerRecord(sid)
-		if err != nil {
-			unlock()
-			if errors.Is(err, ErrNotFound) && scopeID == "" {
-				continue
-			}
-			return nil, err
-		}
-		proxies, err := s.listProxyRecords(sid)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		visitors, err := s.listVisitorRecords(sid)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		cnt, err := countServerPendingChanges(srv, proxies, visitors)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		if cnt == 0 {
-			unlock()
-			continue
-		}
-		fp, err := computeFingerprintsFromRecords(srv, proxies, visitors)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		change, srvPreview, srvWarns, err := buildServerChangeAndPreview(srv, proxies, visitors, fp)
-		unlock()
-		if err != nil {
-			return nil, err
-		}
-
-		plan.Changes = append(plan.Changes, change)
-		previews = append(previews, srvPreview)
-		warnings = append(warnings, srvWarns...)
-		fingerprints[sid] = fp
-		affectedIDs = append(affectedIDs, sid)
+	previews, warnings, fingerprints, affectedIDs, err := s.collectPreviewServerPlans(plan, pendingIDs, validSet, invalidServers, scopeID)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := s.ensureNoManualPublishActive(); err != nil {
@@ -489,6 +338,229 @@ func (s *Service) PreviewPendingChanges(ctx context.Context, actor, serverID str
 	}, nil
 }
 
+func (s *Service) resolvePendingPreviewServerIDs(scopeID string) ([]string, error) {
+	if scopeID != "" {
+		if _, err := s.findServerRecord(scopeID); err != nil {
+			return nil, err
+		}
+		return []string{scopeID}, nil
+	}
+	col, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*core.Record
+	if err := s.app.RecordQuery(col).OrderBy("id ASC").All(&recs); err != nil {
+		return nil, err
+	}
+	srvIDs := make([]string, 0, len(recs))
+	for _, r := range recs {
+		srvIDs = append(srvIDs, r.Id)
+	}
+	return srvIDs, nil
+}
+
+// filterPendingPreviewServerIDs 先筛选本次预览真正包含待发布变更的服务器集合。
+func (s *Service) filterPendingPreviewServerIDs(srvIDs []string, scopeID string) (map[string]bool, []string, error) {
+	validSet := make(map[string]bool, len(srvIDs))
+	pendingIDs := make([]string, 0, len(srvIDs))
+	for _, sid := range srvIDs {
+		cnt, skipped, err := s.countPendingForPreviewServer(sid, scopeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if skipped {
+			continue
+		}
+		if cnt > 0 {
+			validSet[sid] = true
+			pendingIDs = append(pendingIDs, sid)
+		}
+	}
+	return validSet, pendingIDs, nil
+}
+
+func (s *Service) countPendingForPreviewServer(sid, scopeID string) (int, bool, error) {
+	unlock := s.lockServer(sid)
+	defer unlock()
+
+	srv, err := s.findServerRecord(sid)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && scopeID == "" {
+			return 0, true, nil
+		}
+		return 0, false, err
+	}
+	proxies, err := s.listProxyRecords(sid)
+	if err != nil {
+		return 0, false, err
+	}
+	visitors, err := s.listVisitorRecords(sid)
+	if err != nil {
+		return 0, false, err
+	}
+	cnt, err := countServerPendingChanges(srv, proxies, visitors)
+	return cnt, false, err
+}
+
+// convergeValidPreviewServers 迭代收敛合法服务器集合：全量预览中若有服务器校验失败，将其移出 validSet 后重新评估其余服务器
+// （被排除的服务器在跨服务器冲突校验中按其已发布 applied 状态参与计算）。
+func (s *Service) convergeValidPreviewServers(
+	ctx context.Context,
+	pendingIDs []string,
+	validSet map[string]bool,
+	scopeID string,
+) (map[string]invalidServerPreviewInfo, error) {
+	invalidServers := make(map[string]invalidServerPreviewInfo)
+	for {
+		removedAny := false
+		for _, sid := range pendingIDs {
+			if !validSet[sid] {
+				continue
+			}
+			info, notFound, fatalErr := s.validatePreviewServerLocked(ctx, sid, validSet, scopeID)
+			if fatalErr != nil {
+				return nil, fatalErr
+			}
+			if notFound {
+				delete(validSet, sid)
+				removedAny = true
+				continue
+			}
+			if info != nil {
+				delete(validSet, sid)
+				invalidServers[sid] = *info
+				removedAny = true
+			}
+		}
+		if !removedAny {
+			break
+		}
+	}
+	return invalidServers, nil
+}
+
+func (s *Service) validatePreviewServerLocked(
+	ctx context.Context,
+	sid string,
+	validSet map[string]bool,
+	scopeID string,
+) (*invalidServerPreviewInfo, bool, error) {
+	unlock := s.lockServer(sid)
+	defer unlock()
+
+	srv, err := s.findServerRecord(sid)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && scopeID == "" {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	proxies, err := s.listProxyRecords(sid)
+	if err != nil {
+		return nil, false, err
+	}
+	visitors, err := s.listVisitorRecords(sid)
+	if err != nil {
+		return nil, false, err
+	}
+	vErr := s.validateServerDesiredState(ctx, s.app, srv, proxies, visitors, validSet)
+	if vErr == nil {
+		return nil, false, nil
+	}
+	if scopeID != "" || errors.Is(vErr, ErrCorruptAppliedState) {
+		return nil, false, vErr
+	}
+	srvName := srv.GetString("name")
+	srvOp := reconcile.OpUpdate
+	if srv.GetBool("pending_delete") {
+		srvOp = reconcile.OpDelete
+	} else if ap, _ := decodeAppliedServer(srv); ap == nil {
+		srvOp = reconcile.OpCreate
+	}
+	return &invalidServerPreviewInfo{name: srvName, op: srvOp, err: vErr}, false, nil
+}
+
+func (s *Service) collectPreviewServerPlans(
+	plan *reconcile.Plan,
+	pendingIDs []string,
+	validSet map[string]bool,
+	invalidServers map[string]invalidServerPreviewInfo,
+	scopeID string,
+) ([]ServerPlanPreview, []string, map[string]serverFingerprints, []string, error) {
+	previews := make([]ServerPlanPreview, 0)
+	fingerprints := make(map[string]serverFingerprints)
+	affectedIDs := make([]string, 0)
+	var warnings []string
+
+	for _, sid := range pendingIDs {
+		if inv, bad := invalidServers[sid]; bad {
+			safeMsg := redact.TextWithKey(nil, inv.err.Error())
+			previews = append(previews, ServerPlanPreview{
+				ServerID:        sid,
+				ServerName:      inv.name,
+				Op:              inv.op,
+				Items:           []TunnelDiffItem{},
+				ValidationError: safeMsg,
+			})
+			continue
+		}
+		if !validSet[sid] {
+			continue
+		}
+		change, srvPreview, srvWarns, fp, ok, err := s.buildPreviewServerPlanLocked(sid, scopeID)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		plan.Changes = append(plan.Changes, change)
+		previews = append(previews, srvPreview)
+		warnings = append(warnings, srvWarns...)
+		fingerprints[sid] = fp
+		affectedIDs = append(affectedIDs, sid)
+	}
+	return previews, warnings, fingerprints, affectedIDs, nil
+}
+
+func (s *Service) buildPreviewServerPlanLocked(sid, scopeID string) (reconcile.Change, ServerPlanPreview, []string, serverFingerprints, bool, error) {
+	unlock := s.lockServer(sid)
+	defer unlock()
+
+	srv, err := s.findServerRecord(sid)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && scopeID == "" {
+			return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, nil
+		}
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	proxies, err := s.listProxyRecords(sid)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	visitors, err := s.listVisitorRecords(sid)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	cnt, err := countServerPendingChanges(srv, proxies, visitors)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	if cnt == 0 {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, nil
+	}
+	fp, err := computeFingerprintsFromRecords(srv, proxies, visitors)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	change, srvPreview, srvWarns, err := buildServerChangeAndPreview(srv, proxies, visitors, fp)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, serverFingerprints{}, false, err
+	}
+	return change, srvPreview, srvWarns, fp, true, nil
+}
+
 func buildServerChangeAndPreview(
 	srv *core.Record,
 	proxies, visitors []*core.Record,
@@ -500,9 +572,6 @@ func buildServerChangeAndPreview(
 		return reconcile.Change{}, ServerPlanPreview{}, nil, err
 	}
 	srvPendingDelete := srv.GetBool("pending_delete")
-
-	var warnings []string
-	var diffItems []TunnelDiffItem
 
 	// 构建 Before 与 After 手动状态快照（不含 owned_by != "" 的代理）。
 	beforeState := &ManualServerChangeState{
@@ -522,7 +591,55 @@ func buildServerChangeAndPreview(
 		Visitors: make([]ManualVisitorSnapshotEntry, 0),
 	}
 
-	op := reconcile.OpUpdate
+	op, diffItems, warnings := buildServerLevelChangeDiff(srv.Id, desiredSrv, appliedSrv, srvPendingDelete, afterState)
+
+	diffItems, err = appendManualProxiesChangeDiff(proxies, srvPendingDelete, beforeState, afterState, diffItems)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, err
+	}
+
+	diffItems, err = appendVisitorsChangeDiff(visitors, srvPendingDelete, beforeState, afterState, diffItems)
+	if err != nil {
+		return reconcile.Change{}, ServerPlanPreview{}, nil, err
+	}
+
+	stepPayload := &manualPlanStepPayload{
+		ServerID:     srv.Id,
+		Expected:     fp,
+		RevertBefore: beforeState,
+	}
+	ch := reconcile.Change{
+		Module:     ModuleName,
+		Target:     serverTarget(srv.Id),
+		Op:         op,
+		Before:     redactManualServerChangeState(beforeState),
+		After:      redactManualServerChangeState(afterState),
+		Reversible: true,
+		Payload: map[string]any{
+			tunnelManualPayloadKey: stepPayload,
+		},
+	}
+	srvName := desiredSrv.Name
+	if srvPendingDelete && appliedSrv != nil && appliedSrv.Name != "" {
+		srvName = appliedSrv.Name
+	}
+	srvPreview := ServerPlanPreview{
+		ServerID:   srv.Id,
+		ServerName: srvName,
+		Op:         op,
+		Items:      diffItems,
+	}
+	return ch, srvPreview, warnings, nil
+}
+
+func buildServerLevelChangeDiff(
+	serverID string,
+	desiredSrv AppliedServerConfig,
+	appliedSrv *AppliedServerConfig,
+	srvPendingDelete bool,
+	afterState *ManualServerChangeState,
+) (op string, diffItems []TunnelDiffItem, warnings []string) {
+	op = reconcile.OpUpdate
 	if srvPendingDelete {
 		op = reconcile.OpDelete
 		name := desiredSrv.Name
@@ -531,51 +648,47 @@ func buildServerChangeAndPreview(
 		}
 		diffItems = append(diffItems, TunnelDiffItem{
 			ResourceKind: "server",
-			ResourceID:   srv.Id,
+			ResourceID:   serverID,
 			Name:         name,
 			Action:       "delete",
 		})
+		return op, diffItems, warnings
+	}
+
+	afterSrvCopy := desiredSrv
+	afterState.Server = &afterSrvCopy
+	if appliedSrv == nil {
+		op = reconcile.OpCreate
+		diffItems = append(diffItems, TunnelDiffItem{
+			ResourceKind: "server",
+			ResourceID:   serverID,
+			Name:         desiredSrv.Name,
+			Action:       "create",
+		})
 	} else {
-		afterSrvCopy := desiredSrv
-		afterState.Server = &afterSrvCopy
-		if appliedSrv == nil {
-			op = reconcile.OpCreate
+		fields := diffServerFields(*appliedSrv, desiredSrv)
+		if len(fields) > 0 {
 			diffItems = append(diffItems, TunnelDiffItem{
 				ResourceKind: "server",
-				ResourceID:   srv.Id,
+				ResourceID:   serverID,
 				Name:         desiredSrv.Name,
-				Action:       "create",
+				Action:       classifyUpdateAction(fields, appliedSrv.Enabled, desiredSrv.Enabled),
+				Fields:       fields,
 			})
-		} else {
-			fields := diffServerFields(*appliedSrv, desiredSrv)
-			if len(fields) > 0 {
-				diffItems = append(diffItems, TunnelDiffItem{
-					ResourceKind: "server",
-					ResourceID:   srv.Id,
-					Name:         desiredSrv.Name,
-					Action:       classifyUpdateAction(fields, appliedSrv.Enabled, desiredSrv.Enabled),
-					Fields:       fields,
-				})
-			}
-		}
-		if desiredSrv.Enabled && isServerTLSMissingCA(desiredSrv.Transport, desiredSrv.TLSTrustedCA, desiredSrv.TLSInsecureSkipVerify) {
-			warnings = append(warnings, fmt.Sprintf("server %q: %s", desiredSrv.Name, frpengine.ErrTLSCAUnverified.Error()))
 		}
 	}
-
-	visitorNameByID := make(map[string]string, len(visitors))
-	appliedVisitorNameByID := make(map[string]string, len(visitors))
-	for _, v := range visitors {
-		visitorNameByID[v.Id] = strings.TrimSpace(v.GetString("name"))
-		av, err := decodeAppliedVisitor(v)
-		if err != nil {
-			return reconcile.Change{}, ServerPlanPreview{}, nil, err
-		}
-		if av != nil {
-			appliedVisitorNameByID[v.Id] = av.Name
-		}
+	if desiredSrv.Enabled && isServerTLSMissingCA(desiredSrv.Transport, desiredSrv.TLSTrustedCA, desiredSrv.TLSInsecureSkipVerify) {
+		warnings = append(warnings, fmt.Sprintf("server %q: %s", desiredSrv.Name, frpengine.ErrTLSCAUnverified.Error()))
 	}
+	return op, diffItems, warnings
+}
 
+func appendManualProxiesChangeDiff(
+	proxies []*core.Record,
+	srvPendingDelete bool,
+	beforeState, afterState *ManualServerChangeState,
+	diffItems []TunnelDiffItem,
+) ([]TunnelDiffItem, error) {
 	for _, p := range proxies {
 		if strings.TrimSpace(p.GetString("owned_by")) != "" {
 			continue
@@ -583,7 +696,7 @@ func buildServerChangeAndPreview(
 		dp := desiredProxyConfigFromRecord(p)
 		ap, err := decodeAppliedProxy(p)
 		if err != nil {
-			return reconcile.Change{}, ServerPlanPreview{}, nil, err
+			return nil, err
 		}
 		pDel := p.GetBool("pending_delete")
 
@@ -640,12 +753,33 @@ func buildServerChangeAndPreview(
 			}
 		}
 	}
+	return diffItems, nil
+}
+
+func appendVisitorsChangeDiff(
+	visitors []*core.Record,
+	srvPendingDelete bool,
+	beforeState, afterState *ManualServerChangeState,
+	diffItems []TunnelDiffItem,
+) ([]TunnelDiffItem, error) {
+	visitorNameByID := make(map[string]string, len(visitors))
+	appliedVisitorNameByID := make(map[string]string, len(visitors))
+	for _, v := range visitors {
+		visitorNameByID[v.Id] = strings.TrimSpace(v.GetString("name"))
+		av, err := decodeAppliedVisitor(v)
+		if err != nil {
+			return nil, err
+		}
+		if av != nil {
+			appliedVisitorNameByID[v.Id] = av.Name
+		}
+	}
 
 	for _, v := range visitors {
 		dv := desiredVisitorConfigFromRecord(v)
 		av, err := decodeAppliedVisitor(v)
 		if err != nil {
-			return reconcile.Change{}, ServerPlanPreview{}, nil, err
+			return nil, err
 		}
 		vDel := v.GetBool("pending_delete")
 
@@ -705,32 +839,5 @@ func buildServerChangeAndPreview(
 			}
 		}
 	}
-
-	stepPayload := &manualPlanStepPayload{
-		ServerID:     srv.Id,
-		Expected:     fp,
-		RevertBefore: beforeState,
-	}
-	ch := reconcile.Change{
-		Module:     ModuleName,
-		Target:     serverTarget(srv.Id),
-		Op:         op,
-		Before:     redactManualServerChangeState(beforeState),
-		After:      redactManualServerChangeState(afterState),
-		Reversible: true,
-		Payload: map[string]any{
-			tunnelManualPayloadKey: stepPayload,
-		},
-	}
-	srvName := desiredSrv.Name
-	if srvPendingDelete && appliedSrv != nil && appliedSrv.Name != "" {
-		srvName = appliedSrv.Name
-	}
-	srvPreview := ServerPlanPreview{
-		ServerID:   srv.Id,
-		ServerName: srvName,
-		Op:         op,
-		Items:      diffItems,
-	}
-	return ch, srvPreview, warnings, nil
+	return diffItems, nil
 }
