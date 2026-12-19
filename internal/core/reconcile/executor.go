@@ -137,10 +137,45 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 	}
 
 	// 2. 顺序执行每一步变更。
-	var appliedIndices []int
-	failedIdx := -1
-	var execErr error
+	appliedIndices, failedIdx, execErr := executePlanSteps(ctx, p, opts, resolvedMods, res)
+	if execErr == nil {
+		res.Success = true
+		e.writeAudit(ctx, actor, p, res)
+		return res, nil
+	}
 
+	// 单向拆除或满足调用方指定的跳过条件（如关停中止收缩任务）时跳过逆序回滚，避免反向重建已删除的资源，同时仍使用独立上下文记录审计。
+	if opts.NoRollback || (opts.SkipRollbackWhen != nil && opts.SkipRollbackWhen()) {
+		res.Err = execErr
+		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer auditCancel()
+		e.writeAudit(auditCtx, actor, p, res)
+		return res, res.Err
+	}
+
+	// 3. 触发逆序回滚：使用 context.WithoutCancel 搭配独立超时，避免原 ctx 取消导致回滚立即失败。
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.rollbackTimeout)
+	defer cancel()
+
+	rollbackErrs := rollbackExecutedSteps(rollbackCtx, p, resolvedMods, appliedIndices, failedIdx, res)
+	if len(rollbackErrs) > 0 {
+		res.Err = errors.Join(append([]error{execErr}, rollbackErrs...)...)
+	} else {
+		res.Err = execErr
+	}
+
+	e.writeAudit(rollbackCtx, actor, p, res)
+	return res, res.Err
+}
+
+func executePlanSteps(
+	ctx context.Context,
+	p *Plan,
+	opts ExecuteOptions,
+	resolvedMods []StepApplier,
+	res *Result,
+) (appliedIndices []int, failedIdx int, execErr error) {
+	failedIdx = -1
 	for i, c := range p.Changes {
 		if err := ctx.Err(); err != nil {
 			execErr = fmt.Errorf("plan execution canceled before step %d (%s): %w", i, c.Target, err)
@@ -193,26 +228,17 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 		res.Steps[i].Detail = rec.detail
 		appliedIndices = append(appliedIndices, i)
 	}
+	return appliedIndices, failedIdx, execErr
+}
 
-	if execErr == nil {
-		res.Success = true
-		e.writeAudit(ctx, actor, p, res)
-		return res, nil
-	}
-
-	// 单向拆除或满足调用方指定的跳过条件（如关停中止收缩任务）时跳过逆序回滚，避免反向重建已删除的资源，同时仍使用独立上下文记录审计。
-	if opts.NoRollback || (opts.SkipRollbackWhen != nil && opts.SkipRollbackWhen()) {
-		res.Err = execErr
-		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer auditCancel()
-		e.writeAudit(auditCtx, actor, p, res)
-		return res, res.Err
-	}
-
-	// 3. 触发逆序回滚：使用 context.WithoutCancel 搭配独立超时，避免原 ctx 取消导致回滚立即失败。
-	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.rollbackTimeout)
-	defer cancel()
-
+func rollbackExecutedSteps(
+	rollbackCtx context.Context,
+	p *Plan,
+	resolvedMods []StepApplier,
+	appliedIndices []int,
+	failedIdx int,
+	res *Result,
+) []error {
 	var rollbackErrs []error
 
 	// 若某一步在 ApplyChange 中返回错误，该步可能已部分生效，必须最先回滚（或提示人工处理）。
@@ -225,18 +251,7 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 				Code:   "reconcile.manual_irreversible_failed",
 			})
 		} else if err := resolvedMods[failedIdx].RevertChange(rollbackCtx, c); err != nil {
-			redactedErr := redact.TextWithKey(nil, err.Error())
-			res.Steps[failedIdx].Status = StatusRevertFailed
-			res.Steps[failedIdx].RollbackError = redactedErr
-			ma := ManualAction{
-				Change: stripChangePayload(c),
-				Reason: fmt.Sprintf("rollback of failed step failed: %s", redactedErr),
-			}
-			if code, params, ok := ExtractCodedError(err); ok {
-				ma.Code = code
-				ma.Params = params
-			}
-			res.ManualActions = append(res.ManualActions, ma)
+			recordRevertFailure(res, failedIdx, c, "rollback of failed step failed: %s", err)
 			rollbackErrs = append(rollbackErrs, fmt.Errorf("revert failed step %d (%s/%s): %w", failedIdx, c.Module, c.Target, err))
 		} else {
 			res.Steps[failedIdx].Status = StatusReverted
@@ -258,33 +273,29 @@ func (e *Executor) ExecuteWithOptions(ctx context.Context, actor string, p *Plan
 		}
 
 		if err := resolvedMods[idx].RevertChange(rollbackCtx, c); err != nil {
-			redactedErr := redact.TextWithKey(nil, err.Error())
-			res.Steps[idx].Status = StatusRevertFailed
-			res.Steps[idx].RollbackError = redactedErr
-			ma := ManualAction{
-				Change: stripChangePayload(c),
-				Reason: fmt.Sprintf("rollback failed: %s", redactedErr),
-			}
-			if code, params, ok := ExtractCodedError(err); ok {
-				ma.Code = code
-				ma.Params = params
-			}
-			res.ManualActions = append(res.ManualActions, ma)
+			recordRevertFailure(res, idx, c, "rollback failed: %s", err)
 			rollbackErrs = append(rollbackErrs, fmt.Errorf("revert step %d (%s/%s): %w", idx, c.Module, c.Target, err))
 			continue
 		}
 
 		res.Steps[idx].Status = StatusReverted
 	}
+	return rollbackErrs
+}
 
-	if len(rollbackErrs) > 0 {
-		res.Err = errors.Join(append([]error{execErr}, rollbackErrs...)...)
-	} else {
-		res.Err = execErr
+func recordRevertFailure(res *Result, idx int, c Change, reasonFormat string, err error) {
+	redactedErr := redact.TextWithKey(nil, err.Error())
+	res.Steps[idx].Status = StatusRevertFailed
+	res.Steps[idx].RollbackError = redactedErr
+	ma := ManualAction{
+		Change: stripChangePayload(c),
+		Reason: fmt.Sprintf(reasonFormat, redactedErr),
 	}
-
-	e.writeAudit(rollbackCtx, actor, p, res)
-	return res, res.Err
+	if code, params, ok := ExtractCodedError(err); ok {
+		ma.Code = code
+		ma.Params = params
+	}
+	res.ManualActions = append(res.ManualActions, ma)
 }
 
 func stripChangePayload(c Change) Change {
