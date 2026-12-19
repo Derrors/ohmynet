@@ -85,6 +85,7 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 	}
 
 	nowMS := c.clock().UTC().UnixMilli()
+	currentIDs := make(map[string]struct{}, len(data.Connections))
 	geoBatchByIP := make(map[string]*geoTrafficAgg)
 	var frame snapshotFrameStats
 
@@ -99,7 +100,7 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 	overflowAllHaveStart := c.overflowAllHaveStartMS
 
 	// 1. 线性归类本帧连接：区分已跟踪与新增（同帧重复 ID 仅处理首次），避免遍历期间被后续新连接连锁驱逐。
-	currentIDs, existingIndices, newIndices, activeDiffStart := c.classifySnapshotConnectionsLocked(data.Connections)
+	existingIndices, newIndices, activeDiffStart := c.classifySnapshotConnectionsLocked(data.Connections, currentIDs)
 
 	// 2. 先清理本帧已正常关闭的连接，将「正常关闭」与「超过上限触发的容量驱逐」严格分离。
 	c.removeClosedConnectionsLocked(currentIDs)
@@ -136,10 +137,10 @@ func (c *Collector) processSnapshot(data *mihomo.ConnectionsData, streamGap bool
 
 func (c *Collector) classifySnapshotConnectionsLocked(
 	conns []mihomo.Connection,
-) (map[string]struct{}, []int, []int, map[string]struct{}) {
+	currentIDs map[string]struct{},
+) ([]int, []int, map[string]struct{}) {
 	// 若已跟踪活动对象与当前样本均具备可信 Start 且不等，说明同一 ID 已被新连接复用，
 	// 结算前直接移除旧活动对象并转交既有新连接路径，确保帧末逐出记忆留存本帧新身份与基线。
-	currentIDs := make(map[string]struct{}, len(conns))
 	existingIndices := make([]int, 0, len(conns))
 	newIndices := make([]int, 0)
 	var activeDiffStart map[string]struct{}
@@ -170,7 +171,7 @@ func (c *Collector) classifySnapshotConnectionsLocked(
 			newIndices = append(newIndices, i)
 		}
 	}
-	return currentIDs, existingIndices, newIndices, activeDiffStart
+	return existingIndices, newIndices, activeDiffStart
 }
 
 func (c *Collector) removeClosedConnectionsLocked(currentIDs map[string]struct{}) {
