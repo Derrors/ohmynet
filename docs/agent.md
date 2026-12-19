@@ -1,6 +1,6 @@
 # ohmynet-agent（VPS 端）部署指南
 
-`ohmynet-agent` 是运行在公网 VPS 上的独立单二进制守护进程（无 PocketBase 依赖），内嵌 `frps`（`v0.72.0`），向家庭侧的 `ohmynet` 提供受控的 frps 配置管理、运行统计与外网入站可达性探测能力。
+`ohmynet-agent` 是运行在公网 VPS 上的独立单二进制守护进程（无 PocketBase 依赖），内嵌 `frps`（`main` 当前源码随 `go.mod`，现为 `v0.72.1`；已发布的 `ohmynet-agent v0.1.2` 内嵌 `frp v0.72.0`），向家庭侧的 `ohmynet` 提供受控的 frps 配置管理、运行统计与外网入站可达性探测能力。
 
 ## 1. 架构与安全模型
 
