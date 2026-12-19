@@ -13,7 +13,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export interface FRPSnapshotsTabProps {
+interface FRPSnapshotsTabProps {
   snapshots: FRPServerSnapshotSummary[];
   isLoading: boolean;
   isAdmin: boolean;

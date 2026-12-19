@@ -33,7 +33,7 @@ function isForbiddenTemplateKey(
   return false;
 }
 
-export interface TemplateValidationIssue {
+interface TemplateValidationIssue {
   kind: "forbidden_key" | "merge_key" | "anchor_or_alias" | "tagged_key";
   detail: string;
 }

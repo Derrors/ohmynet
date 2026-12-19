@@ -38,7 +38,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-export interface DeviceFormDialogProps {
+interface DeviceFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DeviceDTO | null;
@@ -342,7 +342,7 @@ export function DeviceFormDialog({
   );
 }
 
-export interface DeviceMergeDialogProps {
+interface DeviceMergeDialogProps {
   merging: DeviceDTO | null;
   confirmedDevices: DeviceDTO[];
   isPending: boolean;
@@ -417,7 +417,7 @@ export function DeviceMergeDialog({
   );
 }
 
-export interface DeviceIgnoreDialogProps {
+interface DeviceIgnoreDialogProps {
   ignoring: DeviceDTO | null;
   isPending: boolean;
   onClose: () => void;
@@ -483,7 +483,7 @@ export function DeviceIgnoreDialog({
   );
 }
 
-export interface DeviceDeleteAlertDialogProps {
+interface DeviceDeleteAlertDialogProps {
   deleting: DeviceDTO | null;
   onClose: () => void;
   onConfirm: (id: string) => void;

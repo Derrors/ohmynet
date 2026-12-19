@@ -11,7 +11,7 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export interface FormatBytesOptions {
+interface FormatBytesOptions {
   /** 是否保留固定小数位（如 1.50 GB），字节级（B）仍显示整数 */
   padDecimals?: boolean;
   /** 是否将负数视作 0 B（适用于配额/用量展示） */
@@ -105,7 +105,7 @@ export function formatBytesPerSecond(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`;
 }
 
-export interface FormatTimestampOptions {
+interface FormatTimestampOptions {
   /** 空值或命中 unknownValues 时的占位符，默认 "-" */
   emptyFallback?: string;
   /** 视为未知时间的字面量集合（如 ["unknown"]） */

@@ -82,7 +82,7 @@ function shortHash(hash?: string): string {
   return hash.length > 12 ? `${hash.slice(0, 12)}…` : hash;
 }
 
-export interface MihomoManagedPanelProps {
+interface MihomoManagedPanelProps {
   instance: MihomoInstanceDTO;
 }
 

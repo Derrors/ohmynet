@@ -1,7 +1,7 @@
 import { request } from "./http-client";
 import type { ReconcileChange, ReconcilePlan } from "./reconcile-warnings";
 
-export interface DDNSMeta {
+interface DDNSMeta {
   fake_provider_enabled: boolean;
   provider_types: string[];
   ip_source_kinds: string[];
@@ -94,7 +94,7 @@ export interface PlanPreview {
   draft?: RecordDraft;
 }
 
-export interface ApplyPlanResponse {
+interface ApplyPlanResponse {
   success: boolean;
   action: string;
   record?: DNSRecordDTO;
@@ -105,7 +105,7 @@ export interface ApplyPlanResponse {
   ns_verified?: boolean;
 }
 
-export interface SyncRecordResponse {
+interface SyncRecordResponse {
   changed: boolean;
   record: DNSRecordDTO;
   warnings?: string[];

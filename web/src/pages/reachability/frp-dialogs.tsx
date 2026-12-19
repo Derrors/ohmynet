@@ -1,24 +1,6 @@
-export {
-  ServerFormDialog,
-  type ServerFormDialogProps,
-} from "./frp-server-dialog";
-export {
-  ProxyFormDialog,
-  type ProxyFormDialogProps,
-} from "./frp-proxy-dialog";
-export {
-  VisitorFormDialog,
-  type VisitorFormDialogProps,
-} from "./frp-visitor-dialog";
-export {
-  ImportPoduxDialog,
-  type ImportPoduxDialogProps,
-} from "./frp-import-dialog";
-export {
-  ExportTomlDialog,
-  type ExportTomlDialogProps,
-} from "./frp-export-dialog";
-export {
-  ServerLogsDialog,
-  type ServerLogsDialogProps,
-} from "./frp-logs-dialog";
+export { ServerFormDialog } from "./frp-server-dialog";
+export { ProxyFormDialog } from "./frp-proxy-dialog";
+export { VisitorFormDialog } from "./frp-visitor-dialog";
+export { ImportPoduxDialog } from "./frp-import-dialog";
+export { ExportTomlDialog } from "./frp-export-dialog";
+export { ServerLogsDialog } from "./frp-logs-dialog";

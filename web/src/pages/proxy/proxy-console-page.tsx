@@ -30,7 +30,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type ConsoleTab = "groups" | "providers" | "connections" | "logs";
 
-export function ProxyConsolePage() {
+function ProxyConsolePage() {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { PageSize, SortOrder } from "@/lib/stats-utils";
 
-export interface UseStatsTableStateOptions<T, K extends string> {
+interface UseStatsTableStateOptions<T, K extends string> {
   items: T[];
   mode: "local" | "remote";
   defaultSortKey: K;

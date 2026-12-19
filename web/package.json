@@ -8,10 +8,11 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc --noEmit && vite build && node scripts/check-bundle-size.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "lint": "eslint . && node scripts/check-i18n.mjs",
+    "lint": "eslint . && node scripts/check-i18n.mjs && node scripts/check-unused.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "check:unused": "node scripts/check-unused.mjs",
     "check:bundle": "node scripts/check-bundle-size.mjs"
   },
   "dependencies": {

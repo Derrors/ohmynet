@@ -9,6 +9,8 @@ import {
   type ConsoleLogLevel,
 } from "@/lib/proxy-console-api";
 import { formatApiError } from "@/lib/format-api-error";
+import { UNAUTHORIZED_EVENT } from "@/lib/http-client";
+import { WS_CLOSE_UNAUTHORIZED } from "@/lib/use-traffic-ws";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,8 +24,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-export const MAX_LOG_LINES = 1000;
-export const LOG_BATCH_FLUSH_MS = 100;
+const MAX_LOG_LINES = 1000;
+const LOG_BATCH_FLUSH_MS = 100;
 
 function logLevelClass(level: string): string {
   switch (level.toLowerCase()) {
@@ -200,8 +202,8 @@ export function ProxyConsoleLogsPanel({
         };
 
         ws.onclose = (ev) => {
-          if (ev.code === 4003) {
-            window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
+          if (ev.code === WS_CLOSE_UNAUTHORIZED) {
+            window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
           }
           if (cancelled || generation !== generationRef.current) return;
           setLogStatus((prev) => (prev === "error" ? "error" : "disconnected"));

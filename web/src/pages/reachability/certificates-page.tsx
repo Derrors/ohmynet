@@ -131,7 +131,7 @@ function StatusBadge({
   }
 }
 
-export function CertificatesPage() {
+function CertificatesPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

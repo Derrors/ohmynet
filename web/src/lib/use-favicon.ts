@@ -14,11 +14,11 @@ import type {
 } from "./traffic-types";
 
 export const FAVICON_CONFIG_QUERY_KEY = ["traffic", "favicon-config"] as const;
-export const FAVICON_CONFIG_STALE_TIME_MS = 60_000;
-export const FAVICON_CONFLICT_FAILURE_COOLDOWN_MS = 60_000;
-export const FAVICON_MEMORY_MAX_ENTRIES = 200;
-export const FAVICON_MEMORY_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB data-URL LRU budget
-export const FAVICON_FAILURE_TTL_MS = 60_000; // 60s failure cache TTL (429/5xx never cached)
+const FAVICON_CONFIG_STALE_TIME_MS = 60_000;
+const FAVICON_CONFLICT_FAILURE_COOLDOWN_MS = 60_000;
+const FAVICON_MEMORY_MAX_ENTRIES = 200;
+const FAVICON_MEMORY_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB data-URL LRU budget
+const FAVICON_FAILURE_TTL_MS = 60_000; // 60s failure cache TTL (429/5xx never cached)
 const FAVICON_FAILURE_MAX_ENTRIES = 500;
 const FAVICON_RELOADED_KEYS_MAX = FAVICON_MEMORY_MAX_ENTRIES * 2;
 
@@ -203,7 +203,7 @@ function recordBrowserReloadedKey(cacheKey: string) {
   }
 }
 
-export function deriveEffectiveFaviconConfig(
+function deriveEffectiveFaviconConfig(
   settings: Pick<
     TrafficSettingsResponse,
     "favicon_provider" | "favicon_cache_clear_pending"
@@ -304,14 +304,6 @@ function clearRetryablePauseFailures() {
       faviconFailureCache.delete(key);
     }
   }
-}
-
-export function getFaviconCacheStats() {
-  return {
-    entries: faviconDataCache.size,
-    bytes: faviconCacheBytes,
-    failureEntries: faviconFailureCache.size,
-  };
 }
 
 function getCachedFavicon(
@@ -561,7 +553,7 @@ export async function fetchFaviconDataURL(
   return promise;
 }
 
-export const FAVICON_CONFIG_PENDING_REFETCH_MS = 5_000;
+const FAVICON_CONFIG_PENDING_REFETCH_MS = 5_000;
 
 const DEFAULT_FAVICON_CONFIG: FaviconConfigView = {
   enabled: false,

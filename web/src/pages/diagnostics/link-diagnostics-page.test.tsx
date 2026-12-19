@@ -3,9 +3,11 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { authApi } from "@/lib/auth-api";
-import { netdiagApi, type LinkStatusResponse } from "@/lib/netdiag-api";
+import { netdiagApi } from "@/lib/netdiag-api";
 import { AuthProvider } from "@/lib/auth";
-import { LinkDiagnosticsPage } from "./link-diagnostics-page";
+import LinkDiagnosticsPage from "./link-diagnostics-page";
+
+type LinkStatusResponse = Awaited<ReturnType<typeof netdiagApi.linkStatus>>;
 
 function renderLinkPage() {
   const qc = new QueryClient({

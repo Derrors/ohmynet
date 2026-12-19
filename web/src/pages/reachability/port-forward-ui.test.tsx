@@ -18,7 +18,7 @@ import { acmeApi } from "@/lib/acme-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
-import { DiscoverySettingsPage } from "@/pages/settings/discovery-settings-page";
+import DiscoverySettingsPage from "@/pages/settings/discovery-settings-page";
 
 function mockAdminAuth() {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

@@ -44,7 +44,7 @@ import {
 
 // ==================== Server Form Dialog ====================
 
-export interface ServerFormDialogProps {
+interface ServerFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: FRPServerDTO | null;

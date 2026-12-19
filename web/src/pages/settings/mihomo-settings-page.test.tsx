@@ -7,7 +7,7 @@ import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
-import { MihomoSettingsPage } from "./mihomo-settings-page";
+import MihomoSettingsPage from "./mihomo-settings-page";
 
 describe("MihomoSettingsPage controller_url_needs_resave notice", () => {
   beforeEach(async () => {

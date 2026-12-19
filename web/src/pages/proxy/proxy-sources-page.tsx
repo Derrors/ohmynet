@@ -60,7 +60,7 @@ function formatExpire(unixSec?: number): string {
   return new Date(unixSec * 1000).toLocaleDateString();
 }
 
-export function ProxySourcesPage() {
+function ProxySourcesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, refetchStatus, isAdmin } = useProxyContext();

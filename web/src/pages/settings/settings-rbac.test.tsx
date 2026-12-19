@@ -9,9 +9,9 @@ import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import { SettingsLayout } from "./settings-layout";
-import { MihomoSettingsPage } from "./mihomo-settings-page";
-import { TrafficSettingsPage } from "./traffic-settings-page";
-import { DevicesPage } from "@/pages/devices/devices-page";
+import MihomoSettingsPage from "./mihomo-settings-page";
+import TrafficSettingsPage from "./traffic-settings-page";
+import DevicesPage from "@/pages/devices/devices-page";
 
 function mockRole(role: "admin" | "viewer") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

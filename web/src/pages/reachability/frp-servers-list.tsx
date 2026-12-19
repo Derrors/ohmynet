@@ -82,7 +82,7 @@ function FRPServerStatusBadge({ srv }: { srv: FRPServerDTO }) {
   }
 }
 
-export interface FRPServersListProps {
+interface FRPServersListProps {
   servers: FRPServerDTO[];
   isLoading: boolean;
   isAdmin: boolean;

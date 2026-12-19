@@ -10,7 +10,7 @@ import type {
 
 export const AGENT_NONE = "__none__";
 
-export interface FormatTunnelAPIErrorOptions {
+interface FormatTunnelAPIErrorOptions {
   context?: "edit" | "snapshot_rollback";
 }
 

@@ -63,7 +63,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export function ProxyTakeoverPage() {
+function ProxyTakeoverPage() {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, status, refetchStatus, isAdmin } = useProxyContext();

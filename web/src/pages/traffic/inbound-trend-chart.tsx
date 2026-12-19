@@ -99,7 +99,7 @@ function InboundChartTooltip({
   );
 }
 
-export interface InboundMetricBoxProps {
+interface InboundMetricBoxProps {
   label: string;
   value: string;
 }
@@ -115,7 +115,7 @@ export function InboundMetricBox({ label, value }: InboundMetricBoxProps) {
   );
 }
 
-export interface InboundTrendChartCardProps {
+interface InboundTrendChartCardProps {
   title: string;
   description: string;
   points: InboundChartPoint[];

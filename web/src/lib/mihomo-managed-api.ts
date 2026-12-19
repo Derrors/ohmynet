@@ -30,7 +30,7 @@ export interface ManagedEntryInput {
   enabled?: boolean;
 }
 
-export interface ManagedEntryChange {
+interface ManagedEntryChange {
   section: string;
   kind: ManagedEntryKind | string;
   action: "add" | "remove";
@@ -39,7 +39,7 @@ export interface ManagedEntryChange {
   owned_by?: string;
 }
 
-export interface ManagedItemDTO {
+interface ManagedItemDTO {
   section: string;
   kind: ManagedEntryKind | string;
   value: string;
@@ -48,7 +48,7 @@ export interface ManagedItemDTO {
   line: number;
 }
 
-export interface ManagedDriftItem {
+interface ManagedDriftItem {
   type: "missing_in_file" | "modified_externally" | "orphan_in_file";
   section: string;
   kind: ManagedEntryKind | string;
@@ -60,7 +60,7 @@ export interface ManagedDriftItem {
   message?: string;
 }
 
-export interface ManagedObserveReport {
+interface ManagedObserveReport {
   instance_id: string;
   instance_name: string;
   config_path: string;
@@ -73,7 +73,7 @@ export interface ManagedObserveReport {
   error?: string;
 }
 
-export interface ManagedSnapshotSummary {
+interface ManagedSnapshotSummary {
   id: string;
   target: string;
   content_hash: string;

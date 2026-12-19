@@ -5,17 +5,17 @@ import {
   computeReconnectDelayMs,
   useTrafficWebSocket,
   WS_CLOSE_UNAUTHORIZED,
-  WS_INITIAL_BACKOFF_MS,
-  WS_MAX_BACKOFF_MS,
-  WS_MIN_JITTER_MS,
-  WS_STABLE_OPEN_RESET_MS,
-  WS_THROTTLE_INTERVAL_MS,
-  WS_TICKET_SUBPROTOCOL_PREFIX,
-  type WebSocketLike,
 } from "./use-traffic-ws";
 import type { StatsSummary, WSTicketResponse } from "./traffic-types";
 
-class FakeWebSocket implements WebSocketLike {
+const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
+const WS_THROTTLE_INTERVAL_MS = 500;
+const WS_INITIAL_BACKOFF_MS = 1000;
+const WS_MAX_BACKOFF_MS = 30_000;
+const WS_MIN_JITTER_MS = 250;
+const WS_STABLE_OPEN_RESET_MS = 5_000;
+
+class FakeWebSocket {
   readyState = 0; // CONNECTING
   onopen: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;

@@ -16,7 +16,7 @@ import {
   type PlanPreviewDTO,
   type ServiceDTO,
 } from "@/lib/exposure-api";
-import { ExposuresPage } from "./exposures-page";
+import ExposuresPage from "./exposures-page";
 import { ExposurePlanPanel } from "./exposure-plan-panel";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { DDNSPage } from "./ddns-page";

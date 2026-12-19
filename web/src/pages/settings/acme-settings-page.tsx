@@ -58,7 +58,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export function ACMESettingsPage() {
+function ACMESettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

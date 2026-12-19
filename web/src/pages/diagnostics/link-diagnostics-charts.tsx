@@ -26,7 +26,7 @@ export interface RawChartDatum {
   error_category: string;
 }
 
-export interface LinkDiagnosticsChartsProps {
+interface LinkDiagnosticsChartsProps {
   resolution?: "raw" | "hourly";
   activeDetailPath: LinkProbePath;
   hourlyPoints: (LinkHourlyPoint & { label: string })[];

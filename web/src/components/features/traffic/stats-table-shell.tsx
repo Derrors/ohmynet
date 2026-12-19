@@ -25,7 +25,7 @@ import {
   type SortOrder,
 } from "@/lib/stats-utils";
 
-export function StatsTableSortIcon({
+function StatsTableSortIcon({
   active,
   order,
 }: {
@@ -42,7 +42,7 @@ export function StatsTableSortIcon({
   );
 }
 
-export interface StatsTableCardShellProps {
+interface StatsTableCardShellProps {
   showHeader: boolean;
   title: string;
   countLabel: string;

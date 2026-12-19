@@ -23,7 +23,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
-export interface ProxyTakeoverPreviewCardProps {
+interface ProxyTakeoverPreviewCardProps {
   isAdmin: boolean;
   manageEnabled: boolean;
   isFullMode: boolean;

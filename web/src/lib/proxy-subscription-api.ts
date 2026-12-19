@@ -30,7 +30,7 @@ export interface DeviceSubscriptionDTO {
   updated?: string;
 }
 
-export interface DeviceSubscriptionWithTokenDTO extends DeviceSubscriptionDTO {
+interface DeviceSubscriptionWithTokenDTO extends DeviceSubscriptionDTO {
   token: string;
 }
 
@@ -46,7 +46,7 @@ export interface DeviceSubscriptionInput {
   update_interval_hours?: number;
 }
 
-export interface DeviceSubscriptionPreviewInput {
+interface DeviceSubscriptionPreviewInput {
   format?: DeviceSubFormat;
   template?: string;
   include_upstream_urls?: boolean;
@@ -69,7 +69,7 @@ export interface DeviceSubscriptionPreviewResponse {
   needs_apply?: boolean;
 }
 
-export interface DeviceSubscriptionListResponse {
+interface DeviceSubscriptionListResponse {
   items: DeviceSubscriptionDTO[];
   proxy_mode: ProxyMode;
   has_deployed_artifact: boolean;
@@ -81,7 +81,7 @@ export interface DeviceSubscriptionListResponse {
   via_ingress?: boolean;
 }
 
-export interface DeviceLinkedSubscriptionDTO {
+interface DeviceLinkedSubscriptionDTO {
   id: string;
   instance: string;
   instance_name?: string;
@@ -177,7 +177,7 @@ export function buildDeviceSubURL(token: string): string {
   return `${window.location.origin}/sub/${encodeURIComponent(token)}`;
 }
 
-export type SubAccessIssue = "loopback" | "ingress" | null;
+type SubAccessIssue = "loopback" | "ingress" | null;
 
 /**
  * 判断当前访问方式下生成的 /sub/{token} 链接是否无法被局域网设备直接使用：

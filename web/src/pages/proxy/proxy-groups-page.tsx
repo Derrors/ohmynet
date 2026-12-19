@@ -117,7 +117,7 @@ function groupToForm(g: GroupDTO): GroupFormState {
   };
 }
 
-export function ProxyGroupsPage() {
+function ProxyGroupsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, refetchStatus, isAdmin } = useProxyContext();

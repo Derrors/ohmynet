@@ -25,7 +25,7 @@ export interface ReconcilePlan {
   warns?: string[];
 }
 
-export interface ReconcileStepResult {
+interface ReconcileStepResult {
   change?: {
     module?: string;
     target?: string;
@@ -44,7 +44,7 @@ export interface ReconcileStepResult {
   detail?: Record<string, unknown>;
 }
 
-export interface ReconcileManualAction {
+interface ReconcileManualAction {
   change?: unknown;
   reason: string;
   code?: string;

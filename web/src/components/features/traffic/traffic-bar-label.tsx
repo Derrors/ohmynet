@@ -1,6 +1,6 @@
 import { formatBytes } from "@/lib/utils";
 
-export interface TrafficBarLabelProps {
+interface TrafficBarLabelProps {
   x?: number | string;
   y?: number | string;
   width?: number | string;

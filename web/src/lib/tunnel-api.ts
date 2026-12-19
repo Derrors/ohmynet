@@ -1,12 +1,12 @@
 import { request as tunnelRequest } from "./http-client";
 import type { WarningItem } from "./reconcile-warnings";
 
-export interface DisabledFeatureInfo {
+interface DisabledFeatureInfo {
   name: string;
   reason: string;
 }
 
-export interface TunnelCapabilities {
+interface TunnelCapabilities {
   allowed_protocols: string[];
   disabled_protocols: DisabledFeatureInfo[];
   allowed_auth_methods: string[];
@@ -31,7 +31,7 @@ export interface ManagedStatusInstance {
   error?: string;
 }
 
-export interface ManagedStatusSummary {
+interface ManagedStatusSummary {
   total_instances: number;
   managed_instances: number;
   unmanaged_instances: number;
@@ -40,13 +40,13 @@ export interface ManagedStatusSummary {
   instances: ManagedStatusInstance[];
 }
 
-export interface FRPTransportTLS {
+interface FRPTransportTLS {
   enable?: boolean;
   disable_custom_tls_first_byte?: boolean;
   server_name?: string;
 }
 
-export interface FRPTransportSpec {
+interface FRPTransportSpec {
   protocol?: string;
   tcp_mux?: boolean;
   heartbeat_interval?: number;
@@ -55,7 +55,7 @@ export interface FRPTransportSpec {
   tls?: FRPTransportTLS;
 }
 
-export interface FRPLogSpec {
+interface FRPLogSpec {
   level?: string;
   max_days?: number;
 }
@@ -216,12 +216,12 @@ export interface FRPVisitorInput {
   enabled?: boolean;
 }
 
-export interface FRPExportCertFile {
+interface FRPExportCertFile {
   rel_path: string;
   content: string;
 }
 
-export interface FRPExportResponse {
+interface FRPExportResponse {
   server_id: string;
   server_name: string;
   include_secrets: boolean;
@@ -229,29 +229,29 @@ export interface FRPExportResponse {
   cert_files?: FRPExportCertFile[];
 }
 
-export interface FRPLogEntry {
+interface FRPLogEntry {
   id: string;
   line: string;
 }
 
-export interface FRPLogsResponse {
+interface FRPLogsResponse {
   server_id: string;
   lines: string[];
   entries?: FRPLogEntry[];
 }
 
-export interface FRPLogTicketResponse {
+interface FRPLogTicketResponse {
   ticket: string;
   expires_in_seconds: number;
 }
 
-export interface FRPImportWarning {
+interface FRPImportWarning {
   code: string;
   target?: string;
   detail?: string;
 }
 
-export interface FRPImportPreviewServer {
+interface FRPImportPreviewServer {
   name: string;
   server_addr: string;
   server_port: number;
@@ -269,7 +269,7 @@ export interface FRPImportPreviewServer {
   reject_reasons?: string[];
 }
 
-export interface FRPImportPreviewProxy {
+interface FRPImportPreviewProxy {
   name: string;
   original_name?: string;
   proxy_type: string;
@@ -288,7 +288,7 @@ export interface FRPImportPreviewProxy {
   reject_reasons?: string[];
 }
 
-export interface FRPImportPreviewVisitor {
+interface FRPImportPreviewVisitor {
   name: string;
   original_name?: string;
   visitor_type: string;
@@ -315,7 +315,7 @@ export interface FRPImportPreviewResponse {
 
 export type FRPImportConflictMode = "skip" | "rename";
 
-export interface FRPImportConfirmResult {
+interface FRPImportConfirmResult {
   server_id: string;
   server_name: string;
   server_action: "created" | "renamed" | "skipped";
@@ -331,13 +331,13 @@ export interface FRPImportConfirmResult {
   warnings: FRPImportWarning[];
 }
 
-export interface FRPTunnelFieldDiff {
+interface FRPTunnelFieldDiff {
   field: string;
   before?: unknown;
   after?: unknown;
 }
 
-export interface FRPTunnelDiffItem {
+interface FRPTunnelDiffItem {
   resource_kind: "server" | "proxy" | "visitor";
   resource_id: string;
   name: string;
@@ -345,7 +345,7 @@ export interface FRPTunnelDiffItem {
   fields?: FRPTunnelFieldDiff[];
 }
 
-export interface FRPServerPlanPreview {
+interface FRPServerPlanPreview {
   server_id: string;
   server_name: string;
   op: "create" | "update" | "delete" | "noop";
@@ -362,7 +362,7 @@ export interface FRPTunnelPlanPreview {
   warnings?: string[];
 }
 
-export interface FRPTunnelPlanStepChange {
+interface FRPTunnelPlanStepChange {
   module: string;
   target: string;
   op: string;
@@ -393,7 +393,7 @@ export interface FRPTunnelManualAction {
   params?: Record<string, string | number>;
 }
 
-export interface FRPTunnelPlanApplyResponse {
+interface FRPTunnelPlanApplyResponse {
   plan_id: string;
   success: boolean;
   servers_applied: number;
@@ -408,7 +408,7 @@ export interface FRPTunnelPlanApplyResponse {
   };
 }
 
-export interface FRPDiscardPendingResult {
+interface FRPDiscardPendingResult {
   discarded_servers: number;
   deleted_items: number;
   restored_items: number;
@@ -432,7 +432,7 @@ export interface FRPServerSnapshotSummary {
   deleted?: boolean;
 }
 
-export interface FRPRollbackServerResult {
+interface FRPRollbackServerResult {
   server_id: string;
   snapshot_id: string;
   pending_changes_count: number;

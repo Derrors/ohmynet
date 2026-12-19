@@ -1,6 +1,6 @@
 import { request } from "./http-client";
 
-export interface HealthResponse {
+interface HealthResponse {
   code: number;
   message: string;
   data: {
@@ -14,7 +14,7 @@ export interface HealthResponse {
   };
 }
 
-export type DeploymentMode = "systemd" | "container" | "unknown";
+type DeploymentMode = "systemd" | "container" | "unknown";
 
 export interface UpdateStatus {
   current_version: string;
@@ -35,7 +35,7 @@ export interface UpdateStatus {
   last_snapshot_id?: string;
 }
 
-export interface AuditEntry {
+interface AuditEntry {
   id: string;
   time: string;
   actor: string;
@@ -46,7 +46,7 @@ export interface AuditEntry {
   ip: string;
 }
 
-export interface AuditPage {
+interface AuditPage {
   page: number;
   perPage: number;
   totalItems: number;

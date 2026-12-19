@@ -128,7 +128,7 @@ function ErrorNotice({
   );
 }
 
-export function TrafficInboundPage() {
+function TrafficInboundPage() {
   const { t } = useTranslation();
   const formatQueryError = (err: unknown, fallback: string) =>
     formatApiError(t, err, { fallbackMessage: fallback });

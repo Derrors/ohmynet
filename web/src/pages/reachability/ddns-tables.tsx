@@ -29,7 +29,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export interface DDNSRecordsTabProps {
+interface DDNSRecordsTabProps {
   records: DNSRecordDTO[];
   isPending: boolean;
   isAdmin: boolean;
@@ -349,7 +349,7 @@ export function DDNSRecordsTab({
   );
 }
 
-export interface DDNSSourcesTabProps {
+interface DDNSSourcesTabProps {
   sources: IPSourceDTO[];
   isPending: boolean;
   isAdmin: boolean;
@@ -514,7 +514,7 @@ export function DDNSSourcesTab({
   );
 }
 
-export interface DDNSProvidersTabProps {
+interface DDNSProvidersTabProps {
   providers: DNSProviderDTO[];
   isPending: boolean;
   isAdmin: boolean;

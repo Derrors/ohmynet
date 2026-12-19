@@ -12,7 +12,7 @@ export class LocalizedClientError extends Error {
   }
 }
 
-export interface FormatApiErrorContext {
+interface FormatApiErrorContext {
   domain?: "auth" | "tunnel" | "ddns" | "reconcile" | "agent";
   tunnelContext?: "edit" | "snapshot_rollback";
   /** 由调用方显式传入的已翻译兜底文案（仅在无结构化码且无已知 HTTP 状态映射时使用） */

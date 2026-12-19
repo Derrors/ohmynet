@@ -1,6 +1,6 @@
 import { request as agentRequest } from "./http-client";
 
-export interface AgentPublicIPInfo {
+interface AgentPublicIPInfo {
   ipv4?: string[];
   ipv6?: string[];
   ipv4_available: boolean;
@@ -25,7 +25,7 @@ export interface FRPSConfig {
   log_level?: string;
 }
 
-export interface FRPSProxyStatus {
+interface FRPSProxyStatus {
   name: string;
   type: string;
   status: string;
@@ -39,7 +39,7 @@ export interface FRPSProxyStatus {
   last_close_at?: number;
 }
 
-export interface FRPSStatusResponse {
+interface FRPSStatusResponse {
   running: boolean;
   config_version: string;
   generation: number;
@@ -58,7 +58,7 @@ export interface FRPSStatusResponse {
   metrics_scope_note?: string;
 }
 
-export interface DesiredFRPSConfigDTO {
+interface DesiredFRPSConfigDTO {
   config: FRPSConfig;
   auth_token_secret_id: string;
   applied_config?: FRPSConfig;
@@ -67,7 +67,7 @@ export interface DesiredFRPSConfigDTO {
   last_applied_at?: string;
 }
 
-export type AgentStatus =
+type AgentStatus =
   | "unknown"
   | "online"
   | "offline"
@@ -102,7 +102,7 @@ export interface AgentDTO {
   updated: string;
 }
 
-export interface PairAgentInput {
+interface PairAgentInput {
   name: string;
   url: string;
   spki_sha256: string;
@@ -110,18 +110,18 @@ export interface PairAgentInput {
   enabled?: boolean;
 }
 
-export interface UpdateAgentInput {
+interface UpdateAgentInput {
   name?: string;
   enabled?: boolean;
   ack_frps_ca_changed?: boolean;
 }
 
-export interface DesiredFRPSConfigInput {
+interface DesiredFRPSConfigInput {
   config: FRPSConfig;
   auth_token_secret_id: string;
 }
 
-export interface ConfigFieldDiff {
+interface ConfigFieldDiff {
   field: string;
   action: "add" | "update" | "remove" | "unchanged";
   before?: unknown;
@@ -153,7 +153,7 @@ export interface AgentSnapshotMetadata {
   created: string;
 }
 
-export interface AgentApplyResult {
+interface AgentApplyResult {
   plan_id: string;
   success: boolean;
   error?: string;
@@ -161,7 +161,7 @@ export interface AgentApplyResult {
 
 // ---------- Inbound Reachability (netdiag + agent) ----------
 
-export interface InboundIngressCheck {
+interface InboundIngressCheck {
   listen_addr: string;
   target_ip: string;
   port: number;
@@ -174,7 +174,7 @@ export interface InboundIngressCheck {
   error?: string;
 }
 
-export interface InboundFRPSPortCheck {
+interface InboundFRPSPortCheck {
   agent_id: string;
   server_id: string;
   server_name: string;
@@ -224,26 +224,26 @@ export interface InboundReport {
   message?: string;
 }
 
-export interface LocalTargetOption {
+interface LocalTargetOption {
   ip: string;
   family: "ipv6" | "ipv4";
   is_private: boolean;
   is_default: boolean;
 }
 
-export interface LocalTargetsResponse {
+interface LocalTargetsResponse {
   targets: LocalTargetOption[];
   default_ipv6: string;
   default_ports: number[];
 }
 
-export interface CandidatePortCheckInput {
+interface CandidatePortCheckInput {
   agent_id?: string;
   target_ip?: string;
   ports?: number[];
 }
 
-export interface InboundPortProbeInput {
+interface InboundPortProbeInput {
   agent_id?: string;
   target_ip?: string;
   port: number;
@@ -252,7 +252,7 @@ export interface InboundPortProbeInput {
   timeout_sec?: number;
 }
 
-export interface ProbeResult {
+interface ProbeResult {
   ip?: string;
   port: number;
   mode: string;

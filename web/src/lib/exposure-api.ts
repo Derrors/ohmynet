@@ -13,7 +13,7 @@ export type ExposureStrategy =
   | "port_forward";
 export type ExposureTLSMode = "acme" | "passthrough" | "none";
 export type ExposureAccessMode = "public" | "basic_auth" | "lan_only";
-export type ExposureStatus =
+type ExposureStatus =
   | "draft"
   | "pending"
   | "applying"
@@ -59,7 +59,7 @@ export interface ComponentHealth {
   pending_count?: number;
 }
 
-export interface PortMappingHealth {
+interface PortMappingHealth {
   status: "ok" | "degraded" | "not_applicable" | string;
   message?: string;
   object_id?: string;
@@ -75,7 +75,7 @@ export interface PortMappingHealth {
   expires_at?: string;
 }
 
-export interface PortForwardCheckItem {
+interface PortForwardCheckItem {
   key: string;
   ok: boolean;
   reason_code?: string;
@@ -188,12 +188,12 @@ export interface OverwriteRecordSummary {
   remote_id?: string;
 }
 
-export interface ModulePlanGroup {
+interface ModulePlanGroup {
   module: string;
   changes: ReconcileChange[];
 }
 
-export interface DNSPreviewItem {
+interface DNSPreviewItem {
   op: string;
   provider_id: string;
   zone: string;
@@ -206,7 +206,7 @@ export interface DNSPreviewItem {
   overwrite_existing: boolean;
 }
 
-export interface CertPreviewInfo {
+interface CertPreviewInfo {
   mode: "reuse" | "issue" | "keep" | "delete" | "none" | string;
   certificate_id?: string;
   domains?: string[];
@@ -214,7 +214,7 @@ export interface CertPreviewInfo {
   not_after?: string;
 }
 
-export interface FRPProxyPreviewInfo {
+interface FRPProxyPreviewInfo {
   op: string;
   server_id: string;
   name: string;
@@ -223,7 +223,7 @@ export interface FRPProxyPreviewInfo {
   proxy_protocol_version?: string;
 }
 
-export interface MihomoPreviewInfo {
+interface MihomoPreviewInfo {
   enabled: boolean;
   action: "sync" | "clear" | "skipped" | string;
   entries?: string[];
@@ -240,7 +240,7 @@ export interface MihomoPreviewInfo {
   note: string;
 }
 
-export interface PortMappingPreviewInfo {
+interface PortMappingPreviewInfo {
   op: string;
   igd_location_host?: string;
   external_port: number;
@@ -277,7 +277,7 @@ export interface PlanPreviewDTO {
   visitor_urls?: string[];
 }
 
-export interface ApplyAcceptedResponse {
+interface ApplyAcceptedResponse {
   job_id: string;
   exposure_id: string;
   plan_id: string;
@@ -301,14 +301,14 @@ export interface ExposureJobDTO {
   updated: string;
 }
 
-export interface OrphanItem {
+interface OrphanItem {
   module: string;
   owner: string;
   id: string;
   summary: string;
 }
 
-export interface OrphanSummaryDTO {
+interface OrphanSummaryDTO {
   checked_at: string;
   count: number;
   items: OrphanItem[];

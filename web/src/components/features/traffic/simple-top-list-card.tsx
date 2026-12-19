@@ -4,13 +4,13 @@ import { Button } from "@/components/ui/button";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { useResponsiveItemCount } from "@/lib/hooks/use-responsive-item-count";
 
-export interface SimpleTopListCardItem {
+interface SimpleTopListCardItem {
   totalDownload: number;
   totalUpload: number;
   totalConnections: number;
 }
 
-export interface SimpleTopListCardProps<T extends SimpleTopListCardItem> {
+interface SimpleTopListCardProps<T extends SimpleTopListCardItem> {
   icon: ReactNode;
   title: string;
   items: T[];

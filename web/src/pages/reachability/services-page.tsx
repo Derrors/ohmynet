@@ -88,7 +88,7 @@ const EMPTY_FORM: ServiceFormState = {
 
 const NO_DEVICE_VALUE = "__none__";
 
-export function ServicesPage() {
+function ServicesPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";

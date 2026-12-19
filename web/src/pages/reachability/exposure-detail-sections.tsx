@@ -62,13 +62,13 @@ function detailBytesOut(m?: InboundRouteMetrics): number {
   return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
 }
 
-export interface ExposureComponentItem {
+interface ExposureComponentItem {
   key: string;
   label: string;
   data?: ComponentHealth;
 }
 
-export interface ExposureComponentHealthSectionProps {
+interface ExposureComponentHealthSectionProps {
   components: ExposureComponentItem[];
   detail?: ExposureStatusDetail;
   exposure: ExposureDTO;
@@ -185,7 +185,7 @@ export function ExposureComponentHealthSection({
   );
 }
 
-export interface ExposureInboundTrafficCardProps {
+interface ExposureInboundTrafficCardProps {
   inboundWindow: "24h" | "7d";
   onChangeInboundWindow: (w: "24h" | "7d") => void;
   retentionHourlyDays?: number;

@@ -1,13 +1,13 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { agentApi } from "./agent-api";
 
-export const AGENTS_QUERY_KEY = ["agents"] as const;
+const AGENTS_QUERY_KEY = ["agents"] as const;
 
 export function getAgentSnapshotsQueryKey(agentId: string | null) {
   return ["agent-snapshots", agentId] as const;
 }
 
-export interface AgentsQueryConfig {
+interface AgentsQueryConfig {
   enabled?: boolean;
   refetchInterval?: number | false;
   staleTime?: number;

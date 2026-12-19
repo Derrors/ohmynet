@@ -39,7 +39,7 @@ import {
 
 // ==================== Podux Import Dialog ====================
 
-export interface ImportPoduxDialogProps {
+interface ImportPoduxDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onImported: () => void;

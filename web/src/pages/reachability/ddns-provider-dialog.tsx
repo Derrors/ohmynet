@@ -19,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDDNSAPIError } from "./ddns-helpers";
 
-export interface DDNSProviderDialogProps {
+interface DDNSProviderDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DNSProviderDTO | null;
@@ -167,7 +167,7 @@ export function DDNSProviderDialog({
   );
 }
 
-export interface DDNSDeleteProviderDialogProps {
+interface DDNSDeleteProviderDialogProps {
   provider: DNSProviderDTO | null;
   onClose: () => void;
 }

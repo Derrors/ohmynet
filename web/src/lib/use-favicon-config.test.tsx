@@ -6,14 +6,14 @@ import type { FaviconConfigView } from "./traffic-types";
 import {
   clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
-  FAVICON_FAILURE_TTL_MS,
   fetchFaviconDataURL,
-  getFaviconCacheStats,
   syncFaviconConfigFromSettings,
   useDomainFavicon,
   useFaviconConfig,
 } from "./use-favicon";
 import type { TrafficSettingsResponse } from "./traffic-types";
+
+const FAVICON_FAILURE_TTL_MS = 60_000;
 
 function ReadonlyViewerFaviconProbe({ domain }: { domain: string }) {
   const cfg = useFaviconConfig(true);
@@ -261,7 +261,6 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(
       await fetchFaviconDataURL("faviconim", "normal-missing.example.com"),
     ).toBeNull();
-    expect(getFaviconCacheStats().failureEntries).toBe(1);
     expect(fetchSpy).toHaveBeenCalledTimes(3);
     expect(
       await fetchFaviconDataURL("faviconim", "normal-missing.example.com"),
@@ -280,7 +279,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       resolve200 = r;
     });
 
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       if (url.includes("inflight-403.example.com")) {
         return pending403;
@@ -309,8 +308,25 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
 
     expect(await p403).toBeNull();
     expect(await p200).toBeNull();
-    expect(getFaviconCacheStats().entries).toBe(0);
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // 验证旧代 403 与 200 均未污染新代正/负缓存：立即重拉两域名都会发起新 HTTP 请求并返回新图。
+    const freshBytes = "fresh-epoch-png";
+    const expectedFresh = `data:image/png;base64,${btoa(freshBytes)}`;
+    fetchSpy.mockImplementation(
+      async () =>
+        new Response(freshBytes, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        }),
+    );
+    expect(
+      await fetchFaviconDataURL("faviconim", "inflight-403.example.com"),
+    ).toBe(expectedFresh);
+    expect(
+      await fetchFaviconDataURL("faviconim", "inflight-200.example.com"),
+    ).toBe(expectedFresh);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
   });
 
   it("preserves pre-existing normal 404 negative cache across pending->resume while clearing pause 403", async () => {
@@ -347,8 +363,11 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(
       await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
     ).toBeNull();
-    expect(getFaviconCacheStats().failureEntries).toBe(1);
     const callsAfterPre404 = fetchSpy.mock.calls.length;
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404);
 
     // 2. viewer 持有旧已启用配置时，另一域名在暂停期收到 403 负缓存。
     const { qc } = renderViewerProbe("paused-retry.example.com");
@@ -359,7 +378,10 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 1);
-    expect(getFaviconCacheStats().failureEntries).toBe(2);
+    expect(
+      await fetchFaviconDataURL("faviconim", "paused-retry.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 1);
 
     // 3. 共享配置观测到 pending=true 后 5s 恢复回同一 provider（faviconim）。
     serverConfig = {
@@ -387,7 +409,6 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
 
     // 暂停期 403 必须被清除并重新抓取（+1 次），而恢复前已存在的正常 404 必须仍在负缓存中且不得重复请求后端。
     expect(fetchSpy).toHaveBeenCalledTimes(callsAfterPre404 + 2);
-    expect(getFaviconCacheStats().failureEntries).toBe(1);
     expect(
       await fetchFaviconDataURL("faviconim", "pre-pause-404.example.com"),
     ).toBeNull();
@@ -432,8 +453,11 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(
       await fetchFaviconDataURL("faviconim", "pre-404-transient.example.com"),
     ).toBeNull();
-    expect(getFaviconCacheStats().failureEntries).toBe(1);
     const baseCalls = fetchSpy.mock.calls.length;
+    expect(
+      await fetchFaviconDataURL("faviconim", "pre-404-transient.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(baseCalls);
 
     // 2. 暂停期 viewer 发出的图标 GET 抛出临时传输异常 TypeError。
     const { qc } = renderViewerProbe("paused-neterr.example.com");
@@ -444,7 +468,10 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 1);
-    expect(getFaviconCacheStats().failureEntries).toBe(2);
+    expect(
+      await fetchFaviconDataURL("faviconim", "paused-neterr.example.com"),
+    ).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 1);
 
     // 3. 共享只读配置实际观测到 cache_clear_pending=true，5s 后恢复至同一 provider。
     serverConfig = {
@@ -470,9 +497,8 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    // 暂停期临时传输失败必须被清除并重新抓取（+1 次），同时恢复前的正常 404 仍留在负缓存中（failureEntries === 1）。
+    // 暂停期临时传输失败必须被清除并重新抓取（+1 次），同时恢复前的正常 404 仍留在负缓存中。
     expect(fetchSpy).toHaveBeenCalledTimes(baseCalls + 2);
-    expect(getFaviconCacheStats().failureEntries).toBe(1);
     expect(
       await fetchFaviconDataURL("faviconim", "pre-404-transient.example.com"),
     ).toBeNull();
@@ -519,7 +545,6 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       }),
     );
     await new Promise((r) => setTimeout(r, 10));
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
 
     resolvers[1](
       new Response(new Blob(["fresh-png"], { type: "image/png" }), {
@@ -534,8 +559,14 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       );
     });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
-    expect(getFaviconCacheStats().entries).toBe(1);
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    // 验证新代 200 已写入正缓存且旧代 403 未写负缓存：再次读取直接命中缓存且零新增请求。
+    expect(
+      await fetchFaviconDataURL(
+        "faviconim",
+        "mounted-clear-refetch.example.com",
+      ),
+    ).toMatch(/^data:image\/png;base64,/);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it("clears displayed old icon immediately on epoch change while refetch is pending and uses reload only once per invalidated domain", async () => {
@@ -935,7 +966,13 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(configSpy).toHaveBeenCalledTimes(1);
     expect(iconUrls.filter((u) => u.includes("provider=faviconim")).length).toBe(3);
     expect(iconUrls.filter((u) => u.includes("provider=google")).length).toBe(3);
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    // 验证 google 图标已命中正缓存且 409 的 faviconim 未写负缓存
+    expect(await fetchFaviconDataURL("google", "row1.example.com")).toBe(
+      googleDataUrl,
+    );
+    expect(iconUrls.filter((u) => u.includes("provider=google")).length).toBe(3);
+    expect(await fetchFaviconDataURL("faviconim", "row1.example.com")).toBeNull();
+    expect(iconUrls.filter((u) => u.includes("provider=faviconim")).length).toBe(4);
     unmount();
   });
 

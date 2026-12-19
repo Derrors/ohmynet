@@ -4,7 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { systemApi } from "@/lib/system-api";
 import { AuditPage } from "./audit-page";
-import { auditActionToI18nKey, KNOWN_ACTIONS } from "./audit-actions";
+import { auditActionToI18nKey, KNOWN_ACTION_GROUPS } from "./audit-actions";
+
+const KNOWN_ACTIONS = KNOWN_ACTION_GROUPS.flatMap((g) => g.actions);
 
 describe("AuditPage & KNOWN_ACTIONS", () => {
   beforeEach(async () => {

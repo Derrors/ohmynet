@@ -99,23 +99,3 @@ export function InsightTableSkeleton({ className }: { className?: string }) {
     </div>
   );
 }
-
-export function InsightDetailSectionSkeleton({
-  className,
-}: {
-  className?: string;
-}) {
-  return (
-    <div
-      className={cn("rounded-xl border border-border/50 bg-card", className)}
-    >
-      <div className="px-4 py-3 border-b border-border/50">
-        <div className="flex items-center gap-2">
-          <div className="h-8 w-28 rounded-lg bg-muted/60 animate-pulse" />
-          <div className="h-8 w-24 rounded-lg bg-muted/60 animate-pulse" />
-        </div>
-      </div>
-      <InsightTableSkeleton className="py-4" />
-    </div>
-  );
-}

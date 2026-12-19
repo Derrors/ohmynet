@@ -5,7 +5,7 @@ import type {
   DeviceKind,
 } from "./traffic-types";
 
-export interface DeviceObservationDTO {
+interface DeviceObservationDTO {
   id: string;
   mac: string;
   ip: string;
@@ -17,7 +17,7 @@ export interface DeviceObservationDTO {
   last_seen?: string;
 }
 
-export interface IgnoredMACDTO {
+interface IgnoredMACDTO {
   id: string;
   mac: string;
   note?: string;
@@ -38,7 +38,7 @@ export interface DiscoverySettingsDTO {
   interface: string;
 }
 
-export interface SourceRunStatsDTO {
+interface SourceRunStatsDTO {
   total_rows?: number;
   accepted_rows?: number;
   rejected_locations?: number;
@@ -48,7 +48,7 @@ export interface SourceRunStatsDTO {
   packets_received?: number;
 }
 
-export interface DiscoveryRunSummaryDTO {
+interface DiscoveryRunSummaryDTO {
   run_at: string;
   duration_ms: number;
   active_queried: boolean;
@@ -68,7 +68,7 @@ export interface DiscoveryRunSummaryDTO {
   source_errors?: string[];
 }
 
-export interface DiscoveryStatusDTO {
+interface DiscoveryStatusDTO {
   settings: DiscoverySettingsDTO;
   running: boolean;
   last_run?: DiscoveryRunSummaryDTO;
@@ -108,7 +108,7 @@ export interface TopologyNodeDTO {
   meta?: Record<string, unknown>;
 }
 
-export interface TopologyEdgeDTO {
+interface TopologyEdgeDTO {
   id: string;
   source: string;
   target: string;
@@ -116,7 +116,7 @@ export interface TopologyEdgeDTO {
   dashed?: boolean;
 }
 
-export interface TopologySubnetGroupDTO {
+interface TopologySubnetGroupDTO {
   cidr: string;
   label: string;
   device_count: number;
@@ -124,7 +124,7 @@ export interface TopologySubnetGroupDTO {
   pending_count: number;
 }
 
-export interface TopologySummaryDTO {
+interface TopologySummaryDTO {
   total_devices: number;
   confirmed_devices: number;
   pending_devices: number;
@@ -135,18 +135,18 @@ export interface TopologySummaryDTO {
   nat_type: string;
 }
 
-export interface PortMappingSettingsDTO {
+interface PortMappingSettingsDTO {
   enabled: boolean;
   lease_seconds: number;
 }
 
-export interface PortMappingSettingsUpdateInput {
+interface PortMappingSettingsUpdateInput {
   enabled?: boolean;
   lease_seconds?: number;
   confirm?: boolean;
 }
 
-export interface PortMappingDTO {
+interface PortMappingDTO {
   id: string;
   owner: string;
   igd_location_host: string;
@@ -167,7 +167,7 @@ export interface PortMappingDTO {
   updated: string;
 }
 
-export interface PortMappingOrphanEntryDTO {
+interface PortMappingOrphanEntryDTO {
   owner: string;
   igd_location_host: string;
   external_port: number;
@@ -180,7 +180,7 @@ export interface PortMappingOrphanEntryDTO {
   record_id?: string;
 }
 
-export interface PortMappingListResponseDTO {
+interface PortMappingListResponseDTO {
   items: PortMappingDTO[];
   router_orphans: PortMappingOrphanEntryDTO[];
   last_orphan_scan_at?: string;
@@ -192,7 +192,7 @@ export interface OrphanPortMappingScanResultDTO {
   scanned_at: string;
 }
 
-export interface TopologyDTO {
+interface TopologyDTO {
   generated_at: string;
   nat_type: string;
   nodes: TopologyNodeDTO[];

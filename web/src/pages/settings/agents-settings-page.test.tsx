@@ -13,7 +13,7 @@ import { APIError } from "@/lib/http-client";
 import { secretsApi } from "@/lib/secrets-api";
 import { agentApi, type AgentDTO } from "@/lib/agent-api";
 import * as authModule from "@/lib/auth";
-import { AgentsSettingsPage } from "./agents-settings-page";
+import AgentsSettingsPage from "./agents-settings-page";
 
 function mockRole(role: "admin" | "viewer") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

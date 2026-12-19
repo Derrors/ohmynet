@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDDNSAPIError } from "./ddns-helpers";
 
-export interface DDNSIPSourceDialogProps {
+interface DDNSIPSourceDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: IPSourceDTO | null;
@@ -305,7 +305,7 @@ export function DDNSIPSourceDialog({
   );
 }
 
-export interface DDNSDeleteIPSourceDialogProps {
+interface DDNSDeleteIPSourceDialogProps {
   source: IPSourceDTO | null;
   onClose: () => void;
 }

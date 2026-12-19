@@ -149,7 +149,7 @@ function inboundBytesOut(m?: InboundRouteMetrics): number {
   return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
 }
 
-export function ExposuresPage() {
+function ExposuresPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";

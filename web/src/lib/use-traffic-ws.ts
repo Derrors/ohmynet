@@ -13,7 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getStoredToken } from "./http-client";
+import { getStoredToken, UNAUTHORIZED_EVENT } from "./http-client";
 import { trafficApi } from "./traffic-api";
 import type { StatsSummary, TimeRange, WSTicketResponse } from "./traffic-types";
 
@@ -23,7 +23,7 @@ export type ConnectionStatus =
   | "disconnected"
   | "error";
 
-export type SummaryField =
+type SummaryField =
   | "totals"
   | "topDomains"
   | "topIPs"
@@ -45,14 +45,14 @@ const SUMMARY_FIELD_SET = new Set<SummaryField>([
 ]);
 
 export const WS_CLOSE_UNAUTHORIZED = 4003;
-export const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
-export const WS_THROTTLE_INTERVAL_MS = 500; // <= 2 renders/sec
-export const WS_INITIAL_BACKOFF_MS = 1000;
-export const WS_MAX_BACKOFF_MS = 30_000;
-export const WS_MIN_JITTER_MS = 250;
-export const WS_STABLE_OPEN_RESET_MS = 5_000;
+const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
+const WS_THROTTLE_INTERVAL_MS = 500; // <= 2 renders/sec
+const WS_INITIAL_BACKOFF_MS = 1000;
+const WS_MAX_BACKOFF_MS = 30_000;
+const WS_MIN_JITTER_MS = 250;
+const WS_STABLE_OPEN_RESET_MS = 5_000;
 
-export interface WebSocketLike {
+interface WebSocketLike {
   readonly readyState: number;
   onopen: ((ev: Event) => void) | null;
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -71,7 +71,7 @@ interface WSServerMessage {
   timestamp?: string;
 }
 
-export interface UseTrafficWebSocketOptions {
+interface UseTrafficWebSocketOptions {
   instance?: string;
   range?: TimeRange;
   minPushIntervalMs?: number;
@@ -163,7 +163,7 @@ function normalizeSummaryFields(
   return normalized.length > 0 ? normalized : undefined;
 }
 
-export function buildTrafficWSUrl(): string {
+function buildTrafficWSUrl(): string {
   if (typeof window === "undefined") {
     return "ws://127.0.0.1:8787/api/traffic/ws";
   }
@@ -501,7 +501,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       if (onUnauthorizedRef.current) {
         onUnauthorizedRef.current();
       } else if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("ohmynet:unauthorized"));
+        window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
       }
     };
 

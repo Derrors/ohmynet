@@ -119,7 +119,7 @@ function CertStatusBadge({
   );
 }
 
-export function IngressPage() {
+function IngressPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

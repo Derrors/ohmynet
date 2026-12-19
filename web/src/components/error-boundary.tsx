@@ -12,7 +12,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
-export interface ErrorBoundaryProps {
+interface ErrorBoundaryProps {
   children: ReactNode;
   /** global 用于根应用级兜底，route 用于单页路由级隔离 */
   variant?: "global" | "route";

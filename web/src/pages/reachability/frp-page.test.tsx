@@ -20,7 +20,7 @@ import {
   type FRPVisitorDTO,
 } from "@/lib/tunnel-api";
 import { formatTunnelAPIError } from "./frp-dialog-shared";
-import { FRPPage } from "./frp-page";
+import FRPPage from "./frp-page";
 
 function mockAdminAuth() {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

@@ -69,7 +69,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export function ProxySubscriptionsPage() {
+function ProxySubscriptionsPage() {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";

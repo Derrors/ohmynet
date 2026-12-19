@@ -11,10 +11,10 @@ import { exposureApi, type ExposureDTO } from "@/lib/exposure-api";
 import { fillInboundTrendBuckets, trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { TrafficLayout } from "./traffic-layout";
-import { TrafficInboundPage } from "./traffic-inbound-page";
-import { ExposuresPage } from "@/pages/reachability/exposures-page";
+import TrafficInboundPage from "./traffic-inbound-page";
+import ExposuresPage from "@/pages/reachability/exposures-page";
 import { ExposureDetailDialog } from "@/pages/reachability/exposure-detail-dialog";
-import { FRPPage } from "@/pages/reachability/frp-page";
+import FRPPage from "@/pages/reachability/frp-page";
 
 function mockAuth(role: "admin" | "viewer" = "admin") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

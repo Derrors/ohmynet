@@ -129,7 +129,7 @@ function DeviceLinkedSubscriptionsCell({
 
 type DeviceTabKey = "confirmed" | "pending" | "ignored";
 
-export function DevicesPage() {
+function DevicesPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

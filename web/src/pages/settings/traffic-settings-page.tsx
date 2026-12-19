@@ -69,7 +69,7 @@ function faviconProviderLabel(provider: FaviconProvider): string {
   return "off";
 }
 
-export function TrafficSettingsPage() {
+function TrafficSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

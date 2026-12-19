@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/table";
 import { FRPPendingBadge } from "./frp-servers-list";
 
-export interface FRPVisitorsTabProps {
+interface FRPVisitorsTabProps {
   visitors: FRPVisitorDTO[];
   isAdmin: boolean;
   selectedServerPendingDelete: boolean;

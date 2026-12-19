@@ -49,7 +49,7 @@ import {
   AgentUnpairDialog,
 } from "./agents-dialogs";
 
-export function AgentsSettingsPage() {
+function AgentsSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

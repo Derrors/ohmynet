@@ -1,21 +1,21 @@
 import type { InboundReport } from "./agent-api";
 import { request } from "./http-client";
 
-export interface EchoResult {
+interface EchoResult {
   source: string;
   ip?: string;
   latency_ms: number;
   error?: string;
 }
 
-export interface EchoSummary {
+interface EchoSummary {
   status: "ok" | "inconsistent" | "unavailable";
   ip?: string;
   consistent: boolean;
   results?: EchoResult[];
 }
 
-export interface TUNRouteCheck {
+interface TUNRouteCheck {
   target: string;
   kind: "unicast" | "multicast";
   unbound_dev?: string;
@@ -25,7 +25,7 @@ export interface TUNRouteCheck {
   error?: string;
 }
 
-export interface IPv6AddrReport {
+interface IPv6AddrReport {
   address: string;
   prefix_len: number;
   scope: number;
@@ -38,14 +38,14 @@ export interface IPv6AddrReport {
   selected: boolean;
 }
 
-export interface ExposurePath {
+interface ExposurePath {
   path: "ipv6_direct" | "frp" | "port_forward";
   available: boolean;
   reason_code: string;
   reason: string;
 }
 
-export interface Recommendation {
+interface Recommendation {
   code: string;
   severity: "info" | "warn" | "action";
   params?: Record<string, string>;
@@ -126,7 +126,7 @@ export interface NetdiagProfile {
   error?: string;
 }
 
-export type SystemDNSStatus = "ok" | "hijacked" | "failed";
+type SystemDNSStatus = "ok" | "hijacked" | "failed";
 
 /** 统一推导系统 DNS 三态（兼容早期不含 system_status 字段的历史报告）。 */
 export function getSystemDNSStatus(
@@ -160,7 +160,7 @@ export interface NetdiagReportRecord {
   profile?: NetdiagProfile;
 }
 
-export interface NetdiagReportPage {
+interface NetdiagReportPage {
   page: number;
   per_page: number;
   total_items: number;
@@ -168,7 +168,7 @@ export interface NetdiagReportPage {
   items: NetdiagReportRecord[];
 }
 
-export interface LinkSettings {
+interface LinkSettings {
   enabled: boolean;
   proxy_url: string;
   window_rounds: number;
@@ -286,7 +286,7 @@ export interface LinkDiagnosis {
   affected_frp?: FrpServerStatus[];
 }
 
-export interface LinkStatusResponse {
+interface LinkStatusResponse {
   enabled: boolean;
   proxy_configured: boolean;
   window_rounds: number;
@@ -297,7 +297,7 @@ export interface LinkStatusResponse {
   updated_at: string;
 }
 
-export interface LinkSamplesResponse {
+interface LinkSamplesResponse {
   target: string;
   path: LinkProbePath;
   from: string;
@@ -308,7 +308,7 @@ export interface LinkSamplesResponse {
   hourly?: LinkHourlyPoint[];
 }
 
-export interface LinkRunResult {
+interface LinkRunResult {
   executed: string[];
   cached: string[];
   results: unknown[];

@@ -52,7 +52,7 @@ export interface RevealedTokenModalState {
   isRotated: boolean;
 }
 
-export interface ProxySubscriptionFormDialogProps {
+interface ProxySubscriptionFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DeviceSubscriptionDTO | null;
@@ -454,7 +454,7 @@ export function ProxySubscriptionFormDialog({
   );
 }
 
-export interface ProxySubscriptionTokenDialogProps {
+interface ProxySubscriptionTokenDialogProps {
   revealed: RevealedTokenModalState | null;
   subAccessWarning: string | null;
   onClose: () => void;
@@ -578,7 +578,7 @@ export function ProxySubscriptionTokenDialog({
   );
 }
 
-export interface ProxySubscriptionPreviewDialogProps {
+interface ProxySubscriptionPreviewDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targetName: string;

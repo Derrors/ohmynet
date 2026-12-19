@@ -69,7 +69,7 @@ const DEFAULT_SETTINGS: DiscoverySettingsDTO = {
 
 const AUTO_IFACE = "__auto__";
 
-export function DiscoverySettingsPage() {
+function DiscoverySettingsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

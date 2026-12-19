@@ -29,7 +29,7 @@ import {
 
 // ==================== Live SSE Logs Dialog ====================
 
-export interface ServerLogsDialogProps {
+interface ServerLogsDialogProps {
   server: FRPServerDTO | null;
   onClose: () => void;
 }

@@ -2,11 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   COLORS,
   getContinentColor,
-  getDomainColor,
-  getIPColor,
   getIPGradient,
   getPageNumbers,
-  ICON_COLORS,
   normalizeProxyName,
   simplifyProxyName,
 } from "./stats-utils";
@@ -21,12 +18,9 @@ import {
 describe("stats-utils", () => {
   it("exposes stable palette arrays", () => {
     expect(COLORS.length).toBeGreaterThanOrEqual(10);
-    expect(ICON_COLORS.length).toBeGreaterThanOrEqual(8);
   });
 
-  it("returns deterministic color and gradient mappings for domains and IPs", () => {
-    expect(getDomainColor("example.com")).toEqual(getDomainColor("example.com"));
-    expect(getIPColor("192.0.2.10")).toEqual(getIPColor("192.0.2.10"));
+  it("returns deterministic gradient mappings for IPs", () => {
     expect(getIPGradient("2001:db8::1")).toBe(getIPGradient("2001:db8::1"));
     expect(getIPGradient("192.0.2.10")).toMatch(/^from-/);
   });

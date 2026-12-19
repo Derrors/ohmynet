@@ -1,9 +1,9 @@
 import * as React from "react";
 
 export type Theme = "light" | "dark" | "system";
-export type ResolvedTheme = "light" | "dark";
+type ResolvedTheme = "light" | "dark";
 
-export const THEME_STORAGE_KEY = "ohmynet-theme";
+const THEME_STORAGE_KEY = "ohmynet-theme";
 
 interface ThemeContextValue {
   theme: Theme;

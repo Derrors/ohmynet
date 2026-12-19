@@ -88,7 +88,7 @@ export interface CertificateIssuePreview {
   warnings?: WarningItem[];
 }
 
-export interface CertificateDeleteResponse {
+interface CertificateDeleteResponse {
   deleted: boolean;
   used_by_ingress_routes?: string[];
   warnings?: WarningItem[];

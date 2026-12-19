@@ -43,7 +43,7 @@ export function useStableTimeRange(
   }, [timeRange?.start, timeRange?.end, options?.roundToMinute]);
 }
 
-export interface UseRollingTimeRangeOptions {
+interface UseRollingTimeRangeOptions {
   initialPreset?: Exclude<TimePreset, "custom">;
   autoRefresh?: boolean;
 }

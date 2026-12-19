@@ -7,7 +7,7 @@ export interface UserInfo {
   role: string;
 }
 
-export interface AuthResponse {
+interface AuthResponse {
   token: string;
   user: UserInfo;
 }

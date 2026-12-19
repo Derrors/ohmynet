@@ -16,7 +16,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
-export interface FRPConfirmDialogsProps {
+interface FRPConfirmDialogsProps {
   discardConfirmOpen: boolean;
   onCloseDiscard: () => void;
   onConfirmDiscard: () => void;

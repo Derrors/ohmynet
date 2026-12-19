@@ -10,7 +10,7 @@ export interface IngressSettings {
   frp_listen: string;
 }
 
-export interface IngressListenerStatus {
+interface IngressListenerStatus {
   type: "direct" | "frp";
   address: string;
   listening: boolean;
@@ -18,14 +18,14 @@ export interface IngressListenerStatus {
   error?: string;
 }
 
-export interface IngressFallbackUplinkWarning {
+interface IngressFallbackUplinkWarning {
   code: "fallback_uplink_veth" | "fallback_uplink_l2_virtual" | string;
   uplink_kind: "veth" | "macvlan" | "ipvlan" | string;
   interface?: string;
   message: string;
 }
 
-export interface IngressStatusResponse {
+interface IngressStatusResponse {
   settings: IngressSettings;
   listeners: IngressListenerStatus[];
   loaded_certs: number;

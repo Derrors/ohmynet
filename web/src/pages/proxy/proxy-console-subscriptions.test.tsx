@@ -17,11 +17,11 @@ import * as proxyApi from "@/lib/proxy-api";
 import * as proxyConsoleApi from "@/lib/proxy-console-api";
 import * as proxySubApi from "@/lib/proxy-subscription-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
-import { ProxyLayout } from "./proxy-layout";
-import { ProxyConsolePage } from "./proxy-console-page";
-import { ProxyRulesPage } from "./proxy-rules-page";
-import { ProxySubscriptionsPage } from "./proxy-subscriptions-page";
-import { ProxyTakeoverPage } from "./proxy-takeover-page";
+import ProxyLayout from "./proxy-layout";
+import ProxyConsolePage from "./proxy-console-page";
+import ProxyRulesPage from "./proxy-rules-page";
+import ProxySubscriptionsPage from "./proxy-subscriptions-page";
+import ProxyTakeoverPage from "./proxy-takeover-page";
 import { validateDeviceTemplateClient } from "./device-template-validation";
 
 function mockRole(role: "admin" | "viewer") {

@@ -6,7 +6,7 @@ import type { DeviceDTO, DeviceKind } from "./traffic-types";
 
 export const MANAGED_DEVICES_QUERY_KEY = ["devices", "managed"] as const;
 
-export interface UseManagedDevicesOptions {
+interface UseManagedDevicesOptions {
   enabled?: boolean;
   retry?: boolean | number;
   staleTime?: number;

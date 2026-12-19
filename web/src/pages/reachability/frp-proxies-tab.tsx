@@ -17,7 +17,7 @@ import {
 } from "@/components/ui/table";
 import { FRPPendingBadge } from "./frp-servers-list";
 
-export interface FRPProxiesTabProps {
+interface FRPProxiesTabProps {
   proxies: FRPProxyDTO[];
   isAdmin: boolean;
   selectedServerPendingDelete: boolean;

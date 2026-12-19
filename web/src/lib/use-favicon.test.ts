@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearFaviconMemoryCache,
-  FAVICON_FAILURE_TTL_MS,
-  FAVICON_MEMORY_MAX_ENTRIES,
   fetchFaviconDataURL,
-  getFaviconCacheStats,
 } from "./use-favicon";
+
+const FAVICON_MEMORY_MAX_ENTRIES = 200;
+const FAVICON_FAILURE_TTL_MS = 60_000;
 
 function makeImageResponse(payload: string, status = 200, contentType = "image/png") {
   const blob = new Blob([payload], { type: contentType });
@@ -45,7 +45,6 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
       const dataUrl = await fetchFaviconDataURL("faviconim", `d${i}.example.com`);
       expect(dataUrl).toMatch(/^data:image\/png;base64,/);
     }
-    expect(getFaviconCacheStats().entries).toBe(FAVICON_MEMORY_MAX_ENTRIES);
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES);
 
     // Touch d0 so d1 becomes the least recently used entry
@@ -55,7 +54,6 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
 
     // Inserting one more evicts d1 while keeping d0
     await fetchFaviconDataURL("faviconim", "overflow.example.com");
-    expect(getFaviconCacheStats().entries).toBe(FAVICON_MEMORY_MAX_ENTRIES);
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 1);
 
     // d0 is still a cache hit (no new fetch)
@@ -92,10 +90,10 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     });
 
     expect(await fetchFaviconDataURL("faviconim", "retry.example.com")).toBeNull();
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
 
     expect(await fetchFaviconDataURL("faviconim", "retry.example.com")).toBeNull();
-    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
 
     const recovered = await fetchFaviconDataURL("faviconim", "retry.example.com");
     expect(recovered).toMatch(/^data:image\/png;base64,/);
@@ -186,15 +184,14 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
       const domain = `mismatch-${mode}.example.com`;
       // 第 1 次：客户端请求 A 但服务端处于 B（409 / 响应头不符 / 200 no-store），必须丢弃且既不写正缓存也不写负缓存。
       expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
-      expect(getFaviconCacheStats().entries).toBe(0);
-      expect(getFaviconCacheStats().failureEntries).toBe(0);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
 
       // 第 2 次：服务端切回 A 后同域名再次调用，必须真正发起第 2 次 GET 并缓存展示 A 的图片。
       expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
       expect(fetchSpy).toHaveBeenCalledTimes(2);
-      expect(getFaviconCacheStats().entries).toBe(1);
-      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      // 第 3 次：命中正缓存，不再重复发起请求。
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
 
       fetchSpy.mockRestore();
     }
@@ -229,7 +226,7 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
 
       const domain = `err-mismatch-${mode}.example.com`;
       expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
-      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
       expect(fetchSpy).toHaveBeenCalledTimes(2);
       fetchSpy.mockRestore();

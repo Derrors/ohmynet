@@ -821,5 +821,3 @@ export const UnifiedRuleChainFlow = memo(
     prev.timeRange?.end === next.timeRange?.end &&
     prev.visibleRuleNames === next.visibleRuleNames,
 );
-
-export { UnifiedRuleChainFlow as RuleChainFlow };

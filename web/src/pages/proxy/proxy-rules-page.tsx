@@ -84,7 +84,7 @@ const DEFAULT_RP_DEF = JSON.stringify(
   2,
 );
 
-export function ProxyRulesPage() {
+function ProxyRulesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, refetchStatus, isAdmin } = useProxyContext();

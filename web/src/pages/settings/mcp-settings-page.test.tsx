@@ -13,7 +13,7 @@ import {
   mcpApi,
   type MCPTokenDTO,
 } from "@/lib/mcp-api";
-import { MCPSettingsPage } from "./mcp-settings-page";
+import MCPSettingsPage from "./mcp-settings-page";
 
 function mockRole(role: "admin" | "viewer") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

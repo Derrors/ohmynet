@@ -6,7 +6,7 @@ import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import * as proxySubApi from "@/lib/proxy-subscription-api";
-import { DevicesPage } from "./devices-page";
+import DevicesPage from "./devices-page";
 
 describe("DevicesPage linked subscriptions", () => {
   beforeEach(async () => {

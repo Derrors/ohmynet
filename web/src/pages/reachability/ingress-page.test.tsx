@@ -7,7 +7,7 @@ import "@/i18n";
 import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { ingressApi } from "@/lib/ingress-api";
-import { IngressPage } from "./ingress-page";
+import IngressPage from "./ingress-page";
 import { validateIngressRouteForm } from "./ingress-validation";
 
 function renderIngress() {

@@ -8,7 +8,7 @@ import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
 import * as wsModule from "@/lib/use-traffic-ws";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
-import { ProxyLayout } from "@/pages/proxy/proxy-layout";
+import ProxyLayout from "@/pages/proxy/proxy-layout";
 import { useProxyContext } from "@/pages/proxy/proxy-context";
 import { TrafficLayout } from "@/pages/traffic/traffic-layout";
 import { useTrafficContext } from "@/lib/traffic-context";

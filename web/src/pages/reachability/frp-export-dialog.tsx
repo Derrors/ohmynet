@@ -27,7 +27,7 @@ import { Switch } from "@/components/ui/switch";
 
 // ==================== Export TOML Dialog ====================
 
-export interface ExportTomlDialogProps {
+interface ExportTomlDialogProps {
   server: FRPServerDTO | null;
   onClose: () => void;
   isAdmin: boolean;

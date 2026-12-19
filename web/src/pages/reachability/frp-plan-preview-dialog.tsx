@@ -20,7 +20,7 @@ function formatFieldVal(v: unknown): string {
   }
 }
 
-export interface FRPPlanPreviewDialogProps {
+interface FRPPlanPreviewDialogProps {
   preview: FRPTunnelPlanPreview | null;
   planDrifted: boolean;
   planInvalidated?: boolean;

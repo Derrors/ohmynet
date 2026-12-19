@@ -78,7 +78,7 @@ import { Switch } from "@/components/ui/switch";
 const SECRET_KEEP = "__keep__";
 const SECRET_CLEAR = "__clear__";
 
-export function MihomoSettingsPage() {
+function MihomoSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

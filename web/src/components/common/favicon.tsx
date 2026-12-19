@@ -51,7 +51,7 @@ function getGradient(domain: string): string[] {
   return colors[Math.abs(hash) % colors.length];
 }
 
-export function DomainInitial({ domain, size = "md", className }: FaviconProps) {
+function DomainInitial({ domain, size = "md", className }: FaviconProps) {
   const cleaned = cleanFaviconDomain(domain);
   const initial = cleaned ? cleaned.charAt(0).toUpperCase() : "";
   const gradient = getGradient(cleaned || "unknown");

@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-export interface TotalsSample {
+interface TotalsSample {
   at: number;
   download: number;
   upload: number;
@@ -16,11 +16,11 @@ export interface TransferRate {
   upload: number;
 }
 
-export const RATE_WINDOW_MS = 15_000;
+const RATE_WINDOW_MS = 15_000;
 const MIN_SPAN_MS = 5_000;
 const MAX_SAMPLE_AGE_MS = 30_000;
 
-export function pushSample(
+function pushSample(
   samples: TotalsSample[],
   next: TotalsSample,
 ): TotalsSample[] {
@@ -50,7 +50,7 @@ export function pushSample(
   return [...kept, next];
 }
 
-export function computeRate(
+function computeRate(
   samples: TotalsSample[],
   now: number,
 ): TransferRate | null {
@@ -66,7 +66,7 @@ export function computeRate(
   };
 }
 
-export interface RateTrackerState {
+interface RateTrackerState {
   samples: TotalsSample[];
   windowKey: string;
   sourceKey: string;
@@ -75,7 +75,7 @@ export interface RateTrackerState {
   holds: number;
 }
 
-export interface RateTrackerInput {
+interface RateTrackerInput {
   at: number;
   download: number | undefined;
   upload: number | undefined;
@@ -84,7 +84,7 @@ export interface RateTrackerInput {
   enabled: boolean;
 }
 
-export const initialRateTrackerState: RateTrackerState = {
+const initialRateTrackerState: RateTrackerState = {
   samples: [],
   windowKey: "",
   sourceKey: "",
@@ -93,7 +93,7 @@ export const initialRateTrackerState: RateTrackerState = {
   holds: 0,
 };
 
-export function stepRateTracker(
+function stepRateTracker(
   state: RateTrackerState,
   input: RateTrackerInput,
 ): { state: RateTrackerState; rate: TransferRate | null; clear: boolean } {

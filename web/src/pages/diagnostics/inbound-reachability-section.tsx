@@ -75,7 +75,7 @@ function probeStatusBadgeClass(status: string): string {
   }
 }
 
-export interface InboundReachabilitySectionProps {
+interface InboundReachabilitySectionProps {
   inbound?: InboundReport;
   isAdmin: boolean;
   locale: string;

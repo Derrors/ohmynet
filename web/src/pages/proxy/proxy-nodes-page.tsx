@@ -88,7 +88,7 @@ const DEFAULT_MANUAL_NODE_JSON = JSON.stringify(
   2,
 );
 
-export function ProxyNodesPage() {
+function ProxyNodesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, refetchStatus, isAdmin } = useProxyContext();

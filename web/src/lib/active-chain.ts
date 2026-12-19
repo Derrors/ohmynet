@@ -11,7 +11,7 @@ import type {
   GatewayRulesResponse,
 } from "./traffic-types";
 
-export function parseSurgeRule(
+function parseSurgeRule(
   raw: string,
 ): { type: string; payload: string; policy: string } | null {
   const trimmed = raw.trim();
@@ -42,7 +42,7 @@ export function parseSurgeRule(
   return { type, payload: "", policy: unquote(parts[1]) || "DIRECT" };
 }
 
-export function parseGatewayRule(
+function parseGatewayRule(
   rule: unknown,
 ): { payload?: string; proxy: string } | null {
   if (typeof rule === "string") {

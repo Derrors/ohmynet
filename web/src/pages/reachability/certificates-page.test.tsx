@@ -8,7 +8,7 @@ import "@/i18n";
 import { ddnsApi } from "@/lib/ddns-api";
 import * as authModule from "@/lib/auth";
 import { acmeApi } from "@/lib/acme-api";
-import { CertificatesPage } from "./certificates-page";
+import CertificatesPage from "./certificates-page";
 
 function renderCertificates() {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

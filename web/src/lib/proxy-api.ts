@@ -9,21 +9,21 @@ export type ProxyGroupType =
   | "fallback"
   | "load-balance"
   | "relay";
-export type RollbackScope = "proxy_keys" | "full_file";
+type RollbackScope = "proxy_keys" | "full_file";
 
 export interface RenameRule {
   pattern: string;
   replacement: string;
 }
 
-export interface SubscriptionUserInfo {
+interface SubscriptionUserInfo {
   upload?: number;
   download?: number;
   total?: number;
   expire?: number;
 }
 
-export interface ImportCounts {
+interface ImportCounts {
   manual_nodes: number;
   sources: number;
   groups: number;
@@ -54,7 +54,7 @@ export interface InstanceProxyStatus {
   last_apply_warnings_at?: string;
 }
 
-export interface RoundTripDiffItem {
+interface RoundTripDiffItem {
   kind: string;
   path: string;
   message: string;
@@ -62,7 +62,7 @@ export interface RoundTripDiffItem {
   compiled?: string;
 }
 
-export interface RoundTripResult {
+interface RoundTripResult {
   equivalent: boolean;
   allowed_diffs?: RoundTripDiffItem[];
   disallowed_diffs?: RoundTripDiffItem[];
@@ -74,7 +74,7 @@ export interface CompileWarning {
   detail?: Record<string, unknown>;
 }
 
-export interface ImportReport {
+interface ImportReport {
   source_sha256: string;
   counts: ImportCounts;
   unreferenced_files?: string[];
@@ -88,7 +88,7 @@ export interface ImportReport {
   compile_warnings?: CompileWarning[];
 }
 
-export interface ImportRecordDTO {
+interface ImportRecordDTO {
   id: string;
   instance: string;
   imported_at: string;
@@ -153,7 +153,7 @@ export interface SourceInput {
   order?: number;
 }
 
-export interface SnapshotDTO {
+interface SnapshotDTO {
   id: string;
   source: string;
   fetched_at: string;
@@ -165,7 +165,7 @@ export interface SnapshotDTO {
   created: string;
 }
 
-export interface AutoApplyCheckResult {
+interface AutoApplyCheckResult {
   enabled: boolean;
   eligible: boolean;
   applied: boolean;
@@ -207,7 +207,7 @@ export interface ManualNodeDTO {
   updated: string;
 }
 
-export interface ManualNodeInput {
+interface ManualNodeInput {
   name: string;
   definition: ProxyNodeMap;
   order?: number;
@@ -254,7 +254,7 @@ export interface RuleProviderDTO {
   updated: string;
 }
 
-export interface RuleProviderInput {
+interface RuleProviderInput {
   name: string;
   url?: string;
   url_secret?: string;
@@ -275,19 +275,19 @@ export interface RuleDTO {
   updated: string;
 }
 
-export interface RuleInput {
+interface RuleInput {
   raw: string;
   enabled?: boolean;
   note?: string;
   order?: number;
 }
 
-export interface ManagedDirectRule {
+interface ManagedDirectRule {
   value: string;
   owned_by: string;
 }
 
-export interface RegionPreset {
+interface RegionPreset {
   code: string;
   display_name: string;
   regex: string;
@@ -305,7 +305,7 @@ export interface RuleValidationResult {
   };
 }
 
-export interface SourceDiffSummary {
+interface SourceDiffSummary {
   source_id?: string;
   source_name: string;
   filename: string;
@@ -316,7 +316,7 @@ export interface SourceDiffSummary {
   removed_nodes?: string[];
 }
 
-export interface SectionChangeSummary {
+interface SectionChangeSummary {
   sources: SourceDiffSummary[];
   groups_added?: string[];
   groups_removed?: string[];
@@ -345,7 +345,7 @@ export interface PreviewResponse {
   expires_at: string;
 }
 
-export interface ApplyResponse {
+interface ApplyResponse {
   plan_id: string;
   instance_id: string;
   mode: string;
@@ -391,7 +391,7 @@ export function switchProxyMode(
   );
 }
 
-export interface ProxyInstanceSettingsInput {
+interface ProxyInstanceSettingsInput {
   auto_apply_subscriptions?: boolean;
   speedtest_url?: string;
 }

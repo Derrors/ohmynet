@@ -96,7 +96,7 @@ function isTokenExpired(tok: MCPTokenDTO): boolean {
   return Number.isFinite(ts) && ts <= Date.now();
 }
 
-export function MCPSettingsPage() {
+function MCPSettingsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

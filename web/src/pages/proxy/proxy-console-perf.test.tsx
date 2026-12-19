@@ -15,12 +15,11 @@ import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
 import * as proxyConsoleApi from "@/lib/proxy-console-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
-import { ProxyLayout } from "./proxy-layout";
-import { ProxyConsolePage } from "./proxy-console-page";
-import {
-  LOG_BATCH_FLUSH_MS,
-  ProxyConsoleLogsPanel,
-} from "./proxy-console-logs-panel";
+import ProxyLayout from "./proxy-layout";
+import ProxyConsolePage from "./proxy-console-page";
+import { ProxyConsoleLogsPanel } from "./proxy-console-logs-panel";
+
+const LOG_BATCH_FLUSH_MS = 100;
 
 class FakeLogWebSocket {
   static OPEN = 1;

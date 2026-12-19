@@ -15,7 +15,7 @@ import type {
  * 流量工作区单条 WebSocket 协议中的独立功能槽位。
  * 每个槽位在同一时刻只能持有一组相容参数，避免后注册消费者默默覆盖先注册消费者的查询条件。
  */
-export type TrafficWsSlot =
+type TrafficWsSlot =
   | "trend"
   | "domainsPage"
   | "ipsPage"
@@ -67,7 +67,7 @@ export interface TrafficWsSubscriptionEntry {
   onMessage?: (data: StatsSummary) => void;
 }
 
-export interface TrafficWsResolution {
+interface TrafficWsResolution {
   mergedPatch: TrafficWsSubscriptionPatch;
   grantedKeys: ReadonlySet<string>;
 }
@@ -251,7 +251,7 @@ export function useTrafficContext(): TrafficContextValue {
   return ctx;
 }
 
-export interface SharedTrafficWsOptions {
+interface SharedTrafficWsOptions {
   priority?: number;
   expectedInstance?: string;
   expectedRange?: TimeRange;

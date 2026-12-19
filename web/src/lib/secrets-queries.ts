@@ -4,9 +4,9 @@ import { secretsApi } from "./secrets-api";
 /** 下拉选择框中表示“未选择/不绑定密钥”的统一哨兵值。 */
 export const SECRET_NONE = "__none__";
 
-export const SECRETS_QUERY_KEY = ["secrets"] as const;
+const SECRETS_QUERY_KEY = ["secrets"] as const;
 
-export interface SecretsQueryConfig {
+interface SecretsQueryConfig {
   enabled?: boolean;
   staleTime?: number;
 }

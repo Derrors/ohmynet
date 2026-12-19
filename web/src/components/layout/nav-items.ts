@@ -22,7 +22,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-export interface NavChildItem {
+interface NavChildItem {
   id: string;
   labelKey: string;
   to: string;

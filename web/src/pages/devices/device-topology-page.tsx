@@ -117,7 +117,7 @@ function truncateText(s: string, maxLen: number): string {
   return `${s.slice(0, maxLen - 1)}…`;
 }
 
-export function DeviceTopologyPage() {
+function DeviceTopologyPage() {
   const { t } = useTranslation();
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
 

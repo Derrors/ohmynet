@@ -112,7 +112,7 @@ function PathStatusCell({
   );
 }
 
-export function LinkDiagnosticsPage() {
+function LinkDiagnosticsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();

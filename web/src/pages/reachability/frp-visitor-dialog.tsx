@@ -38,7 +38,7 @@ import {
 
 // ==================== Visitor Form Dialog ====================
 
-export interface VisitorFormDialogProps {
+interface VisitorFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   serverId: string;

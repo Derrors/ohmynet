@@ -14,7 +14,7 @@ export interface ReconcileManualAction {
   reason: string;
 }
 
-export interface ReconcilePlanPreviewDialogProps {
+interface ReconcilePlanPreviewDialogProps {
   open: boolean;
   title: string;
   description: string;

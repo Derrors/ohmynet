@@ -41,7 +41,7 @@ import {
 
 // ==================== Proxy Form Dialog ====================
 
-export interface ProxyFormDialogProps {
+interface ProxyFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   serverId: string;

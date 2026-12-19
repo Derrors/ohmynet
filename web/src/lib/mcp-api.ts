@@ -30,7 +30,7 @@ export interface MCPTokenDTO {
   updated: string;
 }
 
-export interface CreateMCPTokenInput {
+interface CreateMCPTokenInput {
   name: string;
   categories: MCPCategory[];
   expires_at?: string;
@@ -42,7 +42,7 @@ export interface CreateMCPTokenResult {
   plaintext_token: string;
 }
 
-export interface UpdateMCPTokenInput {
+interface UpdateMCPTokenInput {
   name?: string;
   categories?: MCPCategory[];
   enabled?: boolean;

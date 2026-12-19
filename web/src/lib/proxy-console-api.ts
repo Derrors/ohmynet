@@ -25,32 +25,32 @@ export interface ConsoleProxiesResponse {
   proxies: Record<string, ConsoleProxyItem>;
 }
 
-export interface ConsoleSelectResult {
+interface ConsoleSelectResult {
   group: string;
   old: string;
   now: string;
 }
 
-export interface ConsoleDelayRequest {
+interface ConsoleDelayRequest {
   url?: string;
   timeout?: number;
 }
 
-export interface ConsoleDelayProxyResult {
+interface ConsoleDelayProxyResult {
   name: string;
   delay: number;
   url: string;
   timeout: number;
 }
 
-export interface ConsoleDelayGroupResult {
+interface ConsoleDelayGroupResult {
   group: string;
   delays: Record<string, number>;
   url: string;
   timeout: number;
 }
 
-export interface ConsoleProviderItem {
+interface ConsoleProviderItem {
   name: string;
   vehicle_type: string;
   updated_at?: string;
@@ -58,7 +58,7 @@ export interface ConsoleProviderItem {
   proxies: ConsoleProxyItem[];
 }
 
-export interface ConsoleProviderRefreshResult {
+interface ConsoleProviderRefreshResult {
   name: string;
   old_count: number;
   new_count: number;
@@ -66,7 +66,7 @@ export interface ConsoleProviderRefreshResult {
   updated_at?: string;
 }
 
-export interface ConsoleConnectionMetadata {
+interface ConsoleConnectionMetadata {
   network: string;
   type: string;
   source_ip: string;
@@ -91,7 +91,7 @@ export interface ConsoleConnectionItem {
   rule_payload?: string;
 }
 
-export interface ConsoleConnectionsSnapshot {
+interface ConsoleConnectionsSnapshot {
   instance_id: string;
   captured_at: string;
   download_total: number;
@@ -107,19 +107,7 @@ export interface ConsoleLogEntry {
   payload: string;
 }
 
-export type ConsoleLogWSMessage =
-  | {
-      type: "snapshot";
-      instance_id: string;
-      level: ConsoleLogLevel;
-      entries: ConsoleLogEntry[];
-    }
-  | {
-      type: "log";
-      entry: ConsoleLogEntry;
-    };
-
-export interface ConsoleLogTicketResponse {
+interface ConsoleLogTicketResponse {
   ticket: string;
   expires_in: number;
 }
@@ -253,7 +241,7 @@ export function issueConsoleLogTicket(
   );
 }
 
-export const CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
+const CONSOLE_WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
 
 export function buildConsoleLogsWSURL(
   instanceId: string,

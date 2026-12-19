@@ -16,7 +16,7 @@ import * as authModule from "@/lib/auth";
 import {
   clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
-  getFaviconCacheStats,
+  fetchFaviconDataURL,
   useDomainFavicon,
   useFaviconConfig,
 } from "@/lib/use-favicon";
@@ -25,7 +25,7 @@ import type {
   TrafficSettingsResponse,
   TrafficStatusResponse,
 } from "@/lib/traffic-types";
-import { TrafficSettingsPage } from "./traffic-settings-page";
+import TrafficSettingsPage from "./traffic-settings-page";
 
 function makeSettingsResponse(
   overrides: Partial<TrafficSettingsResponse> = {},
@@ -322,7 +322,11 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
       );
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(getFaviconCacheStats().entries).toBe(1);
+    // 再次读取同域名图标应直接命中内存缓存（零新增 HTTP 请求）。
+    expect(
+      await fetchFaviconDataURL("faviconim", "same-provider-save.example.com"),
+    ).toMatch(/^data:image\/png;base64,/);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
     clearFaviconMemoryCache();
   });
 

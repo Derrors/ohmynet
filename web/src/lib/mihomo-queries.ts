@@ -12,7 +12,7 @@ export const MIHOMO_INSTANCES_QUERY_KEY = ["mihomo", "instances"] as const;
 /**
  * 流量工作区与首页概览共用的已选实例本地存储键。
  */
-export const TRAFFIC_INSTANCE_STORAGE_KEY = "ohmynet-traffic-instance";
+const TRAFFIC_INSTANCE_STORAGE_KEY = "ohmynet-traffic-instance";
 
 export function getSavedTrafficInstanceId(): string {
   if (typeof window === "undefined") return "";
@@ -53,7 +53,7 @@ export function selectDefaultMihomoInstance(
   );
 }
 
-export interface MihomoInstancesQueryConfig {
+interface MihomoInstancesQueryConfig {
   enabled?: boolean;
   staleTime?: number;
 }

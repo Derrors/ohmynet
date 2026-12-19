@@ -339,17 +339,3 @@ export function getRuleIPsQueryKey(
     },
   ] as const;
 }
-
-export function getRuleChainFlowAllQueryKey(
-  instanceId?: string,
-  range?: TimeRange,
-) {
-  return [
-    "stats",
-    "rule-chain-flow-all",
-    {
-      instanceId: instanceId ?? null,
-      ...normalizeRange(range),
-    },
-  ] as const;
-}

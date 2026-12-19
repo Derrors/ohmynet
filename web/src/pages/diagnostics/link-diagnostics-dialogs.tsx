@@ -22,7 +22,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { TargetFormState } from "./link-diagnostics-helpers";
 
-export interface LinkTargetEditorDialogProps {
+interface LinkTargetEditorDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   form: TargetFormState;
@@ -290,7 +290,7 @@ export function LinkTargetEditorDialog({
   );
 }
 
-export interface LinkSettingsDialogProps {
+interface LinkSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   draftProxyUrl: string;

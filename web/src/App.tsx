@@ -214,7 +214,7 @@ function LoginRoute() {
   );
 }
 
-export function AppRoutes() {
+function AppRoutes() {
   return (
     <Routes>
       <Route path="/setup" element={<SetupRoute />} />

@@ -1,7 +1,12 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { authApi, type UserInfo } from "./auth-api";
-import { APIError, getStoredToken, setStoredToken } from "./http-client";
+import {
+  APIError,
+  getStoredToken,
+  setStoredToken,
+  UNAUTHORIZED_EVENT,
+} from "./http-client";
 
 interface AuthContextValue {
   initialized: boolean | null;
@@ -96,9 +101,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
       clearAuthCache();
     };
-    window.addEventListener("ohmynet:unauthorized", onUnauthorized);
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => {
-      window.removeEventListener("ohmynet:unauthorized", onUnauthorized);
+      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     };
   }, [clearAuthCache]);
 

@@ -12,9 +12,9 @@ import { trafficApi } from "@/lib/traffic-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { AppShell } from "./app-shell";
-import { ProxyLayout } from "@/pages/proxy/proxy-layout";
-import { ProxySubscriptionsPage } from "@/pages/proxy/proxy-subscriptions-page";
-import { DiscoverySettingsPage } from "@/pages/settings/discovery-settings-page";
+import ProxyLayout from "@/pages/proxy/proxy-layout";
+import ProxySubscriptionsPage from "@/pages/proxy/proxy-subscriptions-page";
+import DiscoverySettingsPage from "@/pages/settings/discovery-settings-page";
 
 const SAMPLE_INSTANCE: MihomoInstanceDTO = {
   id: "inst-1",

@@ -16,11 +16,8 @@ import type {
   DeviceUpdateInput,
   DomainStats,
   FaviconConfigView,
-  GatewayProvider,
-  GatewayProviderProxy,
   GatewayProvidersResponse,
   GatewayProxiesResponse,
-  GatewayRule,
   GatewayRulesResponse,
   GlobalStatsSummary,
   HourlyStats,
@@ -49,16 +46,6 @@ import type {
   TrafficTrendPoint,
   WSTicketResponse,
 } from "./traffic-types";
-
-export type {
-  TimeRange,
-  GatewayProvider,
-  GatewayProviderProxy,
-  GatewayProvidersResponse,
-  GatewayProxiesResponse,
-  GatewayRule,
-  GatewayRulesResponse,
-};
 
 const DETAIL_FETCH_LIMIT = 5000;
 const inflightGetRequests = new Map<string, Promise<unknown>>();
@@ -827,8 +814,4 @@ export function getPresetTimeRange(
     start: start.toISOString(),
     end: end.toISOString(),
   };
-}
-
-export function formatDateTimeForInput(date: Date): string {
-  return date.toISOString().slice(0, 16);
 }

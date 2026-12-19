@@ -57,7 +57,7 @@ const PROXY_TABS: ProxyTab[] = [
   { id: "rules", to: "/proxy/rules", icon: ListFilter },
 ];
 
-export function ProxyLayout() {
+function ProxyLayout() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";

@@ -2,9 +2,9 @@ import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { tunnelApi } from "./tunnel-api";
 
 export const TUNNEL_QUERY_PREFIX = ["tunnel"] as const;
-export const TUNNEL_SERVERS_QUERY_KEY = ["tunnel", "servers"] as const;
+const TUNNEL_SERVERS_QUERY_KEY = ["tunnel", "servers"] as const;
 
-export interface TunnelServersQueryConfig {
+interface TunnelServersQueryConfig {
   enabled?: boolean;
   refetchInterval?: number | false;
   staleTime?: number;

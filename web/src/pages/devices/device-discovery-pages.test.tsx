@@ -8,10 +8,10 @@ import { trafficApi } from "@/lib/traffic-api";
 import * as proxySubApi from "@/lib/proxy-subscription-api";
 import { deviceApi } from "@/lib/device-api";
 import type { DeviceDTO } from "@/lib/traffic-types";
-import { DevicesPage } from "./devices-page";
+import DevicesPage from "./devices-page";
 import { DeviceDetailDialog } from "./device-detail-dialog";
-import { DeviceTopologyPage } from "./device-topology-page";
-import { DiscoverySettingsPage } from "../settings/discovery-settings-page";
+import DeviceTopologyPage from "./device-topology-page";
+import DiscoverySettingsPage from "../settings/discovery-settings-page";
 
 function renderWithProviders(ui: React.ReactElement) {
   const qc = new QueryClient({

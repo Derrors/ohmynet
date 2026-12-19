@@ -26,7 +26,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { NONE_VAL, type WizardForm } from "./exposure-wizard-form";
 
-export interface WizardStepServiceProps {
+interface WizardStepServiceProps {
   form: WizardForm;
   setForm: React.Dispatch<React.SetStateAction<WizardForm>>;
   services: ServiceDTO[];
@@ -163,7 +163,7 @@ export function WizardStepService({
   );
 }
 
-export interface WizardStepHostnameProps {
+interface WizardStepHostnameProps {
   form: WizardForm;
   setForm: React.Dispatch<React.SetStateAction<WizardForm>>;
   providers: DNSProviderDTO[];
@@ -279,7 +279,7 @@ export function WizardStepHostname({
   );
 }
 
-export interface WizardStepStrategyProps {
+interface WizardStepStrategyProps {
   form: WizardForm;
   setForm: React.Dispatch<React.SetStateAction<WizardForm>>;
   frpServers: FRPServerDTO[];
@@ -508,7 +508,7 @@ export function WizardStepStrategy({
   );
 }
 
-export interface WizardStepTLSAccessProps {
+interface WizardStepTLSAccessProps {
   form: WizardForm;
   setForm: React.Dispatch<React.SetStateAction<WizardForm>>;
   selectedService?: ServiceDTO;

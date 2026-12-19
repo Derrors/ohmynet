@@ -190,7 +190,7 @@ export interface RuleChainFlowNode {
   rules: string[];
 }
 
-export interface RuleChainFlowLink {
+interface RuleChainFlowLink {
   source: number;
   target: number;
   rules: string[];
@@ -203,7 +203,7 @@ export interface RuleChainFlowAll {
   maxLayer: number;
 }
 
-export interface SummaryInstanceMeta {
+interface SummaryInstanceMeta {
   id: string;
   name: string;
   enabled: boolean;
@@ -270,12 +270,12 @@ export interface GlobalStatsSummary {
 
 // ---------- Gateway read-only types ----------
 
-export interface GatewayDelayHistory {
+interface GatewayDelayHistory {
   time: string;
   delay: number;
 }
 
-export interface GatewayProviderProxy {
+interface GatewayProviderProxy {
   alive: boolean;
   name: string;
   type: string;
@@ -284,7 +284,7 @@ export interface GatewayProviderProxy {
   history?: GatewayDelayHistory[];
 }
 
-export interface GatewayProvider {
+interface GatewayProvider {
   name: string;
   type: string;
   vehicleType: string;
@@ -299,7 +299,7 @@ export interface GatewayProvidersResponse {
   providers: Record<string, GatewayProvider>;
 }
 
-export interface GatewayRule {
+interface GatewayRule {
   type: string;
   payload: string;
   proxy: string;
@@ -361,7 +361,7 @@ export type GeoIPMode = "local" | "local_first" | "online";
 export type GeoIPDownloadSource = "maxmind" | "custom";
 export type FaviconProvider = "off" | "faviconim" | "google";
 
-export interface GeoIPStatus {
+interface GeoIPStatus {
   configured_mode: GeoIPMode;
   effective_mode: GeoIPMode;
   mmdb_dir: string;
@@ -423,7 +423,7 @@ export interface InstanceStatusView {
   last_flush_error?: string;
 }
 
-export interface WriterFlushMetrics {
+interface WriterFlushMetrics {
   flush_count: number;
   failed_flushes: number;
   slow_flush_count: number;
@@ -447,14 +447,14 @@ export interface TrafficStatusResponse {
 
 export type DeviceKind = "ont" | "router" | "switch" | "host" | "client";
 
-export interface DiscoveredIPDTO {
+interface DiscoveredIPDTO {
   ip: string;
   family: number; // 4 | 6
   last_seen: string;
   sources: string[];
 }
 
-export interface DeviceIPConflictDTO {
+interface DeviceIPConflictDTO {
   ip: string;
   manual_device_id: string;
   manual_device_name: string;
@@ -462,9 +462,9 @@ export interface DeviceIPConflictDTO {
   discovered_mac?: string;
 }
 
-export type ONTAccountType = "user" | "admin";
+type ONTAccountType = "user" | "admin";
 
-export interface DeviceAdapterConfigView {
+interface DeviceAdapterConfigView {
   adapter: string;
   address: string;
   username: string;
@@ -586,13 +586,13 @@ export interface InboundRouteMetrics {
   ws_bytes_out: number;
 }
 
-export interface InboundTunnelMetrics {
+interface InboundTunnelMetrics {
   conns: number;
   bytes_in: number;
   bytes_out: number;
 }
 
-export interface InboundRouteSummary extends InboundRouteMetrics {
+interface InboundRouteSummary extends InboundRouteMetrics {
   by_listener: Record<string, InboundRouteMetrics>;
   unmatched: InboundRouteMetrics;
 }
@@ -608,11 +608,11 @@ export interface InboundSummaryResponse {
   overlap_note: string;
 }
 
-export interface InboundRouteTrendPoint extends InboundRouteMetrics {
+interface InboundRouteTrendPoint extends InboundRouteMetrics {
   time: string;
 }
 
-export interface InboundTunnelTrendPoint extends InboundTunnelMetrics {
+interface InboundTunnelTrendPoint extends InboundTunnelMetrics {
   time: string;
 }
 
@@ -627,7 +627,7 @@ export interface InboundTrendResponse {
   tunnel_points: InboundTunnelTrendPoint[];
 }
 
-export interface InboundRouteItem extends InboundRouteMetrics {
+interface InboundRouteItem extends InboundRouteMetrics {
   route_id: string;
   exposure_id?: string;
   listener_type: string;

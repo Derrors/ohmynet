@@ -1,9 +1,9 @@
 import { queryOptions } from "@tanstack/react-query";
 import { systemApi } from "./system-api";
 
-export const HEALTH_QUERY_KEY = ["health"] as const;
+const HEALTH_QUERY_KEY = ["health"] as const;
 
-export interface HealthQueryConfig {
+interface HealthQueryConfig {
   enabled?: boolean;
   refetchInterval?: number | false;
   retry?: number | boolean;

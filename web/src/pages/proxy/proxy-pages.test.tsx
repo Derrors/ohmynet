@@ -13,12 +13,12 @@ import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
-import { ProxyLayout } from "./proxy-layout";
-import { ProxyTakeoverPage } from "./proxy-takeover-page";
-import { ProxySourcesPage } from "./proxy-sources-page";
-import { ProxyNodesPage } from "./proxy-nodes-page";
-import { ProxyGroupsPage } from "./proxy-groups-page";
-import { ProxyRulesPage } from "./proxy-rules-page";
+import ProxyLayout from "./proxy-layout";
+import ProxyTakeoverPage from "./proxy-takeover-page";
+import ProxySourcesPage from "./proxy-sources-page";
+import ProxyNodesPage from "./proxy-nodes-page";
+import ProxyGroupsPage from "./proxy-groups-page";
+import ProxyRulesPage from "./proxy-rules-page";
 
 function mockRole(role: "admin" | "viewer") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({

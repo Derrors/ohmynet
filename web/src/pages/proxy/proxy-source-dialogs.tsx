@@ -112,7 +112,7 @@ function sourceToForm(s: SourceDTO): SourceFormState {
   };
 }
 
-export interface ProxySourceFormDialogProps {
+interface ProxySourceFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   instanceId: string;
@@ -610,7 +610,7 @@ export function ProxySourceFormDialog({
   );
 }
 
-export interface ProxySourceSnapshotsDialogProps {
+interface ProxySourceSnapshotsDialogProps {
   target: SourceDTO | null;
   onClose: () => void;
 }
