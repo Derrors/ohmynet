@@ -11,11 +11,11 @@ import {
   type ManualAction,
   type PlanPreview,
   type RecordDraft,
-} from "@/lib/ddns-api";
+} from "@/lib/api/ddns-api";
 import { APIError } from "@/lib/http-client";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
 import { cn } from "@/lib/utils";
 import type { DDNSTab } from "./ddns-helpers";
 import {

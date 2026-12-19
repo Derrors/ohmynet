@@ -19,7 +19,7 @@ import {
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
 import {
   ingressApi,
   type IngressAccessMode,
@@ -27,7 +27,7 @@ import {
   type IngressRouteDTO,
   type IngressRouteInput,
   type IngressSettings,
-} from "@/lib/ingress-api";
+} from "@/lib/api/ingress-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

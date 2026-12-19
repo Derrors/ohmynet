@@ -1,4 +1,4 @@
-import { request } from "./http-client";
+import { request } from "../http-client";
 
 interface HealthResponse {
   code: number;

@@ -4,7 +4,7 @@ import type {
   LinkPathStatus,
   LinkTargetKind,
   LinkTargetRegion,
-} from "@/lib/netdiag-api";
+} from "@/lib/api/netdiag-api";
 
 export type TimeRangeKey = "1h" | "24h" | "7d" | "30d";
 

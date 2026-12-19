@@ -7,7 +7,7 @@ import React from "react";
 import { Globe } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Favicon } from "@/components/common/favicon";
-import type { DomainStats } from "@/lib/traffic-types";
+import type { DomainStats } from "@/lib/api/traffic-types";
 import { SimpleTopListCard } from "./simple-top-list-card";
 
 interface TopDomainsSimpleProps {

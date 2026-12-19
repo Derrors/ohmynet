@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { authApi, type UserInfo } from "./auth-api";
+import { authApi, type UserInfo } from "./api/auth-api";
 import {
   APIError,
   getStoredToken,

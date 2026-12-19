@@ -16,23 +16,23 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { getSystemDNSStatus, netdiagApi } from "@/lib/netdiag-api";
-import { systemApi } from "@/lib/system-api";
+import { getSystemDNSStatus, netdiagApi } from "@/lib/api/netdiag-api";
+import { systemApi } from "@/lib/api/system-api";
 import { useAuth } from "@/lib/auth";
-import { exposureApi } from "@/lib/exposure-api";
-import { healthQueryOptions } from "@/lib/health-queries";
-import { acmeApi } from "@/lib/acme-api";
+import { exposureApi } from "@/lib/api/exposure-api";
+import { healthQueryOptions } from "@/lib/queries/health-queries";
+import { acmeApi } from "@/lib/api/acme-api";
 import {
   getSavedTrafficInstanceId,
   mihomoInstancesQueryOptions,
   selectDefaultMihomoInstance,
-} from "@/lib/mihomo-queries";
-import { trafficApi } from "@/lib/traffic-api";
-import { tunnelServersQueryOptions } from "@/lib/tunnel-queries";
-import { useManagedDevices } from "@/lib/use-devices";
+} from "@/lib/queries/mihomo-queries";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { tunnelServersQueryOptions } from "@/lib/queries/tunnel-queries";
+import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { getSummaryQueryKey } from "@/lib/stats-query-keys";
-import type { DeviceDTO } from "@/lib/traffic-types";
+import { getSummaryQueryKey } from "@/lib/queries/stats-query-keys";
+import type { DeviceDTO } from "@/lib/api/traffic-types";
 import {
   formatBytes,
   formatNumber,

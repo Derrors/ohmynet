@@ -4,7 +4,7 @@ import type {
   FRPServerDTO,
   FRPServerSnapshotSummary,
   FRPVisitorDTO,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import {
   AlertDialog,
   AlertDialogAction,

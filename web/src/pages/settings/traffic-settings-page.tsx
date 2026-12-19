@@ -17,12 +17,12 @@ import {
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { SECRET_NONE, secretsQueryOptions } from "@/lib/secrets-queries";
-import { trafficApi } from "@/lib/traffic-api";
+import { SECRET_NONE, secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   FAVICON_CONFIG_QUERY_KEY,
   syncFaviconConfigFromSettings,
-} from "@/lib/use-favicon";
+} from "@/lib/hooks/use-favicon";
 import { formatTimestamp } from "@/lib/utils";
 import type {
   FaviconProvider,
@@ -30,7 +30,7 @@ import type {
   GeoIPMode,
   TrafficSettings,
   TrafficSettingsResponse,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

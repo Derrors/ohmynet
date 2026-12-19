@@ -1,4 +1,4 @@
-import { request } from "./http-client";
+import { request } from "../http-client";
 
 export interface UserInfo {
   id: string;

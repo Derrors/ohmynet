@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { ConnectionStatus } from "@/lib/use-traffic-ws";
+import type { ConnectionStatus } from "@/lib/hooks/use-traffic-ws";
 import { isSameTimeRange } from "@/lib/hooks/use-stable-time-range";
 import type {
   CountryStats,
@@ -9,7 +9,7 @@ import type {
   StatsSummary,
   TimePreset,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 /**
  * 流量工作区单条 WebSocket 协议中的独立功能槽位。

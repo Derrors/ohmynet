@@ -1,5 +1,5 @@
-import { request as tunnelRequest } from "./http-client";
-import type { WarningItem } from "./reconcile-warnings";
+import { request as tunnelRequest } from "../http-client";
+import type { WarningItem } from "../reconcile-warnings";
 
 interface DisabledFeatureInfo {
   name: string;

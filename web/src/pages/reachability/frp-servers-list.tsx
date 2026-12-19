@@ -17,7 +17,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
-import type { FRPPendingAction, FRPServerDTO } from "@/lib/tunnel-api";
+import type { FRPPendingAction, FRPServerDTO } from "@/lib/api/tunnel-api";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

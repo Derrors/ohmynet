@@ -1,4 +1,4 @@
-import type { FRPSAllowPort } from "@/lib/agent-api";
+import type { FRPSAllowPort } from "@/lib/api/agent-api";
 import { formatBytes } from "@/lib/utils";
 
 export const LOG_LEVELS = ["trace", "debug", "info", "warn", "error"] as const;

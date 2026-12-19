@@ -3,23 +3,23 @@ import { act, cleanup, render, renderHook, waitFor } from "@testing-library/reac
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import "@/i18n";
-import { netdiagApi } from "@/lib/netdiag-api";
-import { systemApi } from "@/lib/system-api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
+import { systemApi } from "@/lib/api/system-api";
 import * as authModule from "@/lib/auth";
-import { exposureApi } from "@/lib/exposure-api";
-import { acmeApi } from "@/lib/acme-api";
+import { exposureApi } from "@/lib/api/exposure-api";
+import { acmeApi } from "@/lib/api/acme-api";
 import {
   saveTrafficInstanceId,
   selectDefaultMihomoInstance,
-} from "@/lib/mihomo-queries";
+} from "@/lib/queries/mihomo-queries";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { getSummaryQueryKey } from "@/lib/stats-query-keys";
-import { trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
-import * as wsModule from "@/lib/use-traffic-ws";
+import { getSummaryQueryKey } from "@/lib/queries/stats-query-keys";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
+import * as wsModule from "@/lib/hooks/use-traffic-ws";
 import { OverviewPage } from "./overview-page";
 import { TrafficLayout } from "./traffic/traffic-layout";
-import type { MihomoInstanceDTO, StatsSummary } from "@/lib/traffic-types";
+import type { MihomoInstanceDTO, StatsSummary } from "@/lib/api/traffic-types";
 
 const INST_DISABLED: MihomoInstanceDTO = {
   id: "inst-disabled",

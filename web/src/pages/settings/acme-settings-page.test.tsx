@@ -10,7 +10,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import { APIError } from "@/lib/http-client";
-import { acmeApi, type ACMEAccountDTO } from "@/lib/acme-api";
+import { acmeApi, type ACMEAccountDTO } from "@/lib/api/acme-api";
 import * as authModule from "@/lib/auth";
 import ACMESettingsPage from "./acme-settings-page";
 

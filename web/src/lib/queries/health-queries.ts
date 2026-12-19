@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { systemApi } from "./system-api";
+import { systemApi } from "../api/system-api";
 
 const HEALTH_QUERY_KEY = ["health"] as const;
 

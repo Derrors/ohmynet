@@ -10,14 +10,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { secretsApi, type SecretMetadata } from "@/lib/secrets-api";
+import { secretsApi, type SecretMetadata } from "@/lib/api/secrets-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { healthQueryOptions } from "@/lib/health-queries";
+import { healthQueryOptions } from "@/lib/queries/health-queries";
 import {
   invalidateSecretsQuery,
   secretsQueryOptions,
-} from "@/lib/secrets-queries";
+} from "@/lib/queries/secrets-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

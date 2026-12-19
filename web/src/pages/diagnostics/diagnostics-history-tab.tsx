@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
-import { netdiagApi, type NetdiagReportRecord } from "@/lib/netdiag-api";
+import { netdiagApi, type NetdiagReportRecord } from "@/lib/api/netdiag-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

@@ -21,8 +21,8 @@ import {
   deviceApi,
   type DiscoverySettingsDTO,
   type OrphanPortMappingScanResultDTO,
-} from "@/lib/device-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
+} from "@/lib/api/device-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
 import {
   AlertDialog,
   AlertDialogAction,

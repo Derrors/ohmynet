@@ -8,7 +8,7 @@ import {
   Loader2,
   Play,
 } from "lucide-react";
-import type { PreviewResponse } from "@/lib/proxy-api";
+import type { PreviewResponse } from "@/lib/api/proxy-api";
 import {
   formatReconcileWarning,
   type WarningItem,

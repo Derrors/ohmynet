@@ -23,8 +23,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { getPresetTimeRange } from "@/lib/traffic-api";
-import type { TimePreset, TimeRange } from "@/lib/traffic-types";
+import { getPresetTimeRange } from "@/lib/api/traffic-api";
+import type { TimePreset, TimeRange } from "@/lib/api/traffic-types";
 
 interface TimeRangePickerProps {
   value: TimeRange;

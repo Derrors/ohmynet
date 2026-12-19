@@ -15,7 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { systemApi } from "@/lib/system-api";
+import { systemApi } from "@/lib/api/system-api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -26,7 +26,7 @@ import {
   type CreateMCPTokenResult,
   type MCPCategory,
   type MCPTokenDTO,
-} from "@/lib/mcp-api";
+} from "@/lib/api/mcp-api";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

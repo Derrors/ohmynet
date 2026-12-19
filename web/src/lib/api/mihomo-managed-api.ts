@@ -1,8 +1,8 @@
-import { request } from "./http-client";
+import { request } from "../http-client";
 import type {
   ReconcileExecutionResult,
   WarningItem,
-} from "./reconcile-warnings";
+} from "../reconcile-warnings";
 
 // ---------- Mihomo 托管配置类型 ----------
 

@@ -12,7 +12,7 @@ import {
   ShieldAlert,
   Terminal,
 } from "lucide-react";
-import { systemApi, type UpdateStatus } from "@/lib/system-api";
+import { systemApi, type UpdateStatus } from "@/lib/api/system-api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatTimestamp as formatSharedTimestamp } from "@/lib/utils";

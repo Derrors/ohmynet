@@ -6,7 +6,7 @@ import type { ReconcileManualAction } from "@/components/reachability/plan-previ
 import type {
   FRPTunnelManualAction,
   FRPTunnelPlanStepResult,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 
 export const AGENT_NONE = "__none__";
 

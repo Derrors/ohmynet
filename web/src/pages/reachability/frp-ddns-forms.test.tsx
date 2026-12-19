@@ -10,16 +10,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
-import { tunnelApi, type FRPServerDTO } from "@/lib/tunnel-api";
+import { tunnelApi, type FRPServerDTO } from "@/lib/api/tunnel-api";
 import {
   ddnsApi,
   type DNSProviderDTO,
   type IPSourceDTO,
   type PlanPreview,
-} from "@/lib/ddns-api";
-import { secretsApi } from "@/lib/secrets-api";
-import { agentApi } from "@/lib/agent-api";
-import { trafficApi } from "@/lib/traffic-api";
+} from "@/lib/api/ddns-api";
+import { secretsApi } from "@/lib/api/secrets-api";
+import { agentApi } from "@/lib/api/agent-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { ServerFormDialog } from "./frp-server-dialog";
 import { ProxyFormDialog } from "./frp-proxy-dialog";
 import FRPPage from "./frp-page";

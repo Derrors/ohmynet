@@ -1,6 +1,6 @@
 import { queryOptions } from "@tanstack/react-query";
-import { trafficApi } from "./traffic-api";
-import type { MihomoInstanceDTO } from "./traffic-types";
+import { trafficApi } from "../api/traffic-api";
+import type { MihomoInstanceDTO } from "../api/traffic-types";
 
 /**
  * mihomo 实例列表的唯一规范 React Query 键。

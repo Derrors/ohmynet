@@ -30,12 +30,12 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatApiError } from "@/lib/format-api-error";
-import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/api/traffic-api";
 import type {
   InboundGranularity,
   InboundRouteMetrics,
   InboundWindowPreset,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import {
   InboundMetricBox,

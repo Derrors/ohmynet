@@ -27,9 +27,9 @@ import {
   type DeviceSubscriptionDTO,
   type DeviceSubscriptionInput,
   type DeviceSubscriptionPreviewResponse,
-} from "@/lib/proxy-subscription-api";
+} from "@/lib/api/proxy-subscription-api";
 import { formatApiError } from "@/lib/format-api-error";
-import { useManagedDevices } from "@/lib/use-devices";
+import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { formatTimestamp } from "@/lib/utils";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { DEFAULT_FORBIDDEN_TEMPLATE_KEYS } from "./device-template-validation";

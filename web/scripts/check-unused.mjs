@@ -25,19 +25,19 @@ const defaultWebRoot = path.resolve(__dirname, "..");
  */
 export const UNUSED_EXPORT_WHITELIST = new Map([
   [
-    "src/lib/use-favicon.ts::clearFaviconMemoryCache",
+    "src/lib/hooks/use-favicon.ts::clearFaviconMemoryCache",
     "测试隔离钩子：重置模块级 LRU 正/负缓存与配置代次，避免用例间共享内存缓存状态",
   ],
   [
-    "src/lib/use-favicon.ts::fetchFaviconDataURL",
+    "src/lib/hooks/use-favicon.ts::fetchFaviconDataURL",
     "缓存引擎单测入口：直接验证 200 条 LRU 淘汰、60s 失败 TTL、429/5xx 不缓存与 409/响应头不匹配丢弃",
   ],
   [
-    "src/lib/use-favicon.ts::useFaviconConfig",
+    "src/lib/hooks/use-favicon.ts::useFaviconConfig",
     "只读配置轮询单测入口：在测试探针中观察 cache_clear_pending 轮询与收敛状态",
   ],
   [
-    "src/lib/use-traffic-ws.ts::computeReconnectDelayMs",
+    "src/lib/hooks/use-traffic-ws.ts::computeReconnectDelayMs",
     "退避算法单测入口：注入确定性 RNG 校验满抖动指数退避边界与上限",
   ],
 ]);

@@ -13,9 +13,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getStoredToken, UNAUTHORIZED_EVENT } from "./http-client";
-import { trafficApi } from "./traffic-api";
-import type { StatsSummary, TimeRange, WSTicketResponse } from "./traffic-types";
+import { getStoredToken, UNAUTHORIZED_EVENT } from "../http-client";
+import { trafficApi } from "../api/traffic-api";
+import type { StatsSummary, TimeRange, WSTicketResponse } from "../api/traffic-types";
 
 export type ConnectionStatus =
   | "connecting"

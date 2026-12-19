@@ -14,8 +14,8 @@ import {
   Terminal,
 } from "lucide-react";
 import { formatApiError } from "@/lib/format-api-error";
-import { updateProxyInstanceSettings } from "@/lib/proxy-api";
-import { getConsoleProxies } from "@/lib/proxy-console-api";
+import { updateProxyInstanceSettings } from "@/lib/api/proxy-api";
+import { getConsoleProxies } from "@/lib/api/proxy-console-api";
 import { useProxyContext } from "./proxy-context";
 import { ProxyConsoleGroupsPanel } from "./proxy-console-groups-panel";
 import { ProxyConsoleProvidersPanel } from "./proxy-console-providers-panel";

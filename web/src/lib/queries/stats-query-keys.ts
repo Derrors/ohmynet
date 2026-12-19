@@ -4,7 +4,7 @@
  * Adapted: uses string instanceId instead of numeric backendId.
  */
 
-import type { TimeRange } from "./traffic-types";
+import type { TimeRange } from "../api/traffic-types";
 
 type PaginatedQueryParams = {
   offset?: number;

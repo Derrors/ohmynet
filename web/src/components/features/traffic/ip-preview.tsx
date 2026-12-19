@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { useCountryName } from "@/lib/i18n-country";
-import { normalizeGeoIP, type DeviceDTO, type GeoIPInfo } from "@/lib/traffic-types";
+import { normalizeGeoIP, type DeviceDTO, type GeoIPInfo } from "@/lib/api/traffic-types";
 
 interface IPPreviewProps {
   ip?: string | null;

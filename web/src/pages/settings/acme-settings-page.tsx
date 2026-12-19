@@ -10,7 +10,7 @@ import {
   type ACMEAccountDTO,
   type ACMEAccountInput,
   type ACMECAType,
-} from "@/lib/acme-api";
+} from "@/lib/api/acme-api";
 import { formatTimestamp } from "@/lib/utils";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";

@@ -3,13 +3,13 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { netdiagApi } from "@/lib/netdiag-api";
-import { systemApi } from "@/lib/system-api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
+import { systemApi } from "@/lib/api/system-api";
 import * as authModule from "@/lib/auth";
-import { exposureApi } from "@/lib/exposure-api";
-import { acmeApi } from "@/lib/acme-api";
-import { trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { exposureApi } from "@/lib/api/exposure-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import { OverviewPage } from "./overview-page";
 
 function mockRole(role: "admin" | "viewer") {

@@ -12,7 +12,7 @@ import {
   tunnelApi,
   type FRPImportConflictMode,
   type FRPImportPreviewResponse,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

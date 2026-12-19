@@ -5,7 +5,7 @@ import {
   type ReconcileManualAction,
 } from "@/components/reachability/plan-preview-dialog";
 import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
-import type { FRPTunnelPlanPreview } from "@/lib/tunnel-api";
+import type { FRPTunnelPlanPreview } from "@/lib/api/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 

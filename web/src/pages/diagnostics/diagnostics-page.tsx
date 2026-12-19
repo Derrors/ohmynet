@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Activity, History, Loader2, Play, Settings2 } from "lucide-react";
 import { APIError } from "@/lib/http-client";
-import { netdiagApi, type NetdiagReportRecord } from "@/lib/netdiag-api";
+import { netdiagApi, type NetdiagReportRecord } from "@/lib/api/netdiag-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";

@@ -22,12 +22,12 @@ import {
   exposureApi,
   type ExposureDTO,
   type OrphanPlanPreviewDTO,
-} from "@/lib/exposure-api";
-import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
+} from "@/lib/api/exposure-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/api/traffic-api";
 import type {
   InboundExposureItem,
   InboundRouteMetrics,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

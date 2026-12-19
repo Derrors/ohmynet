@@ -25,7 +25,7 @@ import {
   updateProxyManualNode,
   type ManualNodeDTO,
   type ProxyNodeMap,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
 import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {

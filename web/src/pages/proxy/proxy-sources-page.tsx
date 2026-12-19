@@ -19,7 +19,7 @@ import {
   refreshProxySource,
   type RefreshResult,
   type SourceDTO,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatReconcileWarning, type WarningItem } from "@/lib/reconcile-warnings";
 import { formatBytes } from "@/lib/utils";

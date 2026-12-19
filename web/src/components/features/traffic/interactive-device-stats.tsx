@@ -49,14 +49,14 @@ import {
   normalizeIP,
   resolveDeviceByIP,
 } from "@/lib/device-ip";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getDeviceDomainsQueryKey,
   getDeviceIPsQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import { COLORS, type PageSize } from "@/lib/stats-utils";
 import type {
   DeviceDTO,
@@ -64,7 +64,7 @@ import type {
   DeviceStats,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface InteractiveDeviceStatsProps {
   data: DeviceStats[];

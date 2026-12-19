@@ -1,4 +1,4 @@
-import { request } from "./http-client";
+import { request } from "../http-client";
 
 // ---------- Ingress 反向代理类型 ----------
 

@@ -11,14 +11,14 @@ import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
 import { APIError } from "@/lib/http-client";
-import { secretsApi } from "@/lib/secrets-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
 import {
   tunnelApi,
   type FRPProxyDTO,
   type FRPServerDTO,
   type FRPVisitorDTO,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { formatTunnelAPIError } from "./frp-dialog-shared";
 import FRPPage from "./frp-page";
 

@@ -10,8 +10,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import { APIError } from "@/lib/http-client";
-import { secretsApi } from "@/lib/secrets-api";
-import { agentApi, type AgentDTO } from "@/lib/agent-api";
+import { secretsApi } from "@/lib/api/secrets-api";
+import { agentApi, type AgentDTO } from "@/lib/api/agent-api";
 import * as authModule from "@/lib/auth";
 import AgentsSettingsPage from "./agents-settings-page";
 

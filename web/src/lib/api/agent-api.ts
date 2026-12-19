@@ -1,4 +1,4 @@
-import { request as agentRequest } from "./http-client";
+import { request as agentRequest } from "../http-client";
 
 interface AgentPublicIPInfo {
   ipv4?: string[];

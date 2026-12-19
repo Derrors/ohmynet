@@ -25,7 +25,7 @@ import {
   type GroupDTO,
   type GroupInput,
   type ProxyGroupType,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {

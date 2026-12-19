@@ -9,7 +9,7 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { ErrorBoundary } from "@/components/error-boundary";
-import { healthQueryOptions } from "@/lib/health-queries";
+import { healthQueryOptions } from "@/lib/queries/health-queries";
 import { useAuth } from "@/lib/auth";
 import { Navigation } from "./navigation";
 import { type HealthStatus } from "./nav-items";

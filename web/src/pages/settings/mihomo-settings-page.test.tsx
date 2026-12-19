@@ -3,10 +3,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { secretsApi } from "@/lib/secrets-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import MihomoSettingsPage from "./mihomo-settings-page";
 
 describe("MihomoSettingsPage controller_url_needs_resave notice", () => {

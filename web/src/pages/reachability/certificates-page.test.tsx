@@ -5,9 +5,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import "@/i18n";
-import { ddnsApi } from "@/lib/ddns-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
 import * as authModule from "@/lib/auth";
-import { acmeApi } from "@/lib/acme-api";
+import { acmeApi } from "@/lib/api/acme-api";
 import CertificatesPage from "./certificates-page";
 
 function renderCertificates() {

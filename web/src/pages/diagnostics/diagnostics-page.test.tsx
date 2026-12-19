@@ -2,9 +2,9 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { authApi } from "@/lib/auth-api";
+import { authApi } from "@/lib/api/auth-api";
 import { APIError } from "@/lib/http-client";
-import { netdiagApi } from "@/lib/netdiag-api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
 import { AuthProvider } from "@/lib/auth";
 import { DiagnosticsPage } from "./diagnostics-page";
 

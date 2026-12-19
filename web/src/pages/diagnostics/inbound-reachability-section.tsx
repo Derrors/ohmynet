@@ -19,8 +19,8 @@ import {
   type CandidatePortResult,
   type CandidatePortsReport,
   type InboundReport,
-} from "@/lib/agent-api";
-import { agentsQueryOptions } from "@/lib/agent-queries";
+} from "@/lib/api/agent-api";
+import { agentsQueryOptions } from "@/lib/queries/agent-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

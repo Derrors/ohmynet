@@ -5,17 +5,17 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { ddnsApi } from "@/lib/ddns-api";
-import { secretsApi } from "@/lib/secrets-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { acmeApi } from "@/lib/acme-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import {
   exposureApi,
   type ExposureDTO,
   type PlanPreviewDTO,
   type ServiceDTO,
-} from "@/lib/exposure-api";
+} from "@/lib/api/exposure-api";
 import ExposuresPage from "./exposures-page";
 import { ExposurePlanPanel } from "./exposure-plan-panel";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";

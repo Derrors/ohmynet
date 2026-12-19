@@ -4,7 +4,7 @@ import type {
   ExposureStrategy,
   ExposureTLSMode,
   ServiceDTO,
-} from "@/lib/exposure-api";
+} from "@/lib/api/exposure-api";
 
 export interface WizardForm {
   service: string;

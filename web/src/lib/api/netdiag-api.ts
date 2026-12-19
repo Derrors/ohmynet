@@ -1,5 +1,5 @@
 import type { InboundReport } from "./agent-api";
-import { request } from "./http-client";
+import { request } from "../http-client";
 
 interface EchoResult {
   source: string;

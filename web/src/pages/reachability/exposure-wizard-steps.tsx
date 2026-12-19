@@ -2,17 +2,17 @@ import type * as React from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, ExternalLink, Loader2, Plus } from "lucide-react";
-import type { ACMEAccountDTO } from "@/lib/acme-api";
-import type { DNSProviderDTO, IPSourceDTO } from "@/lib/ddns-api";
+import type { ACMEAccountDTO } from "@/lib/api/acme-api";
+import type { DNSProviderDTO, IPSourceDTO } from "@/lib/api/ddns-api";
 import type {
   ExposureAccessMode,
   ExposureStrategy,
   ExposureTLSMode,
   PortForwardAvailabilityDTO,
   ServiceDTO,
-} from "@/lib/exposure-api";
-import type { SecretMetadata } from "@/lib/secrets-api";
-import type { FRPServerDTO } from "@/lib/tunnel-api";
+} from "@/lib/api/exposure-api";
+import type { SecretMetadata } from "@/lib/api/secrets-api";
+import type { FRPServerDTO } from "@/lib/api/tunnel-api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";

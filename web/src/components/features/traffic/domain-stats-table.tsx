@@ -23,20 +23,20 @@ import {
   downloadTextFile,
   getDomainsExportFilename,
 } from "@/lib/download-text-file";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useStatsTableState } from "@/lib/hooks/use-stats-table-state";
-import { keepPreviousByIdentity } from "@/lib/query-placeholder";
+import { keepPreviousByIdentity } from "@/lib/queries/query-placeholder";
 import {
   getDomainIPDetailsQueryKey,
   getDomainProxyStatsQueryKey,
-} from "@/lib/stats-query-keys";
+} from "@/lib/queries/stats-query-keys";
 import type {
   DomainSortKey,
   PageSize,
   SortOrder,
 } from "@/lib/stats-utils";
-import type { DeviceDTO, DomainStats, TimeRange } from "@/lib/traffic-types";
+import type { DeviceDTO, DomainStats, TimeRange } from "@/lib/api/traffic-types";
 
 const DETAIL_QUERY_STALE_MS = 30_000;
 

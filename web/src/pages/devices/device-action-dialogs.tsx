@@ -7,7 +7,7 @@ import type {
   DeviceDTO,
   DeviceKind,
   DeviceUpdateInput,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

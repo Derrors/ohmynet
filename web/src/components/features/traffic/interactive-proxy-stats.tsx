@@ -32,15 +32,15 @@ import {
 import { DomainStatsTable } from "./domain-stats-table";
 import { IPStatsTable } from "./ip-stats-table";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getProxiesQueryKey,
   getProxyDomainsQueryKey,
   getProxyIPsQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import {
   COLORS,
   normalizeProxyName,
@@ -53,7 +53,7 @@ import type {
   ProxyStats,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface InteractiveProxyStatsProps {
   data?: ProxyStats[];

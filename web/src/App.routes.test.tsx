@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import i18n from "@/i18n";
 import { APIError, setStoredToken } from "@/lib/http-client";
-import { authApi } from "@/lib/auth-api";
-import { acmeApi } from "@/lib/acme-api";
-import { systemApi } from "@/lib/system-api";
-import { exposureApi } from "@/lib/exposure-api";
-import { tunnelApi } from "@/lib/tunnel-api";
-import { netdiagApi } from "@/lib/netdiag-api";
-import { trafficApi } from "@/lib/traffic-api";
-import * as proxyApi from "@/lib/proxy-api";
-import * as proxySubApi from "@/lib/proxy-subscription-api";
+import { authApi } from "@/lib/api/auth-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { systemApi } from "@/lib/api/system-api";
+import { exposureApi } from "@/lib/api/exposure-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import * as proxyApi from "@/lib/api/proxy-api";
+import * as proxySubApi from "@/lib/api/proxy-subscription-api";
 import App from "./App";
 
 function stubSharedBackgroundApis() {

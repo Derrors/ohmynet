@@ -30,7 +30,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatApiError } from "@/lib/format-api-error";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
@@ -38,12 +38,12 @@ import {
   resolveActiveChains,
   type ActiveChainInfo,
 } from "@/lib/active-chain";
-import { QUERY_CONFIG } from "@/lib/query-config";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import type {
   RuleChainFlowAll,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import {
   alignExitNodes,
   areChainFlowDataEqual,

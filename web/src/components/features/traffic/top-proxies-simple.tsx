@@ -7,7 +7,7 @@ import React from "react";
 import { Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { simplifyProxyName } from "@/lib/stats-utils";
-import type { ProxyStats } from "@/lib/traffic-types";
+import type { ProxyStats } from "@/lib/api/traffic-types";
 import { SimpleTopListCard } from "./simple-top-list-card";
 
 interface TopProxiesSimpleProps {

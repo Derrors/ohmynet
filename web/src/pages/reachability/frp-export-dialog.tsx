@@ -12,7 +12,7 @@ import { formatApiError } from "@/lib/format-api-error";
 import {
   tunnelApi,
   type FRPServerDTO,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,

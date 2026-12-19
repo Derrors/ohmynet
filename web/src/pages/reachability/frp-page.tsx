@@ -15,14 +15,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { APIError } from "@/lib/http-client";
-import { agentsQueryOptions } from "@/lib/agent-queries";
+import { agentsQueryOptions } from "@/lib/queries/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatReconcileWarning } from "@/lib/reconcile-warnings";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
 import {
   TUNNEL_QUERY_PREFIX,
   tunnelServersQueryOptions,
-} from "@/lib/tunnel-queries";
+} from "@/lib/queries/tunnel-queries";
 import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
 import {
   tunnelApi,
@@ -31,9 +31,9 @@ import {
   type FRPServerSnapshotSummary,
   type FRPTunnelPlanPreview,
   type FRPVisitorDTO,
-} from "@/lib/tunnel-api";
-import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
-import type { InboundTunnelItem } from "@/lib/traffic-types";
+} from "@/lib/api/tunnel-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/api/traffic-api";
+import type { InboundTunnelItem } from "@/lib/api/traffic-types";
 import { cn } from "@/lib/utils";
 import {
   ExportTomlDialog,

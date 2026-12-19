@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { systemApi } from "@/lib/system-api";
+import { systemApi } from "@/lib/api/system-api";
 import { AuditPage } from "./audit-page";
 import { auditActionToI18nKey, KNOWN_ACTION_GROUPS } from "./audit-actions";
 

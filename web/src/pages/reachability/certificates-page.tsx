@@ -18,7 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ddnsApi } from "@/lib/ddns-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import {
@@ -28,7 +28,7 @@ import {
   type CertificateInput,
   type CertificateIssuePreview,
   type CertificateStatus,
-} from "@/lib/acme-api";
+} from "@/lib/api/acme-api";
 import {
   formatReconcileWarning,
   type ReconcileExecutionResult,

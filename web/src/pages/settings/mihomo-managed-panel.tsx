@@ -23,14 +23,14 @@ import {
   type ManagedEntryInput,
   type ManagedEntryKind,
   type ManagedPlanPreview,
-} from "@/lib/mihomo-managed-api";
+} from "@/lib/api/mihomo-managed-api";
 import {
   formatManagedDrift,
   formatReconcileError,
   formatReconcileWarning,
   type WarningItem,
 } from "@/lib/reconcile-warnings";
-import type { MihomoInstanceDTO } from "@/lib/traffic-types";
+import type { MihomoInstanceDTO } from "@/lib/api/traffic-types";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

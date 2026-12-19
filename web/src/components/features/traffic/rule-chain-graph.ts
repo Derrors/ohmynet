@@ -8,7 +8,7 @@
  */
 
 
-import type { RuleChainFlowAll, RuleChainFlowNode } from "@/lib/traffic-types";
+import type { RuleChainFlowAll, RuleChainFlowNode } from "@/lib/api/traffic-types";
 
 export interface MergedChainNode extends RuleChainFlowNode {
   _zeroTraffic?: boolean;

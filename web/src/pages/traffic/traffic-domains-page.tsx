@@ -26,10 +26,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Favicon } from "@/components/common/favicon";
 import { DomainStatsTable } from "@/components/features/traffic/domain-stats-table";
 import { IPStatsTable } from "@/components/features/traffic/ip-stats-table";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { getDomainsQueryKey, getIPsQueryKey } from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+import { getDomainsQueryKey, getIPsQueryKey } from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import {
   COLORS,
   type DomainSortKey,
@@ -42,7 +42,7 @@ import type {
   DeviceDTO,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import {
   useSharedTrafficWsSubscription,
   useTrafficContext,

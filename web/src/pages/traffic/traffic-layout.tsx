@@ -33,22 +33,22 @@ import { TimeRangePicker } from "@/components/common/time-range-picker";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn } from "@/lib/utils";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   getSavedTrafficInstanceId,
   mihomoInstancesQueryOptions,
   saveTrafficInstanceId,
   selectDefaultMihomoInstance,
-} from "@/lib/mihomo-queries";
-import { useManagedDevices } from "@/lib/use-devices";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+} from "@/lib/queries/mihomo-queries";
+import { useManagedDevices } from "@/lib/hooks/use-devices";
+import { useTrafficWebSocket } from "@/lib/hooks/use-traffic-ws";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   getCountriesQueryKey,
   getSummaryQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
-import type { StatsSummary } from "@/lib/traffic-types";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import type { StatsSummary } from "@/lib/api/traffic-types";
 import {
   resolveTrafficWsSubscriptions,
   TrafficContext,

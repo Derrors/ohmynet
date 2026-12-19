@@ -11,9 +11,9 @@ import type {
   ComponentHealth,
   ExposureDTO,
   ExposureStatusDetail,
-} from "@/lib/exposure-api";
-import { isInboundWindowAllowed } from "@/lib/traffic-api";
-import type { InboundRouteMetrics } from "@/lib/traffic-types";
+} from "@/lib/api/exposure-api";
+import { isInboundWindowAllowed } from "@/lib/api/traffic-api";
+import type { InboundRouteMetrics } from "@/lib/api/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 

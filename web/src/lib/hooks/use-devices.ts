@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { trafficApi } from "./traffic-api";
-import { buildDeviceIPMap } from "./device-ip";
-import type { DeviceDTO, DeviceKind } from "./traffic-types";
+import { trafficApi } from "../api/traffic-api";
+import { buildDeviceIPMap } from "../device-ip";
+import type { DeviceDTO, DeviceKind } from "../api/traffic-types";
 
 export const MANAGED_DEVICES_QUERY_KEY = ["devices", "managed"] as const;
 

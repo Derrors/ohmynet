@@ -8,10 +8,10 @@ import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { InsightThreePanelSkeleton } from "@/components/ui/insight-skeleton";
 import { InteractiveDeviceStats } from "@/components/features/traffic/interactive-device-stats";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { getDevicesQueryKey } from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+import { getDevicesQueryKey } from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficDevicesPage() {

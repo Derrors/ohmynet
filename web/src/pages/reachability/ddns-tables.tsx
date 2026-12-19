@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import type { DNSProviderDTO, DNSRecordDTO, IPSourceDTO } from "@/lib/ddns-api";
+import type { DNSProviderDTO, DNSRecordDTO, IPSourceDTO } from "@/lib/api/ddns-api";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";

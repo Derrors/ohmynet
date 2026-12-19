@@ -1,3 +1,9 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/components/features/proxies/interactive-proxy-stats.tsx
+ * Extracted shared horizontal bar value label renderer for proxy/device/rule stats charts.
+ */
+
 import { formatBytes } from "@/lib/utils";
 
 interface TrafficBarLabelProps {

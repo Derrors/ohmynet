@@ -5,8 +5,8 @@
  * /api/mihomo/*, and /api/devices endpoints with Bearer JWT auth.
  */
 
-import { buildUrl, request as httpRequest } from "./http-client";
-import { parseApiTimestamp } from "./utils";
+import { buildUrl, request as httpRequest } from "../http-client";
+import { parseApiTimestamp } from "../utils";
 import type {
   CountryStats,
   DeviceCreateInput,

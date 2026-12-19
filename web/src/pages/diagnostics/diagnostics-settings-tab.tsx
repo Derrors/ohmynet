@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Info, Loader2 } from "lucide-react";
-import { netdiagApi, type NetdiagSettings } from "@/lib/netdiag-api";
+import { netdiagApi, type NetdiagSettings } from "@/lib/api/netdiag-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {

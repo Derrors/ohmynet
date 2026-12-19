@@ -4,8 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
-import * as proxySubApi from "@/lib/proxy-subscription-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import * as proxySubApi from "@/lib/api/proxy-subscription-api";
 import DevicesPage from "./devices-page";
 
 describe("DevicesPage linked subscriptions", () => {

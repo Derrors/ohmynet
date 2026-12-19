@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { trafficApi } from "./traffic-api";
-import type { FaviconConfigView } from "./traffic-types";
+import { trafficApi } from "../api/traffic-api";
+import type { FaviconConfigView } from "../api/traffic-types";
 import {
   clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
@@ -11,7 +11,7 @@ import {
   useDomainFavicon,
   useFaviconConfig,
 } from "./use-favicon";
-import type { TrafficSettingsResponse } from "./traffic-types";
+import type { TrafficSettingsResponse } from "../api/traffic-types";
 
 const FAVICON_FAILURE_TTL_MS = 60_000;
 

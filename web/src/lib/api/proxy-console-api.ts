@@ -1,4 +1,4 @@
-import { request as proxyRequest } from "./http-client";
+import { request as proxyRequest } from "../http-client";
 
 // =============================================================================
 // 运行时控制台（只读监控、节点切换与延迟测速）

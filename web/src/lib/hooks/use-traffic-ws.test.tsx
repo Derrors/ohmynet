@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { APIError } from "./http-client";
+import { APIError } from "../http-client";
 import {
   computeReconnectDelayMs,
   useTrafficWebSocket,
   WS_CLOSE_UNAUTHORIZED,
 } from "./use-traffic-ws";
-import type { StatsSummary, WSTicketResponse } from "./traffic-types";
+import type { StatsSummary, WSTicketResponse } from "../api/traffic-types";
 
 const WS_TICKET_SUBPROTOCOL_PREFIX = "ohmynet-ticket.";
 const WS_THROTTLE_INTERVAL_MS = 500;

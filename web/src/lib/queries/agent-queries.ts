@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { agentApi } from "./agent-api";
+import { agentApi } from "../api/agent-api";
 
 const AGENTS_QUERY_KEY = ["agents"] as const;
 

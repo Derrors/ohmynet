@@ -1,4 +1,4 @@
-import { request as apiRequest } from "./http-client";
+import { request as apiRequest } from "../http-client";
 import type {
   DeviceAdapterStatusDTO,
   DeviceDTO,

@@ -7,10 +7,10 @@ import {
   issueConsoleLogTicket,
   type ConsoleLogEntry,
   type ConsoleLogLevel,
-} from "@/lib/proxy-console-api";
+} from "@/lib/api/proxy-console-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { UNAUTHORIZED_EVENT } from "@/lib/http-client";
-import { WS_CLOSE_UNAUTHORIZED } from "@/lib/use-traffic-ws";
+import { WS_CLOSE_UNAUTHORIZED } from "@/lib/hooks/use-traffic-ws";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

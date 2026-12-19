@@ -1,3 +1,10 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/components/overview/top-proxies-simple.tsx,
+ *         apps/web/components/overview/top-domains-simple.tsx
+ * Extracted shared overview top-list card with traffic/connections toggle.
+ */
+
 import { useMemo, type ReactNode } from "react";
 import { ArrowRight, BarChart3, Link2 } from "lucide-react";
 import { Button } from "@/components/ui/button";

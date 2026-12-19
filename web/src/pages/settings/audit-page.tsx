@@ -9,7 +9,7 @@ import {
   ScrollText,
   Search,
 } from "lucide-react";
-import { systemApi } from "@/lib/system-api";
+import { systemApi } from "@/lib/api/system-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

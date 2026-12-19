@@ -9,7 +9,7 @@ import { useTranslation } from "react-i18next";
 import { CountryFlag } from "@/components/common/country-flag";
 import { formatBytes, formatNumber } from "@/lib/utils";
 import { useCountryName } from "@/lib/i18n-country";
-import type { CountryStats } from "@/lib/traffic-types";
+import type { CountryStats } from "@/lib/api/traffic-types";
 
 interface CountryTrafficListProps {
   data: CountryStats[];

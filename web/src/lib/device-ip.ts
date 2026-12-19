@@ -1,4 +1,4 @@
-import type { DeviceDTO } from "./traffic-types";
+import type { DeviceDTO } from "./api/traffic-types";
 
 /**
  * RFC 5952 / Go netip.ParseAddr().Unmap().String() 兼容的前端 IP 规范化工具：

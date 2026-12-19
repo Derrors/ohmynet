@@ -11,7 +11,7 @@ import {
   type RenameRule,
   type SourceDTO,
   type SourceInput,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
 import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

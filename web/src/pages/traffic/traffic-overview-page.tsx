@@ -18,20 +18,20 @@ import {
 import { TopDomainsSimple } from "@/components/features/traffic/top-domains-simple";
 import { TopProxiesSimple } from "@/components/features/traffic/top-proxies-simple";
 import { TopCountriesSimple } from "@/components/features/traffic/top-countries-simple";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   isSameTimeRange,
   useStableTimeRange,
 } from "@/lib/hooks/use-stable-time-range";
-import { useTransferRate } from "@/lib/transfer-rate";
-import { getTrafficTrendQueryKey } from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+import { useTransferRate } from "@/lib/hooks/transfer-rate";
+import { getTrafficTrendQueryKey } from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import type {
   DomainStats,
   ProxyStats,
   StatsSummary,
   TrafficTrendPoint,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import {
   useSharedTrafficWsSubscription,
   useTrafficContext,

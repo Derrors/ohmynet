@@ -4,9 +4,9 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { secretsApi } from "@/lib/secrets-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { ingressApi } from "@/lib/ingress-api";
+import { ingressApi } from "@/lib/api/ingress-api";
 import IngressPage from "./ingress-page";
 import { validateIngressRouteForm } from "./ingress-validation";
 

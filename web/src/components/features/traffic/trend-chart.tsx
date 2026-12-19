@@ -18,7 +18,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn, formatBytes, formatBytesPerSecond } from "@/lib/utils";
-import type { TrafficTrendPoint } from "@/lib/traffic-types";
+import type { TrafficTrendPoint } from "@/lib/api/traffic-types";
 
 export type TrendTimeRange = "30m" | "1h" | "24h" | "today";
 export type TrendGranularity = "minute" | "day";

@@ -15,9 +15,9 @@ import {
   type DeviceSubscriptionDTO,
   type DeviceSubscriptionInput,
   type DeviceSubscriptionPreviewResponse,
-} from "@/lib/proxy-subscription-api";
+} from "@/lib/api/proxy-subscription-api";
 import { copyToClipboard } from "@/lib/clipboard";
-import type { DeviceDTO } from "@/lib/traffic-types";
+import type { DeviceDTO } from "@/lib/api/traffic-types";
 import { QrCodeSvg } from "@/components/common/qr-code-svg";
 import {
   DEFAULT_FORBIDDEN_TEMPLATE_KEYS,

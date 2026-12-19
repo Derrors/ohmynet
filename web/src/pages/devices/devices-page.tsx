@@ -22,12 +22,12 @@ import {
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
 import { useAuth } from "@/lib/auth";
-import { deviceApi } from "@/lib/device-api";
-import { listDeviceLinkedSubscriptions } from "@/lib/proxy-subscription-api";
-import { trafficApi } from "@/lib/traffic-api";
-import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/use-devices";
+import { deviceApi } from "@/lib/api/device-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/api/proxy-subscription-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/hooks/use-devices";
 import { normalizeIP } from "@/lib/device-ip";
-import type { DeviceDTO } from "@/lib/traffic-types";
+import type { DeviceDTO } from "@/lib/api/traffic-types";
 import { DeviceDetailDialog } from "./device-detail-dialog";
 import {
   DeviceDeleteAlertDialog,

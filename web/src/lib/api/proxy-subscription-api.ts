@@ -1,4 +1,4 @@
-import { request as proxyRequest } from "./http-client";
+import { request as proxyRequest } from "../http-client";
 import type { CompileWarning, ProxyMode } from "./proxy-api";
 
 // =============================================================================

@@ -6,7 +6,7 @@ import {
   normalizeIP,
   resolveDeviceByIP,
 } from "./device-ip";
-import type { DeviceDTO } from "./traffic-types";
+import type { DeviceDTO } from "./api/traffic-types";
 
 const SAMPLE_DEVICES: DeviceDTO[] = [
   {

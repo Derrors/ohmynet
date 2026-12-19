@@ -7,7 +7,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import { AuthProvider, useAuth } from "./auth";
-import { authApi, type UserInfo } from "./auth-api";
+import { authApi, type UserInfo } from "./api/auth-api";
 import { setStoredToken } from "./http-client";
 
 const userA: UserInfo = {

@@ -25,8 +25,8 @@ import {
   type ExposurePlanAction,
   type OverwriteRecordSummary,
   type PlanPreviewDTO,
-} from "@/lib/exposure-api";
-import { trafficApi } from "@/lib/traffic-api";
+} from "@/lib/api/exposure-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

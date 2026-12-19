@@ -4,20 +4,20 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import "@/i18n";
 import * as authModule from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   resolveTrafficWsSubscriptions,
   useSharedTrafficWsSubscription,
   type TrafficWsSubscriptionEntry,
 } from "@/lib/traffic-context";
-import { getTrafficTrendQueryKey } from "@/lib/stats-query-keys";
+import { getTrafficTrendQueryKey } from "@/lib/queries/stats-query-keys";
 import { TrafficLayout } from "./traffic-layout";
 import TrafficOverviewPage from "./traffic-overview-page";
 import TrafficDomainsPage from "./traffic-domains-page";
 import TrafficDevicesPage from "./traffic-devices-page";
 import TrafficProxiesPage from "./traffic-proxies-page";
 import TrafficRulesPage from "./traffic-rules-page";
-import type { MihomoInstanceDTO, StatsSummary } from "@/lib/traffic-types";
+import type { MihomoInstanceDTO, StatsSummary } from "@/lib/api/traffic-types";
 
 vi.mock("@xyflow/react", () => ({
   ReactFlow: () => <div data-testid="mock-react-flow" />,

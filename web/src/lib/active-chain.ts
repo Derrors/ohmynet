@@ -9,7 +9,7 @@ import type {
   GatewayProvidersResponse,
   GatewayProxiesResponse,
   GatewayRulesResponse,
-} from "./traffic-types";
+} from "./api/traffic-types";
 
 function parseSurgeRule(
   raw: string,

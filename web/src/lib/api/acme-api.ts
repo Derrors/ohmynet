@@ -1,8 +1,8 @@
-import { request } from "./http-client";
+import { request } from "../http-client";
 import type {
   ReconcileExecutionResult,
   WarningItem,
-} from "./reconcile-warnings";
+} from "../reconcile-warnings";
 
 // ---------- ACME 账户与证书类型 ----------
 

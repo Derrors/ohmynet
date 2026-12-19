@@ -23,9 +23,9 @@ import {
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { normalizeIP } from "@/lib/device-ip";
-import { trafficApi } from "@/lib/traffic-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
-import type { DeviceDTO, DeviceKind } from "@/lib/traffic-types";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
+import type { DeviceDTO, DeviceKind } from "@/lib/api/traffic-types";
 
 interface DeviceAssignDialogProps {
   open: boolean;

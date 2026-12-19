@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { ddnsApi, type IPSourceDTO } from "@/lib/ddns-api";
+import { ddnsApi, type IPSourceDTO } from "@/lib/api/ddns-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {

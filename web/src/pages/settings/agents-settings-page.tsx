@@ -19,16 +19,16 @@ import {
   type AgentDTO,
   type AgentSnapshotMetadata,
   type FRPSPlanPreview,
-} from "@/lib/agent-api";
+} from "@/lib/api/agent-api";
 import {
   agentsQueryOptions,
   getAgentSnapshotsQueryKey,
   invalidateAgentsQuery,
-} from "@/lib/agent-queries";
+} from "@/lib/queries/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
-import { invalidateTunnelServersQuery } from "@/lib/tunnel-queries";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { invalidateTunnelServersQuery } from "@/lib/queries/tunnel-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

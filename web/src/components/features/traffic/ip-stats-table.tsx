@@ -18,14 +18,14 @@ import {
   StatsTableSortColumn,
 } from "./stats-table-shell";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { useStatsTableState } from "@/lib/hooks/use-stats-table-state";
-import { keepPreviousByIdentity } from "@/lib/query-placeholder";
+import { keepPreviousByIdentity } from "@/lib/queries/query-placeholder";
 import {
   getIPDomainDetailsQueryKey,
   getIPProxyStatsQueryKey,
-} from "@/lib/stats-query-keys";
+} from "@/lib/queries/stats-query-keys";
 import {
   getIPGradient,
   type IPSortKey,
@@ -39,7 +39,7 @@ import {
   type DeviceDTO,
   type IPStats,
   type TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 const DETAIL_QUERY_STALE_MS = 30_000;
 

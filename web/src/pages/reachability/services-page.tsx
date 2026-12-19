@@ -18,8 +18,8 @@ import {
   exposureApi,
   type ServiceDTO,
   type ServiceInput,
-} from "@/lib/exposure-api";
-import { useManagedDevices } from "@/lib/use-devices";
+} from "@/lib/api/exposure-api";
+import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

@@ -8,7 +8,7 @@ import { Globe } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { CountryFlag } from "@/components/common/country-flag";
 import { useCountryName } from "@/lib/i18n-country";
-import type { CountryStats } from "@/lib/traffic-types";
+import type { CountryStats } from "@/lib/api/traffic-types";
 import { SimpleTopListCard } from "./simple-top-list-card";
 
 interface TopCountriesSimpleProps {

@@ -3,10 +3,10 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { toast } from "sonner";
-import { authApi } from "@/lib/auth-api";
-import { ddnsApi } from "@/lib/ddns-api";
+import { authApi } from "@/lib/api/auth-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
 import { APIError } from "@/lib/http-client";
-import { secretsApi } from "@/lib/secrets-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import { AuthProvider } from "@/lib/auth";
 import { DDNSPage } from "./ddns-page";
 

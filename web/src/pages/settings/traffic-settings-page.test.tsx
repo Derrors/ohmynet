@@ -10,8 +10,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { secretsApi } from "@/lib/secrets-api";
-import { trafficApi } from "@/lib/traffic-api";
+import { secretsApi } from "@/lib/api/secrets-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import * as authModule from "@/lib/auth";
 import {
   clearFaviconMemoryCache,
@@ -19,12 +19,12 @@ import {
   fetchFaviconDataURL,
   useDomainFavicon,
   useFaviconConfig,
-} from "@/lib/use-favicon";
+} from "@/lib/hooks/use-favicon";
 import type {
   FaviconConfigView,
   TrafficSettingsResponse,
   TrafficStatusResponse,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import TrafficSettingsPage from "./traffic-settings-page";
 
 function makeSettingsResponse(

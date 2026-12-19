@@ -20,8 +20,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { mihomoInstancesQueryOptions } from "@/lib/mihomo-queries";
-import { getProxyInstanceStatus } from "@/lib/proxy-api";
+import { mihomoInstancesQueryOptions } from "@/lib/queries/mihomo-queries";
+import { getProxyInstanceStatus } from "@/lib/api/proxy-api";
 import type { ProxyOutletContext } from "./proxy-context";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

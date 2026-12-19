@@ -6,7 +6,7 @@ import type {
   ICMPCapability,
   LinkTargetKind,
   LinkTargetRegion,
-} from "@/lib/netdiag-api";
+} from "@/lib/api/netdiag-api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {

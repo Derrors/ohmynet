@@ -4,8 +4,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getPresetTimeRange } from "@/lib/traffic-api";
-import type { TimePreset, TimeRange } from "@/lib/traffic-types";
+import { getPresetTimeRange } from "@/lib/api/traffic-api";
+import type { TimePreset, TimeRange } from "@/lib/api/traffic-types";
 
 export function isSameTimeRange(a?: TimeRange, b?: TimeRange): boolean {
   if (!a || !b) return a === b;

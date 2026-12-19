@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Loader2, RotateCcw } from "lucide-react";
-import type { FRPServerSnapshotSummary } from "@/lib/tunnel-api";
+import type { FRPServerSnapshotSummary } from "@/lib/api/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

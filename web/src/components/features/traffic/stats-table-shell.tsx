@@ -1,3 +1,10 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/components/features/stats/table/domain-stats-table.tsx,
+ *         apps/web/components/features/stats/table/ip-stats-table.tsx
+ * Extracted shared stats table search bar, sort header, and pagination shell.
+ */
+
 import type { ReactNode } from "react";
 import {
   ArrowDown,

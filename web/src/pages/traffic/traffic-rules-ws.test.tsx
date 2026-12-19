@@ -4,8 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import "@/i18n";
 import * as authModule from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
-import * as wsModule from "@/lib/use-traffic-ws";
+import { trafficApi } from "@/lib/api/traffic-api";
+import * as wsModule from "@/lib/hooks/use-traffic-ws";
 import { TrafficLayout } from "./traffic-layout";
 import TrafficRulesPage from "./traffic-rules-page";
 

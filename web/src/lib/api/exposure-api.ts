@@ -1,9 +1,9 @@
-import { request as exposureRequest } from "./http-client";
+import { request as exposureRequest } from "../http-client";
 import type {
   ReconcileChange,
   ReconcileExecutionResult,
   ReconcilePlan,
-} from "./reconcile-warnings";
+} from "../reconcile-warnings";
 
 export type ExposureStrategy =
   | "auto"

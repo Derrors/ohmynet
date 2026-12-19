@@ -5,14 +5,14 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { systemApi } from "@/lib/system-api";
+import { systemApi } from "@/lib/api/system-api";
 import * as authModule from "@/lib/auth";
 import {
   ALL_MCP_CATEGORIES,
   isPlaintextHttpDisallowedByCLI,
   mcpApi,
   type MCPTokenDTO,
-} from "@/lib/mcp-api";
+} from "@/lib/api/mcp-api";
 import MCPSettingsPage from "./mcp-settings-page";
 
 function mockRole(role: "admin" | "viewer") {

@@ -28,7 +28,7 @@ import {
   type LinkTarget,
   type LinkTargetSpec,
   type LinkTargetStatus,
-} from "@/lib/netdiag-api";
+} from "@/lib/api/netdiag-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";

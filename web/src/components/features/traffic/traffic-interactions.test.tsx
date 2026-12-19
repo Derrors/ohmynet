@@ -12,14 +12,14 @@ import i18n from "@/i18n";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import * as authModule from "@/lib/auth";
 import * as trafficContextModule from "@/lib/traffic-context";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import type {
   DeviceDTO,
   DomainStats,
   IPStats,
   RuleChainFlowAll,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { DomainStatsTable } from "./domain-stats-table";
 import { IPStatsTable } from "./ip-stats-table";
 import { InteractiveRuleStats } from "./interactive-rule-stats";

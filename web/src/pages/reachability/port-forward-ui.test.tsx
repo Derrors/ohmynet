@@ -5,17 +5,17 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { ddnsApi } from "@/lib/ddns-api";
-import { secretsApi } from "@/lib/secrets-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { deviceApi } from "@/lib/device-api";
+import { deviceApi } from "@/lib/api/device-api";
 import {
   exposureApi,
   type ExposureDTO,
   type ServiceDTO,
-} from "@/lib/exposure-api";
-import { acmeApi } from "@/lib/acme-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+} from "@/lib/api/exposure-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
 import DiscoverySettingsPage from "@/pages/settings/discovery-settings-page";

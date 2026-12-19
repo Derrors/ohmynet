@@ -9,12 +9,12 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ddnsApi } from "@/lib/ddns-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
 import { APIError } from "@/lib/http-client";
 import { formatApiError } from "@/lib/format-api-error";
-import { acmeApi } from "@/lib/acme-api";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
-import { tunnelServersQueryOptions } from "@/lib/tunnel-queries";
+import { acmeApi } from "@/lib/api/acme-api";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { tunnelServersQueryOptions } from "@/lib/queries/tunnel-queries";
 import {
   exposureApi,
   type ConflictItem,
@@ -24,7 +24,7 @@ import {
   type OverwriteRecordSummary,
   type PlanPreviewDTO,
   type ServiceDTO,
-} from "@/lib/exposure-api";
+} from "@/lib/api/exposure-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

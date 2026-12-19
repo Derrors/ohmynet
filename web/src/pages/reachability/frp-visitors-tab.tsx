@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus, Trash2 } from "lucide-react";
-import type { FRPVisitorDTO } from "@/lib/tunnel-api";
+import type { FRPVisitorDTO } from "@/lib/api/tunnel-api";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

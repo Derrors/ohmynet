@@ -1,3 +1,10 @@
+/*
+ * Ported from foru17/neko-master@a45e01de4f78 (MIT)
+ * Source: apps/web/components/features/stats/table/ip-stats-table.tsx,
+ *         apps/web/components/features/stats/table/domain-stats-table.tsx
+ * Extracted shared pagination, sorting, and search state controller.
+ */
+
 import { useEffect, useMemo, useState } from "react";
 import type { PageSize, SortOrder } from "@/lib/stats-utils";
 

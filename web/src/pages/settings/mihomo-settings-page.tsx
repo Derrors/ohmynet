@@ -21,20 +21,20 @@ import {
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { secretsQueryOptions } from "@/lib/secrets-queries";
-import { trafficApi } from "@/lib/traffic-api";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   MIHOMO_INSTANCES_QUERY_KEY,
   mihomoInstancesQueryOptions,
-} from "@/lib/mihomo-queries";
-import { tunnelApi, type ManagedStatusInstance } from "@/lib/tunnel-api";
+} from "@/lib/queries/mihomo-queries";
+import { tunnelApi, type ManagedStatusInstance } from "@/lib/api/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import type {
   InstanceStatusView,
   MihomoInstanceDTO,
   MihomoInstanceInput,
   MihomoTestResult,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
 import { Badge } from "@/components/ui/badge";

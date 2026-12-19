@@ -6,7 +6,7 @@ import {
   healthCheckConsoleProvider,
   listConsoleProviders,
   refreshConsoleProvider,
-} from "@/lib/proxy-console-api";
+} from "@/lib/api/proxy-console-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";

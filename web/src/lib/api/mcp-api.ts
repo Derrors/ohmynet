@@ -1,4 +1,4 @@
-import { request as mcpRequest } from "./http-client";
+import { request as mcpRequest } from "../http-client";
 
 export type MCPCategory =
   | "diagnostics"

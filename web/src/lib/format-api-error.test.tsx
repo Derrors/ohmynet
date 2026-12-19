@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { netdiagApi } from "./netdiag-api";
+import { netdiagApi } from "./api/netdiag-api";
 import * as authModule from "./auth";
 import { ApiError } from "./http-client";
 import { formatApiError, LocalizedClientError } from "./format-api-error";

@@ -9,7 +9,7 @@ import {
   agentApi,
   type AgentDTO,
   type FRPSPlanPreview,
-} from "@/lib/agent-api";
+} from "@/lib/api/agent-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

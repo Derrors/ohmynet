@@ -9,7 +9,7 @@
 import { useState } from "react";
 import { Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { cleanFaviconDomain, useDomainFavicon } from "@/lib/use-favicon";
+import { cleanFaviconDomain, useDomainFavicon } from "@/lib/hooks/use-favicon";
 
 interface FaviconProps {
   domain: string;

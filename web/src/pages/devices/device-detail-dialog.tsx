@@ -22,11 +22,11 @@ import { formatApiError } from "@/lib/format-api-error";
 import {
   deviceApi,
   type ONTAdapterConfigInput,
-} from "@/lib/device-api";
-import { listDeviceLinkedSubscriptions } from "@/lib/proxy-subscription-api";
-import { trafficApi } from "@/lib/traffic-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
-import type { DeviceDTO } from "@/lib/traffic-types";
+} from "@/lib/api/device-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/api/proxy-subscription-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
+import type { DeviceDTO } from "@/lib/api/traffic-types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

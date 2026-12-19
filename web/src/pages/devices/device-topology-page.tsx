@@ -12,7 +12,7 @@ import {
   Smartphone,
   Wifi,
 } from "lucide-react";
-import { deviceApi, type TopologyNodeDTO } from "@/lib/device-api";
+import { deviceApi, type TopologyNodeDTO } from "@/lib/api/device-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

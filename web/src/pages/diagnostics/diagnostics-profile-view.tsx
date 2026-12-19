@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { getSystemDNSStatus, type NetdiagProfile } from "@/lib/netdiag-api";
+import { getSystemDNSStatus, type NetdiagProfile } from "@/lib/api/netdiag-api";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import {

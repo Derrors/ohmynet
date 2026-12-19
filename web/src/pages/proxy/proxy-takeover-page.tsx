@@ -26,10 +26,10 @@ import {
   updateProxyInstanceSettings,
   type ConfigSnapshotSummary,
   type PreviewResponse,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatReconcileWarning, type WarningItem } from "@/lib/reconcile-warnings";
-import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
+import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/queries/mihomo-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { useProxyContext } from "./proxy-context";
 import { ProxyTakeoverPreviewCard } from "./proxy-takeover-preview-card";

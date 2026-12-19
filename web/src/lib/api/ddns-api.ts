@@ -1,5 +1,5 @@
-import { request } from "./http-client";
-import type { ReconcileChange, ReconcilePlan } from "./reconcile-warnings";
+import { request } from "../http-client";
+import type { ReconcileChange, ReconcilePlan } from "../reconcile-warnings";
 
 interface DDNSMeta {
   fake_provider_enabled: boolean;

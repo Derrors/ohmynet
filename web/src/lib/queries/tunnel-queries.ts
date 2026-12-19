@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { tunnelApi } from "./tunnel-api";
+import { tunnelApi } from "../api/tunnel-api";
 
 export const TUNNEL_QUERY_PREFIX = ["tunnel"] as const;
 const TUNNEL_SERVERS_QUERY_KEY = ["tunnel", "servers"] as const;

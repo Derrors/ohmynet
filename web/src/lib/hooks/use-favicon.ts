@@ -4,14 +4,14 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { getStoredToken } from "./http-client";
-import { isValidIP } from "./device-ip";
-import { trafficApi } from "./traffic-api";
+import { getStoredToken } from "../http-client";
+import { isValidIP } from "../device-ip";
+import { trafficApi } from "../api/traffic-api";
 import type {
   FaviconConfigView,
   FaviconProvider,
   TrafficSettingsResponse,
-} from "./traffic-types";
+} from "../api/traffic-types";
 
 export const FAVICON_CONFIG_QUERY_KEY = ["traffic", "favicon-config"] as const;
 const FAVICON_CONFIG_STALE_TIME_MS = 60_000;
