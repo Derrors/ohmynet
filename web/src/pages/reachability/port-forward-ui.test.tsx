@@ -5,7 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { ddnsApi } from "@/lib/ddns-api";
+import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { deviceApi } from "@/lib/device-api";
 import {
@@ -69,7 +70,7 @@ describe("port_forward UI", () => {
     await i18n.changeLanguage("zh");
     mockAdminAuth();
 
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov1",
@@ -83,8 +84,8 @@ describe("port_forward UI", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
     vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],
@@ -151,7 +152,7 @@ describe("port_forward UI", () => {
     await i18n.changeLanguage("zh");
     mockAdminAuth();
 
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov1",
@@ -165,8 +166,8 @@ describe("port_forward UI", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
     vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],

@@ -4,7 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/secrets-api";
+import { systemApi } from "@/lib/system-api";
 import * as authModule from "@/lib/auth";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { SecretsPage } from "./secrets-page";
@@ -31,7 +32,7 @@ describe("SecretsPage master key mismatch warning", () => {
       refresh: vi.fn(),
     });
 
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -41,7 +42,7 @@ describe("SecretsPage master key mismatch warning", () => {
         secrets_key_mismatch: true,
       },
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -78,7 +79,7 @@ describe("SecretsPage master key mismatch warning", () => {
       logout: vi.fn(),
       refresh: vi.fn(),
     });
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -88,7 +89,7 @@ describe("SecretsPage master key mismatch warning", () => {
         secrets_key_mismatch: false,
       },
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-tls-1",
@@ -137,7 +138,7 @@ describe("SecretsPage master key mismatch warning", () => {
       logout: vi.fn(),
       refresh: vi.fn(),
     });
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -147,7 +148,7 @@ describe("SecretsPage master key mismatch warning", () => {
         secrets_key_mismatch: false,
       },
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-sys-1",

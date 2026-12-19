@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { APIError } from "./api";
+import { APIError } from "./http-client";
 import {
   computeReconnectDelayMs,
   useTrafficWebSocket,

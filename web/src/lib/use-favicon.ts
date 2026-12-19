@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { getStoredToken } from "./api";
+import { getStoredToken } from "./http-client";
 import { isValidIP } from "./device-ip";
 import { trafficApi } from "./traffic-api";
 import type {

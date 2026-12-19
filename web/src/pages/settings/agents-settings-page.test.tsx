@@ -9,7 +9,8 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { api, APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
+import { secretsApi } from "@/lib/secrets-api";
 import { agentApi, type AgentDTO } from "@/lib/agent-api";
 import * as authModule from "@/lib/auth";
 import { AgentsSettingsPage } from "./agents-settings-page";
@@ -156,7 +157,7 @@ describe("AgentsSettingsPage", () => {
   it("renders distinct status badges, CA rotation notice, private probe warning, live frps stats, and preview/apply flow", async () => {
     mockRole("admin");
     vi.spyOn(agentApi, "list").mockResolvedValue({ items: SAMPLE_AGENTS });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-frp-1",
@@ -256,7 +257,7 @@ describe("AgentsSettingsPage", () => {
   it("displays 409 referencing frp_servers list on unpair conflict and enforces viewer read-only mode", async () => {
     mockRole("admin");
     vi.spyOn(agentApi, "list").mockResolvedValue({ items: [SAMPLE_AGENTS[0]] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
     vi.spyOn(agentApi, "remove").mockRejectedValue(
       new APIError("agent is still referenced by frp servers", 409, undefined, {
@@ -280,7 +281,7 @@ describe("AgentsSettingsPage", () => {
     vi.restoreAllMocks();
     mockRole("viewer");
     vi.spyOn(agentApi, "list").mockResolvedValue({ items: [SAMPLE_AGENTS[0]] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
 
     renderAgentsPage();
@@ -292,7 +293,7 @@ describe("AgentsSettingsPage", () => {
   it("renders structured expected and actual SPKI fields on fingerprint_mismatch", async () => {
     mockRole("admin");
     vi.spyOn(agentApi, "list").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(agentApi, "pair").mockRejectedValue(
       new APIError("peer SPKI SHA-256 fingerprint mismatch", 502, undefined, {
         code: "fingerprint_mismatch",
@@ -331,7 +332,7 @@ describe("AgentsSettingsPage", () => {
     const listSpy = vi.spyOn(agentApi, "list").mockResolvedValue({
       items: [SAMPLE_AGENTS[0]],
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(agentApi, "listSnapshots").mockResolvedValue({ items: [] });
 
     const qc = new QueryClient({

@@ -3,11 +3,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import {
-  api,
-  type DNSProviderDTO,
-  type SecretMetadata,
-} from "@/lib/api";
+import { ddnsApi, type DNSProviderDTO } from "@/lib/ddns-api";
+import type { SecretMetadata } from "@/lib/secrets-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
@@ -69,8 +66,8 @@ export function DDNSProviderDialog({
         enabled,
       };
       return editing
-        ? api.ddnsUpdateProvider(editing.id, payload)
-        : api.ddnsCreateProvider(payload);
+        ? ddnsApi.updateProvider(editing.id, payload)
+        : ddnsApi.createProvider(payload);
     },
     onSuccess: () => {
       toast.success(
@@ -183,7 +180,7 @@ export function DDNSDeleteProviderDialog({
   const queryClient = useQueryClient();
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.ddnsDeleteProvider(id),
+    mutationFn: (id: string) => ddnsApi.deleteProvider(id),
     onSuccess: () => {
       toast.success(t("ddns.providers.deletedToast"));
       onClose();

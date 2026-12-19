@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { LinkHourlyPoint, LinkProbePath } from "@/lib/api";
+import type { LinkHourlyPoint, LinkProbePath } from "@/lib/netdiag-api";
 
 export interface RawChartDatum {
   label: string;

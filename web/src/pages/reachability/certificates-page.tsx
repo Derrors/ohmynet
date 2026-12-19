@@ -18,7 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { ddnsApi } from "@/lib/ddns-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import {
@@ -150,7 +150,7 @@ export function CertificatesPage() {
 
   const providersQuery = useQuery({
     queryKey: ["ddns", "providers"],
-    queryFn: () => api.ddnsListProviders(),
+    queryFn: () => ddnsApi.listProviders(),
   });
 
   const [dialogOpen, setDialogOpen] = React.useState(false);

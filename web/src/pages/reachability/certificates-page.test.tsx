@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { ddnsApi } from "@/lib/ddns-api";
 import * as authModule from "@/lib/auth";
 import { acmeApi } from "@/lib/acme-api";
 import { CertificatesPage } from "./certificates-page";
@@ -107,7 +107,7 @@ describe("CertificatesPage", () => {
       export_enabled: true,
       items: [],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({ items: [] });
 
     const previewSpy = vi
       .spyOn(acmeApi, "previewCertificateIssue")
@@ -219,7 +219,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov-1",
@@ -323,7 +323,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov-1",
@@ -435,7 +435,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov-1",

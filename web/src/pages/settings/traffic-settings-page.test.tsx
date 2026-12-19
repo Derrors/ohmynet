@@ -10,7 +10,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/secrets-api";
 import { trafficApi } from "@/lib/traffic-api";
 import * as authModule from "@/lib/auth";
 import {
@@ -122,7 +122,7 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
   beforeEach(() => {
     mockAdminAuth();
     vi.spyOn(trafficApi, "getTrafficStatus").mockResolvedValue(EMPTY_STATUS);
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
   });
 
   afterEach(async () => {

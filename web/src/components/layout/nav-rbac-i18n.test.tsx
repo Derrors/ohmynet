@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { systemApi } from "@/lib/system-api";
 import * as authModule from "@/lib/auth";
 import { deviceApi } from "@/lib/device-api";
 import * as proxyApi from "@/lib/proxy-api";
@@ -73,7 +73,7 @@ function renderAppRoute(initialPath: string) {
 describe("Navigation bilingual accessible names and admin-only route boundaries", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "ok",
       data: { version: "v1.0.0", commit: "abc", build_time: "2026-12-19T00:00:00Z" },

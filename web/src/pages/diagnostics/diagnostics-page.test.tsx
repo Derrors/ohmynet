@@ -2,7 +2,9 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { api, APIError } from "@/lib/api";
+import { authApi } from "@/lib/auth-api";
+import { APIError } from "@/lib/http-client";
+import { netdiagApi } from "@/lib/netdiag-api";
 import { AuthProvider } from "@/lib/auth";
 import { DiagnosticsPage } from "./diagnostics-page";
 
@@ -27,8 +29,8 @@ describe("DiagnosticsPage", () => {
 
   it("renders profile recommendations and third-party echo privacy notice in settings", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
@@ -37,7 +39,7 @@ describe("DiagnosticsPage", () => {
     const TEST_SSDP_MULTICAST_V4 = "239.255.255.250";
     const TEST_MIHOMO_FAKE_IP_V4 = "198.18.0.12";
 
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({
       report: {
         id: "r1",
         created: "2026-12-09T14:00:00Z",
@@ -140,7 +142,7 @@ describe("DiagnosticsPage", () => {
         },
       },
     });
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: [
           "https://a.example.com",
@@ -173,14 +175,14 @@ describe("DiagnosticsPage", () => {
 
   it("displays system DNS failed status and non-gateway IGD warning instead of clean status", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({
       report: {
         id: "r2",
         created: "2026-12-10T01:00:00Z",
@@ -261,7 +263,7 @@ describe("DiagnosticsPage", () => {
         },
       },
     });
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: ["https://a.example.com"],
         echo_sources_v6: ["https://a6.example.com"],
@@ -285,15 +287,15 @@ describe("DiagnosticsPage", () => {
 
   it("displays sanitized echo-source and fallback warnings distinctly without mislabeling as plaintext HTTP", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: [
           "https://a.example.com",
@@ -330,15 +332,15 @@ describe("DiagnosticsPage", () => {
   it("maintains a single setInterval across a continuous cooldown countdown and cleans up on zero or unmount", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: ["https://a.example.com"],
         echo_sources_v6: ["https://a6.example.com"],
@@ -347,7 +349,7 @@ describe("DiagnosticsPage", () => {
       },
       warnings: [],
     });
-    vi.spyOn(api, "netdiagRun").mockRejectedValue(
+    vi.spyOn(netdiagApi, "run").mockRejectedValue(
       new APIError("too many requests", 429, 4),
     );
 

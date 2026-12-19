@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { api, type IPSourceDTO } from "@/lib/api";
+import { ddnsApi, type IPSourceDTO } from "@/lib/ddns-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
@@ -105,8 +105,8 @@ export function DDNSIPSourceDialog({
         params,
       };
       return editing
-        ? api.ddnsUpdateIPSource(editing.id, payload)
-        : api.ddnsCreateIPSource(payload);
+        ? ddnsApi.updateIPSource(editing.id, payload)
+        : ddnsApi.createIPSource(payload);
     },
     onSuccess: () => {
       toast.success(
@@ -318,7 +318,7 @@ export function DDNSDeleteIPSourceDialog({
   const queryClient = useQueryClient();
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.ddnsDeleteIPSource(id),
+    mutationFn: (id: string) => ddnsApi.deleteIPSource(id),
     onSuccess: () => {
       toast.success(t("ddns.sources.deletedToast"));
       onClose();

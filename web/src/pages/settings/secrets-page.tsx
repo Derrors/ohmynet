@@ -10,7 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, type SecretMetadata } from "@/lib/api";
+import { secretsApi, type SecretMetadata } from "@/lib/secrets-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { healthQueryOptions } from "@/lib/health-queries";
@@ -140,7 +140,7 @@ export function SecretsPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: api.createSecret,
+    mutationFn: secretsApi.createSecret,
     onSuccess: () => {
       void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.createdToast"));
@@ -163,7 +163,7 @@ export function SecretsPage() {
         description?: string;
         value?: string;
       };
-    }) => api.updateSecret(id, body),
+    }) => secretsApi.updateSecret(id, body),
     onSuccess: () => {
       void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.updatedToast"));
@@ -175,7 +175,7 @@ export function SecretsPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.deleteSecret(id),
+    mutationFn: (id: string) => secretsApi.deleteSecret(id),
     onSuccess: () => {
       void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.deletedToast"));

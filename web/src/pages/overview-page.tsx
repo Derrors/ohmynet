@@ -16,7 +16,8 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { api, getSystemDNSStatus } from "@/lib/api";
+import { getSystemDNSStatus, netdiagApi } from "@/lib/netdiag-api";
+import { systemApi } from "@/lib/system-api";
 import { useAuth } from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
 import { healthQueryOptions } from "@/lib/health-queries";
@@ -69,7 +70,7 @@ export function OverviewPage() {
 
   const updateStatusQuery = useQuery({
     queryKey: ["system-update-status"],
-    queryFn: () => api.getUpdateStatus(),
+    queryFn: () => systemApi.getUpdateStatus(),
     enabled: canQueryAuth,
     staleTime: 60_000,
     retry: false,
@@ -141,7 +142,7 @@ export function OverviewPage() {
 
   const netdiagQuery = useQuery({
     queryKey: ["netdiag", "latest"],
-    queryFn: () => api.netdiagLatest(),
+    queryFn: () => netdiagApi.latest(),
     enabled: canQueryAuth,
     retry: 1,
   });

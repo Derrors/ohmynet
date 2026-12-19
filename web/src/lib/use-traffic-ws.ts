@@ -13,7 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getStoredToken } from "./api";
+import { getStoredToken } from "./http-client";
 import { trafficApi } from "./traffic-api";
 import type { StatsSummary, TimeRange, WSTicketResponse } from "./traffic-types";
 

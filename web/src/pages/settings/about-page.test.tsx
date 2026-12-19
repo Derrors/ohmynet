@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
 import i18n from "@/i18n";
-import { api, type UpdateStatus } from "@/lib/api";
+import { systemApi, type UpdateStatus } from "@/lib/system-api";
 import { AboutPage } from "./about-page";
 
 function renderAbout() {
@@ -42,7 +42,7 @@ describe("AboutPage", () => {
       last_apply_result: "ok",
       last_snapshot_id: "v0.0.9-20261212T030000Z",
     };
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue(status);
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue(status);
 
     renderAbout();
 
@@ -88,7 +88,7 @@ describe("AboutPage", () => {
       last_apply_result: "rolled_back",
       last_apply_error: "health check timed out",
     };
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue(status);
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue(status);
 
     renderAbout();
 
@@ -123,7 +123,7 @@ describe("AboutPage", () => {
       update_available: false,
       note: "development build (dev): automatic version comparison disabled",
     };
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue(status);
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue(status);
 
     renderAbout();
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { systemApi } from "@/lib/system-api";
 import { AuditPage } from "./audit-page";
 import { auditActionToI18nKey, KNOWN_ACTIONS } from "./audit-actions";
 
@@ -41,7 +41,7 @@ describe("AuditPage & KNOWN_ACTIONS", () => {
   });
 
   it("renders localized labels alongside canonical action names in the audit log table", async () => {
-    vi.spyOn(api, "queryAudit").mockResolvedValue({
+    vi.spyOn(systemApi, "queryAudit").mockResolvedValue({
       page: 1,
       perPage: 15,
       totalItems: 2,

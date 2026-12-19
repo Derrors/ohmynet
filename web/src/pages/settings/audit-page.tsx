@@ -9,7 +9,7 @@ import {
   ScrollText,
   Search,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { systemApi } from "@/lib/system-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -81,7 +81,7 @@ export function AuditPage() {
   const auditQuery = useQuery({
     queryKey: ["audit", filters],
     queryFn: () =>
-      api.queryAudit({
+      systemApi.queryAudit({
         page: filters.page,
         perPage: PER_PAGE,
         action: filters.action || undefined,

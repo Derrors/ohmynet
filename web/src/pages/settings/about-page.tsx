@@ -12,7 +12,7 @@ import {
   ShieldAlert,
   Terminal,
 } from "lucide-react";
-import { api, type UpdateStatus } from "@/lib/api";
+import { systemApi, type UpdateStatus } from "@/lib/system-api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { formatApiError } from "@/lib/format-api-error";
 import { formatTimestamp as formatSharedTimestamp } from "@/lib/utils";
@@ -61,7 +61,7 @@ export function AboutPage() {
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["system-update-status"],
-    queryFn: () => api.getUpdateStatus(),
+    queryFn: () => systemApi.getUpdateStatus(),
     staleTime: 30_000,
   });
 

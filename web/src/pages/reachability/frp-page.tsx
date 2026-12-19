@@ -26,7 +26,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
 import { agentsQueryOptions } from "@/lib/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";

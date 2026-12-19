@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
-import { api, type NetdiagReportRecord } from "@/lib/api";
+import { netdiagApi, type NetdiagReportRecord } from "@/lib/netdiag-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,7 +39,7 @@ export function DiagnosticsHistoryTab({
 
   const reportsQuery = useQuery({
     queryKey: ["netdiag", "reports", page],
-    queryFn: () => api.netdiagReports(page, 15),
+    queryFn: () => netdiagApi.reports(page, 15),
   });
 
   return (

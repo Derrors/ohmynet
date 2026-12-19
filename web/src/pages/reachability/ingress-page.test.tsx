@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { ingressApi } from "@/lib/ingress-api";
 import { IngressPage } from "./ingress-page";
@@ -177,7 +177,7 @@ describe("IngressPage & route validation", () => {
       ],
     });
 
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-ba",
@@ -292,7 +292,7 @@ describe("IngressPage & route validation", () => {
     };
 
     vi.spyOn(ingressApi, "listRoutes").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
     const statusSpy = vi
       .spyOn(ingressApi, "getStatus")
@@ -349,7 +349,7 @@ describe("IngressPage & route validation", () => {
 
   it("displays cert_load_error alert banner when ingress certificate loading fails", async () => {
     vi.spyOn(ingressApi, "listRoutes").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(ingressApi, "getStatus").mockResolvedValue({
       settings: {
         direct_listen: ["[::]:8443"],

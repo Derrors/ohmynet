@@ -15,7 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { systemApi } from "@/lib/system-api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -111,7 +111,7 @@ export function MCPSettingsPage() {
   const callsQuery = useQuery({
     queryKey: ["mcp", "audit-calls"],
     queryFn: () =>
-      api.queryAudit({
+      systemApi.queryAudit({
         action: "mcp.tool_call",
         page: 1,
         perPage: 50,

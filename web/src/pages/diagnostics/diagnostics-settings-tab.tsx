@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Info, Loader2 } from "lucide-react";
-import { api, type NetdiagSettings } from "@/lib/api";
+import { netdiagApi, type NetdiagSettings } from "@/lib/netdiag-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +38,7 @@ export function DiagnosticsSettingsTab({
 
   const settingsQuery = useQuery({
     queryKey: ["netdiag", "settings"],
-    queryFn: () => api.netdiagGetSettings(),
+    queryFn: () => netdiagApi.getSettings(),
   });
 
   useEffect(() => {
@@ -55,7 +55,7 @@ export function DiagnosticsSettingsTab({
   }, [settingsQuery.data]);
 
   const saveSettingsMutation = useMutation({
-    mutationFn: (body: NetdiagSettings) => api.netdiagPutSettings(body),
+    mutationFn: (body: NetdiagSettings) => netdiagApi.putSettings(body),
     onSuccess: () => {
       toast.success(t("diagnostics.settings.savedToast"));
       void queryClient.invalidateQueries({ queryKey: ["netdiag", "settings"] });

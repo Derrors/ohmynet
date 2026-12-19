@@ -6,7 +6,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { SecretMetadata } from "@/lib/api";
+import type { SecretMetadata } from "@/lib/secrets-api";
 import type { AgentDTO } from "@/lib/agent-api";
 import { SECRET_NONE } from "@/lib/secrets-queries";
 import {

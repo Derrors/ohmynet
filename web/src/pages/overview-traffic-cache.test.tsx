@@ -3,7 +3,8 @@ import { act, cleanup, render, renderHook, waitFor } from "@testing-library/reac
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { netdiagApi } from "@/lib/netdiag-api";
+import { systemApi } from "@/lib/system-api";
 import * as authModule from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
 import { acmeApi } from "@/lib/acme-api";
@@ -101,7 +102,7 @@ describe("Overview and Traffic shared selection and cache policy", () => {
       refresh: vi.fn(),
     });
 
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "ok",
       data: {
@@ -110,7 +111,7 @@ describe("Overview and Traffic shared selection and cache policy", () => {
         build_time: "2026-12-19T00:00:00Z",
       },
     });
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue({
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue({
       current_version: "v1.0.0",
       commit: "abc1234",
       build_time: "2026-12-19T00:00:00Z",
@@ -118,7 +119,7 @@ describe("Overview and Traffic shared selection and cache policy", () => {
       update_policy: "manual",
       update_available: false,
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
     vi.spyOn(exposureApi, "listExposures").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
     vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({

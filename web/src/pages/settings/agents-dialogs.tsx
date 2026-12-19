@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
 import { formatApiError } from "@/lib/format-api-error";
 import {
   agentApi,

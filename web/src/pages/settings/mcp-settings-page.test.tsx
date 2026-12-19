@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { systemApi } from "@/lib/system-api";
 import * as authModule from "@/lib/auth";
 import {
   ALL_MCP_CATEGORIES,
@@ -78,7 +78,7 @@ describe("Settings -> MCP UI", () => {
       items: [],
       categories: [...ALL_MCP_CATEGORIES],
     });
-    vi.spyOn(api, "queryAudit").mockResolvedValue({
+    vi.spyOn(systemApi, "queryAudit").mockResolvedValue({
       page: 1,
       perPage: 50,
       totalItems: 0,
@@ -150,7 +150,7 @@ describe("Settings -> MCP UI", () => {
       items: [SAMPLE_TOKEN],
       categories: [...ALL_MCP_CATEGORIES],
     });
-    vi.spyOn(api, "queryAudit").mockResolvedValue({
+    vi.spyOn(systemApi, "queryAudit").mockResolvedValue({
       page: 1,
       perPage: 50,
       totalItems: 1,
@@ -209,7 +209,7 @@ describe("Settings -> MCP UI", () => {
       items: [],
       categories: [...ALL_MCP_CATEGORIES],
     });
-    vi.spyOn(api, "queryAudit").mockResolvedValue({
+    vi.spyOn(systemApi, "queryAudit").mockResolvedValue({
       page: 1,
       perPage: 50,
       totalItems: 0,

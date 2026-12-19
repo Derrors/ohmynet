@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Loader2, Save, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
-import { type SecretMetadata } from "@/lib/api";
+import { type SecretMetadata } from "@/lib/secrets-api";
 import { agentApi, type AgentDTO, type FRPSConfig } from "@/lib/agent-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { SECRET_NONE } from "@/lib/secrets-queries";

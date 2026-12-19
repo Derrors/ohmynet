@@ -10,7 +10,7 @@ import type {
   ManualAction,
   PlanPreview,
   RecordDraft,
-} from "@/lib/api";
+} from "@/lib/ddns-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

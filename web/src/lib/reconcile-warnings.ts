@@ -9,6 +9,22 @@ export interface WarningItem {
   params?: Record<string, string | number>;
 }
 
+export interface ReconcileChange {
+  module: string;
+  target: string;
+  op: "create" | "update" | "delete" | "noop";
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  reversible: boolean;
+}
+
+export interface ReconcilePlan {
+  id: string;
+  source: string;
+  changes: ReconcileChange[];
+  warns?: string[];
+}
+
 export interface ReconcileStepResult {
   change?: {
     module?: string;

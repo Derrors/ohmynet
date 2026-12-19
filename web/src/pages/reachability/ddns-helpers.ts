@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import { APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
 import { formatApiError } from "@/lib/format-api-error";
 
 export type DDNSTab = "records" | "sources" | "providers";

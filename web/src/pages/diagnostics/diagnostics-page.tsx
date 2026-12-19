@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Activity, History, Loader2, Play, Settings2 } from "lucide-react";
-import { api, APIError, type NetdiagReportRecord } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
+import { netdiagApi, type NetdiagReportRecord } from "@/lib/netdiag-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
@@ -47,11 +48,11 @@ export function DiagnosticsPage() {
 
   const latestQuery = useQuery({
     queryKey: ["netdiag", "latest"],
-    queryFn: () => api.netdiagLatest(),
+    queryFn: () => netdiagApi.latest(),
   });
 
   const runMutation = useMutation({
-    mutationFn: () => api.netdiagRun(),
+    mutationFn: () => netdiagApi.run(),
     onSuccess: () => {
       toast.success(t("diagnostics.runSuccess"));
       void queryClient.invalidateQueries({ queryKey: ["netdiag"] });

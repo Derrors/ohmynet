@@ -22,7 +22,7 @@ import type { RawChartDatum } from "./link-diagnostics-charts";
 
 const LinkDiagnosticsCharts = lazy(() => import("./link-diagnostics-charts"));
 import {
-  api,
+  netdiagApi,
   type FrpServerStatus,
   type LinkDiagnosis,
   type LinkHourlyPoint,
@@ -34,7 +34,7 @@ import {
   type LinkTargetRegion,
   type LinkTargetSpec,
   type LinkTargetStatus,
-} from "@/lib/api";
+} from "@/lib/netdiag-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
@@ -263,13 +263,13 @@ export function LinkDiagnosticsPage() {
 
   const statusQuery = useQuery({
     queryKey: ["netdiag", "link", "status"],
-    queryFn: () => api.netdiagLinkStatus(),
+    queryFn: () => netdiagApi.linkStatus(),
     refetchInterval: 30_000,
   });
 
   const settingsQuery = useQuery({
     queryKey: ["netdiag", "settings"],
-    queryFn: () => api.netdiagGetSettings(),
+    queryFn: () => netdiagApi.getSettings(),
   });
 
   const status = statusQuery.data;
@@ -303,7 +303,7 @@ export function LinkDiagnosticsPage() {
       const hours = TIME_RANGES.find((r) => r.key === rangeKey)?.hours ?? 24;
       const to = new Date();
       const from = new Date(to.getTime() - hours * 3600 * 1000);
-      return api.netdiagLinkSamples({
+      return netdiagApi.linkSamples({
         target: selectedEntry!.target.id,
         path: activeDetailPath,
         from: from.toISOString(),
@@ -320,14 +320,14 @@ export function LinkDiagnosticsPage() {
   const toggleEnabledMutation = useMutation({
     mutationFn: async (nextEnabled: boolean) => {
       const cur =
-        settingsQuery.data?.settings ?? (await api.netdiagGetSettings()).settings;
+        settingsQuery.data?.settings ?? (await netdiagApi.getSettings()).settings;
       const link = cur.link ?? {
         enabled: false,
         proxy_url: "",
         window_rounds: 6,
         notify: true,
       };
-      return api.netdiagPutSettings({
+      return netdiagApi.putSettings({
         ...cur,
         link: { ...link, enabled: nextEnabled },
       });
@@ -348,9 +348,9 @@ export function LinkDiagnosticsPage() {
   const saveLinkSettingsMutation = useMutation({
     mutationFn: async () => {
       const cur =
-        settingsQuery.data?.settings ?? (await api.netdiagGetSettings()).settings;
+        settingsQuery.data?.settings ?? (await netdiagApi.getSettings()).settings;
       const rounds = Number.parseInt(draftWindowRounds, 10);
-      return api.netdiagPutSettings({
+      return netdiagApi.putSettings({
         ...cur,
         link: {
           enabled: cur.link?.enabled ?? status?.enabled ?? false,
@@ -371,7 +371,7 @@ export function LinkDiagnosticsPage() {
   });
 
   const applyRecommendedMutation = useMutation({
-    mutationFn: () => api.netdiagLinkApplyRecommended(),
+    mutationFn: () => netdiagApi.linkApplyRecommended(),
     onSuccess: (res) => {
       toast.success(t("linkDiag.toast.recommendedApplied", { count: res.added }));
       invalidateLink();
@@ -382,7 +382,7 @@ export function LinkDiagnosticsPage() {
   });
 
   const runMutation = useMutation({
-    mutationFn: (targetIds?: string[]) => api.netdiagLinkRun(targetIds),
+    mutationFn: (targetIds?: string[]) => netdiagApi.linkRun(targetIds),
     onSuccess: (res) => {
       toast.success(
         t("linkDiag.toast.runDone", {
@@ -416,9 +416,9 @@ export function LinkDiagnosticsPage() {
         interval_sec: Number.isFinite(interval) ? interval : 300,
       };
       if (form.id) {
-        return api.netdiagLinkUpdateTarget(form.id, spec);
+        return netdiagApi.linkUpdateTarget(form.id, spec);
       }
-      return api.netdiagLinkCreateTarget(spec);
+      return netdiagApi.linkCreateTarget(spec);
     },
     onSuccess: () => {
       toast.success(
@@ -433,7 +433,7 @@ export function LinkDiagnosticsPage() {
   });
 
   const deleteTargetMutation = useMutation({
-    mutationFn: (id: string) => api.netdiagLinkDeleteTarget(id),
+    mutationFn: (id: string) => netdiagApi.linkDeleteTarget(id),
     onSuccess: (_res, id) => {
       if (selectedTargetId === id) setSelectedTargetId(null);
       toast.success(t("linkDiag.toast.targetDeleted"));

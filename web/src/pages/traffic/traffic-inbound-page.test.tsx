@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/secrets-api";
 import * as authModule from "@/lib/auth";
 import { exposureApi, type ExposureDTO } from "@/lib/exposure-api";
 import { fillInboundTrendBuckets, trafficApi } from "@/lib/traffic-api";
@@ -508,7 +508,7 @@ describe("Inbound Traffic UI", () => {
   it("renders per-proxy connections, wire bytes, and XTCP P2P badge on FRPPage", async () => {
     mockAuth("admin");
     const mocks = mockInboundData();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 0,
       managed_instances: 0,
@@ -751,7 +751,7 @@ describe("Inbound Traffic UI", () => {
     cleanup();
     vi.restoreAllMocks();
     mockAuth("viewer");
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 0,
       managed_instances: 0,

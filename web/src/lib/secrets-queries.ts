@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { api } from "./api";
+import { secretsApi } from "./secrets-api";
 
 /** 下拉选择框中表示“未选择/不绑定密钥”的统一哨兵值。 */
 export const SECRET_NONE = "__none__";
@@ -18,7 +18,7 @@ export interface SecretsQueryConfig {
 export function secretsQueryOptions(config?: SecretsQueryConfig) {
   return queryOptions({
     queryKey: SECRETS_QUERY_KEY,
-    queryFn: () => api.listSecrets(),
+    queryFn: () => secretsApi.listSecrets(),
     ...(config?.enabled !== undefined ? { enabled: config.enabled } : {}),
     ...(config?.staleTime !== undefined ? { staleTime: config.staleTime } : {}),
   });

@@ -12,7 +12,8 @@ import {
   Plus,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { ddnsApi } from "@/lib/ddns-api";
+import { APIError } from "@/lib/http-client";
 import { formatApiError } from "@/lib/format-api-error";
 import { acmeApi } from "@/lib/acme-api";
 import { secretsQueryOptions } from "@/lib/secrets-queries";
@@ -218,14 +219,14 @@ export function ExposureWizardDialog({
   // Reference data for wizard selects
   const { data: providersRes } = useQuery({
     queryKey: ["ddns", "providers"],
-    queryFn: () => api.ddnsListProviders(),
+    queryFn: () => ddnsApi.listProviders(),
     enabled: open,
   });
   const providers = providersRes?.items ?? [];
 
   const { data: ipSourcesRes } = useQuery({
     queryKey: ["ddns", "ip-sources"],
-    queryFn: () => api.ddnsListIPSources(),
+    queryFn: () => ddnsApi.listIPSources(),
     enabled: open,
   });
   const eligibleIPv6Sources = (ipSourcesRes?.items ?? []).filter(
