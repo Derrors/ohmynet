@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -4440,6 +4441,85 @@ func TestConnectionStartNumericBoundaryAndActiveContinuity(t *testing.T) {
 			}
 			if got, ok := collector.ParseConnectionStartMS(strings.Repeat("9", 200)); ok || got != 0 {
 				t.Fatalf("overlong numeric string = (%d, %v), want (0, false)", got, ok)
+			}
+		})
+
+		t.Run("float64_exact_half_ms_matches_big_rat_without_double_rounding", func(t *testing.T) {
+			// 独立 math/big.Rat 参考实现：对精确有理数执行单次半远离零舍入至 [1, math.MaxInt64]。
+			exactRef := func(v float64) (int64, bool) {
+				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+					return 0, false
+				}
+				r := new(big.Rat).SetFloat64(v)
+				if r == nil {
+					return 0, false
+				}
+				if v < 1e12 {
+					r.Mul(r, big.NewRat(1000, 1))
+				}
+				// 半远离零舍入：floor(r + 1/2)
+				r.Add(r, big.NewRat(1, 2))
+				q := new(big.Int).Quo(r.Num(), r.Denom())
+				if q.Sign() <= 0 || !q.IsInt64() {
+					return 0, false
+				}
+				return q.Int64(), true
+			}
+
+			// 验证典型二次舍入陷阱：1760000001.0004999637603759765625 与其十进制字面量在有理数上严格相等。
+			const trapFloat = 1760000001.0004999637603759765625
+			const trapText = "1760000001.0004999637603759765625"
+			ratFromFloat := new(big.Rat).SetFloat64(trapFloat)
+			ratFromText, ok := new(big.Rat).SetString(trapText)
+			if !ok || ratFromFloat.Cmp(ratFromText) != 0 {
+				t.Fatalf("expected trapFloat and trapText to be identical rationals")
+			}
+			gotText, okText := collector.ParseConnectionStartMS(trapText)
+			gotFloat, okFloat := collector.ParseConnectionStartMS(trapFloat)
+			wantTrap, wantOK := exactRef(trapFloat)
+			if !wantOK || wantTrap != 1_760_000_001_000 {
+				t.Fatalf("unexpected big.Rat reference for trapFloat: (%d, %v)", wantTrap, wantOK)
+			}
+			if !okText || gotText != wantTrap {
+				t.Fatalf("ParseConnectionStartMS(%q) = (%d, %v), want (%d, true)", trapText, gotText, okText, wantTrap)
+			}
+			if !okFloat || gotFloat != wantTrap {
+				t.Fatalf("ParseConnectionStartMS(float64(%v)) = (%d, %v), want (%d, true)", trapFloat, gotFloat, okFloat, wantTrap)
+			}
+
+			// 覆盖严格低于、正好等于、严格高于半毫秒的可精确表示浮点对照与上下界极值。
+			samples := []float64{
+				math.SmallestNonzeroFloat64,
+				math.Nextafter(0.0005, 0),
+				0.0005,
+				math.Nextafter(0.0005, math.Inf(1)),
+				math.Nextafter(trapFloat, 0),
+				trapFloat,
+				math.Nextafter(trapFloat, math.Inf(1)),
+				1_760_000_001.0005,
+				math.Nextafter(1_760_000_001.0005, 0),
+				math.Nextafter(1_760_000_001.0005, math.Inf(1)),
+				1_000_000_000.0004999,
+				math.Nextafter(1_000_000_000.0005, 0),
+				math.Nextafter(1_000_000_000.0005, math.Inf(1)),
+				math.Nextafter(999_999_999_999.9995, 0),
+				999_999_999_999.9995,
+				math.Nextafter(1e12, 0),
+				1e12,
+				math.Nextafter(1_000_000_000_000.5, 0),
+				1_000_000_000_000.5,
+				math.Nextafter(1_000_000_000_000.5, math.Inf(1)),
+				math.Nextafter(math.Ldexp(1, 63), 0),
+				math.Ldexp(1, 63),
+				math.MaxFloat64,
+			}
+			for _, v := range samples {
+				want, wantValid := exactRef(v)
+				got, gotValid := collector.ParseConnectionStartMS(v)
+				if gotValid != wantValid || got != want {
+					t.Errorf("ParseConnectionStartMS(float64(%.20g)) = (%d, %v), want (%d, %v) by exact big.Rat",
+						v, got, gotValid, want, wantValid)
+				}
 			}
 		})
 	})

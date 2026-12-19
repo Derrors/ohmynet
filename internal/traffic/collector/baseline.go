@@ -17,8 +17,6 @@ const (
 	// epochSecondsUpperBound 区分秒级与毫秒级 Unix 时间戳的阈值（1e12）。
 	epochSecondsUpperBoundInt64 int64   = 1_000_000_000_000
 	epochSecondsUpperBoundFloat float64 = 1e12
-	// maxRepresentableInt64Float 为 2^63；任何舍入后 >= 2^63 的 float64 均会溢出 int64。
-	maxRepresentableInt64Float float64 = 9223372036854775808.0
 	// maxDecimalStartLen 限制数值字符串解析扫描长度，保证最坏工作量严格有界。
 	maxDecimalStartLen = 128
 	// decimalSigBufSize 足以覆盖 int64 最大值（19 位）及十分位半进位判定，完全栈上分配。
@@ -98,23 +96,58 @@ func normalizeEpochInt64(v int64) (int64, bool) {
 	return v, true
 }
 
+// normalizeEpochNumber 对有限正 float64 直接基于 IEEE-754 精确二进制表示 m * 2^e 完成单次
+// 半远离零舍入（零堆分配、避免 v*1000 后再 math.Round 导致的半毫秒二次舍入误差）。
 func normalizeEpochNumber(v float64) (int64, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 		return 0, false
 	}
-	scaled := v
+	bits := math.Float64bits(v)
+	rawExp := int((bits >> 52) & 0x7ff)
+	frac := bits & ((1 << 52) - 1)
+	var mant uint64
+	var exp int
+	if rawExp == 0 {
+		// 非规格化正浮点数：v = frac * 2^(-1074)
+		mant = frac
+		exp = -1074
+	} else {
+		// 规格化正浮点数：v = (2^52 + frac) * 2^(rawExp - 1075)
+		mant = (uint64(1) << 52) | frac
+		exp = rawExp - 1075
+	}
+
+	mul := uint64(1)
 	if v < epochSecondsUpperBoundFloat {
-		scaled = v * 1000
+		mul = 1000
 	}
-	rounded := math.Round(scaled)
-	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded < 1 || rounded >= maxRepresentableInt64Float {
+	// mant < 2^53 且 mul <= 1000 < 2^10，故 prod = mant * mul < 2^63，绝无 uint64 溢出与精度损失。
+	prod := mant * mul
+
+	if exp >= 0 {
+		if exp >= 63 || prod > uint64(math.MaxInt64)>>uint(exp) {
+			return 0, false
+		}
+		ms := prod << uint(exp)
+		if ms == 0 {
+			return 0, false
+		}
+		return int64(ms), true
+	}
+
+	shift := uint(-exp)
+	// prod < 2^63，当 shift >= 64 时 prod / 2^shift < 0.5，半远离零舍入恒为 0。
+	if shift >= 64 {
 		return 0, false
 	}
-	ms := int64(rounded)
-	if ms <= 0 {
+	quot := prod >> shift
+	// 二进制分数 rem / 2^shift >= 1/2 当且仅当 prod 的第 (shift-1) 位为 1。
+	halfBit := (prod >> (shift - 1)) & 1
+	val := quot + halfBit
+	if val == 0 || val > math.MaxInt64 {
 		return 0, false
 	}
-	return ms, true
+	return int64(val), true
 }
 
 // parseDecimalEpochMS 直接在十进制数字层面解析整数、小数与科学计数法表示（零堆分配、长度有界），
