@@ -35,11 +35,11 @@
   <img src="docs/images/features.svg" alt="Core three pillars: Reachability, Proxy &amp; mihomo, Traffic &amp; diagnostics. Architecture: Physical egress isolation (netx), Preview &amp; rollback, VPS companion agent. AI &amp; delivery: 15 read-only MCP tools, Signed self-updates, Hardened single binary." width="900">
 </p>
 
-- **One Exposure instead of six tools.** Publish a local service through `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto`. `ohmynet` coordinates DDNS (Cloudflare / Aliyun), ACME DNS-01 TLS certificates, embedded `frpc`, `ingress` reverse proxy, and `mihomo` bypass rules in one atomic plan.
+- **One Exposure instead of six tools.** Publish a local service through `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto`. `ohmynet` previews the plan and coordinates ACME DNS-01 TLS certificates, `ingress` reverse proxy, embedded `frpc` or UPnP port mapping, and DDNS (Cloudflare / Aliyun) in safe order with automatic reverse compensating rollback (plus post-Apply `mihomo` bypass sync).
 - **Full `mihomo` takeover & per-device subscriptions.** Manage subscriptions, node deduplication, policy groups, and rules; preview redacted YAML diffs before atomic apply/rollback; switch nodes and stream logs live; serve per-device `/sub/{token}` links with rotatable tokens (direct LAN connections only).
-- **Traffic & link diagnostics that tell you *where* it broke.** Collect outbound traffic (from `mihomo`) and inbound traffic (from `ingress` + embedded `frpc`) in a standalone `traffic.db` without ever persisting visitor IPs. Run periodic direct-vs-proxy link probes to separate ISP faults from proxy or `frp` issues, alongside LAN device discovery and read-only ONT topology.
-- **Immune to proxy TUN & fake-ip loops.** Every outbound probe, DDNS update, ACME call, `frp` tunnel, and agent connection routes through `netx` bound directly to the physical NIC and custom DNS — enforced by compile-time Go AST guards.
-- **Preview before apply, rollback on failure.** Every state-mutating workflow runs through the declarative `Reconciler` (`Preview → Apply → Auto-Rollback`) with AES-256-GCM encrypted secrets, encrypted config snapshots, and an immutable audit log.
+- **Traffic & link diagnostics that tell you *where* it broke.** Collect outbound traffic (from `mihomo`) and inbound traffic (from `ingress` + embedded `frpc`) in a standalone `traffic.db` without ever persisting visitor IPs. Run periodic direct-vs-proxy link probes to separate ISP faults from proxy or `frp` issues, alongside LAN device discovery, read-only ONT status, and logical topology.
+- **Immune to proxy TUN & fake-ip loops.** Control-plane probes, DDNS updates, ACME calls, `frp` tunnels, and agent connections route through `netx` bound directly to the physical NIC and custom DNS — enforced by static Go AST guard tests on `go test` and CI (plain `go build` does not run tests; only signed self-update downloads intentionally use system routing via an allowlisted GitHub HTTPS client).
+- **Preview before apply, compensating rollback on failure.** External-system workflows (DDNS, ACME, Exposure, manual `frp`, managed `mihomo` configs, UPnP port mappings, and agent `frps`) run through the declarative `Reconciler` (`Preview → Apply → Compensating Rollback`) with AES-256-GCM encrypted secrets, encrypted config snapshots, and an immutable audit log (while opt-in auto-apply, direct ingress listener/route edits, secret rotation, and live `mihomo` runtime controls remain audited without changing config state).
 - **Optional VPS companion (`ohmynet-agent`).** Deploy one tiny binary on your VPS with embedded `frps`, SPKI-pinned TLS, one-time pairing, remote config push, and public inbound reachability probes.
 - **Built for AI — strictly read-only.** Connect Claude Code or Claude Desktop via `ohmynet mcp` (stdio) with 15 scoped read-only tools across 6 categories, automatic secret redaction, rate limits, and zero write surface.
 - **Single binary, signed updates.** Ships as one static `CGO_ENABLED=0` Go binary with an embedded React UI. Runs non-root with `CAP_NET_BIND_SERVICE` only, and upgrades safely with Ed25519-signed manifests, WAL snapshots, and 60-second health-checked rollback.
@@ -51,10 +51,10 @@
 | Single static binary for NAS / Linux | ✅ | ❌ 4–6 separate services | ❌ dedicated router OS | ⚠️ proxy layer only |
 | No router flashing or ONT cracking | ✅ | ✅ | ❌ | ✅ |
 | Coordinated DDNS + TLS + frp + IPv6 + UPnP | ✅ one Exposure | ❌ manual wiring | ⚠️ separate plugins | ⚠️ TLS + proxy only |
-| Physical-NIC egress (immune to TUN / fake-ip) | ✅ AST-enforced | ❌ breaks under TUN | ⚠️ manual policy routing | ❌ |
+| Physical-NIC egress (immune to TUN / fake-ip) | ✅ AST test-guarded (`go test` / CI) | ❌ breaks under TUN | ⚠️ manual policy routing | ❌ |
 | `mihomo` config takeover + per-device `/sub` (LAN direct) | ✅ | ❌ | ⚠️ partial | ❌ |
 | Outbound + inbound traffic & link fault isolation | ✅ | ⚠️ outbound only | ⚠️ coarse stats | ❌ |
-| Preview diff, auto-rollback & audit log | ✅ | ❌ | ❌ | ❌ |
+| Preview diff, compensating rollback & audit log | ✅ | ❌ | ❌ | ❌ |
 | Scoped read-only MCP server for AI clients | ✅ 15 tools | ❌ | ❌ | ❌ |
 
 ## How it works
@@ -66,14 +66,14 @@
   </picture>
 </p>
 
-`ohmynet` runs on your NAS or Linux host alongside your existing ISP ONT, home router, and `mihomo` instance. All outbound control-plane traffic (DDNS, ACME, direct probes, `frpc`, VPS agent) is bound to the physical NIC via `netx` so proxy TUN devices and fake-ip ranges never poison diagnostics or lock you out. State lives in `<dir>/pb_data` (PocketBase SQLite) and `<dir>/traffic.db` (standalone time-series SQLite), with all credentials encrypted under `<dir>/master.key`.
+`ohmynet` runs on your NAS or Linux host alongside your existing ISP ONT, home router, and `mihomo` instance. Control-plane business outbound traffic (DDNS, ACME, direct probes, `frpc`, VPS agent) is bound to the physical NIC via `netx` so proxy TUN devices and fake-ip ranges never poison diagnostics or lock you out (only signed self-update downloads intentionally use system routing via an allowlisted GitHub HTTPS client). State lives in `<dir>/pb_data` (PocketBase SQLite) and `<dir>/traffic.db` (standalone time-series SQLite), with all credentials encrypted under `<dir>/master.key`.
 
 > [!TIP]
 > **Works with stock ISP hardware.** `ohmynet` treats your ONT as strictly read-only and never requires super-admin passwords, router reflashing, or `CAP_NET_ADMIN`.
 
 ## Quick Start
 
-You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default. To let LAN devices fetch per-device `/sub/{token}` subscriptions, bind the management listener to a LAN address (for example `--listen 192.168.1.10:8787` or `--http 192.168.1.10:8787`); `/sub` cannot be used when listening on `127.0.0.1` alone.
+You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default. To let LAN devices fetch per-device `/sub/{token}` subscriptions, bind the management listener to a LAN address (for example `install.sh --listen 192.168.1.10:8787` on native systemd installs, or `ohmynet serve --http 192.168.1.10:8787` when running the binary or Docker Compose directly); `/sub` cannot be used when listening on `127.0.0.1` alone.
 
 ### 1. Install and start
 
@@ -107,7 +107,7 @@ make build
 <summary>Deployment &amp; security details</summary>
 
 - **First-run setup token:** On first boot, `ohmynet` writes a one-time token to `<dir>/setup.token` (`0600`) and **never logs it**. Every request — including loopback — must supply this token to create the first admin account.
-- **Least privilege:** Runs as non-root (`ohmynet` / `1000:1000`) with only `CAP_NET_BIND_SERVICE` (for ingress ports 80/443). The production `Dockerfile` ships zero setuid/setgid binaries and runs with `no-new-privileges:true` and an exec-form `ENTRYPOINT`.
+- **Least privilege:** Runs non-root — system user `ohmynet` (dynamic UID) on native systemd installs, fixed `1000:1000` in the control-plane container, and fixed `65532:65532` in the `ohmynet-agent` container (`root` is used only for install/update, never the running service) — with only `CAP_NET_BIND_SERVICE` (for ingress ports 80/443). The production `Dockerfile` ships zero setuid/setgid binaries and runs with `no-new-privileges:true` and an exec-form `ENTRYPOINT`.
 - **Bridge networking (`-p`):** If you map ports with Docker bridge mode instead of `network_mode: host`, pass `serve --http 0.0.0.0:8787 --dir /app/data`.
 - **External TLS reverse proxy:** WebSocket and SSE same-origin checks use the server's actual transport scheme and ignore external `X-Forwarded-Proto`. Placing an external TLS-terminating reverse proxy in front of HTTP `ohmynet` causes real-time streams (traffic WS, console logs, tunnel logs) to be rejected; use the built-in `ingress` module for HTTPS access (see [docs/deploy.md](docs/deploy.md)).
 - **Signed self-updates:** On systemd installs, run `sudo ohmynet update check` / `sudo ohmynet update apply` (or enable `ohmynet-update.timer`). Failed upgrades roll back both binary and SQLite data atomically.
@@ -170,7 +170,7 @@ All 15 tools are **strictly read-only**: they query stored snapshots without tri
 | `ohmynet serve [--http ADDR] [--dir DIR]` | Start the control plane server and embedded Web UI |
 | `ohmynet update check \| apply \| status` | Verify Ed25519 manifests and apply/rollback signed updates (root, systemd) |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | Run the stateless read-only MCP stdio bridge for AI clients |
-| `ohmynet traffic import-neko --from <stats.db>` | Import historical traffic from a copied `neko-master` database |
+| `ohmynet --dir <dir> traffic import-neko --from <stats.db> --backend-id <id> --instance <instance-id> [--force]` | Import historical traffic from a consistent static copy of `neko-master`'s `stats.db` (never a live DB; positive integer `--backend-id`, target `mihomo` `--instance` ID, target data root `--dir`; **stop target `ohmynet serve` first** — holds `<dir>/.ohmynet.lock`; `--force` is optional to overwrite existing traffic rows and not default) |
 | `ohmynet superuser upsert <email> <password>` | PocketBase superuser maintenance (**stop the service first**; on systemd, run `sudo systemctl stop ohmynet && sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert ... --dir /var/lib/ohmynet && sudo systemctl start ohmynet` to avoid root-owned files in `pb_data`; on Docker Compose, stop the container and run `docker compose run --rm ohmynet superuser upsert ... --dir /app/data` instead of `docker exec`) |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | Run the optional VPS companion daemon with embedded `frps` |
 
@@ -196,7 +196,7 @@ For developers & security:
 ## Privacy & Disclaimer
 
 > [!NOTE]
-> - **Public IP echo:** Network diagnostics (`netdiag`) and the `http_echo` IP source query third-party IP echo endpoints by default, which see your public IP during probes. You can customize or self-host the echo list in **Diagnostics → Network → Settings**.
+> - **Public IP echo:** Network diagnostics (`netdiag`) and the `http_echo` IP source query third-party IP echo endpoints by default, which see your public IP during probes. You can customize or self-host the echo list in **Diagnostics → Network Environment → Settings**.
 > - **GeoIP privacy (3 modes):** Configurable at any time via `/api/traffic/settings`:
 >   - `local_first` (default): queries local MaxMind MMDB first and only falls back to the configured online GeoIP API (`https://api.ipinfo.es/ipinfo` by default) for public destination IPs when local lookup misses.
 >   - `online`: queries the configured online GeoIP API for public destination IPs.
@@ -207,7 +207,7 @@ For developers & security:
 
 ## Acknowledgements
 
-Built with [PocketBase](https://github.com/pocketbase/pocketbase), [frp](https://github.com/fatedier/frp), [lego](https://github.com/go-acme/lego), and [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk).
+Built with [PocketBase](https://ganigeorgiev.com/pocketbase/pocketbase), [frp](https://github.com/fatedier/frp), [lego](https://github.com/go-acme/lego), and [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk). Traffic analytics and frontend UI components are ported from [neko-master](https://github.com/foru17/neko-master), proxy subscription parsing and compilation workflows are adapted from [neko-cube](https://github.com/serenader2014/neko-cube), and the embedded `frp` engine and tunnel import/conflict logic are adapted from [podux](https://github.com/Derrors/podux); see [NOTICE](NOTICE) for full attributions and license texts.
 
 ## License
 

@@ -6,6 +6,28 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+### Security, RBAC & Reliability
+- **Device discovery & adapter permissions:** Tightened `GET /api/devices/discovery/status` to administrators and redacted `adapter_config.{address,username,account_type}` in read-only viewer device responses.
+- **Stream authentication & redaction:** Enforced `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` exclusively on traffic and console log WebSockets (scrubbing and rejecting URL `?ticket=` / `?token=`), while retaining scrubbed one-time tickets for browser SSE tunnel log streams; hardened log/audit secret redaction across Unicode control characters and custom marshalers.
+- **ACME, LAN isolation, ONT, `frp` & self-updates:** Enforced symlink-aware uniqueness and crash-leftover recovery for ACME certificate file exports; tightened `/sub` and ingress `lan_only` direct-LAN peer checks (including container fallback-uplink gateway blocking and UI warnings); hardened ONT session detection, `frpc` failover/supervision, and systemd self-update rollback and signal handling.
+
+### Reachability, Proxy & Module Boundaries
+- **Declarative manual `frp` publishing:** Moved manual `frp` server, proxy, and visitor edits to a preview/apply/discard/snapshot `Reconciler` flow isolated from Exposure-owned proxies and VPS Agent sync, protecting secrets referenced by applied configs.
+- **Managed `mihomo` & boundary enforcement:** Hardened config reload error isolation, noop-apply disk rechecks, and static Go AST guards for collection ownership, `_params` access, and outbound dial confinement.
+
+### Storage, Traffic & Performance
+- **Traffic retention & accounting:** Added configurable cumulative retention pruning across traffic summary tables and bounded `geoip_cache`, hardened connection eviction and overflow degradation accounting, and unified `Start` timestamp parsing.
+- **Favicon & ingress limiter:** Partitioned backend and browser favicon caches across provider switches with 409 mismatch revalidation, and switched ingress connection-limiter slot eviction to O(1) deterministic FIFO wakeups.
+
+### Web UI & Frontend Engineering
+- **Unified traffic WebSocket & cache safety:** Consolidated traffic workspace live updates over a single shared WebSocket with server-echoed subscription attribution, in-flight cache precedence, and safe placeholder retention across instance, range, and filter changes.
+- **Console, dialog & formatting UX:** Preserved proxy console tab selections and pre-pause logs, kept dialog drafts and device merge targets intact across background refreshes, restored sub-KB rate precision, unified auth/tunnel API error handling, and fixed UTC timezone offset normalization.
+- **Modularization & quality guards:** Split monolithic frontend API clients and heavy pages, decoupled shared D3 utilities from Recharts with static bundle-graph isolation checks, pruned unused exports and orphaned i18n keys, and added an offline TypeScript reachability guard.
+
+### Engineering, Testing & Documentation
+- **Offline test & lint tooling:** Retired one-off evaluation tools from the main tree (keeping read-only history references), hardened the Linux network-namespace test runner (`tools/ns-run.sh`), bounded `tools/check-fixtures` streaming scans, and isolated Go lint tools in `tools/lint/go.mod`.
+- **Documentation & attribution alignment:** Aligned design, deployment, agent, exposure, API, development, README, security, and `NOTICE` attribution documentation with `v0.1.2` and current implementation, backed by offline documentation consistency tests.
+
 ## [0.1.2] - 2026-12-13
 
 Device identification, hardware model detection, and quick-edit UX improvements:
@@ -43,7 +65,7 @@ Initial public release of `ohmynet` (control plane) and `ohmynet-agent` (optiona
 
 ### Reachability
 - **Unified Exposure orchestration (`internal/exposure`):** Publish local services via `frp`, `ipv6`, `hybrid`, UPnP `port_forward`, or `auto` strategies with coordinated DDNS, ACME TLS, embedded `frpc`, `ingress` reverse proxy, and `mihomo` direct-bypass rules.
-- **DDNS (`internal/ddns`):** Cloudflare and Aliyun DNS providers supporting IPv4/IPv6 records and multiple IP sources (`netif`, `http_echo`, `upnp_wan`, `manual`).
+- **DDNS (`internal/ddns`):** Cloudflare and Aliyun DNS providers supporting IPv4/IPv6 records and multiple IP sources (`interface`, `upnp_wan`, `http_echo`, `neighbor`, `static`).
 - **ACME TLS (`internal/acme`):** Automated DNS-01 issuance, renewal, and pending TXT cleanup via `lego` (routed strictly over `netx`).
 - **Unified Ingress (`internal/ingress`):** HTTPS SNI reverse proxy with exact/wildcard host routing, `public` / `lan_only` / `basic_auth` access modes, bounded rate limiting, admin UI dial-time protection, and hot-reloadable certificates.
 - **Embedded `frp` & VPS companion (`internal/tunnel`, `internal/agent`, `cmd/ohmynet-agent`):** Embedded `frpc` engine, `podux` config import, and optional VPS `ohmynet-agent` (embedded `frps`, TLS 1.3 + SPKI pinning, one-time pairing, remote `frps` config push, and public inbound probes).
@@ -59,5 +81,5 @@ Initial public release of `ohmynet` (control plane) and `ohmynet-agent` (optiona
 - **Read-only MCP server (`internal/mcp`, `ohmynet mcp`):** Stateless stdio bridge exposing 15 strictly read-only tools across 6 permission scopes (`diagnostics`, `link`, `traffic`, `devices`, `exposure`, `audit`) for Claude Code and Claude Desktop.
 
 ### Security, Packaging & Delivery
-- **Core security foundation:** AES-256-GCM secret vault with master key fingerprint protection and cross-module deletion guards, declarative `Reconciler` (`Preview → Apply → Rollback`), immutable audit logs, loopback-only default listener, `setup.token` bootstrap protection, and compile-time Go AST architecture guards.
+- **Core security foundation:** AES-256-GCM secret vault with master key fingerprint protection and cross-module deletion guards, declarative `Reconciler` (`Preview → Apply → Rollback`), immutable audit logs, loopback-only default listener, `setup.token` bootstrap protection, and static Go AST architecture guard tests (enforced by `go test` and CI; plain `go build` does not run test guards).
 - **Packaging & signed self-updates (`internal/core/update`, `tools/release`):** Single static `CGO_ENABLED=0` Go binary with embedded React 19 UI (149.5 KB gzip first-screen entry), reproducible dual-arch (`linux_amd64`, `linux_arm64`) Ed25519-signed releases (`ohmynet` + `ohmynet-agent` + standalone `install.sh`), hardened non-root systemd units and Alpine 3.24 Dockerfiles (`CAP_NET_BIND_SERVICE` only, zero setuid/setgid), and atomic WAL-snapshot rollback on failed updates.
