@@ -74,7 +74,7 @@
 ## Quick Start
 
 > [!NOTE]
-> **Published release vs. `main` docs:** The Quick Start below installs the latest published stable release (currently `v0.1.2`), while guides under `docs/` and [SECURITY.md](SECURITY.md) on `main` describe current trunk behavior. See [CHANGELOG.md](CHANGELOG.md) (`[Unreleased]`) for unreleased changes (such as WebSocket subprotocol-only authentication and server-echoed WS subscription attribution), or browse docs at the matching release tag (e.g. `https://github.com/Derrors/ohmynet/tree/v0.1.2`).
+> **Published release vs. `main` docs:** The Quick Start below installs the latest published stable release (currently `v0.1.3`), while guides under `docs/` and [SECURITY.md](SECURITY.md) on `main` track current trunk behavior. See [CHANGELOG.md](CHANGELOG.md) for version-by-version changes, or browse docs at a specific release tag (e.g. `https://github.com/Derrors/ohmynet/tree/v0.1.3`).
 
 You need a Linux machine or NAS (`amd64` or `arm64`). Management listens on `127.0.0.1:8787` by default. To let LAN devices fetch per-device `/sub/{token}` subscriptions, bind the management listener to a LAN address (for example `install.sh --listen 192.168.1.10:8787` on native systemd installs, or `ohmynet serve --http 192.168.1.10:8787` when running the binary or Docker Compose directly); `/sub` cannot be used when listening on `127.0.0.1` alone.
 
