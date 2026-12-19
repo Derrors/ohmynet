@@ -14,6 +14,8 @@ import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
+import * as proxyConsoleApi from "@/lib/proxy-console-api";
+import * as proxySubApi from "@/lib/proxy-subscription-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ProxyLayout } from "./proxy-layout";
 import { ProxyConsolePage } from "./proxy-console-page";
@@ -185,7 +187,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
   it("ConsolePage switches Selector node, runs node & group speedtests, and handles providers/connections/logs", async () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
 
-    vi.spyOn(proxyApi, "getConsoleProxies").mockResolvedValue({
+    vi.spyOn(proxyConsoleApi, "getConsoleProxies").mockResolvedValue({
       instance_id: "inst-1",
       effective_speedtest_url: "http://example.com/generate_204",
       groups: [
@@ -242,10 +244,10 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       },
     });
     const selectSpy = vi
-      .spyOn(proxyApi, "selectConsoleProxy")
+      .spyOn(proxyConsoleApi, "selectConsoleProxy")
       .mockResolvedValue({ group: "PROXY", old: "HK-01", now: "JP-01" });
     const delayNodeSpy = vi
-      .spyOn(proxyApi, "delayConsoleProxy")
+      .spyOn(proxyConsoleApi, "delayConsoleProxy")
       .mockResolvedValue({
         name: "JP-01",
         delay: 88,
@@ -253,7 +255,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
         timeout: 5000,
       });
     const delayGroupSpy = vi
-      .spyOn(proxyApi, "delayConsoleGroup")
+      .spyOn(proxyConsoleApi, "delayConsoleGroup")
       .mockResolvedValue({
         group: "PROXY",
         delays: { "HK-01": 35, "JP-01": 91 },
@@ -261,7 +263,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
         timeout: 5000,
       });
 
-    vi.spyOn(proxyApi, "listConsoleProviders").mockResolvedValue([
+    vi.spyOn(proxyConsoleApi, "listConsoleProviders").mockResolvedValue([
       {
         name: "sub-alpha",
         vehicle_type: "HTTP",
@@ -271,17 +273,17 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       },
     ]);
     const refreshProvSpy = vi
-      .spyOn(proxyApi, "refreshConsoleProvider")
+      .spyOn(proxyConsoleApi, "refreshConsoleProvider")
       .mockResolvedValue({
         name: "sub-alpha",
         old_count: 12,
         new_count: 14,
       });
     const hcProvSpy = vi
-      .spyOn(proxyApi, "healthCheckConsoleProvider")
+      .spyOn(proxyConsoleApi, "healthCheckConsoleProvider")
       .mockResolvedValue({ name: "sub-alpha", ok: true });
 
-    vi.spyOn(proxyApi, "getConsoleConnections").mockResolvedValue({
+    vi.spyOn(proxyConsoleApi, "getConsoleConnections").mockResolvedValue({
       instance_id: "inst-1",
       captured_at: "2026-12-11T10:01:00Z",
       download_total: 2048,
@@ -325,14 +327,14 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       ],
     });
     const closeOneSpy = vi
-      .spyOn(proxyApi, "closeConsoleConnection")
+      .spyOn(proxyConsoleApi, "closeConsoleConnection")
       .mockResolvedValue({ id: "conn-1", closed: true });
     const closeAllSpy = vi
-      .spyOn(proxyApi, "closeAllConsoleConnections")
+      .spyOn(proxyConsoleApi, "closeAllConsoleConnections")
       .mockResolvedValue({ closed_all: true, previous_count: 2 });
 
     const ticketSpy = vi
-      .spyOn(proxyApi, "issueConsoleLogTicket")
+      .spyOn(proxyConsoleApi, "issueConsoleLogTicket")
       .mockResolvedValue({ ticket: "ticket-abc999", expires_in: 30 });
 
     renderM4bProxyRoute("/proxy/console");
@@ -473,7 +475,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
   });
 
   it("SubscriptionsPage creates sub with one-time URL + QR SVG, validates template, warns on include_upstream_urls, rotates, and previews", async () => {
-    const baseSub: proxyApi.DeviceSubscriptionDTO = {
+    const baseSub: proxySubApi.DeviceSubscriptionDTO = {
       id: "sub-1",
       instance: "inst-1",
       instance_name: "nas-mihomo",
@@ -493,7 +495,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       fetch_count: 5,
     };
 
-    vi.spyOn(proxyApi, "listDeviceSubscriptions").mockResolvedValue({
+    vi.spyOn(proxySubApi, "listDeviceSubscriptions").mockResolvedValue({
       items: [baseSub],
       proxy_mode: "full",
       has_deployed_artifact: true,
@@ -511,7 +513,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
     });
 
     const createSpy = vi
-      .spyOn(proxyApi, "createDeviceSubscription")
+      .spyOn(proxySubApi, "createDeviceSubscription")
       .mockResolvedValue({
         ...baseSub,
         id: "sub-2",
@@ -521,7 +523,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       });
 
     const rotateSpy = vi
-      .spyOn(proxyApi, "rotateDeviceSubscription")
+      .spyOn(proxySubApi, "rotateDeviceSubscription")
       .mockResolvedValue({
         ...baseSub,
         token_prefix: "rot777",
@@ -529,7 +531,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       });
 
     const previewSpy = vi
-      .spyOn(proxyApi, "previewDeviceSubscription")
+      .spyOn(proxySubApi, "previewDeviceSubscription")
       .mockResolvedValue({
         subscription_id: "sub-1",
         format: "mihomo_profile",
@@ -728,7 +730,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
 
   it("enforces viewer RBAC on Console (read-only) and Subscriptions (admin guard)", async () => {
     mockRole("viewer");
-    vi.spyOn(proxyApi, "getConsoleProxies").mockResolvedValue({
+    vi.spyOn(proxyConsoleApi, "getConsoleProxies").mockResolvedValue({
       instance_id: "inst-1",
       effective_speedtest_url: "http://example.com/generate_204",
       groups: [
@@ -753,7 +755,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
     ).not.toBeInTheDocument();
     unmount();
 
-    const listSubSpy = vi.spyOn(proxyApi, "listDeviceSubscriptions");
+    const listSubSpy = vi.spyOn(proxySubApi, "listDeviceSubscriptions");
     renderM4bProxyRoute("/proxy/subscriptions");
     await screen.findByText(/管理员/);
     expect(listSubSpy).not.toHaveBeenCalled();
@@ -848,7 +850,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
     takeoverView.unmount();
 
     // 3. SubscriptionsPage device preview renders rule_unreachable_after_match warning with rule text
-    vi.spyOn(proxyApi, "listDeviceSubscriptions").mockResolvedValue({
+    vi.spyOn(proxySubApi, "listDeviceSubscriptions").mockResolvedValue({
       items: [
         {
           id: "sub-r4",
@@ -872,7 +874,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
       default_template: "mixed-port: 7890\n",
       forbidden_template_keys: ["secret"],
     });
-    vi.spyOn(proxyApi, "previewDeviceSubscription").mockResolvedValue({
+    vi.spyOn(proxySubApi, "previewDeviceSubscription").mockResolvedValue({
       subscription_id: "sub-r4",
       format: "mihomo_profile",
       redacted_yaml: "rules:\n  - MATCH,PROXY\n  - DOMAIN-SUFFIX,after-sub.example.com,DIRECT\n",
@@ -905,40 +907,40 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
 
   it("warns when /sub links are generated from loopback origin or via ingress", async () => {
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "http:", hostname: "127.0.0.1" },
         false,
       ),
     ).toBe("loopback");
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "http:", hostname: "localhost" },
         false,
       ),
     ).toBe("loopback");
     expect(
-      proxyApi.detectSubAccessIssue({ protocol: "http:", hostname: "[::1]" }, false),
+      proxySubApi.detectSubAccessIssue({ protocol: "http:", hostname: "[::1]" }, false),
     ).toBe("loopback");
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "http:", hostname: "192.168.1.10" },
         true,
       ),
     ).toBe("ingress");
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "https:", hostname: "192.168.1.10" },
         false,
       ),
     ).toBeNull();
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "https:", hostname: "admin.example.com" },
         true,
       ),
     ).toBe("ingress");
     expect(
-      proxyApi.detectSubAccessIssue(
+      proxySubApi.detectSubAccessIssue(
         { protocol: "http:", hostname: "192.168.1.10" },
         false,
       ),
@@ -946,7 +948,7 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
 
     // 1. 回环 origin（jsdom 默认 localhost）展示回环监听不可用提示。
     const listSpy = vi
-      .spyOn(proxyApi, "listDeviceSubscriptions")
+      .spyOn(proxySubApi, "listDeviceSubscriptions")
       .mockResolvedValue({
         items: [],
         proxy_mode: "full",

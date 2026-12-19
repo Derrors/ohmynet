@@ -13,6 +13,7 @@ import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import * as proxyApi from "@/lib/proxy-api";
+import * as proxyConsoleApi from "@/lib/proxy-console-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ProxyLayout } from "./proxy-layout";
 import { ProxyConsolePage } from "./proxy-console-page";
@@ -100,7 +101,7 @@ const INSTANCES: MihomoInstanceDTO[] = [
   },
 ];
 
-function makeConnections(count: number): proxyApi.ConsoleConnectionItem[] {
+function makeConnections(count: number): proxyConsoleApi.ConsoleConnectionItem[] {
   return Array.from({ length: count }, (_, idx) => {
     const n = idx + 1;
     return {
@@ -195,7 +196,7 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
         has_pending_changes: false,
       }),
     );
-    vi.spyOn(proxyApi, "getConsoleProxies").mockResolvedValue({
+    vi.spyOn(proxyConsoleApi, "getConsoleProxies").mockResolvedValue({
       instance_id: "inst-1",
       effective_speedtest_url: "http://example.com/generate_204",
       groups: [],
@@ -213,7 +214,7 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
 
   it("paginates 1,050 connections on the frontend, filters across full set, clamps on shrink, and preserves close RBAC/confirm", async () => {
     let currentConns = makeConnections(1050);
-    vi.spyOn(proxyApi, "getConsoleConnections").mockImplementation(async () => ({
+    vi.spyOn(proxyConsoleApi, "getConsoleConnections").mockImplementation(async () => ({
       instance_id: "inst-1",
       captured_at: "2026-12-19T07:00:00Z",
       upload_total: 10000,
@@ -221,10 +222,10 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
       connections: currentConns,
     }));
     const closeOneSpy = vi
-      .spyOn(proxyApi, "closeConsoleConnection")
+      .spyOn(proxyConsoleApi, "closeConsoleConnection")
       .mockResolvedValue({ id: "conn-51", closed: true });
     const closeAllSpy = vi
-      .spyOn(proxyApi, "closeAllConsoleConnections")
+      .spyOn(proxyConsoleApi, "closeAllConsoleConnections")
       .mockResolvedValue({ closed_all: true, previous_count: 1050 });
 
     const { qc } = renderConsole("admin");
@@ -296,7 +297,7 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
   });
 
   it("hides connection close actions for viewer role", async () => {
-    vi.spyOn(proxyApi, "getConsoleConnections").mockResolvedValue({
+    vi.spyOn(proxyConsoleApi, "getConsoleConnections").mockResolvedValue({
       instance_id: "inst-1",
       captured_at: "2026-12-19T07:00:00Z",
       upload_total: 100,
@@ -320,7 +321,7 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let ticketNum = 0;
     const ticketSpy = vi
-      .spyOn(proxyApi, "issueConsoleLogTicket")
+      .spyOn(proxyConsoleApi, "issueConsoleLogTicket")
       .mockImplementation(async () => ({
         ticket: `log-tkt-${++ticketNum}`,
         expires_in: 30,
@@ -419,7 +420,7 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
   it("cancels pending batches and isolates stale generations across instance switch, unmount, and 4003 close", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let ticketNum = 0;
-    vi.spyOn(proxyApi, "issueConsoleLogTicket").mockImplementation(async () => ({
+    vi.spyOn(proxyConsoleApi, "issueConsoleLogTicket").mockImplementation(async () => ({
       ticket: `gen-tkt-${++ticketNum}`,
       expires_in: 30,
     }));

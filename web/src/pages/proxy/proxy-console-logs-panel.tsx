@@ -7,7 +7,7 @@ import {
   issueConsoleLogTicket,
   type ConsoleLogEntry,
   type ConsoleLogLevel,
-} from "@/lib/proxy-api";
+} from "@/lib/proxy-console-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";

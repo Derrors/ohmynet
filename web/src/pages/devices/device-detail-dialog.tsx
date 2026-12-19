@@ -23,7 +23,7 @@ import {
   deviceApi,
   type ONTAdapterConfigInput,
 } from "@/lib/device-api";
-import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/proxy-subscription-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
 import type { DeviceDTO } from "@/lib/traffic-types";

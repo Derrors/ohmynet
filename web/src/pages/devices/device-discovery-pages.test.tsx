@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
-import * as proxyApi from "@/lib/proxy-api";
+import * as proxySubApi from "@/lib/proxy-subscription-api";
 import { deviceApi } from "@/lib/device-api";
 import type { DeviceDTO } from "@/lib/traffic-types";
 import { DevicesPage } from "./devices-page";
@@ -41,7 +41,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
       logout: vi.fn(),
       refresh: vi.fn(),
     });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -190,7 +190,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
         },
       ],
     });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
       {
         id: "sub-ont-1",
         name: "Home Proxy Sub",
@@ -303,7 +303,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     };
 
     vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
 
     renderWithProviders(
       <DeviceDetailDialog
@@ -356,7 +356,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     };
 
     vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
 
     renderWithProviders(
       <DeviceDetailDialog
@@ -406,7 +406,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     };
 
     vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
 
     renderWithProviders(
       <DeviceDetailDialog

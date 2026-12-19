@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
-import * as proxyApi from "@/lib/proxy-api";
+import * as proxySubApi from "@/lib/proxy-subscription-api";
 import { DevicesPage } from "./devices-page";
 
 describe("DevicesPage linked subscriptions", () => {
@@ -40,7 +40,7 @@ describe("DevicesPage linked subscriptions", () => {
       ],
       allowed_kinds: ["ont", "router", "switch", "host", "client"],
     });
-    vi.spyOn(proxyApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
+    vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([
       {
         id: "sub-linked-1",
         instance: "inst-1",

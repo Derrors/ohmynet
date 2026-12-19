@@ -15,7 +15,7 @@ import {
   closeConsoleConnection,
   getConsoleConnections,
   type ConsoleConnectionItem,
-} from "@/lib/proxy-api";
+} from "@/lib/proxy-console-api";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatBytes, formatTimestamp } from "@/lib/utils";
 import {

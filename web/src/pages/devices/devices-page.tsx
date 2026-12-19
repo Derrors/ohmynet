@@ -24,7 +24,7 @@ import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
 import { useAuth } from "@/lib/auth";
 import { deviceApi } from "@/lib/device-api";
-import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/proxy-subscription-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/use-devices";
 import { isValidIP, normalizeIP } from "@/lib/device-ip";

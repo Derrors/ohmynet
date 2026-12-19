@@ -7,6 +7,7 @@ import { systemApi } from "@/lib/system-api";
 import * as authModule from "@/lib/auth";
 import { deviceApi } from "@/lib/device-api";
 import * as proxyApi from "@/lib/proxy-api";
+import * as proxySubApi from "@/lib/proxy-subscription-api";
 import { trafficApi } from "@/lib/traffic-api";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ThemeProvider } from "@/components/providers/theme-provider";
@@ -132,7 +133,7 @@ describe("Navigation bilingual accessible names and admin-only route boundaries"
 
   it("hides /proxy/subscriptions in sidebar and proxy tabs for viewer, shows AdminOnlyGuard on direct access with zero admin API calls", async () => {
     mockUserRole("viewer");
-    const listSubsSpy = vi.spyOn(proxyApi, "listDeviceSubscriptions");
+    const listSubsSpy = vi.spyOn(proxySubApi, "listDeviceSubscriptions");
     const listDevicesSpy = vi.spyOn(trafficApi, "listManagedDevices");
 
     renderAppRoute("/proxy/console");
