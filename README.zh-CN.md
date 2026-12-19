@@ -35,11 +35,11 @@
   <img src="docs/images/features.zh-CN.svg" alt="核心三大支柱：一站式可达性编排、代理托管与按设备订阅、流量分析与链路诊断。架构与运维：物理出口隔离（netx）、预览应用与自动回滚、VPS 伴生节点。AI 与安全交付：15 个只读 MCP 工具、签名自更新与回滚、加固单二进制。" width="900">
 </p>
 
-- **一条 Exposure 替代五六个工具**：把内网服务按 `frp`、`ipv6`、`hybrid`、UPnP `port_forward` 或 `auto` 策略发布到公网，DDNS（Cloudflare / 阿里云）、ACME DNS-01 证书、内嵌 `frpc`、`ingress` 反代和 `mihomo` 直连旁路规则一次编排到位。
+- **一条 Exposure 替代五六个工具**：把内网服务按 `frp`、`ipv6`、`hybrid`、UPnP `port_forward` 或 `auto` 策略发布到公网，经差异预览后按安全顺序联动 ACME DNS-01 证书、`ingress` 反代、内嵌 `frpc` 或 UPnP 端口映射与 DDNS（Cloudflare / 阿里云），失败自动逆序补偿回滚（Apply 成功后同步 `mihomo` 直连旁路规则）。
 - **完整的 `mihomo` 代理接管与按设备订阅**：统一管理订阅、节点去重、策略组与规则；写入前先展示脱敏 Diff，原子应用且支持一键回滚；自带实时切换/测速/日志控制台，并为每台设备生成可轮换的 `/sub/{token}` 订阅链接（仅支持局域网直连）。
-- **出站 + 入站流量分析与链路故障定位**：独立 `traffic.db` 同时记录经过 `mihomo` 的出站流量以及 `ingress` / `frpc` 的入站流量（绝不持久化访客 IP）；周期对比直连与代理路径，直接区分宽带故障、代理节点问题还是 `frp` 断连，并自动发现局域网设备与绘制逻辑拓扑。
-- **天生免疫代理 TUN 与 fake-ip 环路**：所有诊断探测、DDNS、ACME、`frp` 与 Agent 出站流量都经由 `netx` 强制绑定物理网卡并使用自建 DNS，由 Go AST 编译期守卫锁死，不会因为开了代理而误报或失联。
-- **变更先预览、失败自动回滚**：所有写操作走统一的声明式 `Reconciler`（预览 → 应用 → 逆序回滚），凭据全部用 AES-256-GCM 加密存库，配置自动保留加密快照并写入不可变审计日志。
+- **出站 + 入站流量分析与链路故障定位**：独立 `traffic.db` 同时记录经过 `mihomo` 的出站流量以及 `ingress` / `frpc` 的入站流量（绝不持久化访客 IP）；周期对比直连与代理路径，直接区分宽带故障、代理节点问题还是 `frp` 断连，并自动发现局域网设备、采集只读光猫状态与绘制逻辑拓扑。
+- **天生免疫代理 TUN 与 fake-ip 环路**：直连诊断探测、DDNS、ACME、`frp` 与 Agent 等控制面直连出站流量均经由 `netx` 强制绑定物理网卡并使用自建 DNS，由 `go test` / CI 执行的 Go AST 静态守卫测试锁死（普通 `go build` 不运行测试守卫）。链路诊断的代理对照路径按设计经由已配置的本地回环代理转发，签名自更新下载则按设计通过受限 GitHub HTTPS 白名单客户端走系统路由。
+- **变更先预览、失败补偿回滚**：涉及外部系统的配置变更（DDNS、ACME、服务暴露、手动 `frp`、托管 `mihomo` 配置、UPnP 端口映射与 Agent `frps`）走声明式 `Reconciler`（预览 → 应用 → 逆序补偿回滚），凭据全部用 AES-256-GCM 加密存库，配置自动保留加密快照并写入不可变审计日志。按需开启的自动应用、手动 ingress 监听/路由维护与密钥轮换不经预览但仍写审计；`mihomo` 控制台运行期操作不改写配置文件，其中切换节点、刷新/健康检查 provider 与关闭连接写审计，测速受限流保护并仅记调试日志。
 - **可选的 VPS 伴生节点（`ohmynet-agent`）**：VPS 上只跑一个轻量二进制，内嵌 `frps`，用 SPKI 公钥固定 TLS + 一次性配对码建立信任，支持从控制面推送 `frps` 配置并做公网入站可达性探测。
 - **给 AI 用的只读 MCP 接口**：通过 `ohmynet mcp`（stdio 薄桥）接入 Claude Code 或 Claude Desktop，提供 6 大类 15 个只读工具，按类授权令牌、自动脱敏、60 次/分钟限流、零写工具，放心让 AI 帮你排查家庭网络。
 - **单二进制与签名自更新**：`CGO_ENABLED=0` 静态单二进制内嵌 React 前端，非 root 仅保留 `CAP_NET_BIND_SERVICE`；原生部署支持 Ed25519 验签自更新、WAL 快照与 60 秒健康检查失败自动回滚。
@@ -51,10 +51,10 @@
 | NAS / Linux 单二进制开箱即用 | ✅ | ❌ 4–6 个独立容器/服务 | ❌ 需独立路由器系统 | ⚠️ 仅负责反代层 |
 | 免刷路由器、免破解光猫 | ✅ | ✅ | ❌ | ✅ |
 | DDNS + 证书 + frp + IPv6 + UPnP 联动 | ✅ 单条 Exposure | ❌ 手工拼接维护 | ⚠️ 各插件分散 | ⚠️ 仅证书与反代 |
-| 物理网卡出口隔离（不受 TUN / fake-ip 干扰） | ✅ AST 守卫强制 | ❌ 开 TUN 容易环路 | ⚠️ 需手配策略路由 | ❌ |
+| 物理网卡出口隔离（不受 TUN / fake-ip 干扰） | ✅ AST 静态测试守卫（`go test` / CI） | ❌ 开 TUN 容易环路 | ⚠️ 需手配策略路由 | ❌ |
 | `mihomo` 配置接管 + 按设备订阅（局域网直连） | ✅ | ❌ | ⚠️ 部分支持 | ❌ |
 | 出站 + 入站流量分析与链路故障定位 | ✅ | ⚠️ 仅出站 | ⚠️ 粗粒度统计 | ❌ |
-| 变更差异预览、自动回滚与审计日志 | ✅ | ❌ | ❌ | ❌ |
+| 变更差异预览、补偿回滚与审计日志 | ✅ | ❌ | ❌ | ❌ |
 | 面向 AI 客户端的只读 MCP Server | ✅ 15 个只读工具 | ❌ | ❌ | ❌ |
 
 ## 工作原理
@@ -66,14 +66,17 @@
   </picture>
 </p>
 
-`ohmynet` 运行在家庭 NAS 或 Linux 主机上，直接兼容现有的「运营商光猫 + 家用路由器 + 本机 `mihomo`」网络。所有控制面出站请求都通过 `netx` 走物理网卡与自建 DNS，绕开本机代理 TUN；持久化数据分别保存在 `<dir>/pb_data`（PocketBase SQLite）与 `<dir>/traffic.db`（独立时序 SQLite），密钥由 `<dir>/master.key` 加密保护。
+`ohmynet` 运行在家庭 NAS 或 Linux 主机上，直接兼容现有的「运营商光猫 + 家用路由器 + 本机 `mihomo`」网络。控制面直连出站流量（DDNS、ACME、直连探测、`frpc`、VPS Agent）均通过 `netx` 走物理网卡与自建 DNS，绕开本机代理 TUN；链路诊断的代理对照路径按设计经由已配置的本地回环代理转发，签名自更新下载则按设计通过受限 GitHub HTTPS 白名单走系统路由。持久化数据分别保存在 `<dir>/pb_data`（PocketBase SQLite）与 `<dir>/traffic.db`（独立时序 SQLite），密钥由 `<dir>/master.key` 加密保护。
 
 > [!TIP]
 > **原生适配运营商原厂设备。** `ohmynet` 对光猫只做只读采集，无需超级管理员破解、无需刷写路由器固件，也无需 `CAP_NET_ADMIN`。
 
 ## 快速开始
 
-准备一台 Linux 主机或 NAS（`amd64` 或 `arm64`），控制面默认仅监听 `127.0.0.1:8787`。如需让局域网设备拉取按设备订阅 `/sub/{token}`，必须将控制面监听绑定到局域网地址（例如 `--listen 192.168.1.10:8787` 或 `--http 192.168.1.10:8787`）；默认仅监听 `127.0.0.1` 时 `/sub` 不可用。
+> [!NOTE]
+> **已发布版本与 `main` 文档范围说明**：下方「快速开始」默认安装最新已发布的稳定版本（当前为 `v0.1.2`），而 `main` 分支下的 `docs/` 文档与 [SECURITY.md](SECURITY.md) 描述当前主干实现。尚未发布的行为差异（例如仅子协议传票的 WebSocket 鉴权与服务端回显的 WS 订阅归属字段）请参见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) 的 `[Unreleased]` 节，或切换至对应发行标签查看同版本文档（如 `https://github.com/Derrors/ohmynet/tree/v0.1.2`）。
+
+准备一台 Linux 主机或 NAS（`amd64` 或 `arm64`），控制面默认仅监听 `127.0.0.1:8787`。如需让局域网设备拉取按设备订阅 `/sub/{token}`，必须将控制面监听绑定到局域网地址（原生安装通过 `install.sh --listen 192.168.1.10:8787`，直接运行二进制或 Docker Compose 通过 `ohmynet serve --http 192.168.1.10:8787`）；默认仅监听 `127.0.0.1` 时 `/sub` 不可用。
 
 ### 1. 安装并启动
 
@@ -107,7 +110,7 @@ make build
 <summary>部署与安全细节</summary>
 
 - **首次初始化令牌**：首次启动仅在 `<dir>/setup.token`（权限 `0600`）生成一次性令牌，**绝不打印到日志**；所有请求（含回环地址）创建首个管理员时均须提供该令牌。
-- **最小权限加固**：非 root（`ohmynet` / `1000:1000`）运行，仅授予 `CAP_NET_BIND_SERVICE`（用于 `ingress` 绑定 80/443）。生产 `Dockerfile` 镜像内零 setuid/setgid 文件，配合 `no-new-privileges:true` 与 exec 形式 `ENTRYPOINT`。
+- **最小权限加固**：运行态全程非 root——原生 systemd 部署使用系统用户 `ohmynet`（不固定 UID），控制面容器固定 `1000:1000`，`ohmynet-agent` 容器固定 `65532:65532`（`root` 仅用于安装与自更新落盘，不作为服务运行身份）——仅授予 `CAP_NET_BIND_SERVICE`（用于 `ingress` 绑定 80/443）。生产 `Dockerfile` 镜像内零 setuid/setgid 文件，配合 `no-new-privileges:true` 与 exec 形式 `ENTRYPOINT`。
 - **容器桥接网络（`-p`）**：若不使用 `network_mode: host`，请显式传入 `serve --http 0.0.0.0:8787 --dir /app/data`。
 - **外部 TLS 反向代理限制**：WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。若在 ohmynet 前套用外部 TLS 终止反代（以 HTTP 转发），实时流量推送、控制台日志与隧道日志流会被同源校验拒绝；如需 HTTPS 访问控制面，请使用内置 `ingress` 模块（详见 [docs/deploy.md](docs/deploy.md)）。
 - **签名自更新**：systemd 部署可直接执行 `sudo ohmynet update check` / `sudo ohmynet update apply`（或启用 `ohmynet-update.timer`），失败自动原子回滚二进制与数据快照。
@@ -170,7 +173,7 @@ cat ./data/setup.token
 | `ohmynet serve [--http ADDR] [--dir DIR]` | 启动控制面服务与内嵌 Web UI |
 | `ohmynet update check \| apply \| status` | 检查、验签并执行自更新或回滚（root / systemd） |
 | `ohmynet mcp [--server URL] [--token-file PATH]` | 启动无状态只读 MCP stdio 薄桥供 AI 客户端连接 |
-| `ohmynet traffic import-neko --from <stats.db>` | 从静态拷贝的 `neko-master` 数据库导入历史流量 |
+| `ohmynet --dir <dir> traffic import-neko --from <stats.db> --backend-id <id> --instance <instance-id> [--force]` | 从一致性静态拷贝的 `neko-master` 数据库导入历史流量（禁止直指运行中库；`--backend-id` 为源正整数 ID、`--instance` 为目标 `mihomo` 实例 ID、`--dir` 为目标数据根；**执行前须先停止目标 `ohmynet serve`**，全过程持有 `<dir>/.ohmynet.lock` 独占锁；`--force` 仅用于显式覆盖已有流量，不作默认） |
 | `ohmynet superuser upsert <email> <password>` | PocketBase 超级管理员维护命令（**执行前须先停止服务**；systemd 部署须执行 `sudo systemctl stop ohmynet && sudo -u ohmynet /usr/local/bin/ohmynet superuser upsert ... --dir /var/lib/ohmynet && sudo systemctl start ohmynet`，避免在 `pb_data` 下留下 root 属主文件；Docker Compose 部署须先停容器再执行 `docker compose run --rm ohmynet superuser upsert ... --dir /app/data`，运行中容器内 `docker exec` 会因数据目录锁失败） |
 | `ohmynet-agent serve --data /data --listen 0.0.0.0:9443` | 启动 VPS 端伴生守护进程（内嵌 `frps`） |
 
@@ -178,6 +181,7 @@ cat ./data/setup.token
 
 [安装与自更新](docs/deploy.md) ·
 [服务暴露策略](docs/exposure.md) ·
+[frp 穿透](docs/tunnel.md) ·
 [VPS 伴生节点](docs/agent.md) ·
 [流量查询 API](docs/traffic-api.md) ·
 [只读 MCP 接入](docs/mcp.md)
@@ -192,7 +196,7 @@ cat ./data/setup.token
 ## 隐私与免责声明
 
 > [!NOTE]
-> - **第三方公网 IP 回显说明**：网络诊断（`netdiag`）与 `http_echo` IP 来源默认使用第三方公网 IP 回显服务，探测期间这些服务会看到你的公网 IP。你可以在「诊断 → 网络环境 → 设置」中随时修改或替换为自建回显源。
+> - **第三方公网 IP 回显说明**：网络诊断（`netdiag`）与 `http_echo` IP 来源默认使用第三方公网 IP 回显服务，探测期间这些服务会看到你的公网 IP。你可以在「诊断 → 网络环境 → 诊断设置」中随时修改或替换为自建回显源。
 > - **GeoIP 查询隐私（三种模式）**：可在 `/api/traffic/settings` 中随时切换：
 >   - `local_first`（默认）：优先查本地 MaxMind MMDB，仅未就绪或未命中时才会将**公网目标 IP**发往配置的在线 GeoIP API（默认 `https://api.ipinfo.es/ipinfo`）。
 >   - `online`：仅使用配置的在线 GeoIP API 查询公网目标 IP。
@@ -203,7 +207,7 @@ cat ./data/setup.token
 
 ## 致谢
 
-基于 [PocketBase](https://github.com/pocketbase/pocketbase)、[frp](https://github.com/fatedier/frp)、[lego](https://github.com/go-acme/lego) 与 [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) 构建。
+基于 [PocketBase](https://ganigeorgiev.com/pocketbase/pocketbase)、[frp](https://github.com/fatedier/frp)、[lego](https://github.com/go-acme/lego) 与 [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) 构建。流量采集分析与前端界面组件移植自 [neko-master](https://github.com/foru17/neko-master)，代理订阅解析与编译流程参考改编自 [neko-cube](https://github.com/serenader2014/neko-cube)，内嵌 `frp` 引擎与隧道导入/冲突校验逻辑改编自 [podux](https://github.com/Derrors/podux)；完整署名与许可文本见 [NOTICE](NOTICE)。
 
 ## 许可证
 

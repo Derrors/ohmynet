@@ -1,6 +1,8 @@
 # 流量统计 API、WebSocket 协议与前端偏差参考
 
-本文档定义 ohmynet 流量后端（`/api/traffic/*`、`/api/traffic/inbound/*`、`/api/mihomo/*`）、设备清单接口（`/api/devices`）、WebSocket 协议、参数校验、响应结构以及与基准版本 `foru17/neko-master@a45e01de4f78` 的全部后端与前端 UI 差异。
+本文档定义 ohmynet 流量后端（`/api/traffic/*`、`/api/traffic/inbound/*`、`/api/mihomo/*`）、设备清单与发现接口（`/api/devices*`、`/api/device/port-*`）、WebSocket 协议、参数校验、响应结构以及与基准版本 `foru17/neko-master@a45e01de4f78` 的全部后端与前端 UI 差异。
+
+> **版本范围说明**：本文档对应当前 `main` 分支实现。若你运行的是已发布版本（例如 `v0.1.2`），部分行为（如仅子协议传票的 WebSocket 鉴权、WS 推送中的订阅归属回显字段）尚未包含在该发行版中；请参见 [CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md) 的 `[Unreleased]` 节或对应 Git 标签下的文档。
 
 ---
 
@@ -15,7 +17,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **汇总响应实例字段** | `backend: { id, name, isActive, listening }` | `instance: { id, name, enabled, collect_traffic }` | 对应 `mihomo_instances` 集合结构 |
 | **全局汇总计数键** | `backendCount` | `instanceCount` | 统计受管 mihomo 实例总数 |
 | **鉴权与 RBAC** | 单一口令 / Cookie / Showcase 模式 | PocketBase `users` JWT；读接口需登录（`admin`/`viewer`），管理接口仅 `admin` | 不支持无鉴权模式与 Showcase 模式 |
-| **WebSocket 认证与防滥用** | URL `?token=` 或 Cookie | `POST /api/traffic/ws-ticket`（30 秒一次性、绑定 `userID` + `tokenKey`，每用户最多 10 张待用/30 次每分钟）+ `?ticket=`（记录请求日志前剥离）或 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` + 同源 `Origin` 校验 + 每用户最多 8 条并发 WS + subscribe 250ms 节流 | **严禁在 URL 中传递长期 JWT**；跨站 `Origin` 在消耗票据前返回 `403`；用户登出、改密或删除后活跃 WS 立即收到 `4003` 断开且旧票据失效 |
+| **WebSocket 认证与防滥用** | URL `?token=` 或 Cookie | `POST /api/traffic/ws-ticket`（30 秒一次性、绑定 `userID` + `tokenKey`，单用户待用上限 10 张且超限淘汰最旧、每分钟最多签发 30 次）+ 仅 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>`（不支持 URL `?ticket=` / `?token=`）+ 同源 `Origin` 校验 + 每用户最多 8 条并发 WS + subscribe 250ms 节流 | 仅允许通过子协议传票，严禁在 URL 中携带 `?ticket=` / `?token=`（收到时会先从 `r.URL` / `r.RequestURI` 擦除防落日志并拒绝）；跨站 `Origin`（`403`）或禁用 URL 传票（`401`）被拒绝时均**不消费**一次性票据；用户登出、改密或删除后活跃 WS 立即收到 `4003` 断开且旧票据失效（注：隧道日志 SSE 因浏览器 `EventSource` 限制另走一次性 `?ticket=` 并先行擦除，见 §5.1） |
 | **GeoIP `local` 模式（有意偏离采集行为）** | MMDB 未就绪或未命中时**会回退在线查询**（`geo.service.ts:242-258`） | `local` 模式**严格只查本地 MMDB**，绝不向任何第三方发送 IP（切到 `local` 时立即清空已排队在线请求并取消在途请求）；未命中记为 `Unknown`。另补充 IPv6 过渡/保留段（`::/96`、`64:ff9b::/96`、`64:ff9b:1::/48`、`2002::/16`、`2001::/32`、`fec0::/10`）归 `RESERVED` | 需先本地后在线回退时请选择 `local_first`（新安装默认值）；纯在线为 `online` |
 | **响应附加字段** | 概览无 `activeConnections`；单规则流向无 `maxLayer`/`layer` | `GET /api/traffic/summary` 附带 `activeConnections`（当前追踪活动连接数）；规则流向图节点含 `layer`、顶层含 `maxLayer` | 便于前端直接渲染连接数与多层流向图，向后兼容 |
 | **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（与 neko-master 行为保持一致，库中排在后续页但有实时增量的键会以增量值注入第 0 页，不影响落库准确性）；字符串排序与并列次序采用 Go UTF-8 字节序 | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
@@ -300,18 +302,20 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
      "expires_in": 30
    }
    ```
-2. 前端在 30 秒内使用该一次性票据发起 WebSocket 连接（支持查询参数或子协议头两种传参方式，推荐子协议头以避免 URL 含票据）：
+2. 前端在 30 秒内使用该一次性票据发起 WebSocket 连接，**仅支持**通过 `Sec-WebSocket-Protocol` 子协议传递票据（URL 查询参数 `?ticket=` 不受支持）：
    ```
-   ws://<host>/api/traffic/ws?ticket=<ticket>
-   # 或使用 Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>
+   GET /api/traffic/ws HTTP/1.1
+   Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>
    ```
-3. 安全规则：
-   - 票据仅可使用一次，消费后立即失效，超时 30 秒自动失效；服务端处理 `?ticket=` 时会先将其从 `r.URL`/`r.RequestURI` 中剥离，防止落入 PocketBase 请求日志。
-   - 票据按用户限流（单用户待用上限 10 张、每分钟最多签发 30 次），触发 `429 Too Many Requests` 时通过标准 HTTP `Retry-After` 响应头返回剩余等待秒数；单用户并发 WS 连接数上限 8 条，`subscribe` 同步推送最小间隔 250ms。
+   浏览器端通过 `new WebSocket(wsUrl, ["ohmynet-ticket." + ticket])` 发起握手，服务端校验通过后在响应头回显匹配的子协议。
+3. 安全规则与流式通道区分：
+   - 票据仅可使用一次，消费后立即失效，超时 30 秒自动失效。
+   - **同源校验与禁止 URL 传票据**：流量 WS（`/api/traffic/ws`）与代理控制台日志 WS（`/api/proxy/instances/{id}/console/logs/ws`）均仅通过 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` 接收票据，且浏览器携带 `Origin` 请求头时必须与 `Host` 同源；若请求 URL 中携带被禁用的 `?ticket=` 或 `?token=`，服务端第一时间从 `r.URL` / `r.RequestURI` 中剥离以防落入请求日志。跨站请求（`403 Forbidden`）或携带禁用 URL 票据的请求（`401 Unauthorized`）均会被拒绝，且**不会消费**一次性票据（流量 WS 对同源请求拒绝 URL 传票与缺失/无效票据均返回 `401`）。
+   - **与隧道日志 SSE 的区别**：隧道实时日志接口 `GET /api/tunnel/servers/{id}/logs/stream` 使用浏览器原生 `EventSource`（无法自定义请求头），因此允许已认证会话或通过 `POST /api/tunnel/logs/ticket` 获取的 30 秒一次性 `?ticket=` 鉴权（服务端在鉴权前第一时间从 `r.URL` / `r.RequestURI` 提取并擦除 `?ticket=`），同样严禁传入长期 `?token=<JWT>`。
+   - **待用容量与签发限流区分**：单用户同时保留的未消费票据上限为 `10` 张（超出时自动淘汰该用户最早的未消费票据，全局上限 `1000` 张，不触发 `429`）；签发频率按用户限流为每分钟最多 `30` 次，超出该签发配额时返回 `429 Too Many Requests` 并通过标准 HTTP `Retry-After` 响应头返回剩余等待秒数；单用户并发 WS 连接数上限 `8` 条，`subscribe` 同步推送最小间隔 `250ms`。
    - 前端重连采用带 full jitter 的指数退避（区间 `[250ms, min(30s, 1s * 2^attempt)]`），遇到 `429` 时严格遵循 `Retry-After` 响应头等待，且连接稳定打开 5 秒后才重置退避计数。
    - 票据与活跃连接均绑定签发用户的 `userID` 与 `tokenKey`；用户调用 `/api/auth/logout`、改密或被删除时，活跃 WS 立即以 Close Code `4003` 断开且旧票据失效。
-   - 浏览器携带 `Origin` 请求头时必须与 `Host` 同源，跨站请求在消耗票据前直接返回 `403 Forbidden`。
-   - 绝不接受 `?token=<JWT>`，缺少或无效 `ticket` 一律返回 `401 Unauthorized`。
+   - 缺少或提供无效子协议 `ticket` 的同源请求返回 `401 Unauthorized`。
 
 ### 5.2 消息格式
 
@@ -447,20 +451,89 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 - 本地磁盘缓存于 `<dir>/favicons/`（文件名按 `sha256(provider + "\x00" + domain)` 哈希防路径穿越，TTL 7 天，总容量上限 **50 MiB**，超出时按写入时间淘汰最早条目）；单域名失败冷却 **10 分钟**（限流检查时顺带清理过期冷却项）；上游抓取全局限流 **60 次/分钟**（所有用户共享，含 viewer 亦计入同一配额；触发 `429 Too Many Requests` 时通过标准 HTTP `Retry-After` 响应头返回剩余等待秒数）。
 - 前端使用 `Authorization: Bearer <JWT>` 调用 `GET /api/traffic/favicon?domain=...&provider=<effective_provider>`（票据与 JWT 绝不放进 URL；可选的 `provider` 参数仅用于浏览器按实际生效服务商分区私有 HTTP 缓存与防错归属校验，后端始终按服务端生效配置代理，失配时返回 `409 Conflict` + `Cache-Control: no-store` 且零出网，前端对 `409`、不匹配的 `X-Favicon-Provider` 或 `Cache-Control: no-store` 的正常与错误响应均直接丢弃且不写入正/负内存缓存；若仍属于当前代次的请求收到明确 `409` `favicon_provider_mismatch`，同一代次内合并触发一次权威 `GET /api/traffic/favicon/config` 重验以收敛至最新生效配置而不采信错误体中的 `provider`；若该次冲突重验失败（含空响应或缺少合法配置字段的异常响应），则在基于页面内单调计时的 60 秒有界冷却期内抑制同代新增行订阅的自动挂载重拉而不覆写已缓存配置，收到合法配置、冷却期满或本地设置发布后即结束恢复归属并恢复正常生命周期重验）并转为 `data:` URI 渲染（满足严格 CSP `img-src 'self' data:`），配备有界 LRU 内存缓存（上限 200 条 / 4 MiB）、同域名并发去重及 60 秒失败缓存（`409`、`429` 与 `5xx` 永不缓存，允许后续重试）；共享只读配置查询 `GET /api/traffic/favicon/config` 不参与前端 URL 级 GET 去重并在 `cache_clear_pending: true` 期间自动定时重新验证，恢复生效或正式关闭收敛后立即停止轮询。
 
-### 7.3 设备清单（`/api/devices`）
+### 7.3 设备清单、自动发现与端口映射接口（`/api/devices*` 与 `/api/device/port-*`）
 
-由独立模块 `internal/device` 管理 PocketBase `devices` 集合（迁移 `1700000005_m2b_devices.go`），`traffic` 模块不读 `devices` 表，由前端拉取 `/api/devices` 后在本地按 RFC 5952 / `netip` 规范化规则（IPv4 拒绝前导零、IPv6 压缩/展开与 `::ffff:` 映射等价）与来源 IP 合并展示设备名：
+由独立模块 `internal/device` 管理 PocketBase `devices`、`device_observations` 与 `device_ignored_macs` 集合（及 UPnP 端口映射状态）。`traffic` 模块不读 `devices` 表，两类“设备”接口职责明确分离：
 
-- 表单与后端写入校验（`isValidIP` / Go `NormalizeIP`）严格拒绝包含 `%zone` 标识的 IPv6 地址；前端流量查找归一化（`normalizeIP`）会剥离流量记录中可能出现的 `%zone` 后缀以便匹配设备名。若设备清单中存在相同规范化 IP 的重复项，前端映射表以先出现的设备为准并在控制台输出警告。
-- 字段长度限制按 Unicode 字符数（rune）计算（`name` ≤ 128、`notes` ≤ 2000、`site` ≤ 64），单台设备 IP 上限 128 条（解析前校验）。
+- `/api/traffic/devices`：返回 `traffic.db` 中按来源 IP（`sourceIP`）聚合的出站流量统计行；
+- `/api/devices`：返回 `internal/device` 维护的受管设备实体（`DeviceDTO`），由前端按 RFC 5952 / `netip` 规范化规则（IPv4 拒绝前导零、IPv6 压缩/展开与 `::ffff:` 映射等价）与流量来源 IP 在本地合并展示设备名。
+
+#### 数据校验、型号来源与自动发现语义
+
+- **IP 与字段校验**：表单与后端写入校验（`isValidIP` / Go `NormalizeIP`）严格拒绝包含 `%zone` 标识的 IPv6 地址；前端流量查找归一化（`normalizeIP`）会剥离流量记录中可能出现的 `%zone` 后缀以便匹配设备名。若设备清单中存在相同规范化 IP 的重复项，前端映射表以先出现的设备为准并在控制台输出警告。字段长度按 Unicode 字符数（rune）计算（`name` / `vendor` / `model` ≤ 128、`notes` ≤ 2000、`site` ≤ 64），单台设备静态 IP 上限 128 条（解析前校验）、`alias_macs` 上限 16 条、`discovered_ips` 上限 64 条。
+- **`model` 与 `model_source` 规则**：`model_source` 由服务端自动记录，已设置时取值为 `manual`、`mdns` 或 `ssdp`；在 `DeviceDTO` 中标注 `omitempty`，未设置时 JSON 省略该字段（客户端应将缺省与空值视为未设置，**不是**可由客户端自由写入的枚举字段）。
+  - 在 `PUT` / `PATCH /api/devices/{id}` 中显式提交 `model`（包括显式清空为 `""`）时，服务端均将 `model_source` 标记为 `manual`，后续自动发现不会覆盖用户手动清空或修改的型号。
+  - 提交 `reset_model_auto: true` 时，服务端仅从已持久化的 `device_observations` 中按 **`mDNS → SSDP`** 优先级查找最近观测到的型号并回填（无可用观测时清空，JSON 中省略 `model` / `model_source`），**不会**触发主动网络探测。类似地，`reset_vendor_auto: true` 将 `vendor_source` 恢复为 `oui` 并仅按当前非随机 MAC 查本地 OUI 表。
+- **自动发现与主动查询边界**：
+  - `DiscoverySettings` 默认关闭总开关（`enabled: false`）与反向 DNS 查询（`ptr_enabled: false`）。
+  - 仅在管理员显式启用 `ptr_enabled: true` 时，才通过 `netx` 物理出口向本地默认网关 `:53` 发起受限只读 UDP PTR 反向查询；**PTR 仅补充主机名（`hostname`），绝不提供设备型号**。
+  - mDNS 一次性查询（`internal/device/discovery/mdns.go` 的 `DefaultMDNSServiceTypes`，含 `_services._dns-sd._udp.local.`、`_device-info._tcp.local.`、`_apple-mobdev2._tcp.local.` 等 15 项常见服务类型）仅按白名单提取非敏感 TXT 键：型号按 `model > rpmd > am > md > ty > product` 优先级提取，厂商按 `manufacturer` / `mfg`，友好名按 `fn`，其余未知或潜在敏感 TXT 键一律丢弃；SSDP 设备描述 XML 从 `<modelName>` / `<modelNumber>` 提取型号。
+- **权限与脱敏边界**：`viewer` 在 `GET /api/devices` 与 `GET /api/devices/{id}` 中可以查看设备基础信息与只读状态摘要，但 `adapter_config` 中的 `address`、`username`、`account_type` 均被服务端脱敏置空（`redactAdapterConfigForViewer`）；适配器密码仅保存在密钥库（`kind=device`），永不通过 API 回传，仅返回 `password_set` 布尔标记。
+
+#### 受管设备与自动发现路由（`/api/devices*`，共 21 条注册路由：5 条已登录 + 16 条管理员）
+
+> 下表中 `PUT /api/devices/{id}` 与 `PATCH /api/devices/{id}` 共享同一更新处理器，按 HTTP 方法计为 2 条注册路由。
+
+##### 1) 查询与拓扑
 
 | 路径 | 权限 | 说明 |
 |---|---|---|
-| `GET /api/devices` | `RequireUser` | 列出全部受管设备，返回 `{ "items": DeviceDTO[], "allowed_kinds": ["ont","router","switch","host","client"] }` |
-| `GET /api/devices/{id}` | `RequireUser` | 获取单台设备详情 |
-| `POST /api/devices` | admin | 新建设备（`name` 必填，`kind` 默认 `client`，`mac` 可选规范化小写冒号格式且非空唯一，`ips` 按 `netip` 规范化且跨设备唯一，冲突返回 `409 Conflict`），写入 `device.create` 审计日志 |
-| `PATCH /api/devices/{id}` / `PUT /api/devices/{id}` | admin | 更新设备，写入 `device.update` 审计日志 |
-| `DELETE /api/devices/{id}` | admin | 删除设备，写入 `device.delete` 审计日志 |
+| `GET /api/devices` | `RequireUser` | 列出全部受管设备，返回 `200 OK`：`{ "items": DeviceDTO[], "allowed_kinds": ["ont","router","switch","host","client"], "unmatched_traffic_ips": string[] }`；对 `viewer` 脱敏 `adapter_config.{address,username,account_type}` |
+| `GET /api/devices/{id}` | `RequireUser` | 获取单台设备详情，返回 `200 OK` `DeviceDTO`；对 `viewer` 同样脱敏 `adapter_config.{address,username,account_type}` |
+| `GET /api/devices/{id}/observations` | `RequireUser` | 列出该设备最近的发现观测记录（可选 `?limit=`，默认 `50`），返回 `200 OK`：`{ "items": ObservationDTO[] }` |
+| `GET /api/devices/topology` | `RequireUser` | 返回基于受管设备角色与关联状态构建的家庭网络逻辑拓扑，`200 OK` `TopologyDTO`（`{ "generated_at", "nat_type", "nodes", "edges", "subnets", "summary" }`） |
+
+##### 2) 设备增删改
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `POST /api/devices` | admin | 新建设备，返回 `201 Created` `DeviceDTO`（`name` 必填，`kind` 默认 `client`，`mac` 可选规范化小写冒号格式且非空唯一，`ips` 按 `netip` 规范化且跨设备唯一，冲突返回 `409 Conflict`），写入 `device.create` 审计日志 |
+| `PUT /api/devices/{id}` / `PATCH /api/devices/{id}` | admin | 更新设备字段（支持 `alias_macs`、`model`、`reset_vendor_auto`、`reset_model_auto` 等；`PUT` 与 `PATCH` 均为已注册方法），返回 `200 OK` 更新后的 `DeviceDTO`，写入 `device.update` 审计日志 |
+| `DELETE /api/devices/{id}` | admin | 删除设备，返回 `204 No Content`，写入 `device.delete` 审计日志 |
+
+##### 3) 待确认设备处理
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `POST /api/devices/{id}/confirm` | admin | 确认自动发现的待确认设备（可选 JSON 请求体含可选字段 `"name"`、`"kind"`、`"model"`），返回 `200 OK` 确认后的 `DeviceDTO`，写入 `device.confirm` 审计日志 |
+| `POST /api/devices/{id}/merge` | admin | 将待确认设备的 MAC、IP 与历史观测合并至目标已确认设备（请求体 `{ "target_device_id": "<id>" }`），返回 `200 OK` 合并后的**目标** `DeviceDTO`，写入 `device.merge` 审计日志 |
+| `POST /api/devices/{id}/ignore` | admin | 将待确认设备的主 MAC 加入忽略名单并移除该待确认记录（可选 JSON 请求体 `{ "note": "..." }`，`"note"` 字段可选），返回 `200 OK` 新建的 `IgnoredMACDTO`，写入 `device.ignore` 审计日志 |
+
+##### 4) 忽略 MAC 名单
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/devices/discovery/ignored-macs` | `RequireUser` | 列出已忽略的 MAC 列表，返回 `200 OK`：`{ "items": IgnoredMACDTO[] }` |
+| `POST /api/devices/discovery/ignored-macs` | admin | 手动添加忽略 MAC（请求体 `{ "mac": "02:00:00:00:00:01", "note": "..." }`，`"note"` 字段可选），返回 `201 Created` `IgnoredMACDTO`，写入 `device.ignore` 审计日志 |
+| `DELETE /api/devices/discovery/ignored-macs/{id}` | admin | 移除忽略条目，返回 `204 No Content`（路径参数 `{id}` 为**忽略记录 ID**，并非 MAC 地址），写入 `device.unignore` 审计日志 |
+
+##### 5) 自动发现配置、运行状态与手动触发（全部仅管理员）
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/devices/discovery/settings` | admin | 获取当前设备发现全局配置，返回 `200 OK` `DiscoverySettings` |
+| `PUT /api/devices/discovery/settings` | admin | 更新设备发现配置（强制校验主动查询周期下限 ≥ `60` 秒），返回 `200 OK` 保存后的 `DiscoverySettings`，写入 `device.discovery.settings` 审计日志 |
+| `GET /api/devices/discovery/status` | admin | 获取自动发现运行状态，返回 `200 OK` `DiscoveryStatusDTO`（包含 `settings`、`running`、`last_run`、`available_interfaces`、`default_egress_interface` 与源错误明细，因此收紧为管理员专用） |
+| `POST /api/devices/discovery/run` | admin | 手动触发一轮发现，返回 `200 OK` `DiscoveryRunSummary`（总开关未启用时返回 `409 Conflict`；mDNS/SSDP 主动查询受每分钟 1 次速率限制），写入 `device.discovery.run` 审计日志 |
+
+##### 6) 光猫 / 设备只读适配器（全部仅管理员）
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `PUT /api/devices/{id}/adapter` | admin | 配置或更新设备只读适配器（`ONTAdapterConfigInput`；密码写入密钥库 `kind=device` 永不回传，更新其他字段时可省略密码复用已有密钥），返回 `200 OK` 更新后的 `DeviceDTO`，写入 `device.adapter.configure` 审计日志 |
+| `DELETE /api/devices/{id}/adapter` | admin | 解绑并清理设备适配器配置及关联密钥，返回 `200 OK` 更新后的 `DeviceDTO`，写入 `device.adapter.configure` 审计日志 |
+| `POST /api/devices/{id}/adapter/refresh` | admin | 手动按需只读刷新适配器状态，返回 `200 OK`：`{ "status": AdapterStatus, "cached": bool }`，写入 `device.adapter.refresh` 审计日志 |
+
+#### UPnP 端口映射管理路由（单数前缀 `/api/device/port-*`，另行 4 条，全部仅管理员）
+
+以下 4 条路由独立于上述 21 条 `/api/devices*` 设备清单路由，由 `internal/device/port_mapping_http.go` 注册并全部要求管理员权限：
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/device/port-mapping/settings` | admin | 获取 UPnP 端口映射全局设置（默认关闭），返回 `200 OK` `PortMappingSettings` |
+| `PUT /api/device/port-mapping/settings` | admin | 更新 UPnP 端口映射全局设置（首次开启需二次确认 `confirm: true`，租期限制 `1800–86400` 秒），返回 `200 OK` 更新后的 `PortMappingSettings` |
+| `GET /api/device/port-mappings` | admin | 列出托管的 UPnP 端口映射及最近一次孤儿扫描缓存，返回 `200 OK`：`{ "items": PortMappingDTO[], "router_orphans": PortMappingOrphanEntry[], "last_orphan_scan_at": string }` |
+| `POST /api/device/port-mappings/scan-orphans` | admin | 主动扫描路由器 IGD 表中可能残留的孤儿映射（以 `ohmynet:` 描述前缀识别），返回 `200 OK` `OrphanPortMappingScanResult`（`{ "scanned_count", "orphans", "scanned_at" }`） |
 
 > **关于 IPv6 隐私地址的说明**：终端设备的 IPv6 临时隐私地址会定期轮换；ohmynet 的设备发现模块会通过局域网 ARP/NDP 邻居表按 MAC 自动发现并归并设备的多组 IPv4/IPv6 地址（`discovered_ips`），同时也支持在 `/devices` 或 `/traffic/devices` 手动维护静态 IP 列表。
 

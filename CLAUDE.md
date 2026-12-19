@@ -3,10 +3,11 @@
 面向「光猫 + 家用路由器 + NAS」家庭网络的统一控制面。完整设计见 [docs/design.md](docs/design.md)，任何实现都以它为准；需要偏离设计时先提出，不要擅自修改。
 
 @.local/WORKFLOW.md
+> 注：`.local/WORKFLOW.md` 为维护者本地可选协作资料，不随公开仓库分发；外部贡献者请参照 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 技术栈
 
-- 后端：Go 1.27，PocketBase 0.41.x（模块路径 `ganigeorgiev.com/pocketbase/*`，不要使用已归档的 `github.com/pocketbase/*`），`CGO_ENABLED=0`。
+- 后端：Go 1.27，PocketBase 0.43.x（模块路径 `ganigeorgiev.com/pocketbase/*`，不要使用已归档的 `github.com/pocketbase/*`），`CGO_ENABLED=0`。
 - 前端：`web/` 下的 Vite + React 19 + TypeScript + Tailwind 4 + shadcn/ui（Radix），TanStack Query，React Router 7，i18next；pnpm 10。
 - 版本以 `go.mod` 和 `web/package.json` 为准。
 - Go 模块路径：`github.com/Derrors/ohmynet`。

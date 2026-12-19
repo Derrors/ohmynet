@@ -83,7 +83,7 @@ cd web && pnpm dev
 | `maxmind` | MaxMind License Key | 仅 `geoip` 模块可解密 |
 | `cloudflare` | Cloudflare DNS API Token | DDNS 与 ACME DNS-01 共用 |
 | `aliyun` | 阿里云 DNS OpenAPI 凭据 | DDNS 与 ACME DNS-01 共用 |
-| `dnspod` | DNSPod DNS 凭据 | DDNS 与 ACME DNS-01 共用 |
+| `dnspod` | 预留的 DNSPod 密钥种类（当前**未实现** DNSPod DDNS/ACME 服务商适配） | 密钥库 `kind` 枚举保留；当前可用的 DDNS/ACME 服务商为 Cloudflare 与阿里云 |
 | `acme_account` | ACME 账户私钥 | **系统托管**（自动生成，禁止经外部 API 手动新建或修改） |
 | `tls_key` | TLS 证书私钥 | **系统托管**（自动生成，禁止经外部 API 手动新建或修改） |
 | `basic_auth` | `ingress` Basic Auth 凭据 | 仅 `ingress` 模块可解密 |
@@ -95,11 +95,10 @@ cd web && pnpm dev
 
 > **引用保护**：删除密钥前会通过各业务模块注入的 `RefChecker`（含 `mihomo`、`ddns`、`acme`、`ingress`、`tunnel`、`agent`、`proxy`、`device`、`traffic` 等）检查活跃引用；仍被引用的密钥禁止删除并返回 `409 Conflict` 及引用清单。
 
-DDNS 凭据值格式：
+DDNS / ACME DNS-01 凭据值格式（当前实现的正式服务商为 Cloudflare 与阿里云；`fake` 为通过 `OHMYNET_ENABLE_FAKE_DNS=1` / `--dev` 显式启用的开发期内存模拟服务商；`dnspod` 仅作为密钥库预留 `kind`，当前未实现对应服务商适配）：
 
 - **Cloudflare**：直接填写 Bearer API Token 字符串，或 JSON `{"api_token":"..."}`。
 - **阿里云 DNS（OpenAPI V3 `ACS3-HMAC-SHA256`）**：填写 JSON `{"access_key_id":"...","access_key_secret":"..."}`（或简写 `access_key_id:access_key_secret`）。
-- **DNSPod**：按 DNSPod 凭据格式填写对应的密钥对或 JSON 结构。
 
 ## 3. 目录结构
 
@@ -116,7 +115,7 @@ ohmynet/
 │   │                      # settings, snapshot (Myers diff), streamguard（实时流鉴权/同源/吊销/保活）, tlsutil, update, version
 │   ├── netx/              # 物理出口绑定、池化 Transport、并行 DNS 解析、追踪、出网 AST 守卫与 ipclass/ 公网地址分类
 │   ├── netdiag/           # 网络环境诊断（TUN 检测、只读 UPnP、多源回显、IPv6）与 linkprobe 链路探测
-│   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / DNSPod / dev fake）、IP 来源与 Reconciler
+│   ├── ddns/              # DDNS 服务商适配（Cloudflare / 阿里云 / 显式启用的内存 fake）、IP 来源与 Reconciler
 │   ├── acme/              # lego DNS-01 证书签发、自动续签与文件导出
 │   ├── ingress/           # 统一 TLS 终止与反向代理（direct / frp 监听 + 入站原子计数）
 │   ├── tunnel/            # 内嵌 frpc 引擎（frpengine）、隧道编排与入站计数
@@ -228,7 +227,7 @@ docker compose up -d
 ## 6. 容器运行说明
 
 - 根目录 `Dockerfile` 与 `deploy/arm-test/Dockerfile.runtime` 均以非 root 用户 `1000:1000` 运行。若以宿主机目录 bind-mount 挂载 `/app/data`，请确保宿主机目录对 UID/GID `1000:1000` 可写。
-- 根目录 `Dockerfile` 的默认 `CMD` 为 `serve --dir /app/data`，默认监听容器内 `127.0.0.1:8787`，仅适用于 `network_mode: host` 部署场景。如果使用默认桥接网络配合 `-p 127.0.0.1:8787:8787` 端口映射，请显式覆写命令为 `serve --http 0.0.0.0:8787 --dir /app/data`。
+- 根目录 `Dockerfile` 使用 exec 形式 `ENTRYPOINT ["/usr/local/bin/ohmynet"]` 与默认 `CMD ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]`，默认仅监听容器内 `127.0.0.1:8787`，适用于 `network_mode: host` 生产部署。如果在默认桥接网络或隔离测试环境中配合 `-p 127.0.0.1:8787:8787` 端口映射，请显式覆写命令为 `serve --http 0.0.0.0:8787 --dir /app/data`（不要将 `0.0.0.0` 设为生产默认值）。
 
 ## 7. 远程 arm64 隔离部署测试
 
@@ -281,14 +280,19 @@ sqlite3 /tmp/neko-snapshot/stats.db "SELECT id, name FROM backend_configs;"
 # 若目标实例已有历史流量，默认拒绝覆盖；确需覆盖时显式传 --force
 ```
 
-### 8.2 历史并行对照与评估工具（归档标签 `archive/eval-tools`）
+### 8.2 历史并行对照与评估工具（本地归档标签 `archive/eval-tools` / 公开提交 `ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2`）
 
-原用于并行对照与流量采集评估的一次性工具（`tools/traffic-compare`、`tools/collect-bench`、`tools/inbound-bench`）已随评估结项从主干移除，并保留在归档标签 `archive/eval-tools` 中；生产流量采集、500 ms 采样与入站计数实现位于 `internal/traffic/`、`internal/ingress/` 与 `internal/tunnel/`。
+原用于并行对照与流量采集评估的一次性工具（`tools/traffic-compare`、`tools/collect-bench`、`tools/inbound-bench`）已随评估结项从主干移除；生产流量采集、500 ms 采样与入站计数实现位于 `internal/traffic/`、`internal/ingress/` 与 `internal/tunnel/`。
 
-如需在本地临时复现历史对照或基准测试，可使用独立工作树检出归档标签后运行：
+- **本地复现入口**：如本地仓库保留了仅本地归档标签 `archive/eval-tools`，可直接基于该标签创建临时只读工作树；
+- **公众克隆只读检出替代**：该归档标签不随远端公开，公众克隆可直接检出已在 `main` 历史中的同一提交 `ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2`（内含全部三个工具目录）：
 
 ```bash
-git worktree add /tmp/ohmynet-eval archive/eval-tools
+# 本地归档标签（仅本地存在）：
+# git worktree add --detach /tmp/ohmynet-eval archive/eval-tools
+
+# 公众克隆（main 历史中同一提交）：
+git worktree add --detach /tmp/ohmynet-eval ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2
 cd /tmp/ohmynet-eval
 go run ./tools/traffic-compare --help
 # 使用完毕后清理工作树
@@ -299,12 +303,20 @@ git worktree remove /tmp/ohmynet-eval
 
 ### 8.3 模拟 mihomo 压力测试（`tools/mock-mihomo`）
 
-`tools/mock-mihomo` 仅生成合成连接（`example.com` 子域名、RFC 5737 / RFC 3849 文档地址段与 `192.168.1.0/24`），提供 `/version`、`/connections`（WebSocket 每秒推送）、`/stats`（精确累计统计与理论关闭损失）以及 `POST /freeze`（冻结流量便于采集端刷盘后精确对账）：
+`tools/mock-mihomo` 仅生成合成连接（`example.com` 子域名、RFC 5737 / RFC 3849 文档地址段与 `192.168.1.0/24`），提供 `/version`、`/connections`（WebSocket 每秒推送）、`/stats`（精确累计统计与理论关闭损失）以及 `POST /freeze`（冻结流量便于采集端刷盘后精确对账）。
+
+在远程 arm64 隔离环境配合 `deploy/arm-test/Dockerfile.mock` 与 `deploy/arm-test/docker-compose.mock.yml` 使用时，需先在开发机交叉编译并将产物命名为 `mock-mihomo` 上传到同一构建上下文目录，再与基础 `docker-compose.yml` 叠加启动（mock 端口**不发布**到宿主机，仅在 `ohmynet-test-net` 桥接网络内供 `ohmynet-test-app` 连接）：
 
 ```bash
-# 在远程 arm64 隔离环境中配合 deploy/arm-test/docker-compose.mock.yml 启动压测
-# mock-mihomo 不映射任何宿主机端口，仅在 ohmynet-test-net bridge 内供 ohmynet-test-app 连接
-sudo docker compose -p ohmynet-test -f docker-compose.yml -f docker-compose.mock.yml up -d --build
+# 1. 本地交叉编译 arm64 二进制（输出文件名须与 Dockerfile.mock 中的 COPY mock-mihomo 一致）
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o mock-mihomo ./tools/mock-mihomo
+
+# 2. 将 mock-mihomo 与 deploy/arm-test/Dockerfile.mock、deploy/arm-test/docker-compose.mock.yml
+#    上传到目标主机同一隔离测试构建上下文目录（例如 ~/ohmynet-test/，该目录已有基础 docker-compose.yml）
+scp mock-mihomo deploy/arm-test/Dockerfile.mock deploy/arm-test/docker-compose.mock.yml user@example.com:~/ohmynet-test/
+
+# 3. 在目标主机将 docker-compose.mock.yml 叠加到基础 docker-compose.yml 上构建并启动
+ssh user@example.com 'cd ~/ohmynet-test && sudo docker compose -p ohmynet-test -f docker-compose.yml -f docker-compose.mock.yml up -d --build'
 ```
 
 ## 9. 质量守卫与本地签名发版构建
@@ -356,7 +368,7 @@ chmod 600 /tmp/ohmynet-test-release.pem
 
 # 构建本地签名发布物到临时目录
 CGO_ENABLED=0 go run ./tools/release \
-  --version v0.1.0 \
+  --version v0.1.2 \
   --key /tmp/ohmynet-test-release.pem \
   --out /tmp/ohmynet-release-out
 ```
@@ -366,11 +378,26 @@ CGO_ENABLED=0 go run ./tools/release \
 - `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`、`manifest-agent-linux_{amd64,arm64}.json` 及 `.sig`（传入 `--with-agent=false` 可跳过）；
 - 绑定发布者与公钥的独立 `install.sh` 与汇总校验文件 `SHA256SUMS`。
 
-支持的可选参数还包括 `--targets`、`--pubkeys`（额外轮换公钥 CSV）、`--min-supported-from`、`--commit`、`--build-time` 与 `--skip-web-build`。
+`go run ./tools/release` 参数说明（完整列表可运行 `go run ./tools/release --help` 查看）：
+
+| 参数 | 必填 / 默认值 | 说明 |
+|---|---|---|
+| `--version` | **必填** | 带 `v` 前缀的 SemVer 发布标签（如 `v0.1.2`） |
+| `--key` | **必填** | Ed25519 私钥文件路径（仅存本地临时或 CI Secret，绝不提交进仓库） |
+| `--out` | **必填** | 发布产物输出目录（存放归档、清单、`.sig`、`install.sh` 与 `SHA256SUMS`） |
+| `--publisher` | 可选，默认 `Derrors/ohmynet` | 写入清单与 `install.sh` 的发布者 `owner/repo` 标识 |
+| `--repo-root` | 可选，默认 `.` | 源码仓库根目录（定位源码、`web/`、`LICENSE`/`NOTICE` 等输入文件，与 `--out` 输出目录不同） |
+| `--targets` | 可选，默认 `linux_amd64,linux_arm64` | 逗号分隔的目标平台列表 |
+| `--pubkeys` | 可选，默认空 | 密钥轮换过渡期附加的 64 位十六进制 Ed25519 公钥 CSV |
+| `--min-supported-from` | 可选，默认空 | 允许自动升级至该版本的最低起点版本号 |
+| `--commit` | 可选，默认当前 `HEAD` 短哈希 | 注入构建版本的提交哈希 |
+| `--build-time` | 可选，默认 `HEAD` 提交时间 | 确定性 RFC3339 构建时间戳 |
+| `--skip-web-build` | 可选，默认 `false` | 跳过前端构建，直接复用现有 `internal/webui/dist` |
+| `--with-agent` | 可选，默认 `true` | 同时构建并签名 `ohmynet-agent` 归档与清单 |
 
 ### 9.5 GitHub Actions 自动签名发版与 GHCR 镜像发布（`.github/workflows/release.yml`）
 
-推送符合 `vX.Y.Z`（或预发布 `vX.Y.Z-rc.1`）格式的 Git 标签后，`.github/workflows/release.yml` 会按顺序执行三阶段流程：
+推送符合 `vX.Y.Z`（或预发布 `vX.Y.Z-rc.1`）格式的 Git 标签后，`.github/workflows/release.yml` 会按顺序执行三阶段流程（发布新稳定版前同步将 `deploy/docker-compose.yml`、`docs/deploy.md` 与 `docs/agent.md` 中的示例默认镜像标签更新至同一稳定版，仓库离线文档一致性测试会校验其保持一致）：
 
 1. **`verify`**：校验 SemVer 标签格式、核对 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 均包含对应的 `## [X.Y.Z]` 章节，并运行完整的 `make lint` 与 `make test`；
 2. **`release`**：读取仓库 Secret `OHMYNET_RELEASE_SIGNING_KEY`（推荐使用 `openssl genpkey -algorithm ED25519` 生成的离线 Ed25519 私钥，绝不提交进仓库），调用 `tools/release` 构建双平台 `ohmynet` + `ohmynet-agent` 签名发布物、`install.sh` 与 `SHA256SUMS`，在 Runner 内独立完成 `sha256sum -c`、OpenSSL 3 `-rawin` 验签与 `shellcheck` 检查后，创建 GitHub Release 并清理临时私钥文件；

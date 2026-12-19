@@ -5,7 +5,7 @@
 # 本地开发与测试请勿直接运行 host 网络容器。
 services:
   ohmynet:
-    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.0}
+    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.2}
     container_name: ohmynet
     network_mode: host          # ingress 监听、组播发现、读取邻居表都需要
     restart: unless-stopped
