@@ -2946,7 +2946,18 @@
         "closedAll": "已关闭全部连接（原 {{count}} 条）",
         "closeAllTitle": "确认关闭全部活动连接？",
         "closeAllDesc": "将断开当前实例上的全部 {{count}} 条活动连接，正在进行的下载或会话可能会中断。",
-        "closeAllConfirm": "确认关闭全部"
+        "closeAllConfirm": "确认关闭全部",
+        "sortLabel": "连接排序",
+        "sortDefault": "默认顺序",
+        "sortTraffic": "按总流量",
+        "sortDownload": "按下载量",
+        "sortUpload": "按上传量",
+        "sortHost": "按目标主机",
+        "pageSizeLabel": "每页连接数",
+        "pageSizeOption": "{{count}} 条/页",
+        "pageSummary": "第 {{start}}–{{end}} 条，共 {{total}} 条（第 {{page}}/{{totalPages}} 页）",
+        "prevPage": "上一页",
+        "nextPage": "下一页"
       },
       "logs": {
         "title": "实时日志流",

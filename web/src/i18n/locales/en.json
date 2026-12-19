@@ -2946,7 +2946,18 @@
         "closedAll": "Closed all connections (previously {{count}})",
         "closeAllTitle": "Close all active connections?",
         "closeAllDesc": "This will disconnect all {{count}} active connections on this instance. Ongoing downloads or sessions may be interrupted.",
-        "closeAllConfirm": "Confirm Close All"
+        "closeAllConfirm": "Confirm Close All",
+        "sortLabel": "Sort connections",
+        "sortDefault": "Default order",
+        "sortTraffic": "By total traffic",
+        "sortDownload": "By download",
+        "sortUpload": "By upload",
+        "sortHost": "By host",
+        "pageSizeLabel": "Connections per page",
+        "pageSizeOption": "{{count}} / page",
+        "pageSummary": "Showing {{start}}–{{end}} of {{total}} (Page {{page}}/{{totalPages}})",
+        "prevPage": "Previous",
+        "nextPage": "Next"
       },
       "logs": {
         "title": "Live Logs",
