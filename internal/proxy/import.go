@@ -118,22 +118,9 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 	sum := sha256.Sum256(configYAML)
 	sourceSHA := hex.EncodeToString(sum[:])
 
-	body := bytes.TrimPrefix(configYAML, []byte{0xEF, 0xBB, 0xBF})
-	var doc yaml.Node
-	dec := yaml.NewDecoder(bytes.NewReader(body))
-	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("%w: failed to parse config.yaml: %v", ErrInvalidInput, err)
-	}
-	var extra yaml.Node
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: multi-document YAML is not supported", ErrInvalidInput)
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("%w: config.yaml root must be a YAML mapping", ErrInvalidInput)
-	}
-	root := doc.Content[0]
-	if hasYAMLAnchorOrAlias(&doc) {
-		return nil, fmt.Errorf("%w: YAML anchors and aliases are not supported; please expand them before importing", ErrInvalidInput)
+	root, body, err := parseImportYAMLRoot(configYAML)
+	if err != nil {
+		return nil, err
 	}
 
 	rawLines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
@@ -149,236 +136,44 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 	lostComments := 0
 
 	// 1. proxies -> 手动节点
-	if val := findYAMLMapValue(root, "proxies"); val != nil && !isYAMLNodeEmptySection(val) {
-		lostComments += countCommentsInSubtree(val, false)
-		if val.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("%w: top-level proxies must be a sequence", ErrInvalidInput)
-		}
-		for idx, item := range val.Content {
-			var m map[string]any
-			if err := item.Decode(&m); err != nil {
-				return nil, fmt.Errorf("%w: decode proxies[%d]: %v", ErrInvalidInput, idx, err)
-			}
-			node := normalizeDecodedNode(m)
-			bundle.ManualNodes = append(bundle.ManualNodes, ImportedManualNode{
-				Name:  node.Name(),
-				Order: idx + 1,
-				Node:  node,
-			})
-		}
+	manualNodes, c1, err := parseImportedProxiesSection(root)
+	if err != nil {
+		return nil, err
 	}
+	bundle.ManualNodes = manualNodes
+	lostComments += c1
 
 	// 2. proxy-providers -> http 转为 passthrough_http，file 转为 local_file（只读不改写原文件）
-	if val := findYAMLMapValue(root, "proxy-providers"); val != nil && !isYAMLNodeEmptySection(val) {
-		lostComments += countCommentsInSubtree(val, false)
-		if val.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("%w: top-level proxy-providers must be a mapping", ErrInvalidInput)
-		}
-		order := 0
-		for i := 0; i+1 < len(val.Content); i += 2 {
-			order++
-			pName := strings.TrimSpace(val.Content[i].Value)
-			pNode := val.Content[i+1]
-			var m map[string]any
-			if err := pNode.Decode(&m); err != nil {
-				return nil, fmt.Errorf("%w: decode proxy-providers.%s: %v", ErrInvalidInput, pName, err)
-			}
-			norm := normalizeMapRecursive(m)
-			pType := strings.ToLower(strings.TrimSpace(anyToString(norm["type"])))
-			if pPath := strings.TrimSpace(anyToString(norm["path"])); pPath != "" && configDir != "" {
-				referencedPaths[cleanRelPath(configDir, pPath)] = true
-			}
-
-			src := ImportedSource{
-				TempID: fmt.Sprintf("imp_%d", order),
-				Name:   pName,
-				Order:  order,
-			}
-			switch pType {
-			case "http":
-				src.Kind = SourceKindPassthroughHTTP
-				if u, ok := norm["url"].(string); ok {
-					src.RawURL = u
-					delete(norm, "url")
-				}
-				if hdr, ok := norm["header"].(map[string]any); ok {
-					src.RawHeaders = hdr
-					delete(norm, "header")
-				} else if hdr, ok := norm["headers"].(map[string]any); ok {
-					src.RawHeaders = hdr
-					delete(norm, "headers")
-				}
-				delete(norm, "type")
-				if err := ValidateRawOptionsNoSecrets(norm); err != nil {
-					return nil, fmt.Errorf("%w: proxy-providers.%s: %v", ErrForbiddenField, pName, err)
-				}
-				src.RawOptions = norm
-
-			case "file":
-				src.Kind = SourceKindLocalFile
-				localPath := strings.TrimSpace(anyToString(norm["path"]))
-				if localPath == "" {
-					return nil, fmt.Errorf("%w: file proxy-provider %q missing path", ErrInvalidInput, pName)
-				}
-				src.LocalPath = localPath
-				if hc, ok := norm["health-check"].(map[string]any); ok {
-					src.HealthCheck = hc
-				}
-				if ov, ok := norm["override"].(map[string]any); ok {
-					if err := ValidateProviderOverride(ov); err != nil {
-						return nil, fmt.Errorf("%w: proxy-providers.%s: %v", ErrForbiddenField, pName, err)
-					}
-					src.Override = ov
-				}
-				for k := range norm {
-					if k != "type" && k != "path" && k != "health-check" && k != "override" {
-						report.IgnoredFields = append(report.IgnoredFields, fmt.Sprintf("proxy-providers.%s.%s", pName, k))
-					}
-				}
-				if configDir != "" {
-					fileRaw, err := readLocalProviderFileReadOnly(configDir, localPath)
-					if err != nil {
-						return nil, fmt.Errorf("%w: read file provider %q (%s): %v", ErrInvalidInput, pName, localPath, err)
-					}
-					bundle.OrigFileProviders[pName] = fileRaw
-					src.FileRawBytes = fileRaw
-					parsedFile, pErr := ParseSubscription(fileRaw)
-					if pErr != nil {
-						return nil, fmt.Errorf("%w: parse file provider %q (%s): %v", ErrInvalidInput, pName, localPath, pErr)
-					}
-					src.FileNodes = parsedFile.Nodes
-				}
-
-			default:
-				return nil, fmt.Errorf("%w: unsupported proxy-provider %q type %q", ErrInvalidInput, pName, pType)
-			}
-			bundle.Sources = append(bundle.Sources, src)
-		}
+	c2, err := parseImportedProxyProvidersSection(root, configDir, referencedPaths, bundle, report)
+	if err != nil {
+		return nil, err
 	}
+	lostComments += c2
 
 	// 3. proxy-groups -> 策略组（白名单外字段保留到 options 并记录；interface-name/routing-mark 需确认）
-	if val := findYAMLMapValue(root, "proxy-groups"); val != nil && !isYAMLNodeEmptySection(val) {
-		lostComments += countCommentsInSubtree(val, false)
-		if val.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("%w: top-level proxy-groups must be a sequence", ErrInvalidInput)
-		}
-		var forbiddenHits []string
-		for idx, item := range val.Content {
-			var m map[string]any
-			if err := item.Decode(&m); err != nil {
-				return nil, fmt.Errorf("%w: decode proxy-groups[%d]: %v", ErrInvalidInput, idx, err)
-			}
-			norm := normalizeMapRecursive(m)
-			gName := strings.TrimSpace(anyToString(norm["name"]))
-			gType := strings.ToLower(strings.TrimSpace(anyToString(norm["type"])))
-			g := ImportedGroup{
-				Name:          gName,
-				Type:          gType,
-				Members:       anyToStringSlice(norm["proxies"]),
-				Use:           anyToStringSlice(norm["use"]),
-				Filter:        anyToString(norm["filter"]),
-				ExcludeFilter: anyToString(norm["exclude-filter"]),
-				Options:       map[string]any{},
-				Order:         idx + 1,
-			}
-			for k, v := range norm {
-				switch k {
-				case "name", "type", "proxies", "use", "filter", "exclude-filter":
-					continue
-				}
-				kl := NormalizeMihomoKey(k)
-				if ForbiddenGroupOptionKeys[kl] {
-					if !opts.StripForbiddenGroupFields {
-						forbiddenHits = append(forbiddenHits, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
-						continue
-					}
-					report.StrippedForbiddenFields = append(report.StrippedForbiddenFields, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
-					continue
-				}
-				if !AllowedGroupOptionKeys[kl] {
-					report.PreservedExtraFields = append(report.PreservedExtraFields, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
-				}
-				g.Options[k] = v
-			}
-			bundle.Groups = append(bundle.Groups, g)
-		}
-		if len(forbiddenHits) > 0 {
-			sort.Strings(forbiddenHits)
-			return nil, fmt.Errorf("%w: group contains forbidden egress field(s) [%s]; confirm stripping them before importing",
-				ErrForbiddenField, strings.Join(forbiddenHits, ", "))
-		}
+	groups, c3, err := parseImportedProxyGroupsSection(root, opts, report)
+	if err != nil {
+		return nil, err
 	}
+	bundle.Groups = groups
+	lostComments += c3
 
 	// 4. rule-providers -> 透传（url/header 走密钥库，其余存 definition）
-	if val := findYAMLMapValue(root, "rule-providers"); val != nil && !isYAMLNodeEmptySection(val) {
-		lostComments += countCommentsInSubtree(val, false)
-		if val.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("%w: top-level rule-providers must be a mapping", ErrInvalidInput)
-		}
-		order := 0
-		for i := 0; i+1 < len(val.Content); i += 2 {
-			order++
-			rpName := strings.TrimSpace(val.Content[i].Value)
-			var m map[string]any
-			if err := val.Content[i+1].Decode(&m); err != nil {
-				return nil, fmt.Errorf("%w: decode rule-providers.%s: %v", ErrInvalidInput, rpName, err)
-			}
-			norm := normalizeMapRecursive(m)
-			if rpPath := strings.TrimSpace(anyToString(norm["path"])); rpPath != "" && configDir != "" {
-				referencedPaths[cleanRelPath(configDir, rpPath)] = true
-			}
-			rp := ImportedRuleProvider{
-				Name:  rpName,
-				Order: order,
-			}
-			if u, ok := norm["url"].(string); ok {
-				rp.RawURL = u
-				delete(norm, "url")
-			}
-			if hdr, ok := norm["header"].(map[string]any); ok {
-				rp.RawHeaders = hdr
-				delete(norm, "header")
-			} else if hdr, ok := norm["headers"].(map[string]any); ok {
-				rp.RawHeaders = hdr
-				delete(norm, "headers")
-			}
-			rp.Definition = norm
-			bundle.RuleProviders = append(bundle.RuleProviders, rp)
-		}
+	ruleProviders, c4, err := parseImportedRuleProvidersSection(root, configDir, referencedPaths)
+	if err != nil {
+		return nil, err
 	}
+	bundle.RuleProviders = ruleProviders
+	lostComments += c4
 
 	// 5. rules -> 规则（跳过带 # ohmynet:managed 标记的条目）
-	if val := findYAMLMapValue(root, "rules"); val != nil && !isYAMLNodeEmptySection(val) {
-		lostComments += countCommentsInSubtree(val, true)
-		if val.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("%w: top-level rules must be a sequence", ErrInvalidInput)
-		}
-		order := 0
-		for _, item := range val.Content {
-			rawRule := strings.TrimSpace(item.Value)
-			if rawRule == "" {
-				continue
-			}
-			comment := ""
-			if item.Line >= 1 && item.Line <= len(rawLines) {
-				comment = extractInlineComment(rawLines[item.Line-1])
-			}
-			if ok, owner := parseManagedRuleComment(comment); ok {
-				if domain, isDirect := extractDirectRuleDomain(rawRule); isDirect {
-					bundle.ManagedDirect = append(bundle.ManagedDirect, ManagedDirectRule{
-						Value:   domain,
-						OwnedBy: owner,
-					})
-					continue
-				}
-			}
-			order++
-			bundle.Rules = append(bundle.Rules, ImportedRule{
-				Order: order,
-				Raw:   rawRule,
-			})
-		}
+	rules, managedDirect, c5, err := parseImportedRulesSection(root, rawLines)
+	if err != nil {
+		return nil, err
 	}
+	bundle.Rules = rules
+	bundle.ManagedDirect = managedDirect
+	lostComments += c5
 
 	report.Counts = ImportCounts{
 		ManualNodes:   len(bundle.ManualNodes),
@@ -427,6 +222,289 @@ func ParseConfigForImport(configYAML []byte, configDir string, opts ImportOption
 	}
 	report.RoundTrip = rt
 	return bundle, nil
+}
+
+func parseImportYAMLRoot(configYAML []byte) (*yaml.Node, []byte, error) {
+	body := bytes.TrimPrefix(configYAML, []byte{0xEF, 0xBB, 0xBF})
+	var doc yaml.Node
+	dec := yaml.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&doc); err != nil {
+		return nil, nil, fmt.Errorf("%w: failed to parse config.yaml: %v", ErrInvalidInput, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, nil, fmt.Errorf("%w: multi-document YAML is not supported", ErrInvalidInput)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, nil, fmt.Errorf("%w: config.yaml root must be a YAML mapping", ErrInvalidInput)
+	}
+	if hasYAMLAnchorOrAlias(&doc) {
+		return nil, nil, fmt.Errorf("%w: YAML anchors and aliases are not supported; please expand them before importing", ErrInvalidInput)
+	}
+	return doc.Content[0], body, nil
+}
+
+func parseImportedProxiesSection(root *yaml.Node) ([]ImportedManualNode, int, error) {
+	val := findYAMLMapValue(root, "proxies")
+	if val == nil || isYAMLNodeEmptySection(val) {
+		return nil, 0, nil
+	}
+	lost := countCommentsInSubtree(val, false)
+	if val.Kind != yaml.SequenceNode {
+		return nil, 0, fmt.Errorf("%w: top-level proxies must be a sequence", ErrInvalidInput)
+	}
+	out := make([]ImportedManualNode, 0, len(val.Content))
+	for idx, item := range val.Content {
+		var m map[string]any
+		if err := item.Decode(&m); err != nil {
+			return nil, 0, fmt.Errorf("%w: decode proxies[%d]: %v", ErrInvalidInput, idx, err)
+		}
+		node := normalizeDecodedNode(m)
+		out = append(out, ImportedManualNode{
+			Name:  node.Name(),
+			Order: idx + 1,
+			Node:  node,
+		})
+	}
+	return out, lost, nil
+}
+
+func parseImportedProxyProvidersSection(
+	root *yaml.Node,
+	configDir string,
+	referencedPaths map[string]bool,
+	bundle *ParsedImportBundle,
+	report *ImportReport,
+) (int, error) {
+	val := findYAMLMapValue(root, "proxy-providers")
+	if val == nil || isYAMLNodeEmptySection(val) {
+		return 0, nil
+	}
+	lost := countCommentsInSubtree(val, false)
+	if val.Kind != yaml.MappingNode {
+		return 0, fmt.Errorf("%w: top-level proxy-providers must be a mapping", ErrInvalidInput)
+	}
+	order := 0
+	for i := 0; i+1 < len(val.Content); i += 2 {
+		order++
+		pName := strings.TrimSpace(val.Content[i].Value)
+		pNode := val.Content[i+1]
+		var m map[string]any
+		if err := pNode.Decode(&m); err != nil {
+			return 0, fmt.Errorf("%w: decode proxy-providers.%s: %v", ErrInvalidInput, pName, err)
+		}
+		norm := normalizeMapRecursive(m)
+		pType := strings.ToLower(strings.TrimSpace(anyToString(norm["type"])))
+		if pPath := strings.TrimSpace(anyToString(norm["path"])); pPath != "" && configDir != "" {
+			referencedPaths[cleanRelPath(configDir, pPath)] = true
+		}
+
+		src := ImportedSource{
+			TempID: fmt.Sprintf("imp_%d", order),
+			Name:   pName,
+			Order:  order,
+		}
+		switch pType {
+		case "http":
+			src.Kind = SourceKindPassthroughHTTP
+			if u, ok := norm["url"].(string); ok {
+				src.RawURL = u
+				delete(norm, "url")
+			}
+			if hdr, ok := norm["header"].(map[string]any); ok {
+				src.RawHeaders = hdr
+				delete(norm, "header")
+			} else if hdr, ok := norm["headers"].(map[string]any); ok {
+				src.RawHeaders = hdr
+				delete(norm, "headers")
+			}
+			delete(norm, "type")
+			if err := ValidateRawOptionsNoSecrets(norm); err != nil {
+				return 0, fmt.Errorf("%w: proxy-providers.%s: %v", ErrForbiddenField, pName, err)
+			}
+			src.RawOptions = norm
+
+		case "file":
+			src.Kind = SourceKindLocalFile
+			localPath := strings.TrimSpace(anyToString(norm["path"]))
+			if localPath == "" {
+				return 0, fmt.Errorf("%w: file proxy-provider %q missing path", ErrInvalidInput, pName)
+			}
+			src.LocalPath = localPath
+			if hc, ok := norm["health-check"].(map[string]any); ok {
+				src.HealthCheck = hc
+			}
+			if ov, ok := norm["override"].(map[string]any); ok {
+				if err := ValidateProviderOverride(ov); err != nil {
+					return 0, fmt.Errorf("%w: proxy-providers.%s: %v", ErrForbiddenField, pName, err)
+				}
+				src.Override = ov
+			}
+			for k := range norm {
+				if k != "type" && k != "path" && k != "health-check" && k != "override" {
+					report.IgnoredFields = append(report.IgnoredFields, fmt.Sprintf("proxy-providers.%s.%s", pName, k))
+				}
+			}
+			if configDir != "" {
+				fileRaw, err := readLocalProviderFileReadOnly(configDir, localPath)
+				if err != nil {
+					return 0, fmt.Errorf("%w: read file provider %q (%s): %v", ErrInvalidInput, pName, localPath, err)
+				}
+				bundle.OrigFileProviders[pName] = fileRaw
+				src.FileRawBytes = fileRaw
+				parsedFile, pErr := ParseSubscription(fileRaw)
+				if pErr != nil {
+					return 0, fmt.Errorf("%w: parse file provider %q (%s): %v", ErrInvalidInput, pName, localPath, pErr)
+				}
+				src.FileNodes = parsedFile.Nodes
+			}
+
+		default:
+			return 0, fmt.Errorf("%w: unsupported proxy-provider %q type %q", ErrInvalidInput, pName, pType)
+		}
+		bundle.Sources = append(bundle.Sources, src)
+	}
+	return lost, nil
+}
+
+func parseImportedProxyGroupsSection(root *yaml.Node, opts ImportOptions, report *ImportReport) ([]ImportedGroup, int, error) {
+	val := findYAMLMapValue(root, "proxy-groups")
+	if val == nil || isYAMLNodeEmptySection(val) {
+		return nil, 0, nil
+	}
+	lost := countCommentsInSubtree(val, false)
+	if val.Kind != yaml.SequenceNode {
+		return nil, 0, fmt.Errorf("%w: top-level proxy-groups must be a sequence", ErrInvalidInput)
+	}
+	out := make([]ImportedGroup, 0, len(val.Content))
+	var forbiddenHits []string
+	for idx, item := range val.Content {
+		var m map[string]any
+		if err := item.Decode(&m); err != nil {
+			return nil, 0, fmt.Errorf("%w: decode proxy-groups[%d]: %v", ErrInvalidInput, idx, err)
+		}
+		norm := normalizeMapRecursive(m)
+		gName := strings.TrimSpace(anyToString(norm["name"]))
+		gType := strings.ToLower(strings.TrimSpace(anyToString(norm["type"])))
+		g := ImportedGroup{
+			Name:          gName,
+			Type:          gType,
+			Members:       anyToStringSlice(norm["proxies"]),
+			Use:           anyToStringSlice(norm["use"]),
+			Filter:        anyToString(norm["filter"]),
+			ExcludeFilter: anyToString(norm["exclude-filter"]),
+			Options:       map[string]any{},
+			Order:         idx + 1,
+		}
+		for k, v := range norm {
+			switch k {
+			case "name", "type", "proxies", "use", "filter", "exclude-filter":
+				continue
+			}
+			kl := NormalizeMihomoKey(k)
+			if ForbiddenGroupOptionKeys[kl] {
+				if !opts.StripForbiddenGroupFields {
+					forbiddenHits = append(forbiddenHits, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
+					continue
+				}
+				report.StrippedForbiddenFields = append(report.StrippedForbiddenFields, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
+				continue
+			}
+			if !AllowedGroupOptionKeys[kl] {
+				report.PreservedExtraFields = append(report.PreservedExtraFields, fmt.Sprintf("proxy-groups.%s.%s", gName, k))
+			}
+			g.Options[k] = v
+		}
+		out = append(out, g)
+	}
+	if len(forbiddenHits) > 0 {
+		sort.Strings(forbiddenHits)
+		return nil, 0, fmt.Errorf("%w: group contains forbidden egress field(s) [%s]; confirm stripping them before importing",
+			ErrForbiddenField, strings.Join(forbiddenHits, ", "))
+	}
+	return out, lost, nil
+}
+
+func parseImportedRuleProvidersSection(root *yaml.Node, configDir string, referencedPaths map[string]bool) ([]ImportedRuleProvider, int, error) {
+	val := findYAMLMapValue(root, "rule-providers")
+	if val == nil || isYAMLNodeEmptySection(val) {
+		return nil, 0, nil
+	}
+	lost := countCommentsInSubtree(val, false)
+	if val.Kind != yaml.MappingNode {
+		return nil, 0, fmt.Errorf("%w: top-level rule-providers must be a mapping", ErrInvalidInput)
+	}
+	out := make([]ImportedRuleProvider, 0, len(val.Content)/2)
+	order := 0
+	for i := 0; i+1 < len(val.Content); i += 2 {
+		order++
+		rpName := strings.TrimSpace(val.Content[i].Value)
+		var m map[string]any
+		if err := val.Content[i+1].Decode(&m); err != nil {
+			return nil, 0, fmt.Errorf("%w: decode rule-providers.%s: %v", ErrInvalidInput, rpName, err)
+		}
+		norm := normalizeMapRecursive(m)
+		if rpPath := strings.TrimSpace(anyToString(norm["path"])); rpPath != "" && configDir != "" {
+			referencedPaths[cleanRelPath(configDir, rpPath)] = true
+		}
+		rp := ImportedRuleProvider{
+			Name:  rpName,
+			Order: order,
+		}
+		if u, ok := norm["url"].(string); ok {
+			rp.RawURL = u
+			delete(norm, "url")
+		}
+		if hdr, ok := norm["header"].(map[string]any); ok {
+			rp.RawHeaders = hdr
+			delete(norm, "header")
+		} else if hdr, ok := norm["headers"].(map[string]any); ok {
+			rp.RawHeaders = hdr
+			delete(norm, "headers")
+		}
+		rp.Definition = norm
+		out = append(out, rp)
+	}
+	return out, lost, nil
+}
+
+func parseImportedRulesSection(root *yaml.Node, rawLines []string) ([]ImportedRule, []ManagedDirectRule, int, error) {
+	val := findYAMLMapValue(root, "rules")
+	if val == nil || isYAMLNodeEmptySection(val) {
+		return nil, nil, 0, nil
+	}
+	lost := countCommentsInSubtree(val, true)
+	if val.Kind != yaml.SequenceNode {
+		return nil, nil, 0, fmt.Errorf("%w: top-level rules must be a sequence", ErrInvalidInput)
+	}
+	var rules []ImportedRule
+	var managedDirect []ManagedDirectRule
+	order := 0
+	for _, item := range val.Content {
+		rawRule := strings.TrimSpace(item.Value)
+		if rawRule == "" {
+			continue
+		}
+		comment := ""
+		if item.Line >= 1 && item.Line <= len(rawLines) {
+			comment = extractInlineComment(rawLines[item.Line-1])
+		}
+		if ok, owner := parseManagedRuleComment(comment); ok {
+			if domain, isDirect := extractDirectRuleDomain(rawRule); isDirect {
+				managedDirect = append(managedDirect, ManagedDirectRule{
+					Value:   domain,
+					OwnedBy: owner,
+				})
+				continue
+			}
+		}
+		order++
+		rules = append(rules, ImportedRule{
+			Order: order,
+			Raw:   rawRule,
+		})
+	}
+	return rules, managedDirect, lost, nil
 }
 
 // ToCompileInput 将拆解后的导入中间态转换为纯函数编译器的输入。
