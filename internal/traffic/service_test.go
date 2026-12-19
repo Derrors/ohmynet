@@ -1297,3 +1297,286 @@ func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
 		t.Fatalf("unexpected empty store result: %+v", emptyRes)
 	}
 }
+
+func TestWebSocketStatsEnvelopeEchoAndRetentionBucket(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	env := newTrafficTestEnv(t, now)
+
+	win1Start := time.Date(2026, 12, 19, 7, 0, 0, 0, time.UTC)
+	win1End := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	win2Start := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	win2End := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	pastRetentionStart := now.Add(-10 * 24 * time.Hour).Truncate(time.Hour)
+	pastRetentionEnd := pastRetentionStart.Add(6 * time.Hour)
+
+	if err := env.trafficSvc.Writer().WriteTrafficBatch(ctx, env.instID, []writer.TrafficUpdate{
+		{
+			Domain:      "win1.example.com",
+			IP:          "198.51.100.11",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Upload:      1,
+			Download:    11,
+			TimestampMS: win1Start.Add(15 * time.Minute).UnixMilli(),
+		},
+		{
+			Domain:      "win2.example.com",
+			IP:          "198.51.100.22",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Upload:      2,
+			Download:    22,
+			TimestampMS: win2Start.Add(15 * time.Minute).UnixMilli(),
+		},
+		{
+			Domain:      "archive.example.com",
+			IP:          "203.0.113.60",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Upload:      5,
+			Download:    55,
+			TimestampMS: pastRetentionStart.Add(10 * time.Minute).UnixMilli(),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/traffic/ws"
+
+	dialClient := func() *websocket.Conn {
+		t.Helper()
+		r := env.doReq(http.MethodPost, "/api/traffic/ws-ticket", env.adminTok, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("issue ticket failed: %d %s", r.Code, r.Body.String())
+		}
+		var tk traffic.WSTicketResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &tk); err != nil {
+			t.Fatal(err)
+		}
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			HTTPHeader:   http.Header{"Origin": []string{srv.URL}},
+			Subprotocols: []string{"ohmynet-ticket." + tk.Ticket},
+		})
+		if err != nil {
+			t.Fatalf("dial ws failed: %v", err)
+		}
+		return c
+	}
+
+	readRawAndTyped := func(c *websocket.Conn) (map[string]any, traffic.WSMessage) {
+		t.Helper()
+		rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, raw, err := c.Read(rCtx)
+		if err != nil {
+			t.Fatalf("read ws frame failed: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(raw, &rawMap); err != nil {
+			t.Fatalf("unmarshal raw frame: %v", err)
+		}
+		var msg traffic.WSMessage
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("unmarshal typed frame: %v", err)
+		}
+		return rawMap, msg
+	}
+
+	c1 := dialClient()
+	defer c1.CloseNow()
+
+	// 1. 首条未绑定快照必须省略 start/end 与 trend* 回显字段。
+	rawInit, initMsg := readRawAndTyped(c1)
+	if initMsg.Type != "stats" || initMsg.Instance != env.instID {
+		t.Fatalf("unexpected initial stats frame: %+v", initMsg)
+	}
+	for _, k := range []string{"start", "end", "trendMinutes", "trendBucketMinutes", "tzOffsetMinutes"} {
+		if _, exists := rawInit[k]; exists {
+			t.Fatalf("unbound initial frame must omit %q, got raw=%v", k, rawInit)
+		}
+	}
+
+	// 2. 有界窗口 1（07:00-08:00）：准确回显 UTC start/end，totalDownload=11，无趋势回显。
+	subWin1, _ := json.Marshal(map[string]any{
+		"type":           "subscribe",
+		"instance":       env.instID,
+		"start":          win1Start.Format(time.RFC3339),
+		"end":            win1End.Format(time.RFC3339),
+		"includeSummary": true,
+		"includeTrend":   false,
+	})
+	if err := c1.Write(ctx, websocket.MessageText, subWin1); err != nil {
+		t.Fatal(err)
+	}
+	rawW1, msgW1 := readRawAndTyped(c1)
+	if msgW1.Data == nil || msgW1.Data.TotalDownload != 11 {
+		t.Fatalf("window 1 expected totalDownload=11, got %+v", msgW1.Data)
+	}
+	if rawW1["start"] != win1Start.Format(time.RFC3339Nano) || rawW1["end"] != win1End.Format(time.RFC3339Nano) {
+		t.Fatalf("window 1 expected echoed start/end %s..%s, got %v..%v",
+			win1Start.Format(time.RFC3339Nano), win1End.Format(time.RFC3339Nano), rawW1["start"], rawW1["end"])
+	}
+	for _, k := range []string{"trendMinutes", "trendBucketMinutes", "tzOffsetMinutes"} {
+		if _, exists := rawW1[k]; exists {
+			t.Fatalf("non-trend frame must omit %q, got %v", k, rawW1)
+		}
+	}
+
+	// 3. 切到窗口 2（08:00-09:00）：准确回显新窗口 start/end 且 totalDownload=22。
+	now = now.Add(time.Second)
+	env.setNow(now)
+	subWin2, _ := json.Marshal(map[string]any{
+		"type":           "subscribe",
+		"instance":       env.instID,
+		"start":          win2Start.Format(time.RFC3339),
+		"end":            win2End.Format(time.RFC3339),
+		"includeSummary": true,
+		"includeTrend":   false,
+	})
+	if err := c1.Write(ctx, websocket.MessageText, subWin2); err != nil {
+		t.Fatal(err)
+	}
+	rawW2, msgW2 := readRawAndTyped(c1)
+	if msgW2.Data == nil || msgW2.Data.TotalDownload != 22 {
+		t.Fatalf("window 2 expected totalDownload=22, got %+v", msgW2.Data)
+	}
+	if rawW2["start"] != win2Start.Format(time.RFC3339Nano) || rawW2["end"] != win2End.Format(time.RFC3339Nano) {
+		t.Fatalf("window 2 expected echoed start/end, got %v..%v", rawW2["start"], rawW2["end"])
+	}
+
+	// 4. 越过分钟保留期的 10 分钟趋势（含 UTC tzOffsetMinutes=0）：
+	// 信封必须回显请求桶 10 与显式 0，数据点必须带有效升桶 bucketMinutes=60。
+	now = now.Add(time.Second)
+	env.setNow(now)
+	subRetention, _ := json.Marshal(map[string]any{
+		"type":               "subscribe",
+		"instance":           env.instID,
+		"start":              pastRetentionStart.Format(time.RFC3339),
+		"end":                pastRetentionEnd.Format(time.RFC3339),
+		"includeSummary":     true,
+		"includeTrend":       true,
+		"trendMinutes":       360,
+		"trendBucketMinutes": 10,
+		"tzOffsetMinutes":    0,
+	})
+	if err := c1.Write(ctx, websocket.MessageText, subRetention); err != nil {
+		t.Fatal(err)
+	}
+	rawRet, msgRet := readRawAndTyped(c1)
+	if rawRet["trendMinutes"] != float64(360) || rawRet["trendBucketMinutes"] != float64(10) {
+		t.Fatalf("expected requested trendMinutes=360 trendBucketMinutes=10, got %v", rawRet)
+	}
+	tzVal, tzExists := rawRet["tzOffsetMinutes"]
+	if !tzExists || tzVal != float64(0) {
+		t.Fatalf("expected explicit tzOffsetMinutes=0 in JSON, got exists=%v val=%v", tzExists, tzVal)
+	}
+	if msgRet.Data == nil || len(msgRet.Data.TrendStats) == 0 {
+		t.Fatalf("expected upgraded trend points, got %+v", msgRet.Data)
+	}
+	for _, pt := range msgRet.Data.TrendStats {
+		if pt.BucketMinutes != 60 {
+			t.Fatalf("expected effective bucketMinutes=60 on upgraded point, got %+v", pt)
+		}
+	}
+
+	// 5. 空趋势窗口（无数据点但趋势查询成功）：仍须回显三项趋势元数据。
+	now = now.Add(time.Second)
+	env.setNow(now)
+	emptyStart := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+	emptyEnd := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	subEmpty, _ := json.Marshal(map[string]any{
+		"type":               "subscribe",
+		"instance":           env.instID,
+		"start":              emptyStart.Format(time.RFC3339),
+		"end":                emptyEnd.Format(time.RFC3339),
+		"includeSummary":     true,
+		"includeTrend":       true,
+		"trendMinutes":       60,
+		"trendBucketMinutes": 5,
+		"tzOffsetMinutes":    0,
+	})
+	if err := c1.Write(ctx, websocket.MessageText, subEmpty); err != nil {
+		t.Fatal(err)
+	}
+	rawEmpty, msgEmpty := readRawAndTyped(c1)
+	if rawEmpty["trendMinutes"] != float64(60) || rawEmpty["trendBucketMinutes"] != float64(5) {
+		t.Fatalf("empty trend window must still echo trend metadata, got %v", rawEmpty)
+	}
+	if v, ok := rawEmpty["tzOffsetMinutes"]; !ok || v != float64(0) {
+		t.Fatalf("empty trend window must still echo tzOffsetMinutes=0, got ok=%v v=%v", ok, v)
+	}
+	if msgEmpty.Data != nil && len(msgEmpty.Data.TrendStats) != 0 {
+		t.Fatalf("expected 0 points for empty window, got %d", len(msgEmpty.Data.TrendStats))
+	}
+
+	// 6. 同订阅广播去重不退化：2 条相同 1440 日桶 + 1 条 10 分钟桶 -> groups == 2。
+	c2 := dialClient()
+	defer c2.CloseNow()
+	c3 := dialClient()
+	defer c3.CloseNow()
+	_, _ = readRawAndTyped(c2)
+	_, _ = readRawAndTyped(c3)
+
+	now = now.Add(2 * time.Second)
+	env.setNow(now)
+	dayStart := now.Add(-7 * 24 * time.Hour).Truncate(time.Minute)
+	dayEnd := now.Truncate(time.Minute)
+	subDay, _ := json.Marshal(map[string]any{
+		"type":               "subscribe",
+		"instance":           env.instID,
+		"start":              dayStart.Format(time.RFC3339),
+		"end":                dayEnd.Format(time.RFC3339),
+		"includeSummary":     true,
+		"includeTrend":       true,
+		"trendMinutes":       10080,
+		"trendBucketMinutes": 1440,
+		"tzOffsetMinutes":    0,
+	})
+	subMin, _ := json.Marshal(map[string]any{
+		"type":               "subscribe",
+		"instance":           env.instID,
+		"start":              dayStart.Format(time.RFC3339),
+		"end":                dayEnd.Format(time.RFC3339),
+		"includeSummary":     true,
+		"includeTrend":       true,
+		"trendMinutes":       10080,
+		"trendBucketMinutes": 10,
+		"tzOffsetMinutes":    0,
+	})
+	for _, pair := range []struct {
+		c   *websocket.Conn
+		sub []byte
+	}{
+		{c1, subDay},
+		{c2, subDay},
+		{c3, subMin},
+	} {
+		if err := pair.c.Write(ctx, websocket.MessageText, pair.sub); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = readRawAndTyped(pair.c)
+	}
+
+	now = now.Add(2 * time.Second)
+	env.setNow(now)
+	env.trafficSvc.WS().NotifyTrafficUpdate(env.instID)
+
+	rawD1, _ := readRawAndTyped(c1)
+	rawD2, _ := readRawAndTyped(c2)
+	rawM3, _ := readRawAndTyped(c3)
+	if rawD1["trendBucketMinutes"] != float64(1440) || rawD2["trendBucketMinutes"] != float64(1440) || rawM3["trendBucketMinutes"] != float64(10) {
+		t.Fatalf("unexpected broadcast echoed buckets: d1=%v d2=%v m3=%v",
+			rawD1["trendBucketMinutes"], rawD2["trendBucketMinutes"], rawM3["trendBucketMinutes"])
+	}
+	runs, groups, pushed := env.trafficSvc.WS().BroadcastMetrics()
+	if runs != 1 || groups != 2 || pushed != 3 {
+		t.Fatalf("expected broadcast dedup runs=1 groups=2 pushed=3, got runs=%d groups=%d pushed=%d", runs, groups, pushed)
+	}
+}

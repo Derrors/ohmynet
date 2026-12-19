@@ -9,7 +9,7 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { ErrorBoundary } from "@/components/error-boundary";
-import { api } from "@/lib/api";
+import { healthQueryOptions } from "@/lib/queries/health-queries";
 import { useAuth } from "@/lib/auth";
 import { Navigation } from "./navigation";
 import { type HealthStatus } from "./nav-items";
@@ -21,12 +21,12 @@ export function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const healthQuery = useQuery({
-    queryKey: ["health"],
-    queryFn: () => api.health(),
-    refetchInterval: 30_000,
-    retry: 1,
-  });
+  const healthQuery = useQuery(
+    healthQueryOptions({
+      refetchInterval: 30_000,
+      retry: 1,
+    }),
+  );
 
   const healthStatus: HealthStatus = healthQuery.isSuccess
     ? "healthy"
@@ -45,6 +45,7 @@ export function AppShell() {
       <Navigation
         healthStatus={healthStatus}
         userEmail={user?.email}
+        isAdmin={user?.role === "admin"}
         onLogout={() => void handleLogout()}
       />
       <main className="flex-1 min-w-0">

@@ -35,7 +35,7 @@ import {
   type DomainStats,
   type IPStats,
   type ProxyTrafficStats,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface DomainExpandedDetailsProps {
   domain: Pick<

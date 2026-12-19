@@ -4,16 +4,18 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Cloud, Globe, Network } from "lucide-react";
 import {
-  api,
-  APIError,
+  ddnsApi,
   type DNSProviderDTO,
   type DNSRecordDTO,
   type IPSourceDTO,
   type ManualAction,
   type PlanPreview,
   type RecordDraft,
-} from "@/lib/api";
+} from "@/lib/api/ddns-api";
+import { APIError } from "@/lib/http-client";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
 import { cn } from "@/lib/utils";
 import type { DDNSTab } from "./ddns-helpers";
 import {
@@ -46,24 +48,21 @@ export function DDNSPage() {
 
   const metaQuery = useQuery({
     queryKey: ["ddns", "meta"],
-    queryFn: () => api.ddnsMeta(),
+    queryFn: () => ddnsApi.meta(),
   });
   const providersQuery = useQuery({
     queryKey: ["ddns", "providers"],
-    queryFn: () => api.ddnsListProviders(),
+    queryFn: () => ddnsApi.listProviders(),
   });
   const sourcesQuery = useQuery({
     queryKey: ["ddns", "ip-sources"],
-    queryFn: () => api.ddnsListIPSources(),
+    queryFn: () => ddnsApi.listIPSources(),
   });
   const recordsQuery = useQuery({
     queryKey: ["ddns", "records"],
-    queryFn: () => api.ddnsListRecords(),
+    queryFn: () => ddnsApi.listRecords(),
   });
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const providers = providersQuery.data?.items ?? [];
   const sources = sourcesQuery.data?.items ?? [];
@@ -102,7 +101,7 @@ export function DDNSPage() {
   const handleValidateProv = async (id: string) => {
     setValidatingProvID(id);
     try {
-      const res = await api.ddnsValidateProvider(id);
+      const res = await ddnsApi.validateProvider(id);
       if (res.valid) {
         toast.success(t("ddns.providers.validateOK"));
       } else {
@@ -111,7 +110,7 @@ export function DDNSPage() {
         );
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
     } finally {
       setValidatingProvID(null);
     }
@@ -126,8 +125,7 @@ export function DDNSPage() {
       setDeletingRec(null);
       setPendingPreview(preview);
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   const handlePreviewDraft = (
@@ -135,15 +133,15 @@ export function DDNSPage() {
     editing: DNSRecordDTO | null,
   ) => {
     const fn = editing
-      ? () => api.ddnsPlanRecord(editing.id, { action: "update", draft })
-      : () => api.ddnsPlanCreateRecord(draft);
+      ? () => ddnsApi.planRecord(editing.id, { action: "update", draft })
+      : () => ddnsApi.planCreateRecord(draft);
     setLastPreviewTrigger(() => fn);
     previewMutation.mutate(fn);
   };
 
   const handlePreviewDelete = (record: DNSRecordDTO, deleteRemote: boolean) => {
     const fn = () =>
-      api.ddnsPlanRecord(record.id, {
+      ddnsApi.planRecord(record.id, {
         action: "delete",
         delete_remote: deleteRemote,
       });
@@ -152,7 +150,7 @@ export function DDNSPage() {
   };
 
   const applyMutation = useMutation({
-    mutationFn: (planId: string) => api.ddnsApplyPlan(planId),
+    mutationFn: (planId: string) => ddnsApi.applyPlan(planId),
     onSuccess: (res) => {
       if (res.action === "delete") {
         toast.success(t("ddns.plan.appliedDelete"));
@@ -189,25 +187,24 @@ export function DDNSPage() {
           setManualActions(err.data.manual_actions as ManualAction[]);
         }
       }
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
     },
   });
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      api.ddnsPatchRecordEnabled(id, enabled),
+      ddnsApi.patchRecordEnabled(id, enabled),
     onSuccess: () => {
       toast.success(t("ddns.records.toggledToast"));
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   const handleSyncRecord = async (id: string) => {
     setSyncingRecID(id);
     try {
-      const res = await api.ddnsSyncRecord(id);
+      const res = await ddnsApi.syncRecord(id);
       if (res.changed) {
         toast.success(
           t("ddns.records.syncChanged", { ip: res.record.last_ip }),
@@ -222,7 +219,7 @@ export function DDNSPage() {
       }
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     } finally {
       setSyncingRecID(null);

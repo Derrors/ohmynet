@@ -10,7 +10,7 @@ import type {
   ManualAction,
   PlanPreview,
   RecordDraft,
-} from "@/lib/api";
+} from "@/lib/api/ddns-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,7 +25,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-export interface DDNSRecordFormDialogProps {
+interface DDNSRecordFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DNSRecordDTO | null;
@@ -256,7 +256,7 @@ export function DDNSRecordFormDialog({
   );
 }
 
-export interface DDNSDeleteRecordDialogProps {
+interface DDNSDeleteRecordDialogProps {
   record: DNSRecordDTO | null;
   onClose: () => void;
   previewPending: boolean;
@@ -314,7 +314,7 @@ export function DDNSDeleteRecordDialog({
   );
 }
 
-export interface DDNSPlanPreviewDialogProps {
+interface DDNSPlanPreviewDialogProps {
   preview: PlanPreview | null;
   planDrifted: boolean;
   manualActions: ManualAction[];

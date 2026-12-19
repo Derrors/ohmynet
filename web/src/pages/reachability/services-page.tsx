@@ -12,14 +12,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   exposureApi,
   type ServiceDTO,
   type ServiceInput,
-} from "@/lib/exposure-api";
-import { useManagedDevices } from "@/lib/use-devices";
+} from "@/lib/api/exposure-api";
+import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -88,7 +88,7 @@ const EMPTY_FORM: ServiceFormState = {
 
 const NO_DEVICE_VALUE = "__none__";
 
-export function ServicesPage() {
+function ServicesPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -154,8 +154,7 @@ export function ServicesPage() {
       setDialogOpen(false);
     },
     onError: (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFormError(msg);
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -167,11 +166,7 @@ export function ServicesPage() {
       setDeleteTarget(null);
     },
     onError: (err: unknown) => {
-      if (err instanceof APIError && err.status === 409) {
-        toast.error(err.message);
-      } else {
-        toast.error(err instanceof Error ? err.message : String(err));
-      }
+      toast.error(formatApiError(t, err));
       setDeleteTarget(null);
     },
   });

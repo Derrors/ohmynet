@@ -1,4 +1,4 @@
-export const AUTH_TOKEN_KEY = "ohmynet-auth-token";
+const AUTH_TOKEN_KEY = "ohmynet-auth-token";
 export const UNAUTHORIZED_EVENT = "ohmynet:unauthorized";
 
 /**
@@ -59,7 +59,7 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
-export interface RequestOptions extends RequestInit {
+interface RequestOptions extends RequestInit {
   /** 是否自动附加 Bearer Token，默认 true */
   auth?: boolean;
   /** 遇到 401 时是否派发全局 ohmynet:unauthorized 事件；默认跟随 auth（登录/初始化等接口可显式关闭） */
@@ -220,56 +220,4 @@ export function buildUrl(
   });
   const query = searchParams.toString();
   return query ? `${base}?${query}` : base;
-}
-
-export function getJson<T>(path: string, options?: RequestOptions): Promise<T> {
-  return request<T>(path, { ...options, method: "GET" });
-}
-
-export function postJson<T>(
-  path: string,
-  body?: unknown,
-  options?: RequestOptions,
-): Promise<T> {
-  return request<T>(path, {
-    ...options,
-    method: "POST",
-    ...(body !== undefined ? { json: body } : {}),
-  });
-}
-
-export function putJson<T>(
-  path: string,
-  body?: unknown,
-  options?: RequestOptions,
-): Promise<T> {
-  return request<T>(path, {
-    ...options,
-    method: "PUT",
-    ...(body !== undefined ? { json: body } : {}),
-  });
-}
-
-export function patchJson<T>(
-  path: string,
-  body?: unknown,
-  options?: RequestOptions,
-): Promise<T> {
-  return request<T>(path, {
-    ...options,
-    method: "PATCH",
-    ...(body !== undefined ? { json: body } : {}),
-  });
-}
-
-export function deleteJson<T>(
-  path: string,
-  body?: unknown,
-  options?: RequestOptions,
-): Promise<T> {
-  return request<T>(path, {
-    ...options,
-    method: "DELETE",
-    ...(body !== undefined ? { json: body } : {}),
-  });
 }

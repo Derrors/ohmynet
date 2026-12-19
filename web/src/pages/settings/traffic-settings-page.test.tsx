@@ -10,22 +10,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
-import { trafficApi } from "@/lib/traffic-api";
+import { secretsApi } from "@/lib/api/secrets-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import * as authModule from "@/lib/auth";
 import {
   clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
-  getFaviconCacheStats,
+  fetchFaviconDataURL,
   useDomainFavicon,
   useFaviconConfig,
-} from "@/lib/use-favicon";
+} from "@/lib/hooks/use-favicon";
 import type {
   FaviconConfigView,
   TrafficSettingsResponse,
   TrafficStatusResponse,
-} from "@/lib/traffic-types";
-import { TrafficSettingsPage } from "./traffic-settings-page";
+} from "@/lib/api/traffic-types";
+import TrafficSettingsPage from "./traffic-settings-page";
 
 function makeSettingsResponse(
   overrides: Partial<TrafficSettingsResponse> = {},
@@ -122,7 +122,7 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
   beforeEach(() => {
     mockAdminAuth();
     vi.spyOn(trafficApi, "getTrafficStatus").mockResolvedValue(EMPTY_STATUS);
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
   });
 
   afterEach(async () => {
@@ -322,7 +322,11 @@ describe("TrafficSettingsPage favicon cache clear pending feedback", () => {
       );
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(getFaviconCacheStats().entries).toBe(1);
+    // 再次读取同域名图标应直接命中内存缓存（零新增 HTTP 请求）。
+    expect(
+      await fetchFaviconDataURL("faviconim", "same-provider-save.example.com"),
+    ).toMatch(/^data:image\/png;base64,/);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
     clearFaviconMemoryCache();
   });
 

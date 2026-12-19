@@ -3,7 +3,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { api, type IPSourceDTO } from "@/lib/api";
+import { ddnsApi, type IPSourceDTO } from "@/lib/api/ddns-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDDNSAPIError } from "./ddns-helpers";
 
-export interface DDNSIPSourceDialogProps {
+interface DDNSIPSourceDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: IPSourceDTO | null;
@@ -104,8 +105,8 @@ export function DDNSIPSourceDialog({
         params,
       };
       return editing
-        ? api.ddnsUpdateIPSource(editing.id, payload)
-        : api.ddnsCreateIPSource(payload);
+        ? ddnsApi.updateIPSource(editing.id, payload)
+        : ddnsApi.createIPSource(payload);
     },
     onSuccess: () => {
       toast.success(
@@ -116,8 +117,7 @@ export function DDNSIPSourceDialog({
       onOpenChange(false);
       void queryClient.invalidateQueries({ queryKey: ["ddns"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   return (
@@ -305,7 +305,7 @@ export function DDNSIPSourceDialog({
   );
 }
 
-export interface DDNSDeleteIPSourceDialogProps {
+interface DDNSDeleteIPSourceDialogProps {
   source: IPSourceDTO | null;
   onClose: () => void;
 }
@@ -318,7 +318,7 @@ export function DDNSDeleteIPSourceDialog({
   const queryClient = useQueryClient();
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.ddnsDeleteIPSource(id),
+    mutationFn: (id: string) => ddnsApi.deleteIPSource(id),
     onSuccess: () => {
       toast.success(t("ddns.sources.deletedToast"));
       onClose();

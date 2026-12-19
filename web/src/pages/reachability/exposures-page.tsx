@@ -17,16 +17,17 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   exposureApi,
   type ExposureDTO,
   type OrphanPlanPreviewDTO,
-} from "@/lib/exposure-api";
-import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
+} from "@/lib/api/exposure-api";
+import { isInboundWindowAllowed, trafficApi } from "@/lib/api/traffic-api";
 import type {
   InboundExposureItem,
   InboundRouteMetrics,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -148,7 +149,7 @@ function inboundBytesOut(m?: InboundRouteMetrics): number {
   return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
 }
 
-export function ExposuresPage() {
+function ExposuresPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -232,7 +233,7 @@ export function ExposuresPage() {
       setOrphanModalOpen(true);
     },
     onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -245,7 +246,7 @@ export function ExposuresPage() {
       void refetchOrphans();
     },
     onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -256,7 +257,7 @@ export function ExposuresPage() {
       void queryClient.invalidateQueries({ queryKey: ["exposure", "list"] });
     },
     onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -389,9 +390,9 @@ export function ExposuresPage() {
             >
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span className="break-words">
-                {inboundError instanceof Error && inboundError.message
-                  ? inboundError.message
-                  : t("exposure.inbound.loadError")}
+                {formatApiError(t, inboundError, {
+                  fallbackMessage: t("exposure.inbound.loadError"),
+                })}
               </span>
             </div>
           )}

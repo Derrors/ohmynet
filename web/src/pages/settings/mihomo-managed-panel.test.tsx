@@ -3,9 +3,9 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { APIError } from "@/lib/api";
-import { m3aApi } from "@/lib/m3a-api";
-import type { MihomoInstanceDTO } from "@/lib/traffic-types";
+import { APIError } from "@/lib/http-client";
+import { mihomoManagedApi } from "@/lib/api/mihomo-managed-api";
+import type { MihomoInstanceDTO } from "@/lib/api/traffic-types";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
 
 const MOCK_INSTANCE: MihomoInstanceDTO = {
@@ -45,7 +45,7 @@ describe("MihomoManagedPanel", () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
-    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedEntries").mockResolvedValue({
       items: [
         {
           id: "e1",
@@ -72,7 +72,7 @@ describe("MihomoManagedPanel", () => {
       ],
     });
 
-    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "observeManagedDrift").mockResolvedValue({
       instance_id: "inst-1",
       instance_name: "test-mihomo",
       config_path: "/tmp/mihomo/config.yaml",
@@ -102,7 +102,7 @@ describe("MihomoManagedPanel", () => {
       in_sync: false,
     });
 
-    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedSnapshots").mockResolvedValue({
       items: [
         {
           id: "snap-1",
@@ -118,7 +118,7 @@ describe("MihomoManagedPanel", () => {
     });
 
     const previewSpy = vi
-      .spyOn(m3aApi, "previewManagedApply")
+      .spyOn(mihomoManagedApi, "previewManagedApply")
       .mockResolvedValue({
         plan_id: "plan-managed-42",
         instance_id: "inst-1",
@@ -153,7 +153,7 @@ describe("MihomoManagedPanel", () => {
         ],
       });
 
-    const applySpy = vi.spyOn(m3aApi, "applyManagedPlan").mockResolvedValue({
+    const applySpy = vi.spyOn(mihomoManagedApi, "applyManagedPlan").mockResolvedValue({
       plan_id: "plan-managed-42",
       status: "applied",
       steps: [],
@@ -209,8 +209,8 @@ describe("MihomoManagedPanel", () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
-    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "observeManagedDrift").mockResolvedValue({
       instance_id: "inst-1",
       instance_name: "test-mihomo",
       config_path: "/tmp/mihomo/config.yaml",
@@ -220,7 +220,7 @@ describe("MihomoManagedPanel", () => {
       drifts: [],
       in_sync: true,
     });
-    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedSnapshots").mockResolvedValue({
       items: [
         {
           id: "snap-rb-1",
@@ -234,7 +234,7 @@ describe("MihomoManagedPanel", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "previewManagedRollback").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "previewManagedRollback").mockResolvedValue({
       plan_id: "plan-rb-99",
       instance_id: "inst-1",
       instance_name: "test-mihomo",
@@ -273,8 +273,8 @@ describe("MihomoManagedPanel", () => {
   });
 
   it("disables Preview button when manage_config is false", async () => {
-    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "observeManagedDrift").mockResolvedValue({
       instance_id: "inst-1",
       instance_name: "test-mihomo",
       config_path: "/tmp/mihomo/config.yaml",
@@ -283,7 +283,7 @@ describe("MihomoManagedPanel", () => {
       drifts: [],
       in_sync: true,
     });
-    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
 
     renderPanel({ ...MOCK_INSTANCE, manage_config: false });
 
@@ -297,8 +297,8 @@ describe("MihomoManagedPanel", () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
-    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "observeManagedDrift").mockResolvedValue({
       instance_id: "inst-1",
       instance_name: "test-mihomo",
       config_path: "/tmp/mihomo/config.yaml",
@@ -308,8 +308,8 @@ describe("MihomoManagedPanel", () => {
       drifts: [],
       in_sync: true,
     });
-    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "previewManagedApply").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "previewManagedApply").mockResolvedValue({
       plan_id: "plan-r3-1",
       instance_id: "inst-1",
       instance_name: "test-mihomo",
@@ -331,7 +331,7 @@ describe("MihomoManagedPanel", () => {
     });
 
     const applySpy = vi
-      .spyOn(m3aApi, "applyManagedPlan")
+      .spyOn(mihomoManagedApi, "applyManagedPlan")
       .mockResolvedValueOnce({
         plan_id: "plan-r3-1",
         success: true,
@@ -427,8 +427,8 @@ describe("MihomoManagedPanel", () => {
     const user = userEvent.setup();
     await i18n.changeLanguage("en");
 
-    vi.spyOn(m3aApi, "listManagedEntries").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "observeManagedDrift").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedEntries").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "observeManagedDrift").mockResolvedValue({
       instance_id: "inst-1",
       instance_name: "test-mihomo",
       config_path: "/tmp/mihomo/config.yaml",
@@ -438,8 +438,8 @@ describe("MihomoManagedPanel", () => {
       drifts: [],
       in_sync: true,
     });
-    vi.spyOn(m3aApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "previewManagedApply").mockResolvedValue({
+    vi.spyOn(mihomoManagedApi, "listManagedSnapshots").mockResolvedValue({ items: [] });
+    vi.spyOn(mihomoManagedApi, "previewManagedApply").mockResolvedValue({
       plan_id: "plan-noop-clear",
       instance_id: "inst-1",
       instance_name: "test-mihomo",
@@ -451,7 +451,7 @@ describe("MihomoManagedPanel", () => {
       changes: [],
       warnings: [],
     });
-    const applySpy = vi.spyOn(m3aApi, "applyManagedPlan").mockResolvedValue({
+    const applySpy = vi.spyOn(mihomoManagedApi, "applyManagedPlan").mockResolvedValue({
       plan_id: "plan-noop-clear",
       success: true,
       steps: [{ status: "applied" }],

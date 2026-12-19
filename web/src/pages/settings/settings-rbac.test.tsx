@@ -5,13 +5,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { SettingsLayout } from "./settings-layout";
-import { MihomoSettingsPage } from "./mihomo-settings-page";
-import { TrafficSettingsPage } from "./traffic-settings-page";
-import { DevicesPage } from "@/pages/devices/devices-page";
+import MihomoSettingsPage from "./mihomo-settings-page";
+import TrafficSettingsPage from "./traffic-settings-page";
+import DevicesPage from "@/pages/devices/devices-page";
 
 function mockRole(role: "admin" | "viewer") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -135,7 +135,7 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
       },
       ws_clients: 1,
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
     render(
       <QueryClientProvider client={makeQC()}>
@@ -269,7 +269,7 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
         vi.restoreAllMocks();
         mockRole("admin");
         vi.spyOn(trafficApi, "getTrafficStatus").mockResolvedValue(baseStatus);
-        vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+        vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
         // 1. GET 回填默认 90 -> 改为 0 -> 保存 PUT 携带精确数字 0 -> 保存后回填保持 "0"
         const getSpy = vi

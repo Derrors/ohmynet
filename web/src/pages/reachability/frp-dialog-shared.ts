@@ -1,116 +1,31 @@
 import type { TFunction } from "i18next";
-import { APIError } from "@/lib/api";
-import { formatM3aWarning } from "@/lib/m3a-api";
+import { APIError } from "@/lib/http-client";
+import { formatApiError } from "@/lib/format-api-error";
+import { formatReconcileWarning } from "@/lib/reconcile-warnings";
 import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
 import type {
   FRPTunnelManualAction,
   FRPTunnelPlanStepResult,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 
-export const SECRET_NONE = "__none__";
 export const AGENT_NONE = "__none__";
 
-export interface FormatTunnelAPIErrorOptions {
+interface FormatTunnelAPIErrorOptions {
   context?: "edit" | "snapshot_rollback";
 }
 
 /**
- * 将隧道接口返回的结构化错误（owner_conflict / validation_*_conflict / plan_drifted / plan_expired）映射为本地化文案。
+ * 将隧道接口返回的结构化错误统一委托给 formatApiError 的 tunnel 领域映射。
  */
 export function formatTunnelAPIError(
   err: unknown,
   t: TFunction,
   options?: FormatTunnelAPIErrorOptions,
 ): string {
-  if (err instanceof APIError && err.data && typeof err.data === "object") {
-    const data = err.data as Record<string, unknown>;
-    const reason = typeof data.reason === "string" ? data.reason : "";
-    const field = typeof data.field === "string" ? data.field : "";
-    const params =
-      data.params && typeof data.params === "object"
-        ? (data.params as Record<string, unknown>)
-        : {};
-    const conflictTargetName =
-      typeof params.name === "string" ? params.name : "";
-
-    if (reason === "owner_conflict") {
-      const rawConflictName =
-        typeof data.conflict_name === "string" && data.conflict_name.trim()
-          ? data.conflict_name.trim()
-          : "";
-      const rawResource =
-        typeof data.resource === "string" && data.resource.trim()
-          ? data.resource.trim()
-          : "";
-      const target =
-        rawConflictName ||
-        (rawResource === "frp_proxy"
-          ? t("tunnel.plan.kinds.proxy")
-          : rawResource || "—");
-      const owner =
-        typeof data.conflict_owner === "string" && data.conflict_owner
-          ? data.conflict_owner
-          : "—";
-      const conflictId =
-        typeof data.conflict_id === "string" && data.conflict_id
-          ? data.conflict_id
-          : "";
-      if (options?.context === "snapshot_rollback") {
-        return conflictId
-          ? t("tunnel.errors.rollbackOwnerConflictWithId", {
-              resource: target,
-              owner,
-              conflictId,
-            })
-          : t("tunnel.errors.rollbackOwnerConflict", {
-              resource: target,
-              owner,
-            });
-      }
-      return conflictId
-        ? t("tunnel.errors.ownerConflictWithId", {
-            resource: target,
-            owner,
-            conflictId,
-          })
-        : t("tunnel.errors.ownerConflict", { resource: target, owner });
-    }
-    if (reason === "validation_port_conflict") {
-      return conflictTargetName
-        ? t("tunnel.errors.validationPortConflict", {
-            name: conflictTargetName,
-          })
-        : t("tunnel.errors.validationPortConflictGeneric");
-    }
-    if (reason === "validation_domain_conflict") {
-      if (field === "subdomain") {
-        return conflictTargetName
-          ? t("tunnel.errors.validationSubdomainConflict", {
-              name: conflictTargetName,
-            })
-          : t("tunnel.errors.validationSubdomainConflictGeneric");
-      }
-      return conflictTargetName
-        ? t("tunnel.errors.validationDomainConflict", {
-            name: conflictTargetName,
-          })
-        : t("tunnel.errors.validationDomainConflictGeneric");
-    }
-    if (reason === "validation_bind_conflict") {
-      return conflictTargetName
-        ? t("tunnel.errors.validationBindConflict", {
-            name: conflictTargetName,
-          })
-        : t("tunnel.errors.validationBindConflictGeneric");
-    }
-    if (reason === "plan_drifted") {
-      return t("tunnel.plan.driftedTitle");
-    }
-    if (reason === "plan_expired") {
-      return t("tunnel.errors.planExpired");
-    }
-  }
-  return err instanceof Error ? err.message : String(err);
+  return formatApiError(t, err, {
+    domain: "tunnel",
+    tunnelContext: options?.context,
+  });
 }
 
 /**
@@ -191,7 +106,7 @@ export function extractTunnelManualActions(
     if (target && rollbackErrsByTarget.has(target)) {
       codedActionByTarget.set(
         target,
-        formatM3aWarning(t, { code: ma.code, params: ma.params }),
+        formatReconcileWarning(t, { code: ma.code, params: ma.params }),
       );
     }
   }
@@ -228,7 +143,7 @@ export function extractTunnelManualActions(
       if (target && consumedCodedTargets.has(target)) {
         continue;
       }
-      pushReason(formatM3aWarning(t, { code: ma.code, params: ma.params }));
+      pushReason(formatReconcileWarning(t, { code: ma.code, params: ma.params }));
     } else if (ma.reason) {
       pushReason(ma.reason);
     }

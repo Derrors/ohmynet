@@ -5,17 +5,18 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { ddnsApi } from "@/lib/api/ddns-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { m3aApi } from "@/lib/m3a-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import {
   exposureApi,
   type ExposureDTO,
   type PlanPreviewDTO,
   type ServiceDTO,
-} from "@/lib/exposure-api";
-import { ExposuresPage } from "./exposures-page";
+} from "@/lib/api/exposure-api";
+import ExposuresPage from "./exposures-page";
 import { ExposurePlanPanel } from "./exposure-plan-panel";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { DDNSPage } from "./ddns-page";
@@ -268,7 +269,7 @@ describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Tr
       count: 0,
       items: [],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov1",
@@ -282,9 +283,9 @@ describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Tr
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: false,
       items: [
         {
@@ -300,7 +301,7 @@ describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Tr
         },
       ],
     });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     const createSpy = vi
       .spyOn(exposureApi, "createExposure")
       .mockResolvedValue(SAMPLE_EXPOSURE);
@@ -327,15 +328,15 @@ describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Tr
 
   it("renders read-only OwnedByBadge with link to exposure and disables DDNS mutations for owned records", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "ddnsMeta").mockResolvedValue({
+    vi.spyOn(ddnsApi, "meta").mockResolvedValue({
       fake_provider_enabled: true,
       provider_types: ["fake"],
       ip_source_kinds: ["static"],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "ddnsListRecords").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listRecords").mockResolvedValue({
       items: [
         {
           id: "rec1",

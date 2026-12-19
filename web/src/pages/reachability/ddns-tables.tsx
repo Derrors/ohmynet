@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import type { DNSProviderDTO, DNSRecordDTO, IPSourceDTO } from "@/lib/api";
+import type { DNSProviderDTO, DNSRecordDTO, IPSourceDTO } from "@/lib/api/ddns-api";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -29,7 +29,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export interface DDNSRecordsTabProps {
+interface DDNSRecordsTabProps {
   records: DNSRecordDTO[];
   isPending: boolean;
   isAdmin: boolean;
@@ -349,7 +349,7 @@ export function DDNSRecordsTab({
   );
 }
 
-export interface DDNSSourcesTabProps {
+interface DDNSSourcesTabProps {
   sources: IPSourceDTO[];
   isPending: boolean;
   isAdmin: boolean;
@@ -514,7 +514,7 @@ export function DDNSSourcesTab({
   );
 }
 
-export interface DDNSProvidersTabProps {
+interface DDNSProvidersTabProps {
   providers: DNSProviderDTO[];
   isPending: boolean;
   isAdmin: boolean;

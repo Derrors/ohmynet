@@ -3,12 +3,13 @@ import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   agentApi,
   type AgentDTO,
   type FRPSPlanPreview,
-} from "@/lib/agent-api";
+} from "@/lib/api/agent-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -107,7 +108,7 @@ export function AgentPairDialog({
         return;
       }
       setPairMismatch(null);
-      setPairError(err instanceof APIError ? err.message : String(err));
+      setPairError(formatApiError(t, err, { domain: "agent" }));
     },
   });
 
@@ -439,14 +440,14 @@ export function AgentUnpairDialog({
       onUnpaired();
     },
     onError: (err) => {
+      setDeleteError(formatApiError(t, err, { domain: "agent" }));
       if (err instanceof APIError) {
-        setDeleteError(err.message);
         const refs = Array.isArray(err.data?.references)
           ? (err.data?.references as string[])
           : [];
         setDeleteRefs(refs);
       } else {
-        setDeleteError(String(err));
+        setDeleteRefs([]);
       }
     },
   });

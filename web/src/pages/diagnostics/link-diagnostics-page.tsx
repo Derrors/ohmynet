@@ -4,8 +4,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Info,
@@ -16,26 +14,23 @@ import {
   Settings2,
   Sparkles,
   Trash2,
-  XCircle,
 } from "lucide-react";
 import type { RawChartDatum } from "./link-diagnostics-charts";
 
 const LinkDiagnosticsCharts = lazy(() => import("./link-diagnostics-charts"));
 import {
-  api,
+  netdiagApi,
   type FrpServerStatus,
-  type LinkDiagnosis,
   type LinkHourlyPoint,
   type LinkPathStatus,
   type LinkProbePath,
   type LinkSamplePoint,
   type LinkTarget,
-  type LinkTargetKind,
-  type LinkTargetRegion,
   type LinkTargetSpec,
   type LinkTargetStatus,
-} from "@/lib/api";
+} from "@/lib/api/netdiag-api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -46,15 +41,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -65,134 +51,21 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-
-type TimeRangeKey = "1h" | "24h" | "7d" | "30d";
-
-const TIME_RANGES: { key: TimeRangeKey; hours: number }[] = [
-  { key: "1h", hours: 1 },
-  { key: "24h", hours: 24 },
-  { key: "7d", hours: 24 * 7 },
-  { key: "30d", hours: 24 * 30 },
-];
-
-interface TargetFormState {
-  id?: string;
-  name: string;
-  kind: LinkTargetKind;
-  address: string;
-  query_name: string;
-  direct: boolean;
-  proxy: boolean;
-  region: LinkTargetRegion;
-  frp_server: string;
-  allow_ssh_port: boolean;
-  enabled: boolean;
-  interval_sec: string;
-}
-
-const EMPTY_FORM: TargetFormState = {
-  name: "",
-  kind: "https",
-  address: "",
-  query_name: "example.com",
-  direct: true,
-  proxy: false,
-  region: "intl",
-  frp_server: "",
-  allow_ssh_port: false,
-  enabled: true,
-  interval_sec: "300",
-};
-
-function pathDotClass(state: LinkPathStatus["state"]): string {
-  switch (state) {
-    case "ok":
-      return "bg-emerald-500";
-    case "degraded":
-    case "proxy_error":
-      return "bg-amber-500";
-    case "down":
-      return "bg-rose-500";
-    default:
-      return "bg-muted-foreground/50";
-  }
-}
-
-function diagnosisTone(diag: LinkDiagnosis): {
-  border: string;
-  bg: string;
-  icon: typeof CheckCircle2;
-  iconClass: string;
-} {
-  if (diag.code === "healthy" || diag.code === "intl_direct_restricted") {
-    return {
-      border: "border-emerald-500/35",
-      bg: "bg-emerald-500/5",
-      icon: CheckCircle2,
-      iconClass: "text-emerald-600 dark:text-emerald-400",
-    };
-  }
-  if (diag.code === "no_data") {
-    return {
-      border: "border-border",
-      bg: "bg-muted/30",
-      icon: Info,
-      iconClass: "text-muted-foreground",
-    };
-  }
-  if (diag.code === "local_egress_down" || diag.code === "vps_failure") {
-    return {
-      border: "border-rose-500/40",
-      bg: "bg-rose-500/5",
-      icon: XCircle,
-      iconClass: "text-rose-600 dark:text-rose-400",
-    };
-  }
-  return {
-    border: "border-amber-500/40",
-    bg: "bg-amber-500/5",
-    icon: AlertTriangle,
-    iconClass: "text-amber-600 dark:text-amber-400",
-  };
-}
-
-function frpBadgeClass(state: string): string {
-  switch (state) {
-    case "running":
-      return "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30";
-    case "error":
-      return "bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30";
-    case "starting":
-      return "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30";
-    default:
-      return "bg-muted text-muted-foreground border-border";
-  }
-}
-
-function formatShortTime(iso: string, range: TimeRangeKey): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  if (range === "1h" || range === "24h") {
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00`;
-}
-
-function isPort22Address(kind: LinkTargetKind, address: string): boolean {
-  const trimmed = address.trim();
-  if (kind === "tcp") {
-    return /:22$/.test(trimmed);
-  }
-  if (kind === "https") {
-    try {
-      return new URL(trimmed).port === "22";
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
+import {
+  diagnosisTone,
+  EMPTY_FORM,
+  formatShortTime,
+  frpBadgeClass,
+  isPort22Address,
+  pathDotClass,
+  TIME_RANGES,
+  type TargetFormState,
+  type TimeRangeKey,
+} from "./link-diagnostics-helpers";
+import {
+  LinkSettingsDialog,
+  LinkTargetEditorDialog,
+} from "./link-diagnostics-dialogs";
 
 function PathStatusCell({
   status,
@@ -239,7 +112,7 @@ function PathStatusCell({
   );
 }
 
-export function LinkDiagnosticsPage() {
+function LinkDiagnosticsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -262,13 +135,13 @@ export function LinkDiagnosticsPage() {
 
   const statusQuery = useQuery({
     queryKey: ["netdiag", "link", "status"],
-    queryFn: () => api.netdiagLinkStatus(),
+    queryFn: () => netdiagApi.linkStatus(),
     refetchInterval: 30_000,
   });
 
   const settingsQuery = useQuery({
     queryKey: ["netdiag", "settings"],
-    queryFn: () => api.netdiagGetSettings(),
+    queryFn: () => netdiagApi.getSettings(),
   });
 
   const status = statusQuery.data;
@@ -302,7 +175,7 @@ export function LinkDiagnosticsPage() {
       const hours = TIME_RANGES.find((r) => r.key === rangeKey)?.hours ?? 24;
       const to = new Date();
       const from = new Date(to.getTime() - hours * 3600 * 1000);
-      return api.netdiagLinkSamples({
+      return netdiagApi.linkSamples({
         target: selectedEntry!.target.id,
         path: activeDetailPath,
         from: from.toISOString(),
@@ -319,14 +192,14 @@ export function LinkDiagnosticsPage() {
   const toggleEnabledMutation = useMutation({
     mutationFn: async (nextEnabled: boolean) => {
       const cur =
-        settingsQuery.data?.settings ?? (await api.netdiagGetSettings()).settings;
+        settingsQuery.data?.settings ?? (await netdiagApi.getSettings()).settings;
       const link = cur.link ?? {
         enabled: false,
         proxy_url: "",
         window_rounds: 6,
         notify: true,
       };
-      return api.netdiagPutSettings({
+      return netdiagApi.putSettings({
         ...cur,
         link: { ...link, enabled: nextEnabled },
       });
@@ -340,16 +213,16 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
   const saveLinkSettingsMutation = useMutation({
     mutationFn: async () => {
       const cur =
-        settingsQuery.data?.settings ?? (await api.netdiagGetSettings()).settings;
+        settingsQuery.data?.settings ?? (await netdiagApi.getSettings()).settings;
       const rounds = Number.parseInt(draftWindowRounds, 10);
-      return api.netdiagPutSettings({
+      return netdiagApi.putSettings({
         ...cur,
         link: {
           enabled: cur.link?.enabled ?? status?.enabled ?? false,
@@ -365,23 +238,23 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
   const applyRecommendedMutation = useMutation({
-    mutationFn: () => api.netdiagLinkApplyRecommended(),
+    mutationFn: () => netdiagApi.linkApplyRecommended(),
     onSuccess: (res) => {
       toast.success(t("linkDiag.toast.recommendedApplied", { count: res.added }));
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
   const runMutation = useMutation({
-    mutationFn: (targetIds?: string[]) => api.netdiagLinkRun(targetIds),
+    mutationFn: (targetIds?: string[]) => netdiagApi.linkRun(targetIds),
     onSuccess: (res) => {
       toast.success(
         t("linkDiag.toast.runDone", {
@@ -392,7 +265,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -415,9 +288,9 @@ export function LinkDiagnosticsPage() {
         interval_sec: Number.isFinite(interval) ? interval : 300,
       };
       if (form.id) {
-        return api.netdiagLinkUpdateTarget(form.id, spec);
+        return netdiagApi.linkUpdateTarget(form.id, spec);
       }
-      return api.netdiagLinkCreateTarget(spec);
+      return netdiagApi.linkCreateTarget(spec);
     },
     onSuccess: () => {
       toast.success(
@@ -427,19 +300,19 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
   const deleteTargetMutation = useMutation({
-    mutationFn: (id: string) => api.netdiagLinkDeleteTarget(id),
+    mutationFn: (id: string) => netdiagApi.linkDeleteTarget(id),
     onSuccess: (_res, id) => {
       if (selectedTargetId === id) setSelectedTargetId(null);
       toast.success(t("linkDiag.toast.targetDeleted"));
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -1004,323 +877,30 @@ export function LinkDiagnosticsPage() {
         </Card>
       )}
 
-      {/* Create / Edit Target Dialog */}
-      <Dialog open={targetDialogOpen} onOpenChange={setTargetDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>
-              {form.id
-                ? t("linkDiag.dialog.editTitle")
-                : t("linkDiag.dialog.createTitle")}
-            </DialogTitle>
-            <DialogDescription>
-              {t("linkDiag.dialog.desc")}
-            </DialogDescription>
-          </DialogHeader>
+      <LinkTargetEditorDialog
+        open={targetDialogOpen}
+        onOpenChange={setTargetDialogOpen}
+        form={form}
+        setForm={setForm}
+        icmpCap={icmpCap}
+        showPort22Warning={showPort22Warning}
+        frpServers={frpServers}
+        isSaving={saveTargetMutation.isPending}
+        onSave={() => saveTargetMutation.mutate()}
+      />
 
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-name">
-                  {t("linkDiag.dialog.name")}
-                </Label>
-                <Input
-                  id="link-target-name"
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-kind">
-                  {t("linkDiag.dialog.kind")}
-                </Label>
-                <select
-                  id="link-target-kind"
-                  value={form.kind}
-                  onChange={(e) => {
-                    const nextKind = e.target.value as LinkTargetKind;
-                    setForm({
-                      ...form,
-                      kind: nextKind,
-                      proxy: nextKind === "https" ? form.proxy : false,
-                      direct: nextKind === "https" ? form.direct : true,
-                    });
-                  }}
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="dns">DNS (UDP)</option>
-                  <option value="tcp">TCP</option>
-                  <option value="https">HTTPS (HEAD)</option>
-                  <option value="icmp" disabled={!icmpCap.available}>
-                    ICMP{" "}
-                    {!icmpCap.available
-                      ? `(${t("linkDiag.icmp.optionDisabled")})`
-                      : ""}
-                  </option>
-                </select>
-                {!icmpCap.available && (
-                  <p className="text-[11px] text-muted-foreground">
-                    {t("linkDiag.icmp.unavailableReason", {
-                      reason: icmpCap.reason || "net.ipv4.ping_group_range",
-                    })}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="link-target-address">
-                {t("linkDiag.dialog.address")}
-              </Label>
-              <Input
-                id="link-target-address"
-                className="font-mono text-xs"
-                value={form.address}
-                placeholder={
-                  form.kind === "dns" || form.kind === "icmp"
-                    ? "223.5.5.5"
-                    : form.kind === "tcp"
-                      ? "example.com:443"
-                      : "https://www.baidu.com/"
-                }
-                onChange={(e) => setForm({ ...form, address: e.target.value })}
-              />
-            </div>
-
-            {form.kind === "dns" && (
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-qname">
-                  {t("linkDiag.dialog.queryName")}
-                </Label>
-                <Input
-                  id="link-target-qname"
-                  className="font-mono text-xs"
-                  value={form.query_name}
-                  onChange={(e) =>
-                    setForm({ ...form, query_name: e.target.value })
-                  }
-                />
-              </div>
-            )}
-
-            {showPort22Warning && (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs">
-                <p className="font-medium text-amber-700 dark:text-amber-300">
-                  {t("linkDiag.dialog.port22Warning")}
-                </p>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={form.allow_ssh_port}
-                    onChange={(e) =>
-                      setForm({ ...form, allow_ssh_port: e.target.checked })
-                    }
-                  />
-                  <span>{t("linkDiag.dialog.port22Confirm")}</span>
-                </label>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-region">
-                  {t("linkDiag.dialog.region")}
-                </Label>
-                <select
-                  id="link-target-region"
-                  value={form.region}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      region: e.target.value as LinkTargetRegion,
-                    })
-                  }
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="cn">{t("linkDiag.region.cn")}</option>
-                  <option value="intl">{t("linkDiag.region.intl")}</option>
-                  <option value="vps">{t("linkDiag.region.vps")}</option>
-                  <option value="other">{t("linkDiag.region.other")}</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-interval">
-                  {t("linkDiag.dialog.intervalSec")}
-                </Label>
-                <Input
-                  id="link-target-interval"
-                  type="number"
-                  min={60}
-                  max={86400}
-                  value={form.interval_sec}
-                  onChange={(e) =>
-                    setForm({ ...form, interval_sec: e.target.value })
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>{t("linkDiag.dialog.paths")}</Label>
-              <div className="flex flex-wrap items-center gap-4 text-sm">
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.direct}
-                    onChange={(e) =>
-                      setForm({ ...form, direct: e.target.checked })
-                    }
-                  />
-                  <span>{t("linkDiag.path.direct")}</span>
-                </label>
-                <label
-                  className={cn(
-                    "flex items-center gap-2",
-                    form.kind !== "https" && "opacity-50",
-                  )}
-                >
-                  <input
-                    type="checkbox"
-                    checked={form.proxy && form.kind === "https"}
-                    disabled={form.kind !== "https"}
-                    onChange={(e) =>
-                      setForm({ ...form, proxy: e.target.checked })
-                    }
-                  />
-                  <span>{t("linkDiag.path.proxy")}</span>
-                </label>
-              </div>
-              {form.kind !== "https" && (
-                <p className="text-[11px] text-muted-foreground">
-                  {t("linkDiag.dialog.proxyHttpsOnly")}
-                </p>
-              )}
-            </div>
-
-            {frpServers.length > 0 && (
-              <div className="space-y-1.5">
-                <Label htmlFor="link-target-frp">
-                  {t("linkDiag.dialog.frpServer")}
-                </Label>
-                <select
-                  id="link-target-frp"
-                  value={form.frp_server}
-                  onChange={(e) =>
-                    setForm({ ...form, frp_server: e.target.value })
-                  }
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="">{t("linkDiag.dialog.frpNone")}</option>
-                  {frpServers.map((fs) => (
-                    <option key={fs.id} value={fs.id}>
-                      {fs.name} ({fs.state})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            <div className="flex items-center gap-2.5">
-              <Switch
-                id="link-target-enabled"
-                checked={form.enabled}
-                onCheckedChange={(checked) =>
-                  setForm({ ...form, enabled: checked })
-                }
-              />
-              <Label htmlFor="link-target-enabled" className="text-sm">
-                {t("linkDiag.dialog.enabled")}
-              </Label>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setTargetDialogOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              onClick={() => saveTargetMutation.mutate()}
-              disabled={saveTargetMutation.isPending}
-            >
-              {saveTargetMutation.isPending && (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              )}
-              <span>{t("common.save")}</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Link Settings Dialog */}
-      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("linkDiag.settings.title")}</DialogTitle>
-            <DialogDescription>{t("linkDiag.settings.desc")}</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="modal-link-proxy-url">
-                {t("linkDiag.settings.proxyUrl")}
-              </Label>
-              <Input
-                id="modal-link-proxy-url"
-                className="font-mono text-xs"
-                placeholder="http://127.0.0.1:7890"
-                value={draftProxyUrl}
-                onChange={(e) => setDraftProxyUrl(e.target.value)}
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("linkDiag.settings.proxyUrlHint")}
-              </p>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="modal-link-window">
-                {t("linkDiag.settings.windowRounds")}
-              </Label>
-              <Input
-                id="modal-link-window"
-                type="number"
-                min={3}
-                max={20}
-                value={draftWindowRounds}
-                onChange={(e) => setDraftWindowRounds(e.target.value)}
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("linkDiag.settings.windowRoundsHint")}
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5">
-              <Switch
-                id="modal-link-notify"
-                checked={draftNotify}
-                onCheckedChange={setDraftNotify}
-              />
-              <Label htmlFor="modal-link-notify" className="text-sm">
-                {t("linkDiag.settings.notify")}
-              </Label>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSettingsOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              onClick={() => saveLinkSettingsMutation.mutate()}
-              disabled={saveLinkSettingsMutation.isPending}
-            >
-              {saveLinkSettingsMutation.isPending && (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              )}
-              <span>{t("common.save")}</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <LinkSettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        draftProxyUrl={draftProxyUrl}
+        onChangeProxyUrl={setDraftProxyUrl}
+        draftWindowRounds={draftWindowRounds}
+        onChangeWindowRounds={setDraftWindowRounds}
+        draftNotify={draftNotify}
+        onChangeNotify={setDraftNotify}
+        isSaving={saveLinkSettingsMutation.isPending}
+        onSave={() => saveLinkSettingsMutation.mutate()}
+      />
     </div>
   );
 }

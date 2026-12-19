@@ -12,7 +12,7 @@ import { WorldTrafficMap } from "@/components/features/traffic/world-traffic-map
 import { CountryTrafficChart } from "@/components/features/traffic/country-traffic-chart";
 import { CountryTrafficList } from "@/components/features/traffic/country-traffic-list";
 import { cn } from "@/lib/utils";
-import { useTrafficContext } from "./traffic-context";
+import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficCountriesPage() {
   const { t } = useTranslation();

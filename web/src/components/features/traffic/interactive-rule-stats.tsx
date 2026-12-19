@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/rules/interactive-rule-stats.tsx
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Link2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -30,24 +30,38 @@ import {
 } from "@/components/ui/insight-skeleton";
 import { DomainStatsTable } from "./domain-stats-table";
 import { IPStatsTable } from "./ip-stats-table";
-import { UnifiedRuleChainFlow } from "./rule-chain-flow";
+
+// 规则链路流向图依赖 @xyflow/react，按需懒加载使 Recharts 与流程图各自独立加载
+const UnifiedRuleChainFlow = lazy(() =>
+  import("./rule-chain-flow").then((m) => ({
+    default: m.UnifiedRuleChainFlow,
+  })),
+);
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useSharedTrafficWsSubscription } from "@/pages/traffic/traffic-context";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getRuleDomainsQueryKey,
   getRuleIPsQueryKey,
   getRulesQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import { COLORS, type PageSize } from "@/lib/stats-utils";
 import type {
   DeviceDTO,
   RuleStats,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface InteractiveRuleStatsProps {
   data?: RuleStats[];
@@ -79,32 +93,7 @@ interface RuleChartItem {
   hasTraffic: boolean;
 }
 
-function renderBarLabel(props: {
-  x?: number | string;
-  y?: number | string;
-  width?: number | string;
-  height?: number | string;
-  value?: number | string | boolean | null;
-}) {
-  const x = Number(props.x ?? 0);
-  const y = Number(props.y ?? 0);
-  const width = Number(props.width ?? 0);
-  const height = Number(props.height ?? 0);
-  const value = Number(props.value ?? 0);
-  return (
-    <text
-      x={x + width + 6}
-      y={y + height / 2}
-      fill="currentColor"
-      fontSize={11}
-      dominantBaseline="central"
-      textAnchor="start"
-      style={{ fontVariantNumeric: "tabular-nums" }}
-    >
-      {formatBytes(value, 0)}
-    </text>
-  );
-}
+import { renderTrafficBarLabel } from "./traffic-bar-label";
 
 export function InteractiveRuleStats({
   data,
@@ -231,39 +220,75 @@ export function InteractiveRuleStats({
     [chartData, selectedRule],
   );
 
+  const domainsQueryKey = useMemo(
+    () => getRuleDomainsQueryKey(selectedRule, activeInstanceId, stableTimeRange),
+    [selectedRule, activeInstanceId, stableTimeRange],
+  );
+  const ipsQueryKey = useMemo(
+    () => getRuleIPsQueryKey(selectedRule, activeInstanceId, stableTimeRange),
+    [selectedRule, activeInstanceId, stableTimeRange],
+  );
+  const domainsKeyStr = useMemo(
+    () => JSON.stringify(domainsQueryKey),
+    [domainsQueryKey],
+  );
+  const ipsKeyStr = useMemo(() => JSON.stringify(ipsQueryKey), [ipsQueryKey]);
+  const domainsKeyStrRef = useRef(domainsKeyStr);
+  domainsKeyStrRef.current = domainsKeyStr;
+  const ipsKeyStrRef = useRef(ipsKeyStr);
+  ipsKeyStrRef.current = ipsKeyStr;
+  const [wsSyncedDomainsKey, setWsSyncedDomainsKey] = useState<string | null>(
+    null,
+  );
+  const [wsSyncedIPsKey, setWsSyncedIPsKey] = useState<string | null>(null);
+
   const wsDetailEnabled =
     autoRefresh &&
     !!activeInstanceId &&
     !!selectedRule &&
     !!selectedRuleItem?.hasTraffic;
   const handleRuleDetailMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!selectedRule || stats.ruleDetailName !== selectedRule) return;
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
+        return;
+      }
       if (stats.ruleDomains) {
-        queryClient.setQueryData(
-          getRuleDomainsQueryKey(
-            selectedRule,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.ruleDomains,
+        const key = getRuleDomainsQueryKey(
+          selectedRule,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.ruleDomains);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === domainsKeyStrRef.current) {
+          setWsSyncedDomainsKey(keyStr);
+        }
       }
       if (stats.ruleIPs) {
-        queryClient.setQueryData(
-          getRuleIPsQueryKey(
-            selectedRule,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.ruleIPs,
+        const key = getRuleIPsQueryKey(
+          selectedRule,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.ruleIPs);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === ipsKeyStrRef.current) {
+          setWsSyncedIPsKey(keyStr);
+        }
       }
     },
     [selectedRule, activeInstanceId, stableTimeRange, queryClient],
   );
   const wsDetailStatus = useSharedTrafficWsSubscription(
-    "rule-details",
+    "ruleDetails",
     wsDetailEnabled,
     {
       includeRuleDetails: wsDetailEnabled,
@@ -271,41 +296,50 @@ export function InteractiveRuleStats({
       ruleDetailLimit: 5000,
     },
     handleRuleDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: stableTimeRange,
+    },
   );
 
+  const wsDetailActive = wsDetailEnabled && wsDetailStatus === "connected";
+  const domainsWsSynced =
+    wsDetailActive && wsSyncedDomainsKey === domainsKeyStr;
+  const ipsWsSynced = wsDetailActive && wsSyncedIPsKey === ipsKeyStr;
+
   const domainsQuery = useQuery({
-    queryKey: getRuleDomainsQueryKey(
-      selectedRule,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: domainsQueryKey,
     queryFn: () =>
-      trafficApi.getRuleDomains(
-        selectedRule!,
-        activeInstanceId,
-        stableTimeRange,
+      fetchWithWsPrecedence(queryClient, domainsQueryKey, () =>
+        trafficApi.getRuleDomains(
+          selectedRule!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
       ),
     enabled:
       !!selectedRule &&
       !!selectedRuleItem?.hasTraffic &&
       !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      !domainsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
   const ipsQuery = useQuery({
-    queryKey: getRuleIPsQueryKey(
-      selectedRule,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: ipsQueryKey,
     queryFn: () =>
-      trafficApi.getRuleIPs(selectedRule!, activeInstanceId, stableTimeRange),
+      fetchWithWsPrecedence(queryClient, ipsQueryKey, () =>
+        trafficApi.getRuleIPs(
+          selectedRule!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
+      ),
     enabled:
       !!selectedRule &&
       !!selectedRuleItem?.hasTraffic &&
       !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      !ipsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
@@ -693,7 +727,7 @@ export function InteractiveRuleStats({
                       <LabelList
                         dataKey="total"
                         position="right"
-                        content={renderBarLabel}
+                        content={renderTrafficBarLabel}
                       />
                     </Bar>
                   </BarChart>
@@ -705,14 +739,16 @@ export function InteractiveRuleStats({
       </div>
 
       {/* Interactive Rule Chain Flow Graph (@xyflow/react, matching neko-master placement) */}
-      <UnifiedRuleChainFlow
-        selectedRule={selectedRule}
-        activeInstanceId={activeInstanceId}
-        gatewayEnabled={gatewayEnabled}
-        timeRange={timeRange}
-        autoRefresh={autoRefresh}
-        visibleRuleNames={visibleRuleNames}
-      />
+      <Suspense fallback={<InsightChartSkeleton className="h-[360px]" />}>
+        <UnifiedRuleChainFlow
+          selectedRule={selectedRule}
+          activeInstanceId={activeInstanceId}
+          gatewayEnabled={gatewayEnabled}
+          timeRange={timeRange}
+          autoRefresh={autoRefresh}
+          visibleRuleNames={visibleRuleNames}
+        />
+      </Suspense>
 
       {/* Bottom drill-down tabs (simplified TabsList matching neko-master) */}
       {selectedRule && selectedRuleItem?.hasTraffic && (

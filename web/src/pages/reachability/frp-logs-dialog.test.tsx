@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@/i18n";
-import { tunnelApi, type FRPServerDTO } from "@/lib/tunnel-api";
+import { tunnelApi, type FRPServerDTO } from "@/lib/api/tunnel-api";
 import { ServerLogsDialog } from "./frp-dialogs";
 
 class FakeEventSource {

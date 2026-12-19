@@ -45,7 +45,7 @@ function getDisplayNames(locale: string): Intl.DisplayNames | null {
   return displayNamesCache.get(locale)!;
 }
 
-export function getLocalizedCountryName(code: string, locale: string): string {
+function getLocalizedCountryName(code: string, locale: string): string {
   if (!code) return "";
 
   const lang = locale.startsWith("en") ? "en" : "zh";

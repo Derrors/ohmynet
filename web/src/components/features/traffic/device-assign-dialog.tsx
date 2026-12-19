@@ -21,11 +21,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { APIError } from "@/lib/api";
+import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { normalizeIP } from "@/lib/device-ip";
-import { trafficApi } from "@/lib/traffic-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
-import type { DeviceDTO, DeviceKind } from "@/lib/traffic-types";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
+import type { DeviceDTO, DeviceKind } from "@/lib/api/traffic-types";
 
 interface DeviceAssignDialogProps {
   open: boolean;
@@ -72,7 +72,7 @@ export function DeviceAssignDialog({
       if (mode === "new") {
         const trimmedName = name.trim();
         if (!trimmedName) {
-          throw new Error(t("devicesPage.requiredName"));
+          throw new LocalizedClientError(t("devicesPage.requiredName"));
         }
         await trafficApi.createManagedDevice({
           name: trimmedName,
@@ -84,7 +84,7 @@ export function DeviceAssignDialog({
       } else {
         const target = devices.find((d) => d.id === selectedDeviceId);
         if (!target) {
-          throw new Error(t("traffic.devices.selectExistingDevice"));
+          throw new LocalizedClientError(t("traffic.devices.selectExistingDevice"));
         }
         const nextIPs = Array.from(
           new Set([...(target.ips || []).map(normalizeIP), canonical]),
@@ -100,13 +100,7 @@ export function DeviceAssignDialog({
       onOpenChange(false);
     },
     onError: (err) => {
-      const msg =
-        err instanceof APIError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : "Operation failed";
-      setErrorMsg(msg);
+      setErrorMsg(formatApiError(t, err));
     },
   });
 

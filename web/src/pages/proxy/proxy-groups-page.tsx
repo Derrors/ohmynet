@@ -25,7 +25,8 @@ import {
   type GroupDTO,
   type GroupInput,
   type ProxyGroupType,
-} from "@/lib/proxy-api";
+} from "@/lib/api/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -116,7 +117,7 @@ function groupToForm(g: GroupDTO): GroupFormState {
   };
 }
 
-export function ProxyGroupsPage() {
+function ProxyGroupsPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { instanceId, refetchStatus, isAdmin } = useProxyContext();
@@ -204,8 +205,8 @@ export function ProxyGroupsPage() {
         editing ? t("proxy.groups.updated") : t("proxy.groups.created"),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -216,8 +217,8 @@ export function ProxyGroupsPage() {
       invalidate();
       toast.success(t("proxy.groups.deleted"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -227,8 +228,8 @@ export function ProxyGroupsPage() {
       invalidate();
       toast.success(t("proxy.groups.reordered"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -242,8 +243,8 @@ export function ProxyGroupsPage() {
     onSuccess: (res) => {
       setPreviewedMembers(res);
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -543,6 +544,9 @@ export function ProxyGroupsPage() {
                   }
                   placeholder="(?i)HK|Hong Kong|香港"
                 />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("proxy.groups.filterHint")}
+                </p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="group-exclude">
@@ -556,6 +560,9 @@ export function ProxyGroupsPage() {
                   }
                   placeholder="倍|过期"
                 />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("proxy.groups.excludeFilterHint")}
+                </p>
               </div>
             </div>
 

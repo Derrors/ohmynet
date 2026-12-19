@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { AlertCircle, Eye, EyeOff, Loader2, Lock } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -39,15 +39,9 @@ export function LoginPage() {
       toast.success(t("auth.loginSuccess"));
       navigate("/", { replace: true });
     } catch (err) {
-      if (err instanceof APIError) {
-        if (err.status === 429) {
-          setError(t("auth.rateLimited"));
-        } else {
-          setError(err.message);
-        }
-      } else {
-        setError(String(err));
-      }
+      setError(
+        formatApiError(t, err, { domain: "auth", authAction: "login" }),
+      );
     } finally {
       setSubmitting(false);
     }

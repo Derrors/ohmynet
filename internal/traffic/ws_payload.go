@@ -81,12 +81,14 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 	includeRT := s.svc.repo.Router().ShouldIncludeRealtimeAt(st.timeRange, refNow)
 
 	var summary realtime.StatsSummary
+	var hasTrend bool
 	buildErr := s.svc.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
 		snap := newWSStatsSnapshot(inst)
 		readWSSummaryAndTrend(txCtx, txRepo, inst.ID, st, refNow, &snap)
 		readWSDetailsAndPages(txCtx, txRepo, inst.ID, st, ownSet, &snap)
 		mergeWSRealtimeAndEnrich(txCtx, txRepo, inst.ID, st, ownSet, includeRT, rt, &snap)
 		summary = s.assembleWSStatsSummary(inst.ID, st, &snap)
+		hasTrend = snap.hasTrend
 		return nil
 	})
 	if buildErr != nil || ctx.Err() != nil {
@@ -95,12 +97,28 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 
 	annotateWSOwnDomains(&summary, ownSet)
 
-	payload, err := json.Marshal(WSMessage{
+	msg := WSMessage{
 		Type:      "stats",
 		Instance:  inst.ID,
 		Data:      &summary,
 		Timestamp: now.Format(time.RFC3339Nano),
-	})
+	}
+	if st.timeRange.Active {
+		start := st.timeRange.Start
+		end := st.timeRange.End
+		msg.Start = &start
+		msg.End = &end
+	}
+	if hasTrend {
+		trendMinutes := st.trendMinutes
+		trendBucketMinutes := st.trendBucketMinutes
+		tzOffsetMinutes := st.tzOffsetMinutes
+		msg.TrendMinutes = &trendMinutes
+		msg.TrendBucketMinutes = &trendBucketMinutes
+		msg.TZOffsetMinutes = &tzOffsetMinutes
+	}
+
+	payload, err := json.Marshal(msg)
 	if err != nil {
 		return nil, false
 	}

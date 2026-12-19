@@ -1,11 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import {
-  ThemeProvider,
-  THEME_STORAGE_KEY,
-  useTheme,
-} from "./theme-provider";
+import { ThemeProvider, useTheme } from "./theme-provider";
+
+const THEME_STORAGE_KEY = "ohmynet-theme";
 
 function ThemeProbe() {
   const { theme, resolvedTheme, setTheme } = useTheme();

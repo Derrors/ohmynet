@@ -15,7 +15,7 @@ const DIAGNOSTICS_TABS: DiagnosticsTab[] = [
   { id: "link", to: "/diagnostics/link", icon: Activity },
 ];
 
-export function DiagnosticsLayout() {
+function DiagnosticsLayout() {
   const { t } = useTranslation();
 
   return (

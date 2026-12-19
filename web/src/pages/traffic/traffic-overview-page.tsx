@@ -18,25 +18,37 @@ import {
 import { TopDomainsSimple } from "@/components/features/traffic/top-domains-simple";
 import { TopProxiesSimple } from "@/components/features/traffic/top-proxies-simple";
 import { TopCountriesSimple } from "@/components/features/traffic/top-countries-simple";
-import { trafficApi } from "@/lib/traffic-api";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
-import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useTransferRate } from "@/lib/transfer-rate";
-import { getTrafficTrendQueryKey } from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+import { trafficApi } from "@/lib/api/traffic-api";
+import {
+  isSameTimeRange,
+  useStableTimeRange,
+} from "@/lib/hooks/use-stable-time-range";
+import { useTransferRate } from "@/lib/hooks/transfer-rate";
+import { getTrafficTrendQueryKey } from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
 import type {
   DomainStats,
   ProxyStats,
   StatsSummary,
   TrafficTrendPoint,
-} from "@/lib/traffic-types";
-import { useTrafficContext } from "./traffic-context";
+} from "@/lib/api/traffic-types";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
+import {
+  useSharedTrafficWsSubscription,
+  useTrafficContext,
+} from "@/lib/traffic-context";
 
 const THIRTY_MINUTES_MS = 30 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const REALTIME_END_TOLERANCE_MS = 2 * 60 * 1000;
-const TREND_WS_MIN_PUSH_MS = 3_000;
 const EMPTY_DOMAINS: DomainStats[] = [];
 const EMPTY_PROXIES: ProxyStats[] = [];
 
@@ -124,15 +136,16 @@ export default function TrafficOverviewPage() {
   const [, startTransition] = useTransition();
 
   const parsedRange = useMemo(() => {
-    const end = new Date(timeRange.end);
-    const start = new Date(timeRange.start);
+    const baseRange = stableRange ?? timeRange;
+    const end = new Date(baseRange.end);
+    const start = new Date(baseRange.start);
     const validEnd = Number.isNaN(end.getTime()) ? new Date() : end;
     const validStart = Number.isNaN(start.getTime())
       ? new Date(validEnd.getTime() - ONE_DAY_MS)
       : start;
     const durationMs = Math.max(60_000, validEnd.getTime() - validStart.getTime());
     return { start: validStart, end: validEnd, durationMs };
-  }, [timeRange.start, timeRange.end]);
+  }, [stableRange, timeRange]);
 
   const trendTimeOptions = useMemo(
     () =>
@@ -154,7 +167,7 @@ export default function TrafficOverviewPage() {
   }, [canUseTrendSelector, timePreset, trendTimeOptions, trendTimeRange]);
 
   const trendQuerySpec = useMemo(() => {
-    const tzOffsetMinutes = -new Date().getTimezoneOffset();
+    const tzOffsetMinutes = -new Date().getTimezoneOffset() || 0;
     const isMultiDay = parsedRange.durationMs > ONE_DAY_MS + 60_000;
     const granularity: TrendGranularity =
       isMultiDay && !forceMinuteGranularity ? "day" : "minute";
@@ -185,57 +198,106 @@ export default function TrafficOverviewPage() {
     };
   }, [parsedRange, forceMinuteGranularity, canUseTrendSelector, trendTimeRange]);
 
-  const isNearRealtime =
-    Math.abs(Date.now() - parsedRange.end.getTime()) <=
-    REALTIME_END_TOLERANCE_MS;
-  const wsTrendEnabled = autoRefresh && !!activeInstanceId && isNearRealtime;
-
-  const { status: wsTrendStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: { start: trendQuerySpec.start, end: trendQuerySpec.end },
-    minPushIntervalMs: TREND_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeTrend: wsTrendEnabled,
-    trendMinutes: trendQuerySpec.minutes,
-    trendBucketMinutes: trendQuerySpec.bucketMinutes,
-    tzOffsetMinutes: trendQuerySpec.tzOffsetMinutes,
-    enabled: wsTrendEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (!stats.trendStats) return;
-        const key = getTrafficTrendQueryKey(
-          activeInstanceId,
-          trendQuerySpec.minutes,
-          trendQuerySpec.bucketMinutes,
-          { start: trendQuerySpec.start, end: trendQuerySpec.end },
-          trendQuerySpec.tzOffsetMinutes,
-        );
-        queryClient.setQueryData(key, stats.trendStats);
-      },
-      [activeInstanceId, trendQuerySpec, queryClient],
-    ),
-  });
-
-  const trendQuery = useQuery({
-    queryKey: getTrafficTrendQueryKey(
-      activeInstanceId,
-      trendQuerySpec.minutes,
-      trendQuerySpec.bucketMinutes,
-      { start: trendQuerySpec.start, end: trendQuerySpec.end },
-      trendQuerySpec.tzOffsetMinutes,
-    ),
-    queryFn: () =>
-      trafficApi.getTrafficTrendAggregated(
+  const trendRange = useMemo(
+    () => ({ start: trendQuerySpec.start, end: trendQuerySpec.end }),
+    [trendQuerySpec.start, trendQuerySpec.end],
+  );
+  const trendQueryKey = useMemo(
+    () =>
+      getTrafficTrendQueryKey(
         activeInstanceId,
         trendQuerySpec.minutes,
         trendQuerySpec.bucketMinutes,
-        { start: trendQuerySpec.start, end: trendQuerySpec.end },
+        trendRange,
         trendQuerySpec.tzOffsetMinutes,
+      ),
+    [activeInstanceId, trendQuerySpec, trendRange],
+  );
+  const isNearRealtime =
+    Math.abs(Date.now() - parsedRange.end.getTime()) <=
+    REALTIME_END_TOLERANCE_MS;
+  // 仅当趋势窗口与工作区窗口完全一致且不超过服务端 WS 上限（30 天）时复用共享 WS；
+  // 独立局部窗口（如 24h 工作区下看 30m 趋势）沿用既有聚合趋势 HTTP 查询，不建第二条 socket 也不覆盖全局摘要窗口。
+  const canShareWsTrend =
+    autoRefresh &&
+    !!activeInstanceId &&
+    isNearRealtime &&
+    trendQuerySpec.minutes >= 1 &&
+    trendQuerySpec.minutes <= 30 * 24 * 60 &&
+    isSameTimeRange(trendRange, stableRange);
+
+  const handleTrendMessage = useCallback(
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          trendRange,
+          stats.instance?.id,
+        )
+      ) {
+        return;
+      }
+      // 必须由服务端在信封上精确回显本次趋势订阅参数；未回显或不匹配时仅拒绝趋势片段，不影响同窗摘要
+      if (
+        meta.trendMinutes !== trendQuerySpec.minutes ||
+        meta.trendBucketMinutes !== trendQuerySpec.bucketMinutes ||
+        meta.tzOffsetMinutes !== trendQuerySpec.tzOffsetMinutes
+      ) {
+        return;
+      }
+      const nextTrend = stats.trendStats ?? [];
+      const reportedBucket = nextTrend.find(
+        (pt) => pt.bucketMinutes !== undefined,
+      )?.bucketMinutes;
+      // 保留合法保留期升桶（有效桶 >= 请求桶，例如 10 -> 60），拒绝有效桶反而更细的错位数据
+      if (
+        reportedBucket !== undefined &&
+        reportedBucket < trendQuerySpec.bucketMinutes
+      ) {
+        return;
+      }
+      applyWsQueryData(queryClient, trendQueryKey, nextTrend);
+    },
+    [activeInstanceId, trendQuerySpec, trendRange, trendQueryKey, queryClient],
+  );
+
+  const wsTrendStatus = useSharedTrafficWsSubscription(
+    "trend",
+    canShareWsTrend,
+    {
+      includeTrend: canShareWsTrend,
+      trendMinutes: trendQuerySpec.minutes,
+      trendBucketMinutes: trendQuerySpec.bucketMinutes,
+      tzOffsetMinutes: trendQuerySpec.tzOffsetMinutes,
+    },
+    handleTrendMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: trendRange,
+    },
+  );
+
+  const trendQuery = useQuery({
+    queryKey: trendQueryKey,
+    queryFn: () =>
+      fetchWithWsPrecedence(queryClient, trendQueryKey, () =>
+        trafficApi.getTrafficTrendAggregated(
+          activeInstanceId,
+          trendQuerySpec.minutes,
+          trendQuerySpec.bucketMinutes,
+          trendRange,
+          trendQuerySpec.tzOffsetMinutes,
+        ),
       ),
     enabled: !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval:
-      wsTrendEnabled && wsTrendStatus === "connected" ? 90_000 : false,
+      !autoRefresh || !isNearRealtime
+        ? false
+        : canShareWsTrend && wsTrendStatus === "connected"
+          ? 90_000
+          : 15_000,
   });
 
   const trendData = useMemo(

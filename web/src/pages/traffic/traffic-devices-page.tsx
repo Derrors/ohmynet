@@ -5,14 +5,15 @@
 
 import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { InsightThreePanelSkeleton } from "@/components/ui/insight-skeleton";
 import { InteractiveDeviceStats } from "@/components/features/traffic/interactive-device-stats";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { getDevicesQueryKey } from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
-import { useTrafficContext } from "./traffic-context";
+import { getDevicesQueryKey } from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import { keepPreviousByIdentity } from "@/lib/queries/query-placeholder";
+import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficDevicesPage() {
   const [searchParams] = useSearchParams();
@@ -37,7 +38,12 @@ export default function TrafficDevicesPage() {
     queryFn: () => trafficApi.getDevices(activeInstanceId, 50, stableTimeRange),
     enabled: !!activeInstanceId && !summary?.deviceStats,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      keepPreviousByIdentity(previousData, previousQuery, {
+        instanceId: activeInstanceId ?? null,
+        start: stableTimeRange?.start ?? "",
+        end: stableTimeRange?.end ?? "",
+      }),
   });
 
   const deviceStats = useMemo(

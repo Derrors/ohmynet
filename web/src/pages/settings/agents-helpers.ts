@@ -1,18 +1,15 @@
-import type { FRPSAllowPort } from "@/lib/agent-api";
+import type { FRPSAllowPort } from "@/lib/api/agent-api";
+import { formatBytes } from "@/lib/utils";
 
-export const SECRET_NONE = "__none__";
 export const LOG_LEVELS = ["trace", "debug", "info", "warn", "error"] as const;
 
 export function formatAgentBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+  return formatBytes(bytes, 1, {
+    padDecimals: true,
+    integerBytes: true,
+    clampNegativeToZero: true,
+    dropDecimalsAt: 100,
+  });
 }
 
 export function formatAllowPorts(ports?: FRPSAllowPort[]): string {

@@ -18,15 +18,15 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   deviceApi,
   type ONTAdapterConfigInput,
-} from "@/lib/device-api";
-import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
-import { trafficApi } from "@/lib/traffic-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
-import type { DeviceDTO } from "@/lib/traffic-types";
+} from "@/lib/api/device-api";
+import { listDeviceLinkedSubscriptions } from "@/lib/api/proxy-subscription-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
+import type { DeviceDTO } from "@/lib/api/traffic-types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -137,7 +137,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.detail.hostnameAdoptedToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -149,7 +149,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.detail.aliasMacRemovedToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -161,7 +161,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.detail.vendorAutoRestoredToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -173,7 +173,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.detail.modelAutoRestoredToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -187,7 +187,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.ont.savedToast"));
     },
     onError: (err) => {
-      setOntError(err instanceof APIError ? err.message : String(err));
+      setOntError(formatApiError(t, err));
     },
   });
 
@@ -198,7 +198,7 @@ export function DeviceDetailDialog({
       toast.success(t("devicesPage.ont.detachedToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -220,7 +220,7 @@ export function DeviceDetailDialog({
       }
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

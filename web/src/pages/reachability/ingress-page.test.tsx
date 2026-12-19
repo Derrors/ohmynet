@@ -4,10 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { m3aApi } from "@/lib/m3a-api";
-import { IngressPage } from "./ingress-page";
+import { ingressApi } from "@/lib/api/ingress-api";
+import IngressPage from "./ingress-page";
 import { validateIngressRouteForm } from "./ingress-validation";
 
 function renderIngress() {
@@ -125,7 +125,7 @@ describe("IngressPage & route validation", () => {
   it("highlights missing/expired cert badges in red and enforces form validation in route dialog", async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(m3aApi, "getIngressStatus").mockResolvedValue({
+    vi.spyOn(ingressApi, "getStatus").mockResolvedValue({
       settings: {
         direct_listen: ["127.0.0.1:8443"],
         frp_listen: "127.0.0.1:18443",
@@ -148,7 +148,7 @@ describe("IngressPage & route validation", () => {
       route_count: 2,
     });
 
-    vi.spyOn(m3aApi, "listIngressRoutes").mockResolvedValue({
+    vi.spyOn(ingressApi, "listRoutes").mockResolvedValue({
       items: [
         {
           id: "r1",
@@ -177,7 +177,7 @@ describe("IngressPage & route validation", () => {
       ],
     });
 
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-ba",
@@ -191,7 +191,7 @@ describe("IngressPage & route validation", () => {
       ],
     });
 
-    const createSpy = vi.spyOn(m3aApi, "createIngressRoute").mockResolvedValue({
+    const createSpy = vi.spyOn(ingressApi, "createRoute").mockResolvedValue({
       id: "r3",
       hostname: "admin.example.com",
       upstream: "http://127.0.0.1:8090",
@@ -291,11 +291,11 @@ describe("IngressPage & route validation", () => {
       route_count: 0,
     };
 
-    vi.spyOn(m3aApi, "listIngressRoutes").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ingressApi, "listRoutes").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
     const statusSpy = vi
-      .spyOn(m3aApi, "getIngressStatus")
+      .spyOn(ingressApi, "getStatus")
       .mockResolvedValue({
         ...baseStatus,
         fallback_uplink_warning: {
@@ -348,9 +348,9 @@ describe("IngressPage & route validation", () => {
   });
 
   it("displays cert_load_error alert banner when ingress certificate loading fails", async () => {
-    vi.spyOn(m3aApi, "listIngressRoutes").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "getIngressStatus").mockResolvedValue({
+    vi.spyOn(ingressApi, "listRoutes").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ingressApi, "getStatus").mockResolvedValue({
       settings: {
         direct_listen: ["[::]:8443"],
         frp_listen: "",

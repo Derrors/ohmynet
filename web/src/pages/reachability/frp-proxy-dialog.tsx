@@ -6,12 +6,13 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { SecretMetadata } from "@/lib/api";
+import type { SecretMetadata } from "@/lib/api/secrets-api";
+import { SECRET_NONE } from "@/lib/queries/secrets-queries";
 import {
   tunnelApi,
   type FRPProxyDTO,
   type FRPProxyInput,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,7 +34,6 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   formatTunnelAPIError,
-  SECRET_NONE,
   PROXY_TYPES,
   PROXY_PLUGINS,
   textareaClass,
@@ -41,7 +41,7 @@ import {
 
 // ==================== Proxy Form Dialog ====================
 
-export interface ProxyFormDialogProps {
+interface ProxyFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   serverId: string;

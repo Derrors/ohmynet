@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { encode } from "uqr";
 
-export interface QrCodeSvgProps {
+interface QrCodeSvgProps {
   value: string;
   size?: number;
   className?: string;

@@ -7,7 +7,7 @@
  * and links directly to /devices.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   BarChart3,
@@ -49,14 +49,22 @@ import {
   normalizeIP,
   resolveDeviceByIP,
 } from "@/lib/device-ip";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getDeviceDomainsQueryKey,
   getDeviceIPsQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import { COLORS, type PageSize } from "@/lib/stats-utils";
 import type {
   DeviceDTO,
@@ -64,7 +72,7 @@ import type {
   DeviceStats,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface InteractiveDeviceStatsProps {
   data: DeviceStats[];
@@ -78,38 +86,12 @@ interface InteractiveDeviceStatsProps {
   autoRefresh?: boolean;
 }
 
-const DEVICE_DETAIL_WS_MIN_PUSH_MS = 3_000;
 const DEVICE_BAR_MARGIN = { left: 0, right: 60, top: 5, bottom: 5 };
 const DEVICE_Y_TICK = { fontSize: 11 };
 const DEVICE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 const DEVICE_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
-function renderBarLabel(props: {
-  x?: number | string;
-  y?: number | string;
-  width?: number | string;
-  height?: number | string;
-  value?: number | string | boolean | null;
-}) {
-  const x = Number(props.x ?? 0);
-  const y = Number(props.y ?? 0);
-  const width = Number(props.width ?? 0);
-  const height = Number(props.height ?? 0);
-  const value = Number(props.value ?? 0);
-  return (
-    <text
-      x={x + width + 6}
-      y={y + height / 2}
-      fill="currentColor"
-      fontSize={11}
-      dominantBaseline="central"
-      textAnchor="start"
-      style={{ fontVariantNumeric: "tabular-nums" }}
-    >
-      {formatBytes(value, 0)}
-    </text>
-  );
-}
+import { renderTrafficBarLabel } from "./traffic-bar-label";
 
 export function InteractiveDeviceStats({
   data,
@@ -197,85 +179,130 @@ export function InteractiveDeviceStats({
     }
   }, [chartData, selectedDeviceIP, initialSelectedIP]);
 
-  const wsDetailEnabled =
-    autoRefresh && !!activeInstanceId && !!selectedDeviceIP;
-  const { status: wsDetailStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: detailTimeRange,
-    minPushIntervalMs: DEVICE_DETAIL_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeDeviceDetails: wsDetailEnabled,
-    deviceSourceIP: selectedDeviceIP ?? undefined,
-    deviceDetailLimit: 5000,
-    enabled: wsDetailEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (
-          !selectedDeviceIP ||
-          stats.deviceDetailSourceIP !== selectedDeviceIP
-        ) {
-          return;
-        }
-        if (stats.deviceDomains) {
-          queryClient.setQueryData(
-            getDeviceDomainsQueryKey(
-              selectedDeviceIP,
-              activeInstanceId,
-              detailTimeRange,
-            ),
-            stats.deviceDomains,
-          );
-        }
-        if (stats.deviceIPs) {
-          queryClient.setQueryData(
-            getDeviceIPsQueryKey(
-              selectedDeviceIP,
-              activeInstanceId,
-              detailTimeRange,
-            ),
-            stats.deviceIPs,
-          );
-        }
-      },
-      [selectedDeviceIP, activeInstanceId, detailTimeRange, queryClient],
-    ),
-  });
-
-  const domainsQuery = useQuery({
-    queryKey: getDeviceDomainsQueryKey(
-      selectedDeviceIP,
-      activeInstanceId,
-      detailTimeRange,
-    ),
-    queryFn: () =>
-      trafficApi.getDeviceDomains(
-        selectedDeviceIP!,
+  const domainsQueryKey = useMemo(
+    () =>
+      getDeviceDomainsQueryKey(
+        selectedDeviceIP,
         activeInstanceId,
         detailTimeRange,
       ),
-    enabled:
-      !!selectedDeviceIP &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+    [selectedDeviceIP, activeInstanceId, detailTimeRange],
+  );
+  const ipsQueryKey = useMemo(
+    () =>
+      getDeviceIPsQueryKey(
+        selectedDeviceIP,
+        activeInstanceId,
+        detailTimeRange,
+      ),
+    [selectedDeviceIP, activeInstanceId, detailTimeRange],
+  );
+  const domainsKeyStr = useMemo(
+    () => JSON.stringify(domainsQueryKey),
+    [domainsQueryKey],
+  );
+  const ipsKeyStr = useMemo(() => JSON.stringify(ipsQueryKey), [ipsQueryKey]);
+  const domainsKeyStrRef = useRef(domainsKeyStr);
+  domainsKeyStrRef.current = domainsKeyStr;
+  const ipsKeyStrRef = useRef(ipsKeyStr);
+  ipsKeyStrRef.current = ipsKeyStr;
+  const [wsSyncedDomainsKey, setWsSyncedDomainsKey] = useState<string | null>(
+    null,
+  );
+  const [wsSyncedIPsKey, setWsSyncedIPsKey] = useState<string | null>(null);
+
+  const wsDetailEnabled =
+    autoRefresh && !!activeInstanceId && !!selectedDeviceIP;
+  const handleDeviceDetailMessage = useCallback(
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
+      if (
+        !selectedDeviceIP ||
+        stats.deviceDetailSourceIP !== selectedDeviceIP
+      ) {
+        return;
+      }
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          detailTimeRange,
+          stats.instance?.id,
+        )
+      ) {
+        return;
+      }
+      if (stats.deviceDomains) {
+        const key = getDeviceDomainsQueryKey(
+          selectedDeviceIP,
+          activeInstanceId,
+          detailTimeRange,
+        );
+        applyWsQueryData(queryClient, key, stats.deviceDomains);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === domainsKeyStrRef.current) {
+          setWsSyncedDomainsKey(keyStr);
+        }
+      }
+      if (stats.deviceIPs) {
+        const key = getDeviceIPsQueryKey(
+          selectedDeviceIP,
+          activeInstanceId,
+          detailTimeRange,
+        );
+        applyWsQueryData(queryClient, key, stats.deviceIPs);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === ipsKeyStrRef.current) {
+          setWsSyncedIPsKey(keyStr);
+        }
+      }
+    },
+    [selectedDeviceIP, activeInstanceId, detailTimeRange, queryClient],
+  );
+  const wsDetailStatus = useSharedTrafficWsSubscription(
+    "deviceDetails",
+    wsDetailEnabled,
+    {
+      includeDeviceDetails: wsDetailEnabled,
+      deviceSourceIP: selectedDeviceIP ?? undefined,
+      deviceDetailLimit: 5000,
+    },
+    handleDeviceDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: detailTimeRange,
+    },
+  );
+
+  const wsDetailActive = wsDetailEnabled && wsDetailStatus === "connected";
+  const domainsWsSynced =
+    wsDetailActive && wsSyncedDomainsKey === domainsKeyStr;
+  const ipsWsSynced = wsDetailActive && wsSyncedIPsKey === ipsKeyStr;
+
+  const domainsQuery = useQuery({
+    queryKey: domainsQueryKey,
+    queryFn: () =>
+      fetchWithWsPrecedence(queryClient, domainsQueryKey, () =>
+        trafficApi.getDeviceDomains(
+          selectedDeviceIP!,
+          activeInstanceId,
+          detailTimeRange,
+        ),
+      ),
+    enabled: !!selectedDeviceIP && !!activeInstanceId && !domainsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
   const ipsQuery = useQuery({
-    queryKey: getDeviceIPsQueryKey(
-      selectedDeviceIP,
-      activeInstanceId,
-      detailTimeRange,
-    ),
+    queryKey: ipsQueryKey,
     queryFn: () =>
-      trafficApi.getDeviceIPs(
-        selectedDeviceIP!,
-        activeInstanceId,
-        detailTimeRange,
+      fetchWithWsPrecedence(queryClient, ipsQueryKey, () =>
+        trafficApi.getDeviceIPs(
+          selectedDeviceIP!,
+          activeInstanceId,
+          detailTimeRange,
+        ),
       ),
-    enabled:
-      !!selectedDeviceIP &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+    enabled: !!selectedDeviceIP && !!activeInstanceId && !ipsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
@@ -723,7 +750,7 @@ export function InteractiveDeviceStats({
                       <LabelList
                         dataKey="total"
                         position="right"
-                        content={renderBarLabel}
+                        content={renderTrafficBarLabel}
                       />
                     </Bar>
                   </BarChart>

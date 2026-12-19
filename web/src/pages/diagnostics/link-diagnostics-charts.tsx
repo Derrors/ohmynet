@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { LinkHourlyPoint, LinkProbePath } from "@/lib/api";
+import type { LinkHourlyPoint, LinkProbePath } from "@/lib/api/netdiag-api";
 
 export interface RawChartDatum {
   label: string;
@@ -26,7 +26,7 @@ export interface RawChartDatum {
   error_category: string;
 }
 
-export interface LinkDiagnosticsChartsProps {
+interface LinkDiagnosticsChartsProps {
   resolution?: "raw" | "hourly";
   activeDetailPath: LinkProbePath;
   hourlyPoints: (LinkHourlyPoint & { label: string })[];

@@ -3,11 +3,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import {
-  api,
-  type DNSProviderDTO,
-  type SecretMetadata,
-} from "@/lib/api";
+import { ddnsApi, type DNSProviderDTO } from "@/lib/api/ddns-api";
+import type { SecretMetadata } from "@/lib/api/secrets-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { formatDDNSAPIError } from "./ddns-helpers";
 
-export interface DDNSProviderDialogProps {
+interface DDNSProviderDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DNSProviderDTO | null;
@@ -68,8 +66,8 @@ export function DDNSProviderDialog({
         enabled,
       };
       return editing
-        ? api.ddnsUpdateProvider(editing.id, payload)
-        : api.ddnsCreateProvider(payload);
+        ? ddnsApi.updateProvider(editing.id, payload)
+        : ddnsApi.createProvider(payload);
     },
     onSuccess: () => {
       toast.success(
@@ -80,8 +78,7 @@ export function DDNSProviderDialog({
       onOpenChange(false);
       void queryClient.invalidateQueries({ queryKey: ["ddns"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   return (
@@ -170,7 +167,7 @@ export function DDNSProviderDialog({
   );
 }
 
-export interface DDNSDeleteProviderDialogProps {
+interface DDNSDeleteProviderDialogProps {
   provider: DNSProviderDTO | null;
   onClose: () => void;
 }
@@ -183,7 +180,7 @@ export function DDNSDeleteProviderDialog({
   const queryClient = useQueryClient();
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.ddnsDeleteProvider(id),
+    mutationFn: (id: string) => ddnsApi.deleteProvider(id),
     onSuccess: () => {
       toast.success(t("ddns.providers.deletedToast"));
       onClose();

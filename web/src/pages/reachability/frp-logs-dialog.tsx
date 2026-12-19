@@ -8,7 +8,7 @@ import {
 import {
   tunnelApi,
   type FRPServerDTO,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,7 +29,7 @@ import {
 
 // ==================== Live SSE Logs Dialog ====================
 
-export interface ServerLogsDialogProps {
+interface ServerLogsDialogProps {
   server: FRPServerDTO | null;
   onClose: () => void;
 }

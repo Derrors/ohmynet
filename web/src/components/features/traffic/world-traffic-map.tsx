@@ -18,7 +18,7 @@ import { useTheme } from "@/components/providers/theme-provider";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatBytes, formatNumber } from "@/lib/utils";
 import { useCountryName } from "@/lib/i18n-country";
-import type { CountryStats } from "@/lib/traffic-types";
+import type { CountryStats } from "@/lib/api/traffic-types";
 
 interface WorldTrafficMapProps {
   data: CountryStats[];

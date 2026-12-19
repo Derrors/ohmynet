@@ -12,7 +12,8 @@ import {
   Smartphone,
   Wifi,
 } from "lucide-react";
-import { deviceApi, type TopologyNodeDTO } from "@/lib/device-api";
+import { deviceApi, type TopologyNodeDTO } from "@/lib/api/device-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -116,7 +117,7 @@ function truncateText(s: string, maxLen: number): string {
   return `${s.slice(0, maxLen - 1)}…`;
 }
 
-export function DeviceTopologyPage() {
+function DeviceTopologyPage() {
   const { t } = useTranslation();
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
 
@@ -181,7 +182,7 @@ export function DeviceTopologyPage() {
         <Card>
           <CardContent className="py-8 flex items-center gap-2 text-sm text-destructive">
             <AlertTriangle className="w-4 h-4" />
-            <span>{String(topoQuery.error)}</span>
+            <span>{formatApiError(t, topoQuery.error)}</span>
           </CardContent>
         </Card>
       ) : topo ? (

@@ -3,12 +3,7 @@ import {
   ApiError,
   APIError,
   buildUrl,
-  deleteJson,
-  getJson,
   getStoredToken,
-  patchJson,
-  postJson,
-  putJson,
   request,
   setStoredToken,
   UNAUTHORIZED_EVENT,
@@ -45,7 +40,10 @@ describe("http-client", () => {
       }),
     );
 
-    const data = await postJson<{ ok: boolean }>("/api/demo", { a: 1 });
+    const data = await request<{ ok: boolean }>("/api/demo", {
+      method: "POST",
+      json: { a: 1 },
+    });
     expect(data).toEqual({ ok: true });
 
     const [, init] = fetchMock.mock.calls[0];
@@ -77,15 +75,15 @@ describe("http-client", () => {
 
   it("handles 204 No Content, empty 200, and non-JSON responses safely", async () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
-    expect(await deleteJson<void>("/api/items/1")).toBeUndefined();
+    expect(await request<void>("/api/items/1", { method: "DELETE" })).toBeUndefined();
 
     fetchMock.mockResolvedValueOnce(new Response("", { status: 200 }));
-    expect(await getJson<void>("/api/empty")).toBeUndefined();
+    expect(await request<void>("/api/empty")).toBeUndefined();
 
     fetchMock.mockResolvedValueOnce(
       new Response("plain-ok-body", { status: 200 }),
     );
-    expect(await getJson<string>("/api/text")).toBe("plain-ok-body");
+    expect(await request<string>("/api/text")).toBe("plain-ok-body");
 
     fetchMock.mockResolvedValueOnce(
       new Response("gateway timeout text", { status: 504 }),
@@ -109,7 +107,10 @@ describe("http-client", () => {
     );
 
     try {
-      await putJson("/api/records/1", { name: "example" });
+      await request("/api/records/1", {
+        method: "PUT",
+        json: { name: "example" },
+      });
       expect.unreachable("should throw");
     } catch (err) {
       expect(err).toBeInstanceOf(ApiError);
@@ -175,7 +176,7 @@ describe("http-client", () => {
           status: 401,
         }),
       );
-      await expect(getJson("/api/protected")).rejects.toMatchObject({
+      await expect(request("/api/protected")).rejects.toMatchObject({
         status: 401,
       });
       expect(listener).toHaveBeenCalledTimes(1);
@@ -187,7 +188,11 @@ describe("http-client", () => {
         }),
       );
       await expect(
-        postJson("/api/auth/login", { email: "a@example.com" }, { auth: false }),
+        request("/api/auth/login", {
+          method: "POST",
+          json: { email: "a@example.com" },
+          auth: false,
+        }),
       ).rejects.toMatchObject({ status: 401 });
       expect(listener).toHaveBeenCalledTimes(1);
 
@@ -196,11 +201,12 @@ describe("http-client", () => {
         new Response(JSON.stringify({ message: "expired" }), { status: 401 }),
       );
       await expect(
-        patchJson(
-          "/api/auth/me",
-          {},
-          { auth: true, dispatchUnauthorized: false },
-        ),
+        request("/api/auth/me", {
+          method: "PATCH",
+          json: {},
+          auth: true,
+          dispatchUnauthorized: false,
+        }),
       ).rejects.toMatchObject({ status: 401 });
       expect(listener).toHaveBeenCalledTimes(1);
     } finally {

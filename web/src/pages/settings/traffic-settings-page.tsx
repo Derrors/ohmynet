@@ -15,13 +15,14 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
+import { formatApiError } from "@/lib/format-api-error";
+import { SECRET_NONE, secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   FAVICON_CONFIG_QUERY_KEY,
   syncFaviconConfigFromSettings,
-} from "@/lib/use-favicon";
+} from "@/lib/hooks/use-favicon";
 import { formatTimestamp } from "@/lib/utils";
 import type {
   FaviconProvider,
@@ -29,8 +30,8 @@ import type {
   GeoIPMode,
   TrafficSettings,
   TrafficSettingsResponse,
-} from "@/lib/traffic-types";
-import { AdminOnlyGuard } from "./admin-only-guard";
+} from "@/lib/api/traffic-types";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -62,15 +63,13 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 
-const SECRET_NONE = "__none__";
-
 function faviconProviderLabel(provider: FaviconProvider): string {
   if (provider === "faviconim") return "favicon.im";
   if (provider === "google") return "Google Favicon (google.com/s2/favicons)";
   return "off";
 }
 
-export function TrafficSettingsPage() {
+function TrafficSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -92,11 +91,7 @@ export function TrafficSettingsPage() {
     refetchInterval: 10_000,
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const geoipSecrets = React.useMemo(
     () =>
@@ -206,7 +201,7 @@ export function TrafficSettingsPage() {
       }
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setSaveError(msg);
       toast.error(msg);
     },
@@ -220,7 +215,7 @@ export function TrafficSettingsPage() {
       toast.success(t("settings.traffic.downloadSuccess"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

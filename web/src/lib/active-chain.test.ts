@@ -1,31 +1,52 @@
 import { describe, expect, it } from "vitest";
-import {
-  encodeActiveLinkKey,
-  parseGatewayRule,
-  parseSurgeRule,
-  resolveActiveChains,
-} from "./active-chain";
+import { encodeActiveLinkKey, resolveActiveChains } from "./active-chain";
 
 describe("active-chain", () => {
-  it("parses Surge-style rules and object gateway rules", () => {
-    expect(parseSurgeRule("DOMAIN-SUFFIX,example.com,Proxy")).toEqual({
-      type: "DOMAIN-SUFFIX",
-      payload: "example.com",
-      policy: "Proxy",
-    });
-    expect(parseSurgeRule("FINAL,DIRECT")).toEqual({
-      type: "MATCH",
-      payload: "*",
-      policy: "DIRECT",
-    });
-    expect(parseSurgeRule("# comment")).toBeNull();
-    expect(
-      parseGatewayRule({ payload: "example.com", proxy: "Auto" }),
-    ).toEqual({
-      payload: "example.com",
-      proxy: "Auto",
-    });
-    expect(parseGatewayRule({ payload: "example.com" })).toBeNull();
+  it("resolves Surge-style string rules, comments, FINAL fallback, and skips malformed object rules", () => {
+    const info = resolveActiveChains(
+      { providers: {} },
+      {
+        rules: [
+          "DOMAIN-SUFFIX,example.com,Proxy" as unknown as {
+            type: string;
+            payload: string;
+            proxy: string;
+          },
+          "FINAL,DIRECT" as unknown as {
+            type: string;
+            payload: string;
+            proxy: string;
+          },
+          "# comment" as unknown as {
+            type: string;
+            payload: string;
+            proxy: string;
+          },
+          { type: "DomainSuffix", payload: "missing-proxy.example.com", proxy: "" },
+          { type: "DomainSuffix", payload: "obj.example.com", proxy: "Auto" },
+        ],
+      },
+      {
+        proxies: {
+          Proxy: { alive: true, name: "Proxy", type: "Selector", now: "Node-1" },
+          Auto: { alive: true, name: "Auto", type: "URLTest", now: "Node-2" },
+        },
+      },
+    );
+
+    expect(info.activeChains.get("example.com")).toEqual([
+      "example.com",
+      "Proxy",
+      "Node-1",
+    ]);
+    expect(info.activeChains.get("*")).toEqual(["*", "DIRECT"]);
+    expect(info.activeChains.get("obj.example.com")).toEqual([
+      "obj.example.com",
+      "Auto",
+      "Node-2",
+    ]);
+    expect(info.activeChains.has("missing-proxy.example.com")).toBe(false);
+    expect(info.activeChains.has("# comment")).toBe(false);
   });
 
   it("resolves active chains from rules through nested groups without infinite loops", () => {

@@ -19,22 +19,23 @@ import {
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { trafficApi } from "@/lib/traffic-api";
+import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
+import { trafficApi } from "@/lib/api/traffic-api";
 import {
   MIHOMO_INSTANCES_QUERY_KEY,
   mihomoInstancesQueryOptions,
-} from "@/lib/mihomo-queries";
-import { tunnelApi, type ManagedStatusInstance } from "@/lib/tunnel-api";
+} from "@/lib/queries/mihomo-queries";
+import { tunnelApi, type ManagedStatusInstance } from "@/lib/api/tunnel-api";
 import { formatTimestamp } from "@/lib/utils";
 import type {
   InstanceStatusView,
   MihomoInstanceDTO,
   MihomoInstanceInput,
   MihomoTestResult,
-} from "@/lib/traffic-types";
-import { AdminOnlyGuard } from "./admin-only-guard";
+} from "@/lib/api/traffic-types";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -77,7 +78,7 @@ import { Switch } from "@/components/ui/switch";
 const SECRET_KEEP = "__keep__";
 const SECRET_CLEAR = "__clear__";
 
-export function MihomoSettingsPage() {
+function MihomoSettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -95,11 +96,7 @@ export function MihomoSettingsPage() {
     refetchInterval: 10_000,
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const managedStatusQuery = useQuery({
     queryKey: ["mihomo", "managed", "status"],
@@ -213,7 +210,7 @@ export function MihomoSettingsPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -235,7 +232,7 @@ export function MihomoSettingsPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -258,7 +255,7 @@ export function MihomoSettingsPage() {
       setDeleteStep(1);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -282,7 +279,7 @@ export function MihomoSettingsPage() {
         );
       }
     } catch (err) {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setTestResults((prev) => ({
         ...prev,
         [inst.id]: { ok: false, latency_ms: 0, error: msg },

@@ -5,19 +5,20 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { ddnsApi } from "@/lib/api/ddns-api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { deviceApi } from "@/lib/device-api";
+import { deviceApi } from "@/lib/api/device-api";
 import {
   exposureApi,
   type ExposureDTO,
   type ServiceDTO,
-} from "@/lib/exposure-api";
-import { m3aApi } from "@/lib/m3a-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+} from "@/lib/api/exposure-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
-import { DiscoverySettingsPage } from "@/pages/settings/discovery-settings-page";
+import DiscoverySettingsPage from "@/pages/settings/discovery-settings-page";
 
 function mockAdminAuth() {
   vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -69,7 +70,7 @@ describe("port_forward UI", () => {
     await i18n.changeLanguage("zh");
     mockAdminAuth();
 
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov1",
@@ -83,10 +84,10 @@ describe("port_forward UI", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],
       export_enabled: false,
     });
@@ -151,7 +152,7 @@ describe("port_forward UI", () => {
     await i18n.changeLanguage("zh");
     mockAdminAuth();
 
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "prov1",
@@ -165,10 +166,10 @@ describe("port_forward UI", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],
       export_enabled: false,
     });

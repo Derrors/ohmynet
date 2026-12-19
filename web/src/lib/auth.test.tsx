@@ -7,7 +7,8 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import { AuthProvider, useAuth } from "./auth";
-import { api, setStoredToken, type UserInfo } from "./api";
+import { authApi, type UserInfo } from "./api/auth-api";
+import { setStoredToken } from "./http-client";
 
 const userA: UserInfo = {
   id: "user_a",
@@ -84,11 +85,11 @@ describe("AuthProvider React Query cache isolation", () => {
   });
 
   it("clears React Query cache across logout and re-login as another user", async () => {
-    vi.spyOn(api, "authStatus").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({
       initialized: true,
     });
-    vi.spyOn(api, "logout").mockResolvedValue(undefined);
-    vi.spyOn(api, "login").mockImplementation(async ({ email }) => {
+    vi.spyOn(authApi, "logout").mockResolvedValue(undefined);
+    vi.spyOn(authApi, "login").mockImplementation(async ({ email }) => {
       if (email === userA.email) {
         return { token: "tok-a", user: userA };
       }
@@ -159,10 +160,10 @@ describe("AuthProvider React Query cache isolation", () => {
   });
 
   it("clears React Query cache on 401 unauthorized event", async () => {
-    vi.spyOn(api, "authStatus").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({
       initialized: true,
     });
-    vi.spyOn(api, "login").mockResolvedValue({ token: "tok-a", user: userA });
+    vi.spyOn(authApi, "login").mockResolvedValue({ token: "tok-a", user: userA });
 
     const fetchSecretData = vi.fn().mockResolvedValue("sensitive-session-data");
     const qc = new QueryClient({
@@ -201,10 +202,10 @@ describe("AuthProvider React Query cache isolation", () => {
   });
 
   it("clears React Query cache when switching users directly via login", async () => {
-    vi.spyOn(api, "authStatus").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({
       initialized: true,
     });
-    vi.spyOn(api, "login").mockImplementation(async ({ email }) => {
+    vi.spyOn(authApi, "login").mockImplementation(async ({ email }) => {
       if (email === userA.email) {
         return { token: "tok-a", user: userA };
       }
@@ -244,10 +245,10 @@ describe("AuthProvider React Query cache isolation", () => {
   });
 
   it("clears React Query cache when refresh fails after a user was logged in", async () => {
-    const authStatusSpy = vi.spyOn(api, "authStatus").mockResolvedValue({
+    const authStatusSpy = vi.spyOn(authApi, "authStatus").mockResolvedValue({
       initialized: true,
     });
-    vi.spyOn(api, "login").mockResolvedValue({ token: "tok-a", user: userA });
+    vi.spyOn(authApi, "login").mockResolvedValue({ token: "tok-a", user: userA });
 
     const fetchSecretData = vi.fn().mockResolvedValue("sensitive-user-a-data");
     const qc = new QueryClient({

@@ -1,4 +1,4 @@
-export interface AuditActionGroup {
+interface AuditActionGroup {
   group: string;
   actions: readonly string[];
 }
@@ -233,10 +233,6 @@ export const KNOWN_ACTION_GROUPS: readonly AuditActionGroup[] = [
     ],
   },
 ];
-
-export const KNOWN_ACTIONS: readonly string[] = KNOWN_ACTION_GROUPS.flatMap(
-  (g) => g.actions,
-);
 
 export function auditActionToI18nKey(action: string): string {
   return action.replace(/\./g, "_");

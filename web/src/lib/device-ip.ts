@@ -1,4 +1,4 @@
-import type { DeviceDTO } from "./traffic-types";
+import type { DeviceDTO } from "./api/traffic-types";
 
 /**
  * RFC 5952 / Go netip.ParseAddr().Unmap().String() 兼容的前端 IP 规范化工具：
@@ -207,19 +207,6 @@ export function resolveDeviceByIP(
   const norm = normalizeIP(ip);
   if (!norm) return undefined;
   return ipMap.get(norm);
-}
-
-/** 格式化设备展示名称：有受管设备名返回设备名，否则返回原始 IP。 */
-export function getDeviceDisplayName(
-  ip: string,
-  ipMap: ReadonlyMap<string, DeviceDTO>,
-): { name: string; ip: string; device?: DeviceDTO } {
-  const device = resolveDeviceByIP(ip, ipMap);
-  return {
-    name: device ? device.name : ip,
-    ip,
-    device,
-  };
 }
 
 /** 搜索过滤：同时匹配设备名、原始 IP、规范化 IP 与 MAC。 */

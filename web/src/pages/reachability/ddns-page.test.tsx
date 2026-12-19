@@ -3,7 +3,10 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { authApi } from "@/lib/api/auth-api";
+import { ddnsApi } from "@/lib/api/ddns-api";
+import { APIError } from "@/lib/http-client";
+import { secretsApi } from "@/lib/api/secrets-api";
 import { AuthProvider } from "@/lib/auth";
 import { DDNSPage } from "./ddns-page";
 
@@ -28,19 +31,19 @@ describe("DDNSPage", () => {
 
   it("previews Plan with overwrite warning before applying record creation", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "ddnsMeta").mockResolvedValue({
+    vi.spyOn(ddnsApi, "meta").mockResolvedValue({
       fake_provider_enabled: false,
       provider_types: ["cloudflare", "aliyun"],
       ip_source_kinds: ["interface", "upnp_wan", "http_echo", "neighbor", "static"],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "p1",
@@ -54,7 +57,7 @@ describe("DDNSPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({
       items: [
         {
           id: "s1",
@@ -67,8 +70,8 @@ describe("DDNSPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListRecords").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listRecords").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec1",
@@ -82,7 +85,7 @@ describe("DDNSPage", () => {
       ],
     });
 
-    const planSpy = vi.spyOn(api, "ddnsPlanCreateRecord").mockResolvedValue({
+    const planSpy = vi.spyOn(ddnsApi, "planCreateRecord").mockResolvedValue({
       plan_id: "ddns-plan-123",
       action: "create",
       expires_at: "2026-12-09T15:00:00Z",
@@ -112,7 +115,7 @@ describe("DDNSPage", () => {
         ],
       },
     });
-    const applySpy = vi.spyOn(api, "ddnsApplyPlan").mockResolvedValue({
+    const applySpy = vi.spyOn(ddnsApi, "applyPlan").mockResolvedValue({
       success: true,
       action: "create",
       record: {
@@ -171,19 +174,19 @@ describe("DDNSPage", () => {
 
   it("translates ACME certificate reference type when DNS provider deletion returns 409 (S2-5)", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "ddnsMeta").mockResolvedValue({
+    vi.spyOn(ddnsApi, "meta").mockResolvedValue({
       fake_provider_enabled: false,
       provider_types: ["cloudflare", "aliyun"],
       ip_source_kinds: ["interface"],
     });
-    vi.spyOn(api, "ddnsListProviders").mockResolvedValue({
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({
       items: [
         {
           id: "p1",
@@ -197,11 +200,11 @@ describe("DDNSPage", () => {
         },
       ],
     });
-    vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "ddnsListRecords").mockResolvedValue({ items: [] });
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listRecords").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
 
-    vi.spyOn(api, "ddnsDeleteProvider").mockRejectedValue(
+    vi.spyOn(ddnsApi, "deleteProvider").mockRejectedValue(
       new APIError("cannot delete", 409, undefined, {
         referencing_records: [
           {
@@ -234,5 +237,60 @@ describe("DDNSPage", () => {
     expect(msg).toContain("app.example.com");
     expect(msg).not.toContain("acme_certificate");
     expect(msg).not.toContain("DDNS 记录");
+  });
+
+  it("does not prefetch secrets for viewer role while still loading read-only DDNS lists", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "viewer-tok");
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
+      id: "u2",
+      email: "viewer@example.com",
+      name: "Viewer",
+      role: "viewer",
+    });
+    vi.spyOn(ddnsApi, "meta").mockResolvedValue({
+      fake_provider_enabled: false,
+      provider_types: ["cloudflare", "aliyun"],
+      ip_source_kinds: ["interface"],
+    });
+    vi.spyOn(ddnsApi, "listProviders").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listIPSources").mockResolvedValue({ items: [] });
+    vi.spyOn(ddnsApi, "listRecords").mockResolvedValue({
+      items: [
+        {
+          id: "rec-v1",
+          provider: "p1",
+          zone: "example.com",
+          name: "view.example.com",
+          type: "AAAA",
+          source: "s1",
+          ttl: 300,
+          proxied: false,
+          owned_by: "",
+          enabled: true,
+          verify_ns: false,
+          last_ip: "2001:db8:1::2",
+          last_sync: "2026-12-09T14:55:00Z",
+          last_error: "",
+          remote_id: "rem-1",
+          next_retry_at: "",
+          fail_count: 0,
+          created: "2026-12-09T14:55:00Z",
+          updated: "2026-12-09T14:55:00Z",
+        },
+      ],
+    });
+    const listSecretsSpy = vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
+      items: [],
+    });
+
+    await i18n.changeLanguage("zh");
+    renderDDNS();
+
+    await waitFor(() => {
+      expect(screen.getAllByText("view.example.com").length).toBeGreaterThan(0);
+    });
+    expect(listSecretsSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText("新建记录")).not.toBeInTheDocument();
   });
 });

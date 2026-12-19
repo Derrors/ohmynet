@@ -337,8 +337,13 @@ CGO_ENABLED=0 go run ./tools/check-fixtures .
 
 ### 9.3 前端质量守卫（`web/scripts/`）
 
-- **i18n 严格对齐（`web/scripts/check-i18n.mjs`）**：已集成至 `cd web && pnpm lint`（可单独运行 `pnpm check:i18n`），校验 `zh.json` 与 `en.json` 的键集合完全一致且 `{{var}}` 插值占位符一一匹配。
-- **Bundle 体积预算（`web/scripts/check-bundle-size.mjs`）**：已集成至 `cd web && pnpm build`（可单独运行 `pnpm check:bundle`），强校验首屏 JS gzip ≤ 250 KB、单 chunk gzip ≤ 300 KB、单路由懒加载增量 ≤ 300 KB，且 `recharts` / `xyflow` / `world-map` / `country-flags` 绝不静态进入首屏。
+- **i18n 严格对齐（`web/scripts/check-i18n.mjs`）**：已集成至 `cd web && pnpm lint`（可单独运行 `pnpm check:i18n`），校验 `zh.json` 与 `en.json` 的键集合完全一致且 `{{var}}` 插值占位符一一匹配，并静态扫描源码中的 `t(...)` 调用防止缺失键。
+- **可达性与死代码守卫（`web/scripts/check-unused.mjs`）**：已集成至 `cd web && pnpm lint`（可单独运行 `pnpm check:unused`），基于 TypeScript 编译器 AST 与 `tsconfig.json` 路径解析，从 `src/main.tsx`、环境类型声明（`*.d.ts` / `*.d.mts`）、`vite.config.ts` 及测试入口出发，区分运行时模块求值边与按需导出符号消费，拦截不可达文件、仅测试可达的业务文件、未引用导出与未登记的仅测试导出；白名单强制按精确 `<路径>::<符号>` 逐项登记且要求存在真实测试消费者，自动校验过时或失效条目。
+- **Bundle 体积与依赖图守卫（`web/scripts/check-bundle-size.mjs`）**：已集成至 `cd web && pnpm build`（可单独运行 `pnpm check:bundle`），结合 Vite 构建产出的 `bundle-graph.json` 静态依赖图与内容/包指纹强校验：
+  - 首屏 JS（入口 shell、登录页、概览页）gzip ≤ 250 KB；
+  - 单 chunk gzip ≤ 300 KB 且未压缩 raw ≤ 500 kB；
+  - 单路由静态懒加载增量 gzip ≤ 300 KB（其中 `link-diagnostics-page` 自身 chunk ≤ 30 KB；路由内按需动态懒加载子模块如规则流向图在真实触发加载时单独计入按需增量）；
+  - 重型特性块（`recharts` / `xyflow` / `world-map` / `country-flags`）绝不静态进入首屏，且非图表重型块（`xyflow` / `world-map` / `d3-zoom-kit`）的完整静态传递闭包绝不依赖 Recharts 专属代码或包（与 Recharts 解耦后的共享 `d3` 基础工具与 React 除外）。
 
 ### 9.4 本地构建签名发布物（`tools/release`）
 

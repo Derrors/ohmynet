@@ -1,7 +1,7 @@
 import i18n, { type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
 
-export const LANGUAGE_STORAGE_KEY = "ohmynet-lang";
+const LANGUAGE_STORAGE_KEY = "ohmynet-lang";
 export type SupportedLanguage = "zh" | "en";
 
 function detectInitialLanguage(): SupportedLanguage {
