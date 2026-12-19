@@ -14,6 +14,8 @@ import type {
 } from "./traffic-types";
 
 export const FAVICON_CONFIG_QUERY_KEY = ["traffic", "favicon-config"] as const;
+export const FAVICON_CONFIG_STALE_TIME_MS = 60_000;
+export const FAVICON_CONFLICT_FAILURE_COOLDOWN_MS = 60_000;
 export const FAVICON_MEMORY_MAX_ENTRIES = 200;
 export const FAVICON_MEMORY_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB data-URL LRU budget
 export const FAVICON_FAILURE_TTL_MS = 60_000; // 60s failure cache TTL (429/5xx never cached)
@@ -49,6 +51,35 @@ const faviconEpochListeners = new Set<() => void>();
 // 记录已针对当前代次发起过冲突重验的 epoch，确保同一代次内多行同时 409 或重验未变/失败时最多合并发起一次权威配置重验。
 let lastConflictRevalidatedEpoch = -1;
 const activeFaviconConfigClients = new Map<QueryClient, number>();
+// 当同代冲突重验在已有缓存配置下失败时，TanStack Query 会保留旧 data 并将 query 置为 status="error" 与 isInvalidated=true；
+// 按 QueryClient 记录该代次的有界冷却截止时间，避免冷却窗口内新挂载的行观察者按行触发 mount 自动重拉。
+const conflictFailureCooldownByClient = new WeakMap<
+  QueryClient,
+  { epoch: number; until: number }
+>();
+
+function shouldSuppressConflictFailureRefetch(
+  queryClient: QueryClient,
+  q: {
+    state: {
+      data: FaviconConfigView | undefined;
+      status: string;
+      isInvalidated: boolean;
+    };
+  },
+): boolean {
+  if (q.state.data === undefined || q.state.data.cache_clear_pending) {
+    return false;
+  }
+  if (q.state.status !== "error" || !q.state.isInvalidated) {
+    return false;
+  }
+  const cooldown = conflictFailureCooldownByClient.get(queryClient);
+  if (!cooldown || cooldown.epoch !== faviconConfigEpoch) {
+    return false;
+  }
+  return Date.now() < cooldown.until;
+}
 
 function registerFaviconConfigClient(client: QueryClient): () => void {
   activeFaviconConfigClients.set(
@@ -181,6 +212,8 @@ export function syncFaviconConfigFromSettings(
   latestPublishedConfig = nextConfig;
   observedClearPending = Boolean(nextConfig.cache_clear_pending);
   lastObservedConfig = nextConfig;
+  lastConflictRevalidatedEpoch = -1;
+  conflictFailureCooldownByClient.delete(queryClient);
   faviconDataCache.clear();
   faviconCacheBytes = 0;
   faviconFailureCache.clear();
@@ -503,12 +536,35 @@ export function useFaviconConfig(enabled = true) {
   const query = useQuery({
     queryKey: FAVICON_CONFIG_QUERY_KEY,
     queryFn: async ({ signal }) => {
+      const reqEpoch = faviconConfigEpoch;
       const reqPublishVersion = faviconConfigPublishVersion;
-      const next = await trafficApi.getFaviconConfig(signal);
+      let next: FaviconConfigView;
+      try {
+        next = await trafficApi.getFaviconConfig(signal);
+      } catch (err) {
+        // 仅针对已有缓存配置且处于同代冲突重验后的非中止失败登记有界冷却，
+        // 避免新挂载行观察者绕过 409 合并守卫按行重发 GET /api/traffic/favicon/config；
+        // 无缓存首次加载错误与普通非冲突错误保持原样，不改变全站 Query 策略。
+        if (
+          !signal.aborted &&
+          faviconConfigEpoch === reqEpoch &&
+          lastConflictRevalidatedEpoch === reqEpoch &&
+          queryClient.getQueryData<FaviconConfigView>(
+            FAVICON_CONFIG_QUERY_KEY,
+          ) !== undefined
+        ) {
+          conflictFailureCooldownByClient.set(queryClient, {
+            epoch: reqEpoch,
+            until: Date.now() + FAVICON_CONFLICT_FAILURE_COOLDOWN_MS,
+          });
+        }
+        throw err;
+      }
       if (faviconConfigPublishVersion !== reqPublishVersion) {
         // 本次 GET 在途期间本地设置保存已同步发布了更新的权威生效配置，不倒灌回旧值。
         return latestPublishedConfig ?? next;
       }
+      conflictFailureCooldownByClient.delete(queryClient);
       const prevObserved =
         lastObservedConfig ??
         queryClient.getQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY) ??
@@ -557,7 +613,8 @@ export function useFaviconConfig(enabled = true) {
       return next;
     },
     enabled,
-    staleTime: 60_000,
+    staleTime: FAVICON_CONFIG_STALE_TIME_MS,
+    refetchOnMount: (q) => !shouldSuppressConflictFailureRefetch(queryClient, q),
     refetchInterval: (q) =>
       q.state.data?.cache_clear_pending
         ? FAVICON_CONFIG_PENDING_REFETCH_MS
