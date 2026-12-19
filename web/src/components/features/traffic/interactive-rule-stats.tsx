@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/rules/interactive-rule-stats.tsx
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { BarChart3, Link2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -30,7 +30,13 @@ import {
 } from "@/components/ui/insight-skeleton";
 import { DomainStatsTable } from "./domain-stats-table";
 import { IPStatsTable } from "./ip-stats-table";
-import { UnifiedRuleChainFlow } from "./rule-chain-flow";
+
+// 规则链路流向图依赖 @xyflow/react，按需懒加载使 Recharts 与流程图各自独立加载
+const UnifiedRuleChainFlow = lazy(() =>
+  import("./rule-chain-flow").then((m) => ({
+    default: m.UnifiedRuleChainFlow,
+  })),
+);
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
@@ -687,14 +693,16 @@ export function InteractiveRuleStats({
       </div>
 
       {/* Interactive Rule Chain Flow Graph (@xyflow/react, matching neko-master placement) */}
-      <UnifiedRuleChainFlow
-        selectedRule={selectedRule}
-        activeInstanceId={activeInstanceId}
-        gatewayEnabled={gatewayEnabled}
-        timeRange={timeRange}
-        autoRefresh={autoRefresh}
-        visibleRuleNames={visibleRuleNames}
-      />
+      <Suspense fallback={<InsightChartSkeleton className="h-[360px]" />}>
+        <UnifiedRuleChainFlow
+          selectedRule={selectedRule}
+          activeInstanceId={activeInstanceId}
+          gatewayEnabled={gatewayEnabled}
+          timeRange={timeRange}
+          autoRefresh={autoRefresh}
+          visibleRuleNames={visibleRuleNames}
+        />
+      </Suspense>
 
       {/* Bottom drill-down tabs (simplified TabsList matching neko-master) */}
       {selectedRule && selectedRuleItem?.hasTraffic && (
