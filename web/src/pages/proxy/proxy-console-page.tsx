@@ -19,8 +19,14 @@ import { getConsoleProxies } from "@/lib/api/proxy-console-api";
 import { useProxyContext } from "./proxy-context";
 import { ProxyConsoleGroupsPanel } from "./proxy-console-groups-panel";
 import { ProxyConsoleProvidersPanel } from "./proxy-console-providers-panel";
-import { ProxyConsoleConnectionsPanel } from "./proxy-console-connections-panel";
-import { ProxyConsoleLogsPanel } from "./proxy-console-logs-panel";
+import {
+  ProxyConsoleConnectionsPanel,
+  type ConsoleConnectionsPrefs,
+} from "./proxy-console-connections-panel";
+import {
+  ProxyConsoleLogsPanel,
+  type ConsoleLogsPrefs,
+} from "./proxy-console-logs-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -42,9 +48,28 @@ function ProxyConsolePage() {
   const [speedtestUrlDraft, setSpeedtestUrlDraft] = useState<string | null>(
     null,
   );
+  // 同实例内切 Tab 保留用户筛选/排序/自动刷新/日志级别与暂停偏好，同时非可见面板照常卸载以停掉轮询与 WS
+  const [groupSearch, setGroupSearch] = useState("");
+  const [connPrefs, setConnPrefs] = useState<ConsoleConnectionsPrefs>({
+    hostFilter: "",
+    ruleFilter: "",
+    groupFilter: "",
+    sort: "default",
+    autoRefresh: true,
+    pageSize: 50,
+    currentPage: 1,
+  });
+  const [logPrefs, setLogPrefs] = useState<ConsoleLogsPrefs>({
+    level: "info",
+    paused: false,
+    keyword: "",
+  });
 
   useEffect(() => {
     setSpeedtestUrlDraft(null);
+    setConnPrefs((prev) =>
+      prev.currentPage === 1 ? prev : { ...prev, currentPage: 1 },
+    );
   }, [instanceId]);
 
   const proxiesQuery = useQuery({
@@ -214,6 +239,8 @@ function ProxyConsolePage() {
             isFetching={proxiesQuery.isFetching}
             error={proxiesQuery.error}
             onRefresh={() => void proxiesQuery.refetch()}
+            search={groupSearch}
+            onSearchChange={setGroupSearch}
           />
         </TabsContent>
 
@@ -230,11 +257,18 @@ function ProxyConsolePage() {
             instanceId={instanceId}
             isAdmin={isAdmin}
             locale={locale}
+            prefs={connPrefs}
+            onPrefsChange={setConnPrefs}
           />
         </TabsContent>
 
         <TabsContent value="logs" className="space-y-4">
-          <ProxyConsoleLogsPanel instanceId={instanceId} locale={locale} />
+          <ProxyConsoleLogsPanel
+            instanceId={instanceId}
+            locale={locale}
+            prefs={logPrefs}
+            onPrefsChange={setLogPrefs}
+          />
         </TabsContent>
       </Tabs>
     </div>

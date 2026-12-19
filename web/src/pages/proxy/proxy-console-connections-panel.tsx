@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -59,6 +66,26 @@ import {
 type ConnectionSortKey = "default" | "traffic" | "download" | "upload" | "host";
 const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 
+export interface ConsoleConnectionsPrefs {
+  hostFilter: string;
+  ruleFilter: string;
+  groupFilter: string;
+  sort: ConnectionSortKey;
+  autoRefresh: boolean;
+  pageSize: number;
+  currentPage: number;
+}
+
+const DEFAULT_CONSOLE_CONNECTIONS_PREFS: ConsoleConnectionsPrefs = {
+  hostFilter: "",
+  ruleFilter: "",
+  groupFilter: "",
+  sort: "default",
+  autoRefresh: true,
+  pageSize: 50,
+  currentPage: 1,
+};
+
 function connectionHostLabel(conn: ConsoleConnectionItem): string {
   return (
     conn.metadata.host ||
@@ -72,30 +99,79 @@ interface ProxyConsoleConnectionsPanelProps {
   instanceId: string;
   isAdmin: boolean;
   locale: string;
+  prefs?: ConsoleConnectionsPrefs;
+  onPrefsChange?: Dispatch<SetStateAction<ConsoleConnectionsPrefs>>;
 }
 
 export function ProxyConsoleConnectionsPanel({
   instanceId,
   isAdmin,
   locale,
+  prefs: controlledPrefs,
+  onPrefsChange: onControlledPrefsChange,
 }: ProxyConsoleConnectionsPanelProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
 
-  const [connHostFilter, setConnHostFilter] = useState("");
-  const [connRuleFilter, setConnRuleFilter] = useState("");
-  const [connGroupFilter, setConnGroupFilter] = useState("");
-  const [connSort, setConnSort] = useState<ConnectionSortKey>("default");
-  const [connAutoRefresh, setConnAutoRefresh] = useState(true);
-  const [pageSize, setPageSize] = useState<number>(50);
-  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [localPrefs, setLocalPrefs] = useState<ConsoleConnectionsPrefs>(
+    DEFAULT_CONSOLE_CONNECTIONS_PREFS,
+  );
+  const prefs = controlledPrefs ?? localPrefs;
+  const setPrefs = onControlledPrefsChange ?? setLocalPrefs;
+
+  const {
+    hostFilter: connHostFilter,
+    ruleFilter: connRuleFilter,
+    groupFilter: connGroupFilter,
+    sort: connSort,
+    autoRefresh: connAutoRefresh,
+    pageSize,
+    currentPage,
+  } = prefs;
+
+  const setConnHostFilter = useCallback(
+    (value: string) => setPrefs((p) => ({ ...p, hostFilter: value })),
+    [setPrefs],
+  );
+  const setConnRuleFilter = useCallback(
+    (value: string) => setPrefs((p) => ({ ...p, ruleFilter: value })),
+    [setPrefs],
+  );
+  const setConnGroupFilter = useCallback(
+    (value: string) => setPrefs((p) => ({ ...p, groupFilter: value })),
+    [setPrefs],
+  );
+  const setConnSort = useCallback(
+    (value: ConnectionSortKey) => setPrefs((p) => ({ ...p, sort: value })),
+    [setPrefs],
+  );
+  const setConnAutoRefresh = useCallback(
+    (value: boolean) => setPrefs((p) => ({ ...p, autoRefresh: value })),
+    [setPrefs],
+  );
+  const setPageSize = useCallback(
+    (value: number) => setPrefs((p) => ({ ...p, pageSize: value })),
+    [setPrefs],
+  );
+  const setCurrentPage = useCallback(
+    (next: number | ((prev: number) => number)) =>
+      setPrefs((p) => ({
+        ...p,
+        currentPage:
+          typeof next === "function" ? next(p.currentPage) : next,
+      })),
+    [setPrefs],
+  );
+
   const [closeAllOpen, setCloseAllOpen] = useState(false);
 
-  // 切换实例时回到第 1 页并重置弹窗状态
+  // 切换实例时关闭弹窗；非受控模式下同步回到第 1 页（受控模式由父级在切换实例时重置页码，切 Tab 不重置）
   useEffect(() => {
-    setCurrentPage(1);
     setCloseAllOpen(false);
-  }, [instanceId]);
+    if (!onControlledPrefsChange) {
+      setLocalPrefs((p) => ({ ...p, currentPage: 1 }));
+    }
+  }, [instanceId, onControlledPrefsChange]);
 
   const connectionsQuery = useQuery({
     queryKey: ["proxy", "console", "connections", instanceId],
@@ -192,7 +268,7 @@ export function ProxyConsoleConnectionsPanel({
     if (currentPage > totalPages) {
       setCurrentPage(totalPages);
     }
-  }, [currentPage, totalPages]);
+  }, [currentPage, totalPages, setCurrentPage]);
 
   const visibleConnections = useMemo(() => {
     const start = (safePage - 1) * pageSize;

@@ -483,4 +483,167 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
     expect(sock2.closed).toBe(true);
     window.removeEventListener("ohmynet:unauthorized", unauthSpy);
   });
+
+  it("preserves same-instance connections filters, auto-refresh toggle, and logs paused state across tab switches while closing background log WS", async () => {
+    vi.spyOn(proxyConsoleApi, "getConsoleConnections").mockResolvedValue({
+      instance_id: "inst-1",
+      captured_at: "2026-12-19T08:00:00Z",
+      upload_total: 100,
+      download_total: 200,
+      connections: [
+        {
+          id: "c-1",
+          upload: 10,
+          download: 20,
+          start: "2026-12-19T07:59:00Z",
+          chains: ["PROXY"],
+          rule: "MATCH",
+          rule_payload: "",
+          metadata: {
+            network: "tcp",
+            type: "HTTPS",
+            source_ip: "192.168.1.50",
+            source_port: "50000",
+            destination_ip: "198.51.100.1",
+            host: "needle-tail.example.com",
+            destination_port: "443",
+          },
+        },
+      ],
+    });
+    vi.spyOn(proxyConsoleApi, "issueConsoleLogTicket").mockResolvedValue({
+      ticket: "tab-switch-tkt",
+      expires_in: 30,
+    });
+
+    renderConsole();
+
+    // 1. 切到活动连接：关闭自动刷新、输入主机筛选 needle-tail
+    const connTab = await screen.findByRole("tab", { name: "活动连接" });
+    fireEvent.mouseDown(connTab);
+    fireEvent.click(connTab);
+    await screen.findByText(/needle-tail\.example\.com/);
+
+    const autoRefreshSwitch = screen.getByRole("switch", { name: "每 5 秒刷新" });
+    expect(autoRefreshSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoRefreshSwitch);
+    expect(autoRefreshSwitch).toHaveAttribute("aria-checked", "false");
+
+    const hostInput = screen.getByPlaceholderText(
+      "按主机 / IP / 进程筛选…",
+    ) as HTMLInputElement;
+    fireEvent.change(hostInput, { target: { value: "needle-tail" } });
+    expect(hostInput.value).toBe("needle-tail");
+
+    // 切到策略组再回到活动连接：自动刷新保持关闭、筛选关键字保持 needle-tail
+    const groupsTab = screen.getByRole("tab", { name: "策略组" });
+    fireEvent.mouseDown(groupsTab);
+    fireEvent.click(groupsTab);
+
+    fireEvent.mouseDown(connTab);
+    fireEvent.click(connTab);
+
+    expect(
+      await screen.findByRole("switch", { name: "每 5 秒刷新" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      (
+        screen.getByPlaceholderText(
+          "按主机 / IP / 进程筛选…",
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("needle-tail");
+
+    // 2. 切到实时日志：点暂停后切回策略组再切回日志，仍保持暂停状态，且离开期间旧 WS 已关闭
+    const logsTab = screen.getByRole("tab", { name: "实时日志" });
+    fireEvent.mouseDown(logsTab);
+    fireEvent.click(logsTab);
+    await waitFor(() => {
+      expect(FakeLogWebSocket.instances).toHaveLength(1);
+    });
+    const firstLogSock = FakeLogWebSocket.instances[0];
+    act(() => {
+      firstLogSock.emitOpen();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(screen.getByRole("button", { name: "继续" })).toBeInTheDocument();
+
+    fireEvent.mouseDown(groupsTab);
+    fireEvent.click(groupsTab);
+    expect(firstLogSock.closed).toBe(true);
+
+    fireEvent.mouseDown(logsTab);
+    fireEvent.click(logsTab);
+    expect(
+      await screen.findByRole("button", { name: "继续" }),
+    ).toBeInTheDocument();
+  });
+
+  it("flushes already-received snapshot when paused within batch window instead of discarding it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(proxyConsoleApi, "issueConsoleLogTicket").mockResolvedValue({
+      ticket: "pause-flush-tkt",
+      expires_in: 30,
+    });
+
+    render(<ProxyConsoleLogsPanel instanceId="inst-1" locale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(FakeLogWebSocket.instances).toHaveLength(1);
+    });
+    const sock = FakeLogWebSocket.instances[0];
+    act(() => {
+      sock.emitOpen();
+      sock.emitMessage({
+        type: "snapshot",
+        entries: [
+          {
+            seq: 1,
+            time: "2026-12-19T08:00:00Z",
+            type: "info",
+            payload: "snapshot-before-pause",
+          },
+        ],
+      });
+    });
+
+    // 100ms 批次尚未到期即点击暂停：暂停前已收到的快照必须立刻刷出并保留，绝不丢弃
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(screen.getByText("snapshot-before-pause")).toBeInTheDocument();
+
+    // 暂停期间到达的行应被忽略
+    act(() => {
+      sock.emitMessage({
+        type: "log",
+        entry: {
+          seq: 2,
+          time: "2026-12-19T08:00:01Z",
+          type: "info",
+          payload: "ignored-while-paused",
+        },
+      });
+    });
+
+    // 恢复后再收一行：暂停前快照与恢复后新行均可见，暂停期间的行不出现
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    act(() => {
+      sock.emitMessage({
+        type: "log",
+        entry: {
+          seq: 3,
+          time: "2026-12-19T08:00:02Z",
+          type: "info",
+          payload: "log-after-resume",
+        },
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(LOG_BATCH_FLUSH_MS);
+    });
+
+    expect(screen.getByText("snapshot-before-pause")).toBeInTheDocument();
+    expect(screen.getByText("log-after-resume")).toBeInTheDocument();
+    expect(screen.queryByText("ignored-while-paused")).not.toBeInTheDocument();
+  });
 });

@@ -408,4 +408,55 @@ describe("DiagnosticsPage", () => {
     expect(clearIntervalSpy).toHaveBeenCalledWith(secondTimerId);
     vi.useRealTimers();
   });
+
+  it("preserves unsaved settings draft when switching to history tab and back", async () => {
+    window.localStorage.setItem("ohmynet-auth-token", "test-tok");
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
+      id: "u1",
+      email: "admin@example.com",
+      name: "Admin",
+      role: "admin",
+    });
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
+    vi.spyOn(netdiagApi, "reports").mockResolvedValue({
+      items: [],
+      total_items: 0,
+      total_pages: 0,
+      page: 1,
+      per_page: 15,
+    });
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
+      settings: {
+        echo_sources_v4: ["https://a.example.com"],
+        echo_sources_v6: ["https://a6.example.com"],
+        dns_upstreams: ["203.0.113.53:53"],
+        interval_minutes: 30,
+      },
+      warnings: [],
+    });
+
+    await i18n.changeLanguage("zh");
+    renderDiagnostics();
+
+    fireEvent.click(await screen.findByRole("button", { name: "诊断设置" }));
+    const intervalInput = (await screen.findByLabelText(
+      /诊断周期|间隔/,
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(intervalInput.value).toBe("30");
+    });
+
+    fireEvent.change(intervalInput, { target: { value: "45" } });
+    expect(intervalInput.value).toBe("45");
+
+    // 切到历史再切回设置，未保存的草稿 45 必须保留
+    fireEvent.click(screen.getByRole("button", { name: "历史报告" }));
+    fireEvent.click(screen.getByRole("button", { name: "诊断设置" }));
+
+    const intervalAfterReturn = (await screen.findByLabelText(
+      /诊断周期|间隔/,
+    )) as HTMLInputElement;
+    expect(intervalAfterReturn.value).toBe("45");
+  });
 });

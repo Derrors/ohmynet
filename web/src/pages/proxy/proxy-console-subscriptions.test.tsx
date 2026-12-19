@@ -22,6 +22,7 @@ import ProxyConsolePage from "./proxy-console-page";
 import ProxyRulesPage from "./proxy-rules-page";
 import ProxySubscriptionsPage from "./proxy-subscriptions-page";
 import ProxyTakeoverPage from "./proxy-takeover-page";
+import { ProxySubscriptionFormDialog } from "./proxy-subscription-dialogs";
 import { validateDeviceTemplateClient } from "./device-template-validation";
 
 function mockRole(role: "admin" | "viewer") {
@@ -974,5 +975,51 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
     });
     renderM4bProxyRoute("/proxy/subscriptions");
     await screen.findByText(/经由入口反代（Ingress \/ HTTPS）访问控制面/);
+  });
+
+  it("ProxySubscriptionFormDialog preserves typed draft when defaultTemplate arrives asynchronously", () => {
+    const { rerender } = render(
+      <ProxySubscriptionFormDialog
+        open
+        onOpenChange={vi.fn()}
+        editing={null}
+        devices={[]}
+        deployedGroups={["PROXY"]}
+        forbiddenKeys={["secret"]}
+        defaultTemplate=""
+        isSaving={false}
+        submitError=""
+        onClearSubmitError={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    const nameInput = screen.getByLabelText("订阅名称") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "my draft" } });
+    expect(nameInput.value).toBe("my draft");
+
+    // 默认模板异步迟到：不能重置已输入的名称草稿，同时应补填仍为空的默认模板
+    rerender(
+      <ProxySubscriptionFormDialog
+        open
+        onOpenChange={vi.fn()}
+        editing={null}
+        devices={[]}
+        deployedGroups={["PROXY"]}
+        forbiddenKeys={["secret"]}
+        defaultTemplate={"mixed-port: 7890\nmode: rule\n"}
+        isSaving={false}
+        submitError=""
+        onClearSubmitError={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect((screen.getByLabelText("订阅名称") as HTMLInputElement).value).toBe(
+      "my draft",
+    );
+    expect(
+      (screen.getByLabelText(/模板/) as HTMLTextAreaElement).value,
+    ).toBe("mixed-port: 7890\nmode: rule\n");
   });
 });

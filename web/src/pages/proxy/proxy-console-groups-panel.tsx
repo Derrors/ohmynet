@@ -52,6 +52,8 @@ interface ProxyConsoleGroupsPanelProps {
   isFetching: boolean;
   error: unknown;
   onRefresh: () => void;
+  search?: string;
+  onSearchChange?: (next: string) => void;
 }
 
 export function ProxyConsoleGroupsPanel({
@@ -63,11 +65,15 @@ export function ProxyConsoleGroupsPanel({
   isFetching,
   error,
   onRefresh,
+  search,
+  onSearchChange,
 }: ProxyConsoleGroupsPanelProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
 
-  const [groupSearch, setGroupSearch] = useState("");
+  const [localGroupSearch, setLocalGroupSearch] = useState("");
+  const groupSearch = search ?? localGroupSearch;
+  const setGroupSearch = onSearchChange ?? setLocalGroupSearch;
   const [localDelays, setLocalDelays] = useState<Record<string, number>>({});
   const [testingNode, setTestingNode] = useState<string | null>(null);
   const [testingGroup, setTestingGroup] = useState<string | null>(null);

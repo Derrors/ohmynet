@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
@@ -41,9 +49,23 @@ function logLevelClass(level: string): string {
   }
 }
 
+export interface ConsoleLogsPrefs {
+  level: ConsoleLogLevel;
+  paused: boolean;
+  keyword: string;
+}
+
+const DEFAULT_CONSOLE_LOGS_PREFS: ConsoleLogsPrefs = {
+  level: "info",
+  paused: false,
+  keyword: "",
+};
+
 interface ProxyConsoleLogsPanelProps {
   instanceId: string;
   locale: string;
+  prefs?: ConsoleLogsPrefs;
+  onPrefsChange?: Dispatch<SetStateAction<ConsoleLogsPrefs>>;
 }
 
 /**
@@ -55,12 +77,32 @@ interface ProxyConsoleLogsPanelProps {
 export function ProxyConsoleLogsPanel({
   instanceId,
   locale,
+  prefs: controlledPrefs,
+  onPrefsChange: onControlledPrefsChange,
 }: ProxyConsoleLogsPanelProps) {
   const { t } = useTranslation();
 
-  const [logLevel, setLogLevel] = useState<ConsoleLogLevel>("info");
-  const [logPaused, setLogPaused] = useState(false);
-  const [logKeyword, setLogKeyword] = useState("");
+  const [localPrefs, setLocalPrefs] = useState<ConsoleLogsPrefs>(
+    DEFAULT_CONSOLE_LOGS_PREFS,
+  );
+  const prefs = controlledPrefs ?? localPrefs;
+  const setPrefs = onControlledPrefsChange ?? setLocalPrefs;
+
+  const { level: logLevel, paused: logPaused, keyword: logKeyword } = prefs;
+
+  const setLogLevel = useCallback(
+    (level: ConsoleLogLevel) => setPrefs((p) => ({ ...p, level })),
+    [setPrefs],
+  );
+  const setLogPaused = useCallback(
+    (paused: boolean) => setPrefs((p) => ({ ...p, paused })),
+    [setPrefs],
+  );
+  const setLogKeyword = useCallback(
+    (keyword: string) => setPrefs((p) => ({ ...p, keyword })),
+    [setPrefs],
+  );
+
   const [logEntries, setLogEntries] = useState<ConsoleLogEntry[]>([]);
   const [logStatus, setLogStatus] = useState<
     "disconnected" | "connecting" | "connected" | "error"
@@ -230,14 +272,19 @@ export function ProxyConsoleLogsPanel({
   }, [instanceId, logLevel, logReconnectKey, clearPendingBatch, scheduleFlush]);
 
   const handleTogglePause = useCallback(() => {
-    setLogPaused((prev) => {
-      const next = !prev;
-      if (next) {
-        clearPendingBatch();
+    const next = !logPausedRef.current;
+    logPausedRef.current = next;
+    if (next) {
+      // 暂停不是清空：先取消节流定时器并立即刷出截至暂停前已接收的当前代快照与日志，
+      // 再忽略暂停期间到达的新行。
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
       }
-      return next;
-    });
-  }, [clearPendingBatch]);
+      flushBatch(generationRef.current);
+    }
+    setLogPaused(next);
+  }, [flushBatch, setLogPaused]);
 
   const handleClear = useCallback(() => {
     clearPendingBatch();

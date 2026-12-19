@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -92,21 +92,43 @@ export function ProxySubscriptionFormDialog({
   const [template, setTemplate] = useState("");
   const [localError, setLocalError] = useState("");
 
+  const editingId = editing?.id ?? null;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const defaultTemplateRef = useRef(defaultTemplate);
+  defaultTemplateRef.current = defaultTemplate;
+  const wasOpenRef = useRef(false);
+  const prevEditingIdRef = useRef<string | null>(null);
+  const templateTouchedRef = useRef(false);
+
+  // 仅在弹窗打开或切换编辑对象时初始化表单；避免默认模板迟到或对象引用刷新抹掉用户输入草稿
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      prevEditingIdRef.current = null;
+      templateTouchedRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current && prevEditingIdRef.current === editingId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    prevEditingIdRef.current = editingId;
+    templateTouchedRef.current = false;
     setLocalError("");
-    if (editing) {
-      setName(editing.name);
-      setDeviceId(editing.device || NO_DEVICE_VALUE);
-      setFormat(editing.format);
-      setEnabled(editing.enabled);
-      setUpdateIntervalHours(String(editing.update_interval_hours || 24));
-      setIncludeUpstreamUrls(Boolean(editing.include_upstream_urls));
-      setIncludeGroups(editing.include_groups ?? []);
+    const currentEditing = editingRef.current;
+    if (currentEditing) {
+      setName(currentEditing.name);
+      setDeviceId(currentEditing.device || NO_DEVICE_VALUE);
+      setFormat(currentEditing.format);
+      setEnabled(currentEditing.enabled);
+      setUpdateIntervalHours(String(currentEditing.update_interval_hours || 24));
+      setIncludeUpstreamUrls(Boolean(currentEditing.include_upstream_urls));
+      setIncludeGroups(currentEditing.include_groups ?? []);
       setExcludePoliciesText(
-        (editing.exclude_rules_with_policies ?? []).join(", "),
+        (currentEditing.exclude_rules_with_policies ?? []).join(", "),
       );
-      setTemplate(editing.template ?? "");
+      setTemplate(currentEditing.template ?? "");
     } else {
       setName("");
       setDeviceId(NO_DEVICE_VALUE);
@@ -116,9 +138,16 @@ export function ProxySubscriptionFormDialog({
       setIncludeUpstreamUrls(false);
       setIncludeGroups([]);
       setExcludePoliciesText("");
-      setTemplate(defaultTemplate);
+      setTemplate(defaultTemplateRef.current);
     }
-  }, [open, editing, defaultTemplate]);
+  }, [open, editingId]);
+
+  // 默认模板异步迟到时，仅在新建且用户尚未修改模板且当前为空时补填，绝不触碰名称等已填草稿
+  useEffect(() => {
+    if (!open || editingId !== null || !defaultTemplate) return;
+    if (templateTouchedRef.current) return;
+    setTemplate((prev) => (prev === "" ? defaultTemplate : prev));
+  }, [open, editingId, defaultTemplate]);
 
   const effectiveForbiddenKeys = useMemo(
     () =>
@@ -380,7 +409,10 @@ export function ProxySubscriptionFormDialog({
                     size="sm"
                     variant="ghost"
                     className="h-7 px-2 text-xs gap-1"
-                    onClick={() => setTemplate(defaultTemplate)}
+                    onClick={() => {
+                      templateTouchedRef.current = true;
+                      setTemplate(defaultTemplate);
+                    }}
                   >
                     <RotateCcw className="w-3 h-3" />
                     {t("proxy.subscriptions.form.resetTemplate")}
@@ -390,7 +422,10 @@ export function ProxySubscriptionFormDialog({
                   id="sub-template"
                   rows={10}
                   value={template}
-                  onChange={(e) => setTemplate(e.target.value)}
+                  onChange={(e) => {
+                    templateTouchedRef.current = true;
+                    setTemplate(e.target.value);
+                  }}
                   spellCheck={false}
                   className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 />

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -17,46 +17,71 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 
+export interface DiagnosticsSettingsDraft {
+  echoV4Text: string;
+  echoV6Text: string;
+  dnsText: string;
+  intervalMin: string;
+  linkEnabled: boolean;
+  linkProxyURL: string;
+  linkWindowRounds: string;
+  linkNotify: boolean;
+}
+
 interface DiagnosticsSettingsTabProps {
   isAdmin: boolean;
+  draft: DiagnosticsSettingsDraft | null;
+  onDraftChange: (next: DiagnosticsSettingsDraft | null) => void;
 }
 
 export function DiagnosticsSettingsTab({
   isAdmin,
+  draft,
+  onDraftChange,
 }: DiagnosticsSettingsTabProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-
-  const [echoV4Text, setEchoV4Text] = useState("");
-  const [echoV6Text, setEchoV6Text] = useState("");
-  const [dnsText, setDnsText] = useState("");
-  const [intervalMin, setIntervalMin] = useState("30");
-  const [linkEnabled, setLinkEnabled] = useState(false);
-  const [linkProxyURL, setLinkProxyURL] = useState("");
-  const [linkWindowRounds, setLinkWindowRounds] = useState("6");
-  const [linkNotify, setLinkNotify] = useState(true);
 
   const settingsQuery = useQuery({
     queryKey: ["netdiag", "settings"],
     queryFn: () => netdiagApi.getSettings(),
   });
 
-  useEffect(() => {
+  const serverDraft = useMemo<DiagnosticsSettingsDraft>(() => {
     const st = settingsQuery.data?.settings;
-    if (!st) return;
-    setEchoV4Text(st.echo_sources_v4.join("\n"));
-    setEchoV6Text(st.echo_sources_v6.join("\n"));
-    setDnsText(st.dns_upstreams.join("\n"));
-    setIntervalMin(String(st.interval_minutes));
-    setLinkEnabled(Boolean(st.link?.enabled));
-    setLinkProxyURL(st.link?.proxy_url ?? "");
-    setLinkWindowRounds(String(st.link?.window_rounds ?? 6));
-    setLinkNotify(st.link?.notify ?? true);
+    if (!st) {
+      return {
+        echoV4Text: "",
+        echoV6Text: "",
+        dnsText: "",
+        intervalMin: "30",
+        linkEnabled: false,
+        linkProxyURL: "",
+        linkWindowRounds: "6",
+        linkNotify: true,
+      };
+    }
+    return {
+      echoV4Text: st.echo_sources_v4.join("\n"),
+      echoV6Text: st.echo_sources_v6.join("\n"),
+      dnsText: st.dns_upstreams.join("\n"),
+      intervalMin: String(st.interval_minutes),
+      linkEnabled: Boolean(st.link?.enabled),
+      linkProxyURL: st.link?.proxy_url ?? "",
+      linkWindowRounds: String(st.link?.window_rounds ?? 6),
+      linkNotify: st.link?.notify ?? true,
+    };
   }, [settingsQuery.data]);
+
+  const current = draft ?? serverDraft;
+  const updateDraft = (patch: Partial<DiagnosticsSettingsDraft>) => {
+    onDraftChange({ ...current, ...patch });
+  };
 
   const saveSettingsMutation = useMutation({
     mutationFn: (body: NetdiagSettings) => netdiagApi.putSettings(body),
     onSuccess: () => {
+      onDraftChange(null);
       toast.success(t("diagnostics.settings.savedToast"));
       void queryClient.invalidateQueries({ queryKey: ["netdiag", "settings"] });
     },
@@ -71,26 +96,26 @@ export function DiagnosticsSettingsTab({
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean);
-    const interval = Number.parseInt(intervalMin, 10);
-    const rounds = Number.parseInt(linkWindowRounds, 10);
+    const interval = Number.parseInt(current.intervalMin, 10);
+    const rounds = Number.parseInt(current.linkWindowRounds, 10);
     saveSettingsMutation.mutate({
-      echo_sources_v4: splitLines(echoV4Text),
-      echo_sources_v6: splitLines(echoV6Text),
-      dns_upstreams: splitLines(dnsText),
+      echo_sources_v4: splitLines(current.echoV4Text),
+      echo_sources_v6: splitLines(current.echoV6Text),
+      dns_upstreams: splitLines(current.dnsText),
       interval_minutes: Number.isFinite(interval) ? interval : 30,
       link: {
-        enabled: linkEnabled,
-        proxy_url: linkProxyURL.trim(),
+        enabled: current.linkEnabled,
+        proxy_url: current.linkProxyURL.trim(),
         window_rounds: Number.isFinite(rounds) ? rounds : 6,
-        notify: linkNotify,
+        notify: current.linkNotify,
       },
     });
   };
 
   const settingsWarnings = settingsQuery.data?.warnings ?? [];
   const hasDraftPlaintextHTTP =
-    echoV4Text.toLowerCase().includes("http://") ||
-    echoV6Text.toLowerCase().includes("http://");
+    current.echoV4Text.toLowerCase().includes("http://") ||
+    current.echoV6Text.toLowerCase().includes("http://");
 
   const alertMsgs: string[] = [];
   const hasPlaintext =
@@ -162,9 +187,9 @@ export function DiagnosticsSettingsTab({
             <textarea
               id="diag-echo-v4"
               rows={5}
-              value={echoV4Text}
+              value={current.echoV4Text}
               disabled={!isAdmin}
-              onChange={(e) => setEchoV4Text(e.target.value)}
+              onChange={(e) => updateDraft({ echoV4Text: e.target.value })}
               className="w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs font-mono shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             />
           </div>
@@ -175,9 +200,9 @@ export function DiagnosticsSettingsTab({
             <textarea
               id="diag-echo-v6"
               rows={5}
-              value={echoV6Text}
+              value={current.echoV6Text}
               disabled={!isAdmin}
-              onChange={(e) => setEchoV6Text(e.target.value)}
+              onChange={(e) => updateDraft({ echoV6Text: e.target.value })}
               className="w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs font-mono shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             />
           </div>
@@ -191,9 +216,9 @@ export function DiagnosticsSettingsTab({
             <textarea
               id="diag-dns-upstreams"
               rows={4}
-              value={dnsText}
+              value={current.dnsText}
               disabled={!isAdmin}
-              onChange={(e) => setDnsText(e.target.value)}
+              onChange={(e) => updateDraft({ dnsText: e.target.value })}
               className="w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs font-mono shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             />
           </div>
@@ -206,9 +231,9 @@ export function DiagnosticsSettingsTab({
               type="number"
               min={10}
               max={1440}
-              value={intervalMin}
+              value={current.intervalMin}
               disabled={!isAdmin}
-              onChange={(e) => setIntervalMin(e.target.value)}
+              onChange={(e) => updateDraft({ intervalMin: e.target.value })}
             />
           </div>
         </div>
@@ -232,9 +257,9 @@ export function DiagnosticsSettingsTab({
                 id="diag-link-proxy-url"
                 type="text"
                 placeholder="http://127.0.0.1:7890"
-                value={linkProxyURL}
+                value={current.linkProxyURL}
                 disabled={!isAdmin}
-                onChange={(e) => setLinkProxyURL(e.target.value)}
+                onChange={(e) => updateDraft({ linkProxyURL: e.target.value })}
                 className="font-mono text-xs"
               />
               <p className="text-xs text-muted-foreground">
@@ -252,9 +277,11 @@ export function DiagnosticsSettingsTab({
                 type="number"
                 min={3}
                 max={20}
-                value={linkWindowRounds}
+                value={current.linkWindowRounds}
                 disabled={!isAdmin}
-                onChange={(e) => setLinkWindowRounds(e.target.value)}
+                onChange={(e) =>
+                  updateDraft({ linkWindowRounds: e.target.value })
+                }
               />
               <p className="text-xs text-muted-foreground">
                 {t("linkDiag.settings.windowRoundsHint")}
@@ -265,9 +292,11 @@ export function DiagnosticsSettingsTab({
             <div className="flex items-center gap-2.5">
               <Switch
                 id="diag-link-enabled"
-                checked={linkEnabled}
+                checked={current.linkEnabled}
                 disabled={!isAdmin}
-                onCheckedChange={setLinkEnabled}
+                onCheckedChange={(checked) =>
+                  updateDraft({ linkEnabled: checked })
+                }
               />
               <Label htmlFor="diag-link-enabled" className="text-sm">
                 {t("linkDiag.settings.enabled")}
@@ -276,9 +305,11 @@ export function DiagnosticsSettingsTab({
             <div className="flex items-center gap-2.5">
               <Switch
                 id="diag-link-notify"
-                checked={linkNotify}
+                checked={current.linkNotify}
                 disabled={!isAdmin}
-                onCheckedChange={setLinkNotify}
+                onCheckedChange={(checked) =>
+                  updateDraft({ linkNotify: checked })
+                }
               />
               <Label htmlFor="diag-link-notify" className="text-sm">
                 {t("linkDiag.settings.notify")}

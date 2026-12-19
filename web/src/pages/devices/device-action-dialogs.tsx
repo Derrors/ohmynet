@@ -73,18 +73,34 @@ export function DeviceFormDialog({
   const [notes, setNotes] = React.useState("");
   const [localError, setLocalError] = React.useState("");
 
+  const editingId = editing?.id ?? null;
+  const editingRef = React.useRef(editing);
+  editingRef.current = editing;
+  const wasOpenRef = React.useRef(false);
+  const prevEditingIdRef = React.useRef<string | null>(null);
+
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      prevEditingIdRef.current = null;
+      return;
+    }
+    if (wasOpenRef.current && prevEditingIdRef.current === editingId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    prevEditingIdRef.current = editingId;
+    const currentEditing = editingRef.current;
     setLocalError("");
-    if (editing) {
-      setName(editing.name);
-      setKind(editing.kind || "client");
-      setMac(editing.mac || "");
-      setVendor(editing.vendor || "");
-      setModel(editing.model || "");
-      setIps(Array.isArray(editing.ips) ? [...editing.ips] : []);
+    if (currentEditing) {
+      setName(currentEditing.name);
+      setKind(currentEditing.kind || "client");
+      setMac(currentEditing.mac || "");
+      setVendor(currentEditing.vendor || "");
+      setModel(currentEditing.model || "");
+      setIps(Array.isArray(currentEditing.ips) ? [...currentEditing.ips] : []);
       setIpDraft("");
-      setNotes(editing.notes || "");
+      setNotes(currentEditing.notes || "");
     } else {
       setName("");
       setKind("client");
@@ -95,7 +111,7 @@ export function DeviceFormDialog({
       setIpDraft("");
       setNotes("");
     }
-  }, [open, editing]);
+  }, [open, editingId]);
 
   const handleAddIp = () => {
     const raw = ipDraft.trim();
@@ -359,10 +375,26 @@ export function DeviceMergeDialog({
 }: DeviceMergeDialogProps) {
   const { t } = useTranslation();
   const [mergeTargetId, setMergeTargetId] = React.useState("");
+  const mergingId = merging?.id ?? null;
+  const confirmedDevicesRef = React.useRef(confirmedDevices);
+  confirmedDevicesRef.current = confirmedDevices;
+  const prevMergingIdRef = React.useRef<string | null>(null);
 
+  // 仅在弹窗打开或切换源设备时初始化默认目标；背景刷新更新候选数组时不重置用户已选目标
   React.useEffect(() => {
-    setMergeTargetId(merging ? (confirmedDevices[0]?.id ?? "") : "");
-  }, [merging, confirmedDevices]);
+    if (mergingId === prevMergingIdRef.current) return;
+    prevMergingIdRef.current = mergingId;
+    setMergeTargetId(mergingId ? (confirmedDevicesRef.current[0]?.id ?? "") : "");
+  }, [mergingId]);
+
+  // 候选列表刷新时保留仍存在的已选目标；若已选目标消失则置空并要求显式重选，绝不静默改选首项
+  React.useEffect(() => {
+    if (!mergingId) return;
+    setMergeTargetId((prev) => {
+      if (!prev) return prev;
+      return confirmedDevices.some((d) => d.id === prev) ? prev : "";
+    });
+  }, [mergingId, confirmedDevices]);
 
   return (
     <Dialog
@@ -432,10 +464,11 @@ export function DeviceIgnoreDialog({
 }: DeviceIgnoreDialogProps) {
   const { t } = useTranslation();
   const [ignoreNote, setIgnoreNote] = React.useState("");
+  const ignoringId = ignoring?.id ?? null;
 
   React.useEffect(() => {
     setIgnoreNote("");
-  }, [ignoring]);
+  }, [ignoringId]);
 
   return (
     <Dialog

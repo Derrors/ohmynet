@@ -19,7 +19,10 @@ import {
 } from "@/components/ui/dialog";
 import { DiagnosticsProfileView } from "./diagnostics-profile-view";
 import { DiagnosticsHistoryTab } from "./diagnostics-history-tab";
-import { DiagnosticsSettingsTab } from "./diagnostics-settings-tab";
+import {
+  DiagnosticsSettingsTab,
+  type DiagnosticsSettingsDraft,
+} from "./diagnostics-settings-tab";
 
 type DiagTab = "profile" | "history" | "settings";
 
@@ -35,6 +38,8 @@ export function DiagnosticsPage() {
   const [selectedReport, setSelectedReport] =
     useState<NetdiagReportRecord | null>(null);
   const [cooldownSec, setCooldownSec] = useState(0);
+  const [settingsDraft, setSettingsDraft] =
+    useState<DiagnosticsSettingsDraft | null>(null);
 
   // 连续倒计时期间仅维护单个 interval，归零或卸载时清理，避免每秒拆建定时器
   const cooldownActive = cooldownSec > 0;
@@ -174,7 +179,13 @@ export function DiagnosticsPage() {
       )}
 
       {/* Tab 3: Settings */}
-      {tab === "settings" && <DiagnosticsSettingsTab isAdmin={isAdmin} />}
+      {tab === "settings" && (
+        <DiagnosticsSettingsTab
+          isAdmin={isAdmin}
+          draft={settingsDraft}
+          onDraftChange={setSettingsDraft}
+        />
+      )}
 
       {/* History detail modal */}
       <Dialog
