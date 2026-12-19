@@ -8,7 +8,7 @@ import { api } from "./api";
 import * as authModule from "./auth";
 import { ApiError } from "./http-client";
 import { formatApiError, LocalizedClientError } from "./format-api-error";
-import { formatReconcileError } from "./m3a-api";
+import { formatReconcileError } from "./reconcile-warnings";
 import { formatTunnelAPIError } from "@/pages/reachability/frp-dialog-shared";
 import { formatDDNSAPIError } from "@/pages/reachability/ddns-helpers";
 import { DiagnosticsPage } from "@/pages/diagnostics/diagnostics-page";

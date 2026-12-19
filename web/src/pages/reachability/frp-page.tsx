@@ -30,7 +30,7 @@ import { APIError } from "@/lib/api";
 import { agentsQueryOptions } from "@/lib/agent-queries";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
-import { formatM3aWarning } from "@/lib/m3a-api";
+import { formatReconcileWarning } from "@/lib/reconcile-warnings";
 import { secretsQueryOptions } from "@/lib/secrets-queries";
 import {
   TUNNEL_QUERY_PREFIX,
@@ -379,7 +379,7 @@ export function FRPPage() {
         (st) => st.warning_codes ?? [],
       );
       for (const w of stepWarnings) {
-        toast.warning(formatM3aWarning(t, w));
+        toast.warning(formatReconcileWarning(t, w));
       }
       setPlanPreview(null);
       setPlanDrifted(false);

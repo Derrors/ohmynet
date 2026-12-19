@@ -31,7 +31,7 @@ import {
   type PreviewResponse,
 } from "@/lib/proxy-api";
 import { formatApiError } from "@/lib/format-api-error";
-import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
+import { formatReconcileWarning, type WarningItem } from "@/lib/reconcile-warnings";
 import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { useProxyContext } from "./proxy-context";
@@ -263,7 +263,7 @@ export function ProxyTakeoverPage() {
             </div>
             <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
               {persistedWarnings.map((w, idx) => (
-                <li key={`${w.code}-${idx}`}>{formatM3aWarning(t, w)}</li>
+                <li key={`${w.code}-${idx}`}>{formatReconcileWarning(t, w)}</li>
               ))}
             </ul>
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -649,7 +649,7 @@ export function ProxyTakeoverPage() {
               </div>
               <ul className="list-disc list-inside space-y-1 text-xs text-amber-900 dark:text-amber-200">
                 {applyWarnings.map((w, idx) => (
-                  <li key={idx}>{formatM3aWarning(t, w)}</li>
+                  <li key={idx}>{formatReconcileWarning(t, w)}</li>
                 ))}
               </ul>
             </div>

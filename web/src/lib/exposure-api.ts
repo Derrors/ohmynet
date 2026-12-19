@@ -1,6 +1,6 @@
 import type { ReconcileChange, ReconcilePlan } from "./api";
 import { request as exposureRequest } from "./http-client";
-import type { ReconcileExecutionResult } from "./m3a-api";
+import type { ReconcileExecutionResult } from "./reconcile-warnings";
 
 export type ExposureStrategy =
   | "auto"

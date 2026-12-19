@@ -14,7 +14,7 @@ import {
 import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { formatApiError } from "@/lib/format-api-error";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import { secretsQueryOptions } from "@/lib/secrets-queries";
 import { tunnelServersQueryOptions } from "@/lib/tunnel-queries";
 import {
@@ -242,7 +242,7 @@ export function ExposureWizardDialog({
 
   const { data: acmeAccountsRes } = useQuery({
     queryKey: ["acme", "accounts"],
-    queryFn: () => m3aApi.listACMEAccounts(),
+    queryFn: () => acmeApi.listAccounts(),
     enabled: open,
   });
   const acmeAccounts = acmeAccountsRes?.items ?? [];

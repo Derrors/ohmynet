@@ -1,4 +1,4 @@
-import type { IngressAccessMode } from "@/lib/m3a-api";
+import type { IngressAccessMode } from "@/lib/ingress-api";
 
 const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/;
 

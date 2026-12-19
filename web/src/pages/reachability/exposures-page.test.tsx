@@ -7,7 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import {
   exposureApi,
@@ -284,7 +284,7 @@ describe("Exposures UI, confirm_overwrite, RetryMihomoSync, Owned badges, and Tr
     });
     vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: false,
       items: [
         {

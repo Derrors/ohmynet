@@ -22,16 +22,18 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import {
-  formatM3aWarning,
-  m3aApi,
+  acmeApi,
   type ACMEKeyType,
   type CertificateDTO,
   type CertificateInput,
   type CertificateIssuePreview,
   type CertificateStatus,
+} from "@/lib/acme-api";
+import {
+  formatReconcileWarning,
   type ReconcileExecutionResult,
   type WarningItem,
-} from "@/lib/m3a-api";
+} from "@/lib/reconcile-warnings";
 import { formatTimestamp } from "@/lib/utils";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { Badge } from "@/components/ui/badge";
@@ -138,12 +140,12 @@ export function CertificatesPage() {
 
   const certsQuery = useQuery({
     queryKey: ["acme", "certificates"],
-    queryFn: () => m3aApi.listCertificates(),
+    queryFn: () => acmeApi.listCertificates(),
   });
 
   const accountsQuery = useQuery({
     queryKey: ["acme", "accounts"],
-    queryFn: () => m3aApi.listACMEAccounts(),
+    queryFn: () => acmeApi.listAccounts(),
   });
 
   const providersQuery = useQuery({
@@ -221,7 +223,7 @@ export function CertificatesPage() {
     if (warnings && warnings.length > 0) {
       setOperationWarnings(warnings);
       for (const w of warnings) {
-        toast.warning(formatM3aWarning(t, w));
+        toast.warning(formatReconcileWarning(t, w));
       }
     } else {
       setOperationWarnings([]);
@@ -229,7 +231,7 @@ export function CertificatesPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: (body: CertificateInput) => m3aApi.createCertificate(body),
+    mutationFn: (body: CertificateInput) => acmeApi.createCertificate(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       setOperationWarnings([]);
@@ -243,7 +245,7 @@ export function CertificatesPage() {
 
   const updateMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: CertificateInput }) =>
-      m3aApi.updateCertificate(id, body),
+      acmeApi.updateCertificate(id, body),
     onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
@@ -262,7 +264,7 @@ export function CertificatesPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => m3aApi.deleteCertificate(id),
+    mutationFn: (id: string) => acmeApi.deleteCertificate(id),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
@@ -285,7 +287,7 @@ export function CertificatesPage() {
 
   const applyIssueMutation = useMutation({
     mutationFn: ({ id, planId }: { id: string; planId: string }) =>
-      m3aApi.applyCertificateIssue(id, planId),
+      acmeApi.applyCertificateIssue(id, planId),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
@@ -301,7 +303,7 @@ export function CertificatesPage() {
   const handlePreview = async (certId: string) => {
     setPreviewingId(certId);
     try {
-      const data = await m3aApi.previewCertificateIssue(certId);
+      const data = await acmeApi.previewCertificateIssue(certId);
       setPreview(data);
     } catch (err) {
       toast.error(formatApiError(t, err));
@@ -313,7 +315,7 @@ export function CertificatesPage() {
   const handleRenewNow = async (certId: string) => {
     setRenewingId(certId);
     try {
-      const res = await m3aApi.renewCertificateNow(certId);
+      const res = await acmeApi.renewCertificateNow(certId);
       void queryClient.invalidateQueries({ queryKey: ["acme", "certificates"] });
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("certificates.renewedToast"));
@@ -414,7 +416,7 @@ export function CertificatesPage() {
               </div>
               {operationWarnings.map((w, idx) => (
                 <div key={`${w.code}-${idx}`} className="break-words">
-                  {formatM3aWarning(t, w)}
+                  {formatReconcileWarning(t, w)}
                 </div>
               ))}
             </div>
@@ -881,7 +883,7 @@ export function CertificatesPage() {
                   className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200 space-y-1"
                 >
                   {preview.warnings.map((w, idx) => (
-                    <div key={idx}>• {formatM3aWarning(t, w)}</div>
+                    <div key={idx}>• {formatReconcileWarning(t, w)}</div>
                   ))}
                 </div>
               )}

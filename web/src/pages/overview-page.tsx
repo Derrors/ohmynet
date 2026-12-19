@@ -20,7 +20,7 @@ import { api, getSystemDNSStatus } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
 import { healthQueryOptions } from "@/lib/health-queries";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import {
   getSavedTrafficInstanceId,
   mihomoInstancesQueryOptions,
@@ -93,7 +93,7 @@ export function OverviewPage() {
 
   const certsQuery = useQuery({
     queryKey: ["acme", "certificates"],
-    queryFn: () => m3aApi.listCertificates(),
+    queryFn: () => acmeApi.listCertificates(),
     enabled: canQueryAuth,
     staleTime: 30_000,
     retry: false,

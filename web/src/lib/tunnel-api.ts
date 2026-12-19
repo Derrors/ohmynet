@@ -1,5 +1,5 @@
 import { request as tunnelRequest } from "./http-client";
-import type { WarningItem } from "./m3a-api";
+import type { WarningItem } from "./reconcile-warnings";
 
 export interface DisabledFeatureInfo {
   name: string;

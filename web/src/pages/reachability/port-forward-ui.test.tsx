@@ -13,7 +13,7 @@ import {
   type ExposureDTO,
   type ServiceDTO,
 } from "@/lib/exposure-api";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { ExposureWizardDialog } from "./exposure-wizard-dialog";
 import { ExposureDetailDialog } from "./exposure-detail-dialog";
@@ -86,7 +86,7 @@ describe("port_forward UI", () => {
     vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
     vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],
       export_enabled: false,
     });
@@ -168,7 +168,7 @@ describe("port_forward UI", () => {
     vi.spyOn(api, "ddnsListIPSources").mockResolvedValue({ items: [] });
     vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       items: [],
       export_enabled: false,
     });

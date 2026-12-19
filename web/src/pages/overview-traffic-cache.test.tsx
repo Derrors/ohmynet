@@ -6,7 +6,7 @@ import "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import {
   saveTrafficInstanceId,
   selectDefaultMihomoInstance,
@@ -121,7 +121,7 @@ describe("Overview and Traffic shared selection and cache policy", () => {
     vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
     vi.spyOn(exposureApi, "listExposures").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: false,
       items: [],
     });

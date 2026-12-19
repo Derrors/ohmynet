@@ -6,7 +6,7 @@ import i18n from "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import { OverviewPage } from "./overview-page";
@@ -148,7 +148,7 @@ describe("OverviewPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: false,
       items: [
         {
@@ -327,7 +327,7 @@ describe("OverviewPage", () => {
     });
     vi.spyOn(exposureApi, "listExposures").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: false,
       items: [],
     });
@@ -370,7 +370,7 @@ describe("OverviewPage", () => {
     vi.spyOn(api, "getUpdateStatus").mockRejectedValue(new Error("offline"));
     vi.spyOn(exposureApi, "listExposures").mockRejectedValue(new Error("err"));
     vi.spyOn(tunnelApi, "listServers").mockRejectedValue(new Error("err"));
-    vi.spyOn(m3aApi, "listCertificates").mockRejectedValue(new Error("err"));
+    vi.spyOn(acmeApi, "listCertificates").mockRejectedValue(new Error("err"));
     vi.spyOn(trafficApi, "listManagedDevices").mockRejectedValue(
       new Error("err"),
     );

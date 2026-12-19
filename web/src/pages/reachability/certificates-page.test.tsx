@@ -7,7 +7,7 @@ import { toast } from "sonner";
 import "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
-import { m3aApi } from "@/lib/m3a-api";
+import { acmeApi } from "@/lib/acme-api";
 import { CertificatesPage } from "./certificates-page";
 
 function renderCertificates() {
@@ -46,7 +46,7 @@ describe("CertificatesPage", () => {
   it("renders certificate statuses, errors, issue preview, and in-use delete warning", async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -103,14 +103,14 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: true,
       items: [],
     });
     vi.spyOn(api, "ddnsListProviders").mockResolvedValue({ items: [] });
 
     const previewSpy = vi
-      .spyOn(m3aApi, "previewCertificateIssue")
+      .spyOn(acmeApi, "previewCertificateIssue")
       .mockResolvedValue({
         plan_id: "acme-plan-7",
         expires_at: "2026-12-10T18:00:00Z",
@@ -181,7 +181,7 @@ describe("CertificatesPage", () => {
   it("shows effective-on-next-issue banner with Reissue Now button after editing key_type", async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -203,7 +203,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -234,7 +234,7 @@ describe("CertificatesPage", () => {
       ],
     });
 
-    vi.spyOn(m3aApi, "updateCertificate").mockResolvedValue({
+    vi.spyOn(acmeApi, "updateCertificate").mockResolvedValue({
       id: "cert-1",
       domains: ["app.example.com"],
       account: "acc-1",
@@ -250,7 +250,7 @@ describe("CertificatesPage", () => {
     });
 
     const previewSpy = vi
-      .spyOn(m3aApi, "previewCertificateIssue")
+      .spyOn(acmeApi, "previewCertificateIssue")
       .mockResolvedValue({
         plan_id: "reissue-plan-1",
         expires_at: "2026-12-10T18:00:00Z",
@@ -285,7 +285,7 @@ describe("CertificatesPage", () => {
   it("displays generalized ingress reload warning returned from certificate update and delete", async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -307,7 +307,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -337,7 +337,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "updateCertificate").mockResolvedValue({
+    vi.spyOn(acmeApi, "updateCertificate").mockResolvedValue({
       id: "cert-w1",
       domains: ["warn.example.com"],
       account: "acc-1",
@@ -356,7 +356,7 @@ describe("CertificatesPage", () => {
       created: "2026-12-10T00:00:00Z",
       updated: "2026-12-10T00:01:00Z",
     });
-    vi.spyOn(m3aApi, "deleteCertificate").mockResolvedValue({
+    vi.spyOn(acmeApi, "deleteCertificate").mockResolvedValue({
       deleted: true,
       used_by_ingress_routes: [],
       warnings: [
@@ -397,7 +397,7 @@ describe("CertificatesPage", () => {
   it("surfaces issue/renew step warnings and clears banner after clean renew or create", async () => {
     const user = userEvent.setup();
 
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -419,7 +419,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listACMEAccounts").mockResolvedValue({
+    vi.spyOn(acmeApi, "listAccounts").mockResolvedValue({
       export_enabled: true,
       items: [
         {
@@ -449,7 +449,7 @@ describe("CertificatesPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "previewCertificateIssue").mockResolvedValue({
+    vi.spyOn(acmeApi, "previewCertificateIssue").mockResolvedValue({
       plan_id: "issue-plan-warn",
       expires_at: "2026-12-10T18:00:00Z",
       certificate_id: "cert-ir1",
@@ -462,7 +462,7 @@ describe("CertificatesPage", () => {
       challenge_records: ["_acme-challenge.issue-warn.example.com"],
       deploy_ingress: true,
     });
-    vi.spyOn(m3aApi, "applyCertificateIssue").mockResolvedValue({
+    vi.spyOn(acmeApi, "applyCertificateIssue").mockResolvedValue({
       plan_id: "issue-plan-warn",
       success: true,
       steps: [
@@ -478,7 +478,7 @@ describe("CertificatesPage", () => {
       ],
     });
     const toastWarnSpy = vi.spyOn(toast, "warning");
-    const createSpy = vi.spyOn(m3aApi, "createCertificate").mockResolvedValue({
+    const createSpy = vi.spyOn(acmeApi, "createCertificate").mockResolvedValue({
       id: "cert-new",
       domains: ["fresh.example.com"],
       account: "acc-1",
@@ -492,7 +492,7 @@ describe("CertificatesPage", () => {
       updated: "2026-12-10T00:00:00Z",
     });
     const renewSpy = vi
-      .spyOn(m3aApi, "renewCertificateNow")
+      .spyOn(acmeApi, "renewCertificateNow")
       .mockResolvedValueOnce({
         plan_id: "renew-plan-warn",
         success: true,

@@ -6,11 +6,11 @@ import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import {
-  m3aApi,
+  acmeApi,
   type ACMEAccountDTO,
   type ACMEAccountInput,
   type ACMECAType,
-} from "@/lib/m3a-api";
+} from "@/lib/acme-api";
 import { formatTimestamp } from "@/lib/utils";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
@@ -67,7 +67,7 @@ export function ACMESettingsPage() {
 
   const accountsQuery = useQuery({
     queryKey: ["acme", "accounts"],
-    queryFn: () => m3aApi.listACMEAccounts(),
+    queryFn: () => acmeApi.listAccounts(),
     enabled: isAdmin,
   });
 
@@ -89,7 +89,7 @@ export function ACMESettingsPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: (body: ACMEAccountInput) => m3aApi.createACMEAccount(body),
+    mutationFn: (body: ACMEAccountInput) => acmeApi.createAccount(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "accounts"] });
       toast.success(t("settings.acme.createdToast"));
@@ -101,7 +101,7 @@ export function ACMESettingsPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => m3aApi.deleteACMEAccount(id),
+    mutationFn: (id: string) => acmeApi.deleteAccount(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "accounts"] });
       toast.success(t("settings.acme.deletedToast"));

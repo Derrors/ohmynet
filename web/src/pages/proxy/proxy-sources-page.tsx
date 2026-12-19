@@ -27,7 +27,7 @@ import {
   type SourceInput,
 } from "@/lib/proxy-api";
 import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
-import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
+import { formatReconcileWarning, type WarningItem } from "@/lib/reconcile-warnings";
 import { formatBytes } from "@/lib/utils";
 import { useProxyContext } from "./proxy-context";
 import {
@@ -431,7 +431,7 @@ export function ProxySourcesPage() {
               return allWarnings.length > 0 ? (
                 <ul className="list-disc pl-4 text-amber-700 dark:text-amber-300 space-y-0.5">
                   {allWarnings.map((w, i) => (
-                    <li key={i}>{formatM3aWarning(t, w)}</li>
+                    <li key={i}>{formatReconcileWarning(t, w)}</li>
                   ))}
                 </ul>
               ) : null;

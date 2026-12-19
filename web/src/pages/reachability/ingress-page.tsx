@@ -21,13 +21,13 @@ import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { secretsQueryOptions } from "@/lib/secrets-queries";
 import {
-  m3aApi,
+  ingressApi,
   type IngressAccessMode,
   type IngressCertStatus,
   type IngressRouteDTO,
   type IngressRouteInput,
   type IngressSettings,
-} from "@/lib/m3a-api";
+} from "@/lib/ingress-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -127,13 +127,13 @@ export function IngressPage() {
 
   const statusQuery = useQuery({
     queryKey: ["ingress", "status"],
-    queryFn: () => m3aApi.getIngressStatus(),
+    queryFn: () => ingressApi.getStatus(),
     refetchInterval: 15_000,
   });
 
   const routesQuery = useQuery({
     queryKey: ["ingress", "routes"],
-    queryFn: () => m3aApi.listIngressRoutes(),
+    queryFn: () => ingressApi.listRoutes(),
   });
 
   const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
@@ -162,7 +162,7 @@ export function IngressPage() {
   }, [statusQuery.data?.settings, settingsDirty]);
 
   const updateSettingsMutation = useMutation({
-    mutationFn: (body: IngressSettings) => m3aApi.updateIngressSettings(body),
+    mutationFn: (body: IngressSettings) => ingressApi.updateSettings(body),
     onSuccess: () => {
       setSettingsDirty(false);
       setSettingsError("");
@@ -221,7 +221,7 @@ export function IngressPage() {
   };
 
   const createRouteMutation = useMutation({
-    mutationFn: (body: IngressRouteInput) => m3aApi.createIngressRoute(body),
+    mutationFn: (body: IngressRouteInput) => ingressApi.createRoute(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeCreated"));
@@ -234,7 +234,7 @@ export function IngressPage() {
 
   const updateRouteMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: IngressRouteInput }) =>
-      m3aApi.updateIngressRoute(id, body),
+      ingressApi.updateRoute(id, body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeUpdated"));
@@ -246,7 +246,7 @@ export function IngressPage() {
   });
 
   const deleteRouteMutation = useMutation({
-    mutationFn: (id: string) => m3aApi.deleteIngressRoute(id),
+    mutationFn: (id: string) => ingressApi.deleteRoute(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeDeleted"));

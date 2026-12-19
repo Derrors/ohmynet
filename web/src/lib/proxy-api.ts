@@ -1,5 +1,5 @@
 import { request as proxyRequest } from "./http-client";
-import type { ReconcileExecutionResult, WarningItem } from "./m3a-api";
+import type { ReconcileExecutionResult, WarningItem } from "./reconcile-warnings";
 
 export type ProxyMode = "off" | "full";
 export type ProxySourceKind = "subscription" | "passthrough_http" | "local_file";

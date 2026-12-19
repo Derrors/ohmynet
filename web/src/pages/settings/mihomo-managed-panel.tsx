@@ -18,16 +18,18 @@ import {
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
 import {
-  formatM3aDrift,
-  formatM3aWarning,
-  formatReconcileError,
-  m3aApi,
+  mihomoManagedApi,
   type ManagedEntryDTO,
   type ManagedEntryInput,
   type ManagedEntryKind,
   type ManagedPlanPreview,
+} from "@/lib/mihomo-managed-api";
+import {
+  formatManagedDrift,
+  formatReconcileError,
+  formatReconcileWarning,
   type WarningItem,
-} from "@/lib/m3a-api";
+} from "@/lib/reconcile-warnings";
 import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -92,18 +94,18 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const entriesQuery = useQuery({
     queryKey: ["mihomo", "managed", instance.id, "entries"],
-    queryFn: () => m3aApi.listManagedEntries(instance.id),
+    queryFn: () => mihomoManagedApi.listManagedEntries(instance.id),
   });
 
   const driftQuery = useQuery({
     queryKey: ["mihomo", "managed", instance.id, "drift"],
-    queryFn: () => m3aApi.observeManagedDrift(instance.id),
+    queryFn: () => mihomoManagedApi.observeManagedDrift(instance.id),
     retry: false,
   });
 
   const snapshotsQuery = useQuery({
     queryKey: ["mihomo", "managed", instance.id, "snapshots"],
-    queryFn: () => m3aApi.listManagedSnapshots(instance.id),
+    queryFn: () => mihomoManagedApi.listManagedSnapshots(instance.id),
   });
 
   const [entryDialogOpen, setEntryDialogOpen] = React.useState(false);
@@ -164,7 +166,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const createEntryMutation = useMutation({
     mutationFn: (body: ManagedEntryInput) =>
-      m3aApi.createManagedEntry(instance.id, body),
+      mihomoManagedApi.createManagedEntry(instance.id, body),
     onSuccess: () => {
       invalidateAll();
       toast.success(t("settings.mihomo.managed.entryCreated"));
@@ -182,7 +184,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
     }: {
       entryId: string;
       body: ManagedEntryInput;
-    }) => m3aApi.updateManagedEntry(instance.id, entryId, body),
+    }) => mihomoManagedApi.updateManagedEntry(instance.id, entryId, body),
     onSuccess: () => {
       invalidateAll();
       toast.success(t("settings.mihomo.managed.entryUpdated"));
@@ -195,7 +197,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const deleteEntryMutation = useMutation({
     mutationFn: (entryId: string) =>
-      m3aApi.deleteManagedEntry(instance.id, entryId),
+      mihomoManagedApi.deleteManagedEntry(instance.id, entryId),
     onSuccess: () => {
       invalidateAll();
       toast.success(t("settings.mihomo.managed.entryDeleted"));
@@ -207,7 +209,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
   });
 
   const previewApplyMutation = useMutation({
-    mutationFn: () => m3aApi.previewManagedApply(instance.id),
+    mutationFn: () => mihomoManagedApi.previewManagedApply(instance.id),
     onSuccess: (data) => {
       setPreviewError("");
       setPreview(data);
@@ -221,7 +223,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const previewRollbackMutation = useMutation({
     mutationFn: (snapId: string) =>
-      m3aApi.previewManagedRollback(instance.id, snapId),
+      mihomoManagedApi.previewManagedRollback(instance.id, snapId),
     onSuccess: (data) => {
       setPreviewError("");
       setPreview(data);
@@ -234,7 +236,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
 
   const applyPlanMutation = useMutation({
     mutationFn: (planId: string) =>
-      m3aApi.applyManagedPlan(instance.id, planId),
+      mihomoManagedApi.applyManagedPlan(instance.id, planId),
     onSuccess: (res) => {
       const stepWarnings: Array<WarningItem | string> = (res.steps ?? []).flatMap(
         (s) => [...(s.warning_codes ?? []), ...(s.warnings ?? [])],
@@ -386,7 +388,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
           </div>
           <ul className="list-disc pl-4 space-y-0.5">
             {lastApplyWarnings.map((w, idx) => (
-              <li key={idx}>{formatM3aWarning(t, w)}</li>
+              <li key={idx}>{formatReconcileWarning(t, w)}</li>
             ))}
           </ul>
         </div>
@@ -431,7 +433,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
               </div>
               <ul className="space-y-1 pl-5 list-disc">
                 {drift.drifts.map((d, idx) => {
-                  const detail = formatM3aDrift(t, d);
+                  const detail = formatManagedDrift(t, d);
                   return (
                     <li key={`${d.type}-${d.section}-${d.value}-${idx}`}>
                       <Badge
@@ -453,7 +455,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
           {drift.warnings && drift.warnings.length > 0 && (
             <div className="rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
               {drift.warnings.map((w, idx) => (
-                <div key={idx}>• {formatM3aWarning(t, w)}</div>
+                <div key={idx}>• {formatReconcileWarning(t, w)}</div>
               ))}
             </div>
           )}
@@ -797,7 +799,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
                   </div>
                   <ul className="list-disc pl-5 space-y-0.5">
                     {preview.warnings.map((w, idx) => (
-                      <li key={idx}>{formatM3aWarning(t, w)}</li>
+                      <li key={idx}>{formatReconcileWarning(t, w)}</li>
                     ))}
                   </ul>
                 </div>

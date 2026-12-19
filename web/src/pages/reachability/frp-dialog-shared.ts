@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
 import { APIError } from "@/lib/api";
 import { formatApiError } from "@/lib/format-api-error";
-import { formatM3aWarning } from "@/lib/m3a-api";
+import { formatReconcileWarning } from "@/lib/reconcile-warnings";
 import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
 import type {
   FRPTunnelManualAction,
@@ -194,7 +194,7 @@ export function extractTunnelManualActions(
     if (target && rollbackErrsByTarget.has(target)) {
       codedActionByTarget.set(
         target,
-        formatM3aWarning(t, { code: ma.code, params: ma.params }),
+        formatReconcileWarning(t, { code: ma.code, params: ma.params }),
       );
     }
   }
@@ -231,7 +231,7 @@ export function extractTunnelManualActions(
       if (target && consumedCodedTargets.has(target)) {
         continue;
       }
-      pushReason(formatM3aWarning(t, { code: ma.code, params: ma.params }));
+      pushReason(formatReconcileWarning(t, { code: ma.code, params: ma.params }));
     } else if (ma.reason) {
       pushReason(ma.reason);
     }
