@@ -14,6 +14,7 @@ import {
   type RecordDraft,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn } from "@/lib/utils";
 import type { DDNSTab } from "./ddns-helpers";
 import {
@@ -111,7 +112,7 @@ export function DDNSPage() {
         );
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
     } finally {
       setValidatingProvID(null);
     }
@@ -126,8 +127,7 @@ export function DDNSPage() {
       setDeletingRec(null);
       setPendingPreview(preview);
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   const handlePreviewDraft = (
@@ -189,7 +189,7 @@ export function DDNSPage() {
           setManualActions(err.data.manual_actions as ManualAction[]);
         }
       }
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
     },
   });
 
@@ -200,8 +200,7 @@ export function DDNSPage() {
       toast.success(t("ddns.records.toggledToast"));
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   const handleSyncRecord = async (id: string) => {
@@ -222,7 +221,7 @@ export function DDNSPage() {
       }
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "ddns" }));
       void queryClient.invalidateQueries({ queryKey: ["ddns", "records"] });
     } finally {
       setSyncingRecID(null);

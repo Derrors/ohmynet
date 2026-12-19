@@ -7,8 +7,8 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   tunnelApi,
   type FRPServerDTO,
@@ -101,9 +101,7 @@ export function ExportTomlDialog({
           </div>
         ) : exportQuery.error ? (
           <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {exportQuery.error instanceof APIError
-              ? exportQuery.error.message
-              : String(exportQuery.error)}
+            {formatApiError(t, exportQuery.error, { domain: "tunnel" })}
           </div>
         ) : (
           <pre className="rounded-lg border border-border bg-muted/40 p-3 text-xs font-mono overflow-x-auto max-h-[50vh] whitespace-pre-wrap break-all">

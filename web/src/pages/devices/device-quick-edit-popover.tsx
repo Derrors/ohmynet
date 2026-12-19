@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Loader2, Pencil, Radio, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
 import type { DeviceDTO, DeviceUpdateInput } from "@/lib/traffic-types";
@@ -78,7 +78,7 @@ export function DeviceNameQuickEditCell({
       setOpen(false);
     },
     onError: (err) => {
-      setErrorMsg(err instanceof APIError ? err.message : String(err));
+      setErrorMsg(formatApiError(t, err));
     },
   });
 

@@ -7,6 +7,7 @@ import {
   listConsoleProviders,
   refreshConsoleProvider,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -63,8 +64,8 @@ export function ProxyConsoleProvidersPanel({
         }),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -81,8 +82,8 @@ export function ProxyConsoleProvidersPanel({
         t("proxy.console.providers.healthCheckSuccess", { name: res.name }),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -119,9 +120,7 @@ export function ProxyConsoleProvidersPanel({
           </div>
         ) : providersQuery.error ? (
           <div className="py-8 text-center text-sm text-destructive">
-            {providersQuery.error instanceof Error
-              ? providersQuery.error.message
-              : String(providersQuery.error)}
+            {formatApiError(t, providersQuery.error)}
           </div>
         ) : (providersQuery.data ?? []).length === 0 ? (
           <div className="py-10 text-center text-sm text-muted-foreground">

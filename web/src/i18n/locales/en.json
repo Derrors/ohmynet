@@ -9,6 +9,45 @@
     "logout": "Sign out",
     "loggedOut": "Signed out"
   },
+  "apiErrors": {
+    "networkError": "Network request failed. Check your connection to the control plane and try again.",
+    "unexpected": "Operation failed. Please try again later.",
+    "status": {
+      "badRequest": "Invalid request parameters. Please check your input and try again.",
+      "unauthorized": "Authentication expired. Please sign in again.",
+      "forbidden": "Permission denied. Administrator access is required.",
+      "notFound": "The requested resource was not found or has been deleted.",
+      "conflict": "Conflict with current resource state. Refresh and try again.",
+      "payloadTooLarge": "Request payload is too large.",
+      "unprocessable": "Validation failed. Please review the form fields and try again.",
+      "rateLimited": "Too many requests. Please try again later.",
+      "rateLimitedWithRetry": "Too many requests. Please retry in {{seconds}} seconds.",
+      "badGateway": "Upstream service request failed. Check connectivity and try again.",
+      "serviceUnavailable": "Service is temporarily unavailable. Please try again later.",
+      "gatewayTimeout": "Upstream service timed out. Please try again later.",
+      "serverError": "Internal server error. Please try again later or check server logs.",
+      "requestFailed": "Request failed (HTTP {{status}})."
+    },
+    "codes": {
+      "invalidCredentials": "Invalid email or password.",
+      "invalidSetupToken": "Invalid or expired setup token.",
+      "faviconProviderMismatch": "Favicon provider setting has changed. Refresh and try again.",
+      "ownerConflict": "Resource is currently managed by another module (ownership conflict).",
+      "ownedByReadonly": "This resource is managed read-only and cannot be edited directly.",
+      "planAlreadyUsed": "This plan has already been applied. Generate a new preview.",
+      "localDrifted": "Local state changed after preview. Please preview again.",
+      "remoteDrifted": "Remote state changed after preview. Please preview again.",
+      "agentDialTimeout": "Timed out connecting to remote agent. Check the URL and network connectivity.",
+      "unreachable": "Target service or remote agent is unreachable.",
+      "scopeMismatch": "Selected secret kind does not match this module.",
+      "decryptFailed": "Failed to decrypt secret. Check the secret vault status.",
+      "forbiddenCategory": "Current token is not permitted to access this category.",
+      "invalidJson": "Request payload is not valid JSON.",
+      "inUseWithCount": "This resource is still referenced by {{count}} item(s) and cannot be deleted.",
+      "missingMmdbFiles": "Missing required local MMDB database files: {{files}}",
+      "overwriteRequired": "Existing remote DNS records require overwrite confirmation to proceed."
+    }
+  },
   "nav": {
     "overview": "Overview",
     "traffic": "Traffic",

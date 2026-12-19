@@ -26,6 +26,7 @@ import {
   type SourceDTO,
   type SourceInput,
 } from "@/lib/proxy-api";
+import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
 import { useProxyContext } from "./proxy-context";
 import {
@@ -217,7 +218,7 @@ export function ProxySourcesPage() {
               unknown
             >;
           } catch {
-            throw new Error(t("proxy.sources.invalidHeadersJson"));
+            throw new LocalizedClientError(t("proxy.sources.invalidHeadersJson"));
           }
         }
       }
@@ -239,7 +240,7 @@ export function ProxySourcesPage() {
               unknown
             >;
           } catch {
-            throw new Error(t("proxy.sources.invalidOverrideJson"));
+            throw new LocalizedClientError(t("proxy.sources.invalidOverrideJson"));
           }
         } else {
           payload.override = {};
@@ -254,7 +255,7 @@ export function ProxySourcesPage() {
               unknown
             >;
           } catch {
-            throw new Error(t("proxy.sources.invalidRawOptionsJson"));
+            throw new LocalizedClientError(t("proxy.sources.invalidRawOptionsJson"));
           }
         } else {
           payload.raw_options = {};
@@ -278,8 +279,8 @@ export function ProxySourcesPage() {
         editing ? t("proxy.sources.updated") : t("proxy.sources.created"),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -290,8 +291,8 @@ export function ProxySourcesPage() {
       invalidate();
       toast.success(t("proxy.sources.deleted"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -321,9 +322,9 @@ export function ProxySourcesPage() {
         );
       }
     },
-    onError: (err: Error) => {
+    onError: (err: unknown) => {
       setRefreshingId(null);
-      toast.error(err.message);
+      toast.error(formatApiError(t, err));
     },
   });
 

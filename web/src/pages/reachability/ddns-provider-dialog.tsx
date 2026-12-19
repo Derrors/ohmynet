@@ -8,6 +8,7 @@ import {
   type DNSProviderDTO,
   type SecretMetadata,
 } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -80,8 +81,7 @@ export function DDNSProviderDialog({
       onOpenChange(false);
       void queryClient.invalidateQueries({ queryKey: ["ddns"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   return (

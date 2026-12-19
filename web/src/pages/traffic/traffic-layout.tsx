@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/select";
 import { TimeRangePicker } from "@/components/common/time-range-picker";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
 import {
@@ -267,9 +268,9 @@ export function TrafficLayout() {
       summary: summaryQuery.data ?? null,
       countryData,
       summaryError: summaryQuery.isError
-        ? summaryQuery.error instanceof Error
-          ? summaryQuery.error.message
-          : t("traffic.stats.loadErrorTitle")
+        ? formatApiError(t, summaryQuery.error, {
+            fallbackMessage: t("traffic.stats.loadErrorTitle"),
+          })
         : null,
       isLoading:
         instancesQuery.isLoading ||

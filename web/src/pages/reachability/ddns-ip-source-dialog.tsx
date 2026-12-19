@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { api, type IPSourceDTO } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -116,8 +117,7 @@ export function DDNSIPSourceDialog({
       onOpenChange(false);
       void queryClient.invalidateQueries({ queryKey: ["ddns"] });
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : String(err)),
+    onError: (err) => toast.error(formatApiError(t, err, { domain: "ddns" })),
   });
 
   return (

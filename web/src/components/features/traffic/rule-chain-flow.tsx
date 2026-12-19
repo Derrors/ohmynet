@@ -48,6 +48,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/components/providers/theme-provider";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
+import { formatApiError } from "@/lib/format-api-error";
 import { trafficApi } from "@/lib/traffic-api";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
@@ -1011,7 +1012,7 @@ function UnifiedRuleChainFlowInner({
   const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
   const [data, setData] = useState<AllChainFlowData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [showAll, setShowAll] = useState(false);
   const [activePolicyOnly, setActivePolicyOnly] = useState(false);
@@ -1187,10 +1188,10 @@ function UnifiedRuleChainFlowInner({
         );
         if (cancelled || requestId !== requestIdRef.current) return;
         commitChainFlowData(result);
-      } catch {
+      } catch (err) {
         if (cancelled || requestId !== requestIdRef.current) return;
         if (!hasLoadedRef.current) {
-          setError("Failed to load chain flows");
+          setError(err);
         }
       } finally {
         if (
@@ -1618,7 +1619,9 @@ function UnifiedRuleChainFlowInner({
         <CardContent className="py-8">
           <div className="flex flex-col items-center justify-center gap-3">
             <span className="text-sm text-muted-foreground">
-              {t("traffic.rules.chainFlowError")}
+              {formatApiError(t, error, {
+                fallbackMessage: t("traffic.rules.chainFlowError"),
+              })}
             </span>
             <Button
               variant="outline"

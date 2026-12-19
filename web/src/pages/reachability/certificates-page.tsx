@@ -18,8 +18,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   formatM3aWarning,
   m3aApi,
@@ -236,7 +237,7 @@ export function CertificatesPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -256,7 +257,7 @@ export function CertificatesPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -278,7 +279,7 @@ export function CertificatesPage() {
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -293,7 +294,7 @@ export function CertificatesPage() {
       setPreview(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -303,7 +304,7 @@ export function CertificatesPage() {
       const data = await m3aApi.previewCertificateIssue(certId);
       setPreview(data);
     } catch (err) {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     } finally {
       setPreviewingId(null);
     }
@@ -318,7 +319,7 @@ export function CertificatesPage() {
       toast.success(t("certificates.renewedToast"));
       syncOperationWarnings(collectStepWarningCodes(res));
     } catch (err) {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     } finally {
       setRenewingId(null);
     }

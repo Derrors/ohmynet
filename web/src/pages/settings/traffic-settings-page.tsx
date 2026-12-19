@@ -15,8 +15,9 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { trafficApi } from "@/lib/traffic-api";
 import {
   FAVICON_CONFIG_QUERY_KEY,
@@ -206,7 +207,7 @@ export function TrafficSettingsPage() {
       }
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setSaveError(msg);
       toast.error(msg);
     },
@@ -220,7 +221,7 @@ export function TrafficSettingsPage() {
       toast.success(t("settings.traffic.downloadSuccess"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

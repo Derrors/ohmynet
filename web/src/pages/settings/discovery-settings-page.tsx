@@ -15,8 +15,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
-import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   deviceApi,
   type DiscoverySettingsDTO,
@@ -125,7 +125,7 @@ export function DiscoverySettingsPage() {
       toast.success(t("portMappingSettings.savedToast"));
     },
     onError: (err) => {
-      setPmError(err instanceof APIError ? err.message : String(err));
+      setPmError(formatApiError(t, err));
     },
   });
 
@@ -148,7 +148,7 @@ export function DiscoverySettingsPage() {
       );
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setPmError(msg);
       toast.error(msg);
     },
@@ -175,7 +175,7 @@ export function DiscoverySettingsPage() {
       toast.success(t("discoverySettings.savedToast"));
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -200,7 +200,7 @@ export function DiscoverySettingsPage() {
       }
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

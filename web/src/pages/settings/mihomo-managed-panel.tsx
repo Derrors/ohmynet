@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   formatM3aDrift,
   formatM3aWarning,
@@ -171,7 +171,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       setEntryDialogOpen(false);
     },
     onError: (err) => {
-      setEntryFormError(err instanceof APIError ? err.message : String(err));
+      setEntryFormError(formatApiError(t, err));
     },
   });
 
@@ -189,7 +189,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       setEntryDialogOpen(false);
     },
     onError: (err) => {
-      setEntryFormError(err instanceof APIError ? err.message : String(err));
+      setEntryFormError(formatApiError(t, err));
     },
   });
 
@@ -202,7 +202,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       setDeletingEntry(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -213,7 +213,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       setPreview(data);
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err, { domain: "reconcile" });
       setPreviewError(msg);
       toast.error(msg);
     },
@@ -227,7 +227,7 @@ export function MihomoManagedPanel({ instance }: MihomoManagedPanelProps) {
       setPreview(data);
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err, { domain: "reconcile" });
       toast.error(msg);
     },
   });

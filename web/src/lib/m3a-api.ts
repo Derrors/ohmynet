@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
 import { APIError, request as m3aRequest } from "./http-client";
+import { formatApiError } from "./format-api-error";
 
 // ---------- Shared Structured Warnings ----------
 
@@ -76,10 +77,10 @@ export function formatReconcileError(
         manualActions,
       };
     }
-    return { summary: err.message, manualActions };
+    return { summary: formatApiError(t, err, { domain: "reconcile" }), manualActions };
   }
   return {
-    summary: err instanceof Error ? err.message : String(err),
+    summary: formatApiError(t, err, { domain: "reconcile" }),
     manualActions,
   };
 }

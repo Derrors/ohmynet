@@ -13,6 +13,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { deviceApi, type TopologyNodeDTO } from "@/lib/device-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -181,7 +182,7 @@ export function DeviceTopologyPage() {
         <Card>
           <CardContent className="py-8 flex items-center gap-2 text-sm text-destructive">
             <AlertTriangle className="w-4 h-4" />
-            <span>{String(topoQuery.error)}</span>
+            <span>{formatApiError(t, topoQuery.error)}</span>
           </CardContent>
         </Card>
       ) : topo ? (

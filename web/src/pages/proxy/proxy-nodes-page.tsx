@@ -26,6 +26,7 @@ import {
   type ManualNodeDTO,
   type ProxyNodeMap,
 } from "@/lib/proxy-api";
+import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -172,11 +173,11 @@ export function ProxyNodesPage() {
         }
         parsed = raw as ProxyNodeMap;
       } catch {
-        throw new Error(t("proxy.nodes.invalidDefinitionJson"));
+        throw new LocalizedClientError(t("proxy.nodes.invalidDefinitionJson"));
       }
       const cleanName = nodeName.trim() || String(parsed.name ?? "").trim();
       if (!cleanName) {
-        throw new Error(t("proxy.nodes.nameRequired"));
+        throw new LocalizedClientError(t("proxy.nodes.nameRequired"));
       }
       parsed.name = cleanName;
       const input = {
@@ -198,8 +199,8 @@ export function ProxyNodesPage() {
         editing ? t("proxy.nodes.updated") : t("proxy.nodes.created"),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -210,8 +211,8 @@ export function ProxyNodesPage() {
       invalidate();
       toast.success(t("proxy.nodes.deleted"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 

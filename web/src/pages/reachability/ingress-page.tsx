@@ -17,8 +17,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   m3aApi,
   type IngressAccessMode,
@@ -173,7 +174,7 @@ export function IngressPage() {
       toast.success(t("ingress.settingsSaved"));
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setSettingsError(msg);
       toast.error(msg);
     },
@@ -231,7 +232,7 @@ export function IngressPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -244,7 +245,7 @@ export function IngressPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -256,7 +257,7 @@ export function IngressPage() {
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

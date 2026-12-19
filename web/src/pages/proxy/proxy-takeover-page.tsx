@@ -30,6 +30,7 @@ import {
   type ConfigSnapshotSummary,
   type PreviewResponse,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { formatM3aWarning, type WarningItem } from "@/lib/m3a-api";
 import { MIHOMO_INSTANCES_QUERY_KEY } from "@/lib/mihomo-queries";
 import { formatTimestamp } from "@/lib/utils";
@@ -122,8 +123,8 @@ export function ProxyTakeoverPage() {
         toast.warning(t("proxy.takeover.importRoundTripMismatch"));
       }
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -138,8 +139,8 @@ export function ProxyTakeoverPage() {
           : t("proxy.takeover.modeSwitchedOff"),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -150,8 +151,8 @@ export function ProxyTakeoverPage() {
       invalidateAll();
       toast.success(t("proxy.takeover.settingsSaved"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -162,8 +163,8 @@ export function ProxyTakeoverPage() {
       setPreview(res);
       toast.success(t("proxy.takeover.previewGenerated"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -181,8 +182,8 @@ export function ProxyTakeoverPage() {
       setFullFileConfirmed(false);
       toast.success(t("proxy.takeover.rollbackPreviewGenerated"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -208,8 +209,8 @@ export function ProxyTakeoverPage() {
         toast.success(t("proxy.takeover.applySuccess"));
       }
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err, { domain: "reconcile" }));
       refetchStatus();
     },
   });

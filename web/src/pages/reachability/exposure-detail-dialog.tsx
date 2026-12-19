@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   exposureApi,
   type ComponentHealth,
@@ -198,7 +199,7 @@ export function ExposureDetailDialog({
       toast.success(t("exposure.toasts.healthRefreshed"));
     },
     onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -216,7 +217,7 @@ export function ExposureDetailDialog({
         queryKey: ["exposure", "detail", exposureId],
       });
       void queryClient.invalidateQueries({ queryKey: ["exposure", "list"] });
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -236,7 +237,7 @@ export function ExposureDetailDialog({
       setPreview(res);
     } catch (err) {
       if (pollGenRef.current !== gen) return;
-      setPlanError(err instanceof Error ? err.message : String(err));
+      setPlanError(formatApiError(t, err));
     } finally {
       if (pollGenRef.current === gen) {
         setPreviewingAction(null);
@@ -283,7 +284,7 @@ export function ExposureDetailDialog({
         } catch (err) {
           if (pollGenRef.current !== gen) return;
           setApplying(false);
-          setPlanError(err instanceof Error ? err.message : String(err));
+          setPlanError(formatApiError(t, err));
         }
       };
       void tick();
@@ -328,7 +329,7 @@ export function ExposureDetailDialog({
           setOverwriteRequired(data.overwrite_records ?? []);
         }
       }
-      setPlanError(err instanceof Error ? err.message : String(err));
+      setPlanError(formatApiError(t, err));
     }
   };
 
@@ -811,9 +812,9 @@ export function ExposureDetailDialog({
                 >
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span className="break-words">
-                    {inboundError instanceof Error && inboundError.message
-                      ? inboundError.message
-                      : t("exposure.inbound.loadError")}
+                    {formatApiError(t, inboundError, {
+                      fallbackMessage: t("exposure.inbound.loadError"),
+                    })}
                   </span>
                 </div>
               ) : inboundStats &&

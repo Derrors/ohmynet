@@ -699,7 +699,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<TrafficInboundPage />);
     await waitFor(() => {
-      expect(screen.getByTestId("inbound-error-banner")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("inbound-error-banner");
+      expect(banner).toHaveTextContent("加载入站流量失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
 
     // 3) Error state + retention=3d disabling 7d on ExposuresPage & ExposureDetailDialog
@@ -721,7 +723,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<ExposuresPage />, "/reachability/exposures");
     await waitFor(() => {
-      expect(screen.getByTestId("exposure-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("exposure-inbound-error");
+      expect(banner).toHaveTextContent("加载入站流量统计失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.getByTestId("exposure-inbound-exp1")).toHaveTextContent("加载失败");
 
@@ -737,7 +741,9 @@ describe("Inbound Traffic UI", () => {
       "/reachability/exposures",
     );
     await waitFor(() => {
-      expect(screen.getByTestId("exposure-detail-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("exposure-detail-inbound-error");
+      expect(banner).toHaveTextContent("加载入站流量统计失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.queryByText("该时间窗口内暂无入站流量统计。")).not.toBeInTheDocument();
 
@@ -827,7 +833,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<FRPPage />, "/reachability/frp");
     await waitFor(() => {
-      expect(screen.getByTestId("frp-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("frp-inbound-error");
+      expect(banner).toHaveTextContent("加载隧道入站流量失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent("加载失败");
 

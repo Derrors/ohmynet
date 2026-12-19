@@ -36,6 +36,7 @@ import {
   type LinkTargetStatus,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -340,7 +341,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -365,7 +366,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -376,7 +377,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -392,7 +393,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -427,7 +428,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -439,7 +440,7 @@ export function LinkDiagnosticsPage() {
       invalidateLink();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

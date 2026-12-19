@@ -8,6 +8,7 @@ import {
   type ConsoleLogEntry,
   type ConsoleLogLevel,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -63,7 +64,7 @@ export function ProxyConsoleLogsPanel({
     "disconnected" | "connecting" | "connected" | "error"
   >("disconnected");
   const [logErrorState, setLogErrorState] = useState<
-    { kind: "ws" } | { kind: "custom"; message: string } | null
+    { kind: "ws" } | { kind: "api"; error: unknown } | null
   >(null);
   const [logReconnectKey, setLogReconnectKey] = useState(0);
 
@@ -209,10 +210,7 @@ export function ProxyConsoleLogsPanel({
       .catch((err: unknown) => {
         if (cancelled || generation !== generationRef.current) return;
         setLogStatus("error");
-        setLogErrorState({
-          kind: "custom",
-          message: err instanceof Error ? err.message : String(err),
-        });
+        setLogErrorState({ kind: "api", error: err });
       });
 
     return () => {
@@ -259,7 +257,7 @@ export function ProxyConsoleLogsPanel({
       ? ""
       : logErrorState.kind === "ws"
         ? t("proxy.console.logs.wsError")
-        : logErrorState.message;
+        : formatApiError(t, logErrorState.error);
 
   return (
     <Card>

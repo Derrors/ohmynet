@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { m3aApi } from "@/lib/m3a-api";
 import { tunnelApi } from "@/lib/tunnel-api";
 import {
@@ -294,7 +295,7 @@ export function ExposureWizardDialog({
       setInlineSvcPort("8080");
       toast.success(t("services.toasts.created"));
     } catch (err) {
-      setWizardError(err instanceof Error ? err.message : String(err));
+      setWizardError(formatApiError(t, err));
     } finally {
       setCreatingSvc(false);
     }
@@ -377,13 +378,13 @@ export function ExposureWizardDialog({
         if (typeof data.reason_code === "string" && data.reason_code) {
           setWizardError(
             t(`exposure.portForwardReasons.${data.reason_code}`, {
-              defaultValue: err.message,
+              defaultValue: formatApiError(t, err),
             }),
           );
           return;
         }
       }
-      setWizardError(err instanceof Error ? err.message : String(err));
+      setWizardError(formatApiError(t, err));
     } finally {
       setPreviewLoading(false);
     }
@@ -424,7 +425,7 @@ export function ExposureWizardDialog({
         } catch (err) {
           if (pollGenRef.current !== gen) return;
           setApplying(false);
-          setWizardError(err instanceof Error ? err.message : String(err));
+          setWizardError(formatApiError(t, err));
         }
       };
       void tick();
@@ -469,7 +470,7 @@ export function ExposureWizardDialog({
           setOverwriteRequired(data.overwrite_records ?? []);
         }
       }
-      setWizardError(err instanceof Error ? err.message : String(err));
+      setWizardError(formatApiError(t, err));
     }
   };
 

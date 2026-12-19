@@ -29,6 +29,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { formatApiError } from "@/lib/format-api-error";
 import { isInboundWindowAllowed, trafficApi } from "@/lib/traffic-api";
 import type {
   InboundGranularity,
@@ -52,12 +53,6 @@ function totalBytesIn(m?: InboundRouteMetrics): number {
 function totalBytesOut(m?: InboundRouteMetrics): number {
   if (!m) return 0;
   return (m.bytes_out || 0) + (m.ws_bytes_out || 0);
-}
-
-function formatQueryError(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === "string" && err) return err;
-  return fallback;
 }
 
 function StatusBadges({ metrics }: { metrics?: InboundRouteMetrics }) {
@@ -135,6 +130,8 @@ function ErrorNotice({
 
 export function TrafficInboundPage() {
   const { t } = useTranslation();
+  const formatQueryError = (err: unknown, fallback: string) =>
+    formatApiError(t, err, { fallbackMessage: fallback });
   const queryClient = useQueryClient();
   const [windowPreset, setWindowPreset] = useState<InboundWindowPreset>("24h");
   const [activeTab, setActiveTab] = useState<"exposures" | "tunnels">(

@@ -15,9 +15,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   ALL_MCP_CATEGORIES,
   isPlaintextHttpDisallowedByCLI,
@@ -160,7 +161,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.createSuccess"));
     },
     onError: (err) => {
-      setCreateError(err instanceof APIError ? err.message : String(err));
+      setCreateError(formatApiError(t, err));
     },
   });
 
@@ -176,7 +177,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.updateSuccess"));
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setEditError(msg);
       toast.error(msg);
     },
@@ -190,7 +191,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.revokeSuccess"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

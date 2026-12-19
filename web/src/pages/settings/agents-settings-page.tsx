@@ -14,7 +14,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import {
   agentApi,
   type AgentDTO,
@@ -22,6 +22,7 @@ import {
   type FRPSPlanPreview,
 } from "@/lib/agent-api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -115,7 +116,7 @@ export function AgentsSettingsPage() {
       invalidateAgents();
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
       invalidateAgents();
     },
   });
@@ -128,7 +129,7 @@ export function AgentsSettingsPage() {
       invalidateAgents();
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
     },
   });
 
@@ -140,7 +141,7 @@ export function AgentsSettingsPage() {
       invalidateAgents();
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
       invalidateAgents();
     },
   });
@@ -151,7 +152,7 @@ export function AgentsSettingsPage() {
       setActivePreview(preview);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
     },
   });
 
@@ -162,7 +163,7 @@ export function AgentsSettingsPage() {
       setActivePreview(preview);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
     },
   });
 
@@ -180,7 +181,7 @@ export function AgentsSettingsPage() {
       invalidateAgents();
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err, { domain: "agent" }));
       invalidateAgents();
     },
   });

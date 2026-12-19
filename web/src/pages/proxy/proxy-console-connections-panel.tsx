@@ -16,6 +16,7 @@ import {
   getConsoleConnections,
   type ConsoleConnectionItem,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatBytes, formatTimestamp } from "@/lib/utils";
 import {
   AlertDialog,
@@ -111,8 +112,8 @@ export function ProxyConsoleConnectionsPanel({
       });
       toast.success(t("proxy.console.connections.closedOne"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -127,8 +128,8 @@ export function ProxyConsoleConnectionsPanel({
         t("proxy.console.connections.closedAll", { count: res.previous_count }),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -345,9 +346,7 @@ export function ProxyConsoleConnectionsPanel({
             </div>
           ) : connectionsQuery.error ? (
             <div className="py-8 text-center text-sm text-destructive">
-              {connectionsQuery.error instanceof Error
-                ? connectionsQuery.error.message
-                : String(connectionsQuery.error)}
+              {formatApiError(t, connectionsQuery.error)}
             </div>
           ) : totalFiltered === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">

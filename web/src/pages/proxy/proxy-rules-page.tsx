@@ -31,6 +31,7 @@ import {
   type RuleProviderDTO,
   type RuleValidationResult,
 } from "@/lib/proxy-api";
+import { formatApiError, LocalizedClientError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -143,7 +144,7 @@ export function ProxyRulesPage() {
   const validateMut = useMutation({
     mutationFn: (raw: string) => validateProxyRule(raw),
     onSuccess: (res) => setValidation(res),
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const saveRuleMut = useMutation({
@@ -167,7 +168,7 @@ export function ProxyRulesPage() {
         editingRule ? t("proxy.rules.updated") : t("proxy.rules.created"),
       );
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const toggleRuleMut = useMutation({
@@ -179,7 +180,7 @@ export function ProxyRulesPage() {
         order: rule.order,
       }),
     onSuccess: () => invalidate(),
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const deleteRuleMut = useMutation({
@@ -189,7 +190,7 @@ export function ProxyRulesPage() {
       invalidate();
       toast.success(t("proxy.rules.deleted"));
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const reorderMut = useMutation({
@@ -198,7 +199,7 @@ export function ProxyRulesPage() {
       invalidate();
       toast.success(t("proxy.rules.reordered"));
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const saveRPMut = useMutation({
@@ -208,7 +209,7 @@ export function ProxyRulesPage() {
         try {
           def = JSON.parse(rpDefText) as Record<string, unknown>;
         } catch {
-          throw new Error(t("proxy.rules.invalidProviderJson"));
+          throw new LocalizedClientError(t("proxy.rules.invalidProviderJson"));
         }
       }
       const payload = {
@@ -231,7 +232,7 @@ export function ProxyRulesPage() {
           : t("proxy.rules.providerCreated"),
       );
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const deleteRPMut = useMutation({
@@ -241,7 +242,7 @@ export function ProxyRulesPage() {
       invalidate();
       toast.success(t("proxy.rules.providerDeleted"));
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: unknown) => toast.error(formatApiError(t, err)),
   });
 
   const moveRule = (fromIdx: number, toIdx: number) => {

@@ -13,6 +13,7 @@ import {
   Save,
   Terminal,
 } from "lucide-react";
+import { formatApiError } from "@/lib/format-api-error";
 import { getConsoleProxies, updateProxyInstanceSettings } from "@/lib/proxy-api";
 import { useProxyContext } from "./proxy-context";
 import { ProxyConsoleGroupsPanel } from "./proxy-console-groups-panel";
@@ -75,8 +76,8 @@ export function ProxyConsolePage() {
       });
       toast.success(t("proxy.console.speedtestUrlSaved"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AlertTriangle, Info, Loader2 } from "lucide-react";
 import { api, type NetdiagSettings } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -60,7 +61,7 @@ export function DiagnosticsSettingsTab({
       void queryClient.invalidateQueries({ queryKey: ["netdiag", "settings"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

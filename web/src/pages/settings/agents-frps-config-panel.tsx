@@ -3,8 +3,9 @@ import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Loader2, Save, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
-import { APIError, type SecretMetadata } from "@/lib/api";
+import { type SecretMetadata } from "@/lib/api";
 import { agentApi, type AgentDTO, type FRPSConfig } from "@/lib/agent-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -120,7 +121,7 @@ export function AgentsFRPSConfigPanel({
       onChanged();
     },
     onError: (err) => {
-      setCfgError(err instanceof APIError ? err.message : String(err));
+      setCfgError(formatApiError(t, err, { domain: "agent" }));
     },
   });
 

@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -65,11 +65,7 @@ export function SetupPage() {
       toast.success(t("auth.setupSuccess"));
       navigate("/", { replace: true });
     } catch (err) {
-      if (err instanceof APIError) {
-        setError(err.message);
-      } else {
-        setError(String(err));
-      }
+      setError(formatApiError(t, err, { domain: "auth" }));
     } finally {
       setSubmitting(false);
     }

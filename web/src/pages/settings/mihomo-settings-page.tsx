@@ -19,8 +19,9 @@ import {
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { trafficApi } from "@/lib/traffic-api";
 import {
   MIHOMO_INSTANCES_QUERY_KEY,
@@ -213,7 +214,7 @@ export function MihomoSettingsPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -235,7 +236,7 @@ export function MihomoSettingsPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -258,7 +259,7 @@ export function MihomoSettingsPage() {
       setDeleteStep(1);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -282,7 +283,7 @@ export function MihomoSettingsPage() {
         );
       }
     } catch (err) {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setTestResults((prev) => ({
         ...prev,
         [inst.id]: { ok: false, latency_ms: 0, error: msg },

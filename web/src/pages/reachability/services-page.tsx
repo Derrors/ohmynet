@@ -12,8 +12,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   exposureApi,
   type ServiceDTO,
@@ -154,8 +154,7 @@ export function ServicesPage() {
       setDialogOpen(false);
     },
     onError: (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFormError(msg);
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -167,11 +166,7 @@ export function ServicesPage() {
       setDeleteTarget(null);
     },
     onError: (err: unknown) => {
-      if (err instanceof APIError && err.status === 409) {
-        toast.error(err.message);
-      } else {
-        toast.error(err instanceof Error ? err.message : String(err));
-      }
+      toast.error(formatApiError(t, err));
       setDeleteTarget(null);
     },
   });

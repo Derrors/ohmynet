@@ -10,6 +10,7 @@ import {
   type ConsoleProxiesResponse,
   type ConsoleProxyItem,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -89,8 +90,8 @@ export function ProxyConsoleGroupsPanel({
         }),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -110,7 +111,7 @@ export function ProxyConsoleGroupsPanel({
         );
       } catch (err: unknown) {
         setLocalDelays((prev) => ({ ...prev, [name]: 0 }));
-        toast.error(err instanceof Error ? err.message : String(err));
+        toast.error(formatApiError(t, err));
       } finally {
         setTestingNode((prev) => (prev === name ? null : prev));
       }
@@ -136,7 +137,7 @@ export function ProxyConsoleGroupsPanel({
           }),
         );
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : String(err));
+        toast.error(formatApiError(t, err));
       } finally {
         setTestingGroup((prev) => (prev === groupName ? null : prev));
       }
@@ -198,7 +199,7 @@ export function ProxyConsoleGroupsPanel({
       ) : error ? (
         <Card>
           <CardContent className="py-8 text-center text-sm text-destructive">
-            {error instanceof Error ? error.message : String(error)}
+            {formatApiError(t, error)}
           </CardContent>
         </Card>
       ) : filteredGroups.length === 0 ? (

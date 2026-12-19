@@ -29,6 +29,7 @@ import { toast } from "sonner";
 import { api, APIError } from "@/lib/api";
 import { agentApi } from "@/lib/agent-api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { formatM3aWarning } from "@/lib/m3a-api";
 import { OwnedByBadge } from "@/components/reachability/owned-by-badge";
 import { planOpBadgeClass } from "@/components/reachability/plan-op-badge";
@@ -1157,10 +1158,9 @@ export function FRPPage() {
                   >
                     <AlertTriangle className="w-4 h-4 shrink-0" />
                     <span className="break-words">
-                      {inboundTunnelsQuery.error instanceof Error &&
-                      inboundTunnelsQuery.error.message
-                        ? inboundTunnelsQuery.error.message
-                        : t("tunnel.inbound.loadError")}
+                      {formatApiError(t, inboundTunnelsQuery.error, {
+                        fallbackMessage: t("tunnel.inbound.loadError"),
+                      })}
                     </span>
                   </div>
                 )}

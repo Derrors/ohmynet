@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Activity, History, Loader2, Play, Settings2 } from "lucide-react";
 import { api, APIError, type NetdiagReportRecord } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -59,7 +60,7 @@ export function DiagnosticsPage() {
       if (err instanceof APIError && err.status === 429 && err.retryAfter) {
         setCooldownSec(err.retryAfter);
       }
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

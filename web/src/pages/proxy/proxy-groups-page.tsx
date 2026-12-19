@@ -26,6 +26,7 @@ import {
   type GroupInput,
   type ProxyGroupType,
 } from "@/lib/proxy-api";
+import { formatApiError } from "@/lib/format-api-error";
 import { useProxyContext } from "./proxy-context";
 import {
   AlertDialog,
@@ -204,8 +205,8 @@ export function ProxyGroupsPage() {
         editing ? t("proxy.groups.updated") : t("proxy.groups.created"),
       );
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -216,8 +217,8 @@ export function ProxyGroupsPage() {
       invalidate();
       toast.success(t("proxy.groups.deleted"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -227,8 +228,8 @@ export function ProxyGroupsPage() {
       invalidate();
       toast.success(t("proxy.groups.reordered"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -242,8 +243,8 @@ export function ProxyGroupsPage() {
     onSuccess: (res) => {
       setPreviewedMembers(res);
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 

@@ -13,7 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   agentApi,
   inboundApi,
@@ -161,7 +161,7 @@ export function InboundReachabilitySection({
       void queryClient.invalidateQueries({ queryKey: ["netdiag"] });
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 

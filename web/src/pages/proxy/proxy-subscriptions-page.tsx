@@ -35,6 +35,7 @@ import {
   type DeviceSubscriptionPreviewResponse,
 } from "@/lib/proxy-api";
 import { copyToClipboard } from "@/lib/clipboard";
+import { formatApiError } from "@/lib/format-api-error";
 import { useManagedDevices } from "@/lib/use-devices";
 import { formatTimestamp } from "@/lib/utils";
 import { QrCodeSvg } from "@/components/common/qr-code-svg";
@@ -249,8 +250,8 @@ export function ProxySubscriptionsPage() {
       setRevealed({ name: res.name, token: res.token, isRotated: false });
       toast.success(t("proxy.subscriptions.createdToast"));
     },
-    onError: (err: Error) => {
-      setFormError(err.message);
+    onError: (err: unknown) => {
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -267,8 +268,8 @@ export function ProxySubscriptionsPage() {
       invalidateSubs();
       toast.success(t("proxy.subscriptions.updatedToast"));
     },
-    onError: (err: Error) => {
-      setFormError(err.message);
+    onError: (err: unknown) => {
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -295,8 +296,8 @@ export function ProxySubscriptionsPage() {
       invalidateSubs();
       toast.success(t("proxy.subscriptions.updatedToast"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -309,8 +310,8 @@ export function ProxySubscriptionsPage() {
       setRevealed({ name: res.name, token: res.token, isRotated: true });
       toast.success(t("proxy.subscriptions.rotatedToast"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -321,8 +322,8 @@ export function ProxySubscriptionsPage() {
       invalidateSubs();
       toast.success(t("proxy.subscriptions.deletedToast"));
     },
-    onError: (err: Error) => {
-      toast.error(err.message);
+    onError: (err: unknown) => {
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -343,8 +344,8 @@ export function ProxySubscriptionsPage() {
     onSuccess: (res) => {
       setPreviewData(res);
     },
-    onError: (err: Error) => {
-      setPreviewError(err.message);
+    onError: (err: unknown) => {
+      setPreviewError(formatApiError(t, err));
     },
   });
 
@@ -474,9 +475,7 @@ export function ProxySubscriptionsPage() {
             </div>
           ) : subsQuery.error ? (
             <div className="py-8 text-center text-sm text-destructive">
-              {subsQuery.error instanceof Error
-                ? subsQuery.error.message
-                : String(subsQuery.error)}
+              {formatApiError(t, subsQuery.error)}
             </div>
           ) : items.length === 0 ? (
             <div className="py-12 text-center space-y-2">

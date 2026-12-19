@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
 import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { formatM3aWarning } from "@/lib/m3a-api";
 import type { ReconcileManualAction } from "@/components/reachability/plan-preview-dialog";
 import type {
@@ -110,7 +111,10 @@ export function formatTunnelAPIError(
       return t("tunnel.errors.planExpired");
     }
   }
-  return err instanceof Error ? err.message : String(err);
+  return formatApiError(t, err, {
+    domain: "tunnel",
+    tunnelContext: options?.context,
+  });
 }
 
 /**

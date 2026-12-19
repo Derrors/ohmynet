@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import { useAuth } from "@/lib/auth";
 import { deviceApi } from "@/lib/device-api";
 import { listDeviceLinkedSubscriptions } from "@/lib/proxy-api";
@@ -293,7 +293,7 @@ export function DevicesPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -313,7 +313,7 @@ export function DevicesPage() {
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -327,7 +327,7 @@ export function DevicesPage() {
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -340,7 +340,7 @@ export function DevicesPage() {
       toast.success(t("devicesPage.pending.confirmedToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -361,7 +361,7 @@ export function DevicesPage() {
       setMergeTargetId("");
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -380,7 +380,7 @@ export function DevicesPage() {
       setIgnoreNote("");
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -393,7 +393,7 @@ export function DevicesPage() {
       toast.success(t("devicesPage.ignored.removedToast"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
@@ -673,7 +673,7 @@ export function DevicesPage() {
               </div>
             ) : error ? (
               <div className="py-8 text-center text-sm text-destructive">
-                {error instanceof Error ? error.message : String(error)}
+                {formatApiError(t, error)}
               </div>
             ) : filteredDevices.length === 0 ? (
               <div className="py-12 text-center space-y-2">

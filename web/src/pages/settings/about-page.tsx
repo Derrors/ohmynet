@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, type UpdateStatus } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   Card,
   CardContent,
@@ -84,7 +85,11 @@ export function AboutPage() {
         <CardContent className="py-8 flex items-center gap-3 text-destructive">
           <AlertTriangle className="w-5 h-5 shrink-0" />
           <span className="text-sm" data-testid="about-load-error">
-            {error instanceof Error ? error.message : t("settings.about.loadError")}
+            {error
+              ? formatApiError(t, error, {
+                  fallbackMessage: t("settings.about.loadError"),
+                })
+              : t("settings.about.loadError")}
           </span>
         </CardContent>
       </Card>
