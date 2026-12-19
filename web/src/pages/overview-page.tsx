@@ -20,10 +20,16 @@ import { api, getSystemDNSStatus } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { exposureApi } from "@/lib/exposure-api";
 import { m3aApi } from "@/lib/m3a-api";
-import { mihomoInstancesQueryOptions } from "@/lib/mihomo-queries";
-import { getPresetTimeRange, trafficApi } from "@/lib/traffic-api";
+import {
+  getSavedTrafficInstanceId,
+  mihomoInstancesQueryOptions,
+  selectDefaultMihomoInstance,
+} from "@/lib/mihomo-queries";
+import { trafficApi } from "@/lib/traffic-api";
 import { tunnelApi } from "@/lib/tunnel-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
+import { useManagedDevices } from "@/lib/use-devices";
+import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
+import { getSummaryQueryKey } from "@/lib/stats-query-keys";
 import type { DeviceDTO } from "@/lib/traffic-types";
 import {
   formatBytes,
@@ -96,11 +102,8 @@ export function OverviewPage() {
     retry: false,
   });
 
-  const devicesQuery = useQuery({
-    queryKey: MANAGED_DEVICES_QUERY_KEY,
-    queryFn: () => trafficApi.listManagedDevices(),
+  const devicesQuery = useManagedDevices({
     enabled: canQueryAuth,
-    staleTime: 30_000,
     retry: false,
   });
 
@@ -116,21 +119,25 @@ export function OverviewPage() {
     [instancesQuery.data?.items],
   );
 
+  const savedInstanceId = useMemo(() => getSavedTrafficInstanceId(), []);
   const primaryInstance = useMemo(
-    () =>
-      instances.find((inst) => inst.enabled && inst.collect_traffic) ??
-      instances.find((inst) => inst.enabled) ??
-      instances[0] ??
-      null,
-    [instances],
+    () => selectDefaultMihomoInstance(instances, savedInstanceId) ?? null,
+    [instances, savedInstanceId],
   );
 
-  const summaryRange = useMemo(() => getPresetTimeRange("24h"), []);
+  const { stableRange: stableSummaryRange } = useRollingTimeRange({
+    initialPreset: "24h",
+    autoRefresh: canQueryAuth,
+  });
 
   const trafficSummaryQuery = useQuery({
-    queryKey: ["overview", "traffic-summary", primaryInstance?.id ?? null],
-    queryFn: () => trafficApi.getSummary(primaryInstance!.id, summaryRange),
-    enabled: canQueryAuth && Boolean(primaryInstance?.id),
+    queryKey: getSummaryQueryKey(primaryInstance?.id, stableSummaryRange),
+    queryFn: () =>
+      trafficApi.getSummary(primaryInstance!.id, stableSummaryRange),
+    enabled:
+      canQueryAuth &&
+      Boolean(primaryInstance?.id) &&
+      Boolean(stableSummaryRange),
     staleTime: 30_000,
     retry: false,
   });

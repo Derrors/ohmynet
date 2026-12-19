@@ -34,7 +34,7 @@ import { UnifiedRuleChainFlow } from "./rule-chain-flow";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useSharedTrafficWsSubscription } from "@/pages/traffic/traffic-context";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getRuleDomainsQueryKey,
   getRuleIPsQueryKey,
@@ -239,6 +239,9 @@ export function InteractiveRuleStats({
   const handleRuleDetailMessage = useCallback(
     (stats: StatsSummary) => {
       if (!selectedRule || stats.ruleDetailName !== selectedRule) return;
+      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+        return;
+      }
       if (stats.ruleDomains) {
         queryClient.setQueryData(
           getRuleDomainsQueryKey(
@@ -263,7 +266,7 @@ export function InteractiveRuleStats({
     [selectedRule, activeInstanceId, stableTimeRange, queryClient],
   );
   const wsDetailStatus = useSharedTrafficWsSubscription(
-    "rule-details",
+    "ruleDetails",
     wsDetailEnabled,
     {
       includeRuleDetails: wsDetailEnabled,
@@ -271,6 +274,10 @@ export function InteractiveRuleStats({
       ruleDetailLimit: 5000,
     },
     handleRuleDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: stableTimeRange,
+    },
   );
 
   const domainsQuery = useQuery({

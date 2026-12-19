@@ -49,7 +49,7 @@ import { Button } from "@/components/ui/button";
 import { useTheme } from "@/components/providers/theme-provider";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
-import { useSharedTrafficWsSubscription } from "@/pages/traffic/traffic-context";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   encodeActiveLinkKey,
@@ -1080,17 +1080,24 @@ function UnifiedRuleChainFlowInner({
   const handleChainFlowMessage = useCallback(
     (stats: StatsSummary) => {
       if (!stats.ruleChainFlowAll) return;
+      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+        return;
+      }
       commitChainFlowData(stats.ruleChainFlowAll);
     },
-    [commitChainFlowData],
+    [activeInstanceId, commitChainFlowData],
   );
   const wsStatus = useSharedTrafficWsSubscription(
-    "rule-chain-flow",
+    "ruleChainFlow",
     wsEnabled,
     {
       includeRuleChainFlow: wsEnabled,
     },
     handleChainFlowMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: stableRange,
+    },
   );
 
   const useHttpFallback = !wsEnabled || wsStatus !== "connected";

@@ -37,7 +37,7 @@ import { IPStatsTable } from "./ip-stats-table";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getProxiesQueryKey,
   getProxyDomainsQueryKey,
@@ -61,7 +61,6 @@ interface InteractiveProxyStatsProps {
   deviceIPMap?: ReadonlyMap<string, DeviceDTO>;
 }
 
-const PROXY_DETAIL_WS_MIN_PUSH_MS = 3_000;
 const PROXY_BAR_MARGIN = { left: 0, right: 70, top: 5, bottom: 5 };
 const PROXY_Y_TICK = { fontSize: 11 };
 const PROXY_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
@@ -191,42 +190,49 @@ export function InteractiveProxyStats({
 
   const wsDetailEnabled =
     autoRefresh && !!activeInstanceId && !!selectedProxy;
-  const { status: wsDetailStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: stableTimeRange,
-    minPushIntervalMs: PROXY_DETAIL_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeProxyDetails: wsDetailEnabled,
-    proxyChain: selectedProxy ?? undefined,
-    proxyDetailLimit: 5000,
-    enabled: wsDetailEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (!selectedProxy || stats.proxyDetailChain !== selectedProxy) return;
-        if (stats.proxyDomains) {
-          queryClient.setQueryData(
-            getProxyDomainsQueryKey(
-              selectedProxy,
-              activeInstanceId,
-              stableTimeRange,
-            ),
-            stats.proxyDomains,
-          );
-        }
-        if (stats.proxyIPs) {
-          queryClient.setQueryData(
-            getProxyIPsQueryKey(
-              selectedProxy,
-              activeInstanceId,
-              stableTimeRange,
-            ),
-            stats.proxyIPs,
-          );
-        }
-      },
-      [selectedProxy, activeInstanceId, stableTimeRange, queryClient],
-    ),
-  });
+  const handleProxyDetailMessage = useCallback(
+    (stats: StatsSummary) => {
+      if (!selectedProxy || stats.proxyDetailChain !== selectedProxy) return;
+      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+        return;
+      }
+      if (stats.proxyDomains) {
+        queryClient.setQueryData(
+          getProxyDomainsQueryKey(
+            selectedProxy,
+            activeInstanceId,
+            stableTimeRange,
+          ),
+          stats.proxyDomains,
+        );
+      }
+      if (stats.proxyIPs) {
+        queryClient.setQueryData(
+          getProxyIPsQueryKey(
+            selectedProxy,
+            activeInstanceId,
+            stableTimeRange,
+          ),
+          stats.proxyIPs,
+        );
+      }
+    },
+    [selectedProxy, activeInstanceId, stableTimeRange, queryClient],
+  );
+  const wsDetailStatus = useSharedTrafficWsSubscription(
+    "proxyDetails",
+    wsDetailEnabled,
+    {
+      includeProxyDetails: wsDetailEnabled,
+      proxyChain: selectedProxy ?? undefined,
+      proxyDetailLimit: 5000,
+    },
+    handleProxyDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: stableTimeRange,
+    },
+  );
 
   const domainsQuery = useQuery({
     queryKey: getProxyDomainsQueryKey(

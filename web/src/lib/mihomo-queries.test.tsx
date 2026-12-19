@@ -11,7 +11,7 @@ import type { MihomoInstanceDTO } from "@/lib/traffic-types";
 import { ProxyLayout } from "@/pages/proxy/proxy-layout";
 import { useProxyContext } from "@/pages/proxy/proxy-context";
 import { TrafficLayout } from "@/pages/traffic/traffic-layout";
-import { useTrafficContext } from "@/pages/traffic/traffic-context";
+import { useTrafficContext } from "@/lib/traffic-context";
 import { MIHOMO_INSTANCES_QUERY_KEY } from "./mihomo-queries";
 
 const SAMPLE_INSTANCES: MihomoInstanceDTO[] = [

@@ -97,6 +97,7 @@ export interface UseTrafficWebSocketOptions {
   domainsPageSortBy?: string;
   domainsPageSortOrder?: "asc" | "desc";
   domainsPageSearch?: string;
+  domainsPageOwnService?: boolean;
   includeIPsPage?: boolean;
   ipsPageOffset?: number;
   ipsPageLimit?: number;
@@ -121,7 +122,24 @@ function sameInstant(a?: string, b?: string): boolean {
   return new Date(a).getTime() === new Date(b).getTime();
 }
 
-function isOtherRange(message: WSServerMessage, range?: TimeRange): boolean {
+function isOtherInstance(
+  message: Pick<WSServerMessage, "instance" | "data">,
+  instance?: string,
+): boolean {
+  if (!instance) return false;
+  if (message.instance && message.instance !== instance) {
+    return true;
+  }
+  if (message.data?.instance?.id && message.data.instance.id !== instance) {
+    return true;
+  }
+  return false;
+}
+
+function isOtherRange(
+  message: Pick<WSServerMessage, "start" | "end">,
+  range?: TimeRange,
+): boolean {
   if (!range || (message.start === undefined && message.end === undefined)) {
     return false;
   }
@@ -198,6 +216,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     domainsPageSortBy,
     domainsPageSortOrder,
     domainsPageSearch,
+    domainsPageOwnService,
     includeIPsPage = false,
     ipsPageOffset,
     ipsPageLimit,
@@ -251,6 +270,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       domainsPageSortBy,
       domainsPageSortOrder,
       domainsPageSearch,
+      domainsPageOwnService,
       includeIPsPage,
       ipsPageOffset,
       ipsPageLimit,
@@ -285,6 +305,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
       domainsPageSortBy,
       domainsPageSortOrder,
       domainsPageSearch,
+      domainsPageOwnService,
       includeIPsPage,
       ipsPageOffset,
       ipsPageLimit,
@@ -297,7 +318,12 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
   const wsRef = useRef<WebSocketLike | null>(null);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDeliveredAtRef = useRef<number>(0);
-  const pendingPayloadRef = useRef<StatsSummary | null>(null);
+  const pendingPayloadRef = useRef<{
+    data: StatsSummary;
+    instance?: string;
+    start?: string;
+    end?: string;
+  } | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const enabledRef = useRef<boolean>(enabled);
@@ -305,6 +331,8 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
 
   const subscribePayloadRef = useRef(subscribePayload);
   subscribePayloadRef.current = subscribePayload;
+  const instanceRef = useRef(instance);
+  instanceRef.current = instance;
   const rangeRef = useRef(range);
   rangeRef.current = range;
   const onMessageRef = useRef(onMessage);
@@ -334,17 +362,28 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     if (typeof document !== "undefined" && document.hidden) {
       return;
     }
-    const payload = pendingPayloadRef.current;
-    if (!payload) return;
+    const pending = pendingPayloadRef.current;
+    if (!pending) return;
     pendingPayloadRef.current = null;
+    if (
+      isOtherInstance(pending, instanceRef.current) ||
+      isOtherRange(pending, rangeRef.current)
+    ) {
+      return;
+    }
     lastDeliveredAtRef.current = Date.now();
     setLastUpdatedAt(lastDeliveredAtRef.current);
-    onMessageRef.current?.(payload);
+    onMessageRef.current?.(pending.data);
   }, []);
 
   const scheduleDelivery = useCallback(
-    (payload: StatsSummary) => {
-      pendingPayloadRef.current = payload;
+    (pending: {
+      data: StatsSummary;
+      instance?: string;
+      start?: string;
+      end?: string;
+    }) => {
+      pendingPayloadRef.current = pending;
 
       // 标签页处于后台时暂停渲染，仅保留最新帧等待恢复可见时刷出
       if (typeof document !== "undefined" && document.hidden) {
@@ -385,8 +424,13 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [flushPending]);
 
-  // 订阅参数变更时，如连接已开启直接下发新 subscribe，不重建连接
+  // 订阅参数变更时，清空待刷旧帧；如连接已开启直接下发新 subscribe，不重建连接
   useEffect(() => {
+    pendingPayloadRef.current = null;
+    if (throttleTimerRef.current) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === 1 /* OPEN */) {
       try {
@@ -586,8 +630,18 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
             return;
           }
           if (msg.type === "stats" && msg.data) {
-            if (isOtherRange(msg, rangeRef.current)) return;
-            scheduleDelivery(msg.data);
+            if (
+              isOtherInstance(msg, instanceRef.current) ||
+              isOtherRange(msg, rangeRef.current)
+            ) {
+              return;
+            }
+            scheduleDelivery({
+              data: msg.data,
+              instance: msg.instance,
+              start: msg.start,
+              end: msg.end,
+            });
           }
         } catch {
           // ignore malformed frames

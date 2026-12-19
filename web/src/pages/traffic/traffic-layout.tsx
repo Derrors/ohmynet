@@ -32,29 +32,29 @@ import {
 import { TimeRangePicker } from "@/components/common/time-range-picker";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
-import { getPresetTimeRange, trafficApi } from "@/lib/traffic-api";
-import { mihomoInstancesQueryOptions } from "@/lib/mihomo-queries";
+import { trafficApi } from "@/lib/traffic-api";
+import {
+  getSavedTrafficInstanceId,
+  mihomoInstancesQueryOptions,
+  saveTrafficInstanceId,
+  selectDefaultMihomoInstance,
+} from "@/lib/mihomo-queries";
 import { useManagedDevices } from "@/lib/use-devices";
 import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
-import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   getCountriesQueryKey,
   getSummaryQueryKey,
 } from "@/lib/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/query-config";
-import type {
-  StatsSummary,
-  TimePreset,
-  TimeRange,
-} from "@/lib/traffic-types";
+import type { StatsSummary } from "@/lib/traffic-types";
 import {
+  resolveTrafficWsSubscriptions,
   TrafficContext,
   type TrafficContextValue,
   type TrafficWsSubscriptionEntry,
   type TrafficWsSubscriptionPatch,
-} from "./traffic-context";
-
-const INSTANCE_STORAGE_KEY = "ohmynet-traffic-instance";
+} from "@/lib/traffic-context";
 
 const MOBILE_TRAFFIC_TABS = [
   { id: "overview", to: "/traffic", end: true, icon: Activity },
@@ -74,19 +74,22 @@ export function TrafficLayout() {
   const location = useLocation();
   const isInboundPage = location.pathname.startsWith("/traffic/inbound");
 
-  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem(INSTANCE_STORAGE_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
-  const [timePreset, setTimePreset] = useState<TimePreset>("24h");
-  const [timeRange, setTimeRangeState] = useState<TimeRange>(() =>
-    getPresetTimeRange("24h"),
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(() =>
+    getSavedTrafficInstanceId(),
   );
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+
+  const {
+    timeRange,
+    timePreset,
+    stableRange,
+    setTimeRange: handleTimeRangeChange,
+    refreshPresetRange,
+  } = useRollingTimeRange({
+    initialPreset: "24h",
+    autoRefresh,
+  });
 
   const instancesQuery = useQuery(
     mihomoInstancesQueryOptions({
@@ -100,64 +103,55 @@ export function TrafficLayout() {
     [instancesQuery.data?.items],
   );
 
-  // 自动选择有效实例（优先已保存、否则第一个 enabled && collect_traffic、再否则第一个）
-  const activeInstance = useMemo(() => {
-    if (instances.length === 0) return undefined;
-    const saved = instances.find((i) => i.id === selectedInstanceId);
-    if (saved) return saved;
-    return (
-      instances.find((i) => i.enabled && i.collect_traffic) ?? instances[0]
-    );
-  }, [instances, selectedInstanceId]);
+  // 使用与概览页一致的默认实例选择策略：有效保存项 -> 启用且采集 -> 启用 -> 首条
+  const activeInstance = useMemo(
+    () => selectDefaultMihomoInstance(instances, selectedInstanceId),
+    [instances, selectedInstanceId],
+  );
 
   const activeInstanceId = activeInstance?.id;
 
   const setActiveInstanceId = useCallback((id: string) => {
     setSelectedInstanceId(id);
-    try {
-      window.localStorage.setItem(INSTANCE_STORAGE_KEY, id);
-    } catch {
-      // ignore
-    }
+    saveTrafficInstanceId(id);
   }, []);
 
-  const handleTimeRangeChange = useCallback(
-    (nextRange: TimeRange, nextPreset: TimePreset) => {
-      setTimeRangeState(nextRange);
-      setTimePreset(nextPreset);
-    },
-    [],
-  );
-
-  // 滚动预设窗口每分钟向前推进一次（与 neko-master 一致）
-  useEffect(() => {
-    if (!autoRefresh || timePreset === "custom") return;
-    const timer = setInterval(() => {
-      setTimeRangeState(getPresetTimeRange(timePreset));
-    }, 60_000);
-    return () => clearInterval(timer);
-  }, [autoRefresh, timePreset]);
-
-  const stableRange = useStableTimeRange(timeRange, { roundToMinute: true });
-
-  // 维护子组件复用注册表：所有流量子页共享 TrafficLayout 的单条 WebSocket 连接
+  // 维护子组件复用注册表：所有流量子页共享 TrafficLayout 的单条 WebSocket 连接，
+  // 通过确定性槽位裁定防止不相容参数覆盖或争用。
   const wsSubsRef = useRef<Map<string, TrafficWsSubscriptionEntry>>(new Map());
-  const wsMergedJsonRef = useRef<string>("{}");
-  const [wsMergedPatch, setWsMergedPatch] = useState<TrafficWsSubscriptionPatch>(
-    {},
-  );
+  const wsGrantedKeysRef = useRef<ReadonlySet<string>>(new Set());
+  const activeInstanceIdRef = useRef(activeInstanceId);
+  activeInstanceIdRef.current = activeInstanceId;
+  const stableRangeRef = useRef(stableRange);
+  stableRangeRef.current = stableRange;
+
+  const wsResolutionSigRef = useRef<string>("{}|");
+  const [wsResolution, setWsResolution] = useState<{
+    mergedPatch: TrafficWsSubscriptionPatch;
+    grantedKeys: ReadonlySet<string>;
+  }>(() => ({
+    mergedPatch: {},
+    grantedKeys: new Set(),
+  }));
 
   const syncMergedPatch = useCallback(() => {
-    const merged: TrafficWsSubscriptionPatch = {};
-    for (const entry of wsSubsRef.current.values()) {
-      Object.assign(merged, entry.patch);
-    }
-    const serialized = JSON.stringify(merged);
-    if (serialized !== wsMergedJsonRef.current) {
-      wsMergedJsonRef.current = serialized;
-      setWsMergedPatch(merged);
+    const resolved = resolveTrafficWsSubscriptions(
+      wsSubsRef.current,
+      activeInstanceIdRef.current,
+      stableRangeRef.current,
+    );
+    wsGrantedKeysRef.current = resolved.grantedKeys;
+    const serialized = `${JSON.stringify(resolved.mergedPatch)}|${Array.from(resolved.grantedKeys).sort().join(",")}`;
+    if (serialized !== wsResolutionSigRef.current) {
+      wsResolutionSigRef.current = serialized;
+      setWsResolution(resolved);
     }
   }, []);
+
+  // 当工作区实例或时间窗口变化时，重新裁定子组件是否与当前窗口相容
+  useEffect(() => {
+    syncMergedPatch();
+  }, [activeInstanceId, stableRange?.start, stableRange?.end, syncMergedPatch]);
 
   const registerWsSubscription = useCallback(
     (key: string, entry: TrafficWsSubscriptionEntry) => {
@@ -179,11 +173,14 @@ export function TrafficLayout() {
     range: stableRange,
     minPushIntervalMs: 2500,
     includeSummary: true,
-    ...wsMergedPatch,
+    ...wsResolution.mergedPatch,
     enabled: wsEnabled,
     onMessage: useCallback(
       (payload: StatsSummary) => {
         if (!activeInstanceId) return;
+        if (payload.instance?.id && payload.instance.id !== activeInstanceId) {
+          return;
+        }
         queryClient.setQueryData(
           getSummaryQueryKey(activeInstanceId, stableRange),
           payload,
@@ -194,8 +191,10 @@ export function TrafficLayout() {
             payload.countryStats,
           );
         }
-        for (const entry of wsSubsRef.current.values()) {
-          entry.onMessage?.(payload);
+        for (const [key, entry] of wsSubsRef.current.entries()) {
+          if (wsGrantedKeysRef.current.has(key)) {
+            entry.onMessage?.(payload);
+          }
         }
       },
       [activeInstanceId, stableRange, queryClient],
@@ -229,18 +228,14 @@ export function TrafficLayout() {
   const refreshNow = useCallback(() => {
     if (!activeInstanceId) return;
     setIsManualRefreshing(true);
-    const nextRange =
-      timePreset !== "custom" ? getPresetTimeRange(timePreset) : timeRange;
-    if (timePreset !== "custom") {
-      setTimeRangeState(nextRange);
-    }
+    refreshPresetRange();
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: ["stats"] }),
       queryClient.invalidateQueries({ queryKey: ["gateway"] }),
     ]).finally(() => {
       setTimeout(() => setIsManualRefreshing(false), 300);
     });
-  }, [activeInstanceId, timePreset, timeRange, queryClient]);
+  }, [activeInstanceId, refreshPresetRange, queryClient]);
 
   const backendStatus: "healthy" | "unhealthy" | "unknown" = useMemo(() => {
     if (!activeInstance) return "unknown";
@@ -261,11 +256,13 @@ export function TrafficLayout() {
       activeInstanceId,
       setActiveInstanceId,
       timeRange,
+      stableRange,
       timePreset,
       setTimeRange: handleTimeRangeChange,
       autoRefresh,
       setAutoRefresh,
       wsStatus,
+      wsGrantedKeys: wsResolution.grantedKeys,
       backendStatus,
       summary: summaryQuery.data ?? null,
       countryData,
@@ -290,10 +287,12 @@ export function TrafficLayout() {
       activeInstanceId,
       setActiveInstanceId,
       timeRange,
+      stableRange,
       timePreset,
       handleTimeRangeChange,
       autoRefresh,
       wsStatus,
+      wsResolution.grantedKeys,
       backendStatus,
       summaryQuery.data,
       summaryQuery.isError,

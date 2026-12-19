@@ -12,7 +12,7 @@ import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { getDevicesQueryKey } from "@/lib/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/query-config";
-import { useTrafficContext } from "./traffic-context";
+import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficDevicesPage() {
   const [searchParams] = useSearchParams();

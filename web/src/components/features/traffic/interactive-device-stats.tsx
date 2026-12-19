@@ -51,7 +51,7 @@ import {
 } from "@/lib/device-ip";
 import { trafficApi } from "@/lib/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getDeviceDomainsQueryKey,
   getDeviceIPsQueryKey,
@@ -78,7 +78,6 @@ interface InteractiveDeviceStatsProps {
   autoRefresh?: boolean;
 }
 
-const DEVICE_DETAIL_WS_MIN_PUSH_MS = 3_000;
 const DEVICE_BAR_MARGIN = { left: 0, right: 60, top: 5, bottom: 5 };
 const DEVICE_Y_TICK = { fontSize: 11 };
 const DEVICE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
@@ -199,47 +198,54 @@ export function InteractiveDeviceStats({
 
   const wsDetailEnabled =
     autoRefresh && !!activeInstanceId && !!selectedDeviceIP;
-  const { status: wsDetailStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: detailTimeRange,
-    minPushIntervalMs: DEVICE_DETAIL_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeDeviceDetails: wsDetailEnabled,
-    deviceSourceIP: selectedDeviceIP ?? undefined,
-    deviceDetailLimit: 5000,
-    enabled: wsDetailEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (
-          !selectedDeviceIP ||
-          stats.deviceDetailSourceIP !== selectedDeviceIP
-        ) {
-          return;
-        }
-        if (stats.deviceDomains) {
-          queryClient.setQueryData(
-            getDeviceDomainsQueryKey(
-              selectedDeviceIP,
-              activeInstanceId,
-              detailTimeRange,
-            ),
-            stats.deviceDomains,
-          );
-        }
-        if (stats.deviceIPs) {
-          queryClient.setQueryData(
-            getDeviceIPsQueryKey(
-              selectedDeviceIP,
-              activeInstanceId,
-              detailTimeRange,
-            ),
-            stats.deviceIPs,
-          );
-        }
-      },
-      [selectedDeviceIP, activeInstanceId, detailTimeRange, queryClient],
-    ),
-  });
+  const handleDeviceDetailMessage = useCallback(
+    (stats: StatsSummary) => {
+      if (
+        !selectedDeviceIP ||
+        stats.deviceDetailSourceIP !== selectedDeviceIP
+      ) {
+        return;
+      }
+      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+        return;
+      }
+      if (stats.deviceDomains) {
+        queryClient.setQueryData(
+          getDeviceDomainsQueryKey(
+            selectedDeviceIP,
+            activeInstanceId,
+            detailTimeRange,
+          ),
+          stats.deviceDomains,
+        );
+      }
+      if (stats.deviceIPs) {
+        queryClient.setQueryData(
+          getDeviceIPsQueryKey(
+            selectedDeviceIP,
+            activeInstanceId,
+            detailTimeRange,
+          ),
+          stats.deviceIPs,
+        );
+      }
+    },
+    [selectedDeviceIP, activeInstanceId, detailTimeRange, queryClient],
+  );
+  const wsDetailStatus = useSharedTrafficWsSubscription(
+    "deviceDetails",
+    wsDetailEnabled,
+    {
+      includeDeviceDetails: wsDetailEnabled,
+      deviceSourceIP: selectedDeviceIP ?? undefined,
+      deviceDetailLimit: 5000,
+    },
+    handleDeviceDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: detailTimeRange,
+    },
+  );
 
   const domainsQuery = useQuery({
     queryKey: getDeviceDomainsQueryKey(

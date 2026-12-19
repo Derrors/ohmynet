@@ -4,7 +4,7 @@
  */
 
 import { InteractiveRuleStats } from "@/components/features/traffic/interactive-rule-stats";
-import { useTrafficContext } from "./traffic-context";
+import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficRulesPage() {
   const {

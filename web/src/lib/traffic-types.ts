@@ -246,6 +246,7 @@ export interface StatsSummary {
     sortBy?: string;
     sortOrder?: "asc" | "desc";
     search?: string;
+    own_service?: boolean;
   };
   ipsPage?: { data: IPStats[]; total: number };
   ipsPageQuery?: {
