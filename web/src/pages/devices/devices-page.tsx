@@ -18,7 +18,6 @@ import {
   Search,
   Smartphone,
   Trash2,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
@@ -27,13 +26,15 @@ import { deviceApi } from "@/lib/device-api";
 import { listDeviceLinkedSubscriptions } from "@/lib/proxy-subscription-api";
 import { trafficApi } from "@/lib/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/use-devices";
-import { isValidIP, normalizeIP } from "@/lib/device-ip";
-import type {
-  DeviceDTO,
-  DeviceKind,
-  DeviceUpdateInput,
-} from "@/lib/traffic-types";
+import { normalizeIP } from "@/lib/device-ip";
+import type { DeviceDTO } from "@/lib/traffic-types";
 import { DeviceDetailDialog } from "./device-detail-dialog";
+import {
+  DeviceDeleteAlertDialog,
+  DeviceFormDialog,
+  DeviceIgnoreDialog,
+  DeviceMergeDialog,
+} from "./device-action-dialogs";
 import { DeviceNameQuickEditCell } from "./device-quick-edit-popover";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,33 +45,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -171,18 +146,7 @@ export function DevicesPage() {
   const [editing, setEditing] = React.useState<DeviceDTO | null>(null);
   const [deleting, setDeleting] = React.useState<DeviceDTO | null>(null);
   const [merging, setMerging] = React.useState<DeviceDTO | null>(null);
-  const [mergeTargetId, setMergeTargetId] = React.useState("");
   const [ignoring, setIgnoring] = React.useState<DeviceDTO | null>(null);
-  const [ignoreNote, setIgnoreNote] = React.useState("");
-
-  const [name, setName] = React.useState("");
-  const [kind, setKind] = React.useState<DeviceKind>("client");
-  const [mac, setMac] = React.useState("");
-  const [vendor, setVendor] = React.useState("");
-  const [model, setModel] = React.useState("");
-  const [ips, setIps] = React.useState<string[]>([]);
-  const [ipDraft, setIpDraft] = React.useState("");
-  const [notes, setNotes] = React.useState("");
   const [formError, setFormError] = React.useState("");
 
   const ignoredQuery = useQuery({
@@ -236,51 +200,14 @@ export function DevicesPage() {
 
   const openCreate = () => {
     setEditing(null);
-    setName("");
-    setKind("client");
-    setMac("");
-    setVendor("");
-    setModel("");
-    setIps([]);
-    setIpDraft("");
-    setNotes("");
     setFormError("");
     setDialogOpen(true);
   };
 
   const openEdit = (dev: DeviceDTO) => {
     setEditing(dev);
-    setName(dev.name);
-    setKind(dev.kind || "client");
-    setMac(dev.mac || "");
-    setVendor(dev.vendor || "");
-    setModel(dev.model || "");
-    setIps(Array.isArray(dev.ips) ? [...dev.ips] : []);
-    setIpDraft("");
-    setNotes(dev.notes || "");
     setFormError("");
     setDialogOpen(true);
-  };
-
-  const handleAddIp = () => {
-    const raw = ipDraft.trim();
-    if (!raw) return;
-    if (!isValidIP(raw)) {
-      setFormError(t("devicesPage.invalidIp"));
-      return;
-    }
-    const normalized = normalizeIP(raw);
-    if (ips.some((existing) => normalizeIP(existing) === normalized)) {
-      setFormError(t("devicesPage.duplicateIp"));
-      return;
-    }
-    setIps((prev) => [...prev, normalized]);
-    setIpDraft("");
-    setFormError("");
-  };
-
-  const handleRemoveIp = (target: string) => {
-    setIps((prev) => prev.filter((item) => item !== target));
   };
 
   const createMutation = useMutation({
@@ -358,7 +285,6 @@ export function DevicesPage() {
       });
       toast.success(t("devicesPage.pending.mergedToast"));
       setMerging(null);
-      setMergeTargetId("");
     },
     onError: (err) => {
       toast.error(formatApiError(t, err));
@@ -377,7 +303,6 @@ export function DevicesPage() {
       });
       toast.success(t("devicesPage.pending.ignoredToast"));
       setIgnoring(null);
-      setIgnoreNote("");
     },
     onError: (err) => {
       toast.error(formatApiError(t, err));
@@ -396,66 +321,6 @@ export function DevicesPage() {
       toast.error(formatApiError(t, err));
     },
   });
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setFormError(t("devicesPage.requiredName"));
-      return;
-    }
-
-    const finalIps = [...ips];
-    const pendingIp = ipDraft.trim();
-    if (pendingIp) {
-      if (!isValidIP(pendingIp)) {
-        setFormError(t("devicesPage.invalidIp"));
-        return;
-      }
-      const norm = normalizeIP(pendingIp);
-      if (!finalIps.some((existing) => normalizeIP(existing) === norm)) {
-        finalIps.push(norm);
-      }
-    }
-
-    setFormError("");
-    const trimmedVendor = vendor.trim();
-    const trimmedModel = model.trim();
-    const basePayload = {
-      name: trimmedName,
-      kind,
-      mac: mac.trim(),
-      ips: finalIps,
-      notes: notes.trim(),
-    };
-
-    if (editing) {
-      const updateBody: DeviceUpdateInput = {
-        mac: mac.trim(),
-        ips: finalIps,
-        notes: notes.trim(),
-      };
-      if (trimmedName !== (editing.name || "").trim()) {
-        updateBody.name = trimmedName;
-      }
-      if (kind !== editing.kind) {
-        updateBody.kind = kind;
-      }
-      if (trimmedVendor !== (editing.vendor || "").trim()) {
-        updateBody.vendor = trimmedVendor;
-      }
-      if (trimmedModel !== (editing.model || "").trim()) {
-        updateBody.model = trimmedModel;
-      }
-      updateMutation.mutate({ id: editing.id, body: updateBody });
-    } else {
-      createMutation.mutate({
-        ...basePayload,
-        vendor: trimmedVendor,
-        model: trimmedModel,
-      });
-    }
-  };
 
   const isSaving = createMutation.isPending || updateMutation.isPending;
 
@@ -824,12 +689,7 @@ export function DevicesPage() {
                                     variant="ghost"
                                     size="sm"
                                     className="h-8 px-2 text-xs gap-1"
-                                    onClick={() => {
-                                      setMerging(dev);
-                                      setMergeTargetId(
-                                        confirmedDevices[0]?.id ?? "",
-                                      );
-                                    }}
+                                    onClick={() => setMerging(dev)}
                                   >
                                     <GitMerge className="w-3.5 h-3.5" />
                                     {t("devicesPage.pending.merge")}
@@ -838,10 +698,7 @@ export function DevicesPage() {
                                     variant="ghost"
                                     size="sm"
                                     className="h-8 px-2 text-xs gap-1 text-destructive"
-                                    onClick={() => {
-                                      setIgnoring(dev);
-                                      setIgnoreNote("");
-                                    }}
+                                    onClick={() => setIgnoring(dev)}
                                   >
                                     <Ban className="w-3.5 h-3.5" />
                                     {t("devicesPage.pending.ignore")}
@@ -908,298 +765,40 @@ export function DevicesPage() {
         onEdit={openEdit}
       />
 
-      {/* 新建 / 编辑设备弹窗 */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <form onSubmit={handleSubmit}>
-            <DialogHeader>
-              <DialogTitle>
-                {editing
-                  ? t("devicesPage.editTitle")
-                  : t("devicesPage.createTitle")}
-              </DialogTitle>
-              <DialogDescription>
-                {t("devicesPage.description")}
-              </DialogDescription>
-            </DialogHeader>
+      <DeviceFormDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        editing={editing}
+        allowedKinds={allowedKinds}
+        isSaving={isSaving}
+        submitError={formError}
+        onClearSubmitError={() => setFormError("")}
+        onCreate={(payload) => createMutation.mutate(payload)}
+        onUpdate={(id, body) => updateMutation.mutate({ id, body })}
+      />
 
-            <div className="space-y-4 py-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="device-name">{t("devicesPage.name")}</Label>
-                <Input
-                  id="device-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={t("devicesPage.namePlaceholder")}
-                  required
-                />
-              </div>
+      <DeviceMergeDialog
+        merging={merging}
+        confirmedDevices={confirmedDevices}
+        isPending={mergeMutation.isPending}
+        onClose={() => setMerging(null)}
+        onConfirm={(sourceId, targetId) =>
+          mergeMutation.mutate({ sourceId, targetId })
+        }
+      />
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label>{t("devicesPage.kind")}</Label>
-                  <Select
-                    value={kind}
-                    onValueChange={(v) => setKind(v as DeviceKind)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {allowedKinds.map((k) => (
-                        <SelectItem key={k} value={k}>
-                          {t(`devicesPage.kinds.${k}`, { defaultValue: k })}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+      <DeviceIgnoreDialog
+        ignoring={ignoring}
+        isPending={ignoreMutation.isPending}
+        onClose={() => setIgnoring(null)}
+        onConfirm={(id, note) => ignoreMutation.mutate({ id, note })}
+      />
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="device-mac">{t("devicesPage.mac")}</Label>
-                  <Input
-                    id="device-mac"
-                    value={mac}
-                    onChange={(e) => setMac(e.target.value)}
-                    placeholder={t("devicesPage.macPlaceholder")}
-                    className="font-mono text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="device-vendor">
-                    {t("devicesPage.vendor")}
-                  </Label>
-                  <Input
-                    id="device-vendor"
-                    value={vendor}
-                    onChange={(e) => setVendor(e.target.value)}
-                    placeholder={t("devicesPage.vendorPlaceholder")}
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="device-model">
-                    {t("devicesPage.model")}
-                  </Label>
-                  <Input
-                    id="device-model"
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    placeholder={t("devicesPage.modelPlaceholder")}
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="device-ip-input">{t("devicesPage.ips")}</Label>
-                <div className="flex gap-2">
-                  <Input
-                    id="device-ip-input"
-                    value={ipDraft}
-                    onChange={(e) => setIpDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        handleAddIp();
-                      }
-                    }}
-                    placeholder={t("devicesPage.ipsPlaceholder")}
-                    className="font-mono text-sm"
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={handleAddIp}
-                  >
-                    {t("devicesPage.addIp")}
-                  </Button>
-                </div>
-                {ips.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {ips.map((ip) => (
-                      <Badge
-                        key={ip}
-                        variant="secondary"
-                        className="font-mono text-xs gap-1 pr-1"
-                      >
-                        {ip}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveIp(ip)}
-                          className="rounded-full p-0.5 hover:bg-muted-foreground/20 cursor-pointer"
-                          aria-label={`Remove ${ip}`}
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </Badge>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="device-notes">{t("devicesPage.notes")}</Label>
-                <Input
-                  id="device-notes"
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder={t("devicesPage.notesPlaceholder")}
-                />
-              </div>
-
-              {formError && (
-                <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                  {formError}
-                </div>
-              )}
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setDialogOpen(false)}
-                disabled={isSaving}
-              >
-                {t("devicesPage.cancel")}
-              </Button>
-              <Button type="submit" disabled={isSaving}>
-                {isSaving ? t("devicesPage.saving") : t("devicesPage.save")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* 合并待确认设备弹窗 */}
-      <Dialog
-        open={Boolean(merging)}
-        onOpenChange={(open) => {
-          if (!open) setMerging(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("devicesPage.pending.mergeTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("devicesPage.pending.mergeDesc", {
-                name: merging?.name ?? "",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2 py-2">
-            <Label>{t("devicesPage.pending.mergeTarget")}</Label>
-            <Select value={mergeTargetId} onValueChange={setMergeTargetId}>
-              <SelectTrigger>
-                <SelectValue
-                  placeholder={t("devicesPage.pending.mergeTargetPlaceholder")}
-                />
-              </SelectTrigger>
-              <SelectContent>
-                {confirmedDevices.map((d) => (
-                  <SelectItem key={d.id} value={d.id}>
-                    {d.name} {d.mac ? `(${d.mac})` : ""}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setMerging(null)}>
-              {t("devicesPage.cancel")}
-            </Button>
-            <Button
-              disabled={!mergeTargetId || mergeMutation.isPending}
-              onClick={() => {
-                if (merging && mergeTargetId) {
-                  mergeMutation.mutate({
-                    sourceId: merging.id,
-                    targetId: mergeTargetId,
-                  });
-                }
-              }}
-            >
-              {t("devicesPage.pending.mergeConfirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* 忽略待确认设备弹窗 */}
-      <Dialog
-        open={Boolean(ignoring)}
-        onOpenChange={(open) => {
-          if (!open) setIgnoring(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("devicesPage.pending.ignoreTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("devicesPage.pending.ignoreDesc", {
-                mac: ignoring?.mac ?? "",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2 py-2">
-            <Label htmlFor="ignore-note">{t("devicesPage.notes")}</Label>
-            <Input
-              id="ignore-note"
-              value={ignoreNote}
-              onChange={(e) => setIgnoreNote(e.target.value)}
-              placeholder={t("devicesPage.pending.ignoreNotePlaceholder")}
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setIgnoring(null)}>
-              {t("devicesPage.cancel")}
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={ignoreMutation.isPending}
-              onClick={() => {
-                if (ignoring) {
-                  ignoreMutation.mutate({
-                    id: ignoring.id,
-                    note: ignoreNote.trim(),
-                  });
-                }
-              }}
-            >
-              {t("devicesPage.pending.ignoreConfirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* 删除确认框 */}
-      <AlertDialog
-        open={Boolean(deleting)}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("devicesPage.deleteTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("devicesPage.deleteDesc", { name: deleting?.name ?? "" })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("devicesPage.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => deleting && deleteMutation.mutate(deleting.id)}
-            >
-              {t("devicesPage.deleteConfirm")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <DeviceDeleteAlertDialog
+        deleting={deleting}
+        onClose={() => setDeleting(null)}
+        onConfirm={(id) => deleteMutation.mutate(id)}
+      />
     </div>
   );
 }
