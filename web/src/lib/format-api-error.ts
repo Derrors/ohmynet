@@ -14,6 +14,7 @@ export class LocalizedClientError extends Error {
 
 interface FormatApiErrorContext {
   domain?: "auth" | "tunnel" | "ddns" | "reconcile" | "agent";
+  authAction?: "login" | "setup";
   tunnelContext?: "edit" | "snapshot_rollback";
   /** 由调用方显式传入的已翻译兜底文案（仅在无结构化码且无已知 HTTP 状态映射时使用） */
   fallbackMessage?: string;
@@ -143,7 +144,9 @@ function formatKnownCode(
       return t("apiErrors.codes.agentDialTimeout");
     case "rate_limited":
       if (context?.domain === "auth") {
-        return t("auth.rateLimited");
+        return err.retryAfter && err.retryAfter > 0
+          ? t("auth.rateLimitedWithRetry", { seconds: err.retryAfter })
+          : t("auth.rateLimited");
       }
       return err.retryAfter && err.retryAfter > 0
         ? t("apiErrors.status.rateLimitedWithRetry", {
@@ -212,6 +215,9 @@ function formatStatusFallback(
       }
       return t("apiErrors.status.unauthorized");
     case 403:
+      if (context?.domain === "auth" && context.authAction === "setup") {
+        return t("auth.setupForbidden");
+      }
       return t("apiErrors.status.forbidden");
     case 404:
       return t("apiErrors.status.notFound");
@@ -223,7 +229,9 @@ function formatStatusFallback(
       return t("apiErrors.status.unprocessable");
     case 429:
       if (context?.domain === "auth") {
-        return t("auth.rateLimited");
+        return err.retryAfter && err.retryAfter > 0
+          ? t("auth.rateLimitedWithRetry", { seconds: err.retryAfter })
+          : t("auth.rateLimited");
       }
       return err.retryAfter && err.retryAfter > 0
         ? t("apiErrors.status.rateLimitedWithRetry", {

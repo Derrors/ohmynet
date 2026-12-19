@@ -6,6 +6,7 @@ export const LOG_LEVELS = ["trace", "debug", "info", "warn", "error"] as const;
 export function formatAgentBytes(bytes: number): string {
   return formatBytes(bytes, 1, {
     padDecimals: true,
+    integerBytes: true,
     clampNegativeToZero: true,
     dropDecimalsAt: 100,
   });

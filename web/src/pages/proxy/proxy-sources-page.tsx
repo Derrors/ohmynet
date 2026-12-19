@@ -51,6 +51,7 @@ import {
 function formatQuotaBytes(bytes?: number): string {
   return formatBytes(bytes ?? 0, 2, {
     padDecimals: true,
+    integerBytes: true,
     clampNegativeToZero: true,
   });
 }

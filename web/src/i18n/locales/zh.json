@@ -130,7 +130,9 @@
     "passwordTooShort": "密码长度至少需要 8 位",
     "setupSuccess": "管理员账号已创建",
     "loginSuccess": "登录成功",
-    "rateLimited": "登录失败次数过多，请稍后再试"
+    "rateLimited": "尝试次数过多，请稍后再试",
+    "rateLimitedWithRetry": "尝试次数过多，请在 {{seconds}} 秒后再试",
+    "setupForbidden": "初始化被拒绝，请核对一次性初始化令牌，或刷新页面确认系统是否已完成初始化"
   },
   "overview": {
     "title": "概览",
@@ -2754,7 +2756,7 @@
       "allowPrivate": "允许抓取私网/环回地址（仅限隔离测试环境）",
       "filter": "包含正则 (filter)",
       "excludeFilter": "排除正则 (exclude)",
-      "excludeFilterPlaceholder": "官网|剩余流量",
+      "excludeFilterHint": "正则示例：排除名称含官网或剩余流量提示的节点",
       "namePrefix": "节点名称前缀",
       "renameRules": "节点重命名规则",
       "addRenameRule": "添加规则",
@@ -2826,9 +2828,9 @@
       "regionPresets": "地区筛选一键预设",
       "useSources": "引用订阅来源 (use)",
       "filter": "包含正则 (filter)",
-      "filterPlaceholder": "(?i)HK|Hong Kong|香港",
+      "filterHint": "正则示例：仅保留名称匹配香港节点的成员",
       "excludeFilter": "排除正则 (exclude-filter)",
-      "excludeFilterPlaceholder": "倍|过期",
+      "excludeFilterHint": "正则示例：排除含倍率或过期提示的节点",
       "previewMembersTitle": "成员筛选实时预览",
       "previewMembers": "预览匹配成员",
       "matchedCount": "共匹配 {{count}} 个节点",

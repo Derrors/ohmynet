@@ -771,4 +771,119 @@ describe("Proxy Pages", () => {
       await screen.findByText(/保存代理已部署状态失败（sqlite locked）/),
     ).toBeInTheDocument();
   });
+
+  it("keeps copyable filter regex placeholders semantically identical across zh and en while localizing hints", async () => {
+    const compileMihomoRegex = (raw: string): RegExp => {
+      if (raw.startsWith("(?i)")) {
+        return new RegExp(raw.slice(4), "i");
+      }
+      return new RegExp(raw);
+    };
+
+    const syntheticNodes = [
+      "HK-01",
+      "Hong Kong IEPL",
+      "香港 BGP",
+      "SG-01",
+      "JP-Tokyo",
+      "2x 倍率节点",
+      "套餐过期提醒",
+      "官网地址",
+      "剩余流量 20GB",
+      "expire notice",
+    ];
+
+    vi.spyOn(proxyApi, "listProxyGroups").mockResolvedValue([]);
+    vi.spyOn(proxyApi, "listProxySources").mockResolvedValue([]);
+
+    const collectGroupRegexAndHints = async (lang: "zh" | "en") => {
+      await i18n.changeLanguage(lang);
+      const { unmount } = renderProxyRoute("/proxy/groups?instance=inst-1");
+      const addLabel = lang === "zh" ? "新增代理组" : "Add Group";
+      fireEvent.click(await screen.findByRole("button", { name: addLabel }));
+      const filterInput = (await screen.findByLabelText(
+        lang === "zh" ? "包含正则 (filter)" : "Include regex (filter)",
+      )) as HTMLInputElement;
+      const excludeInput = screen.getByLabelText(
+        lang === "zh"
+          ? "排除正则 (exclude-filter)"
+          : "Exclude regex (exclude-filter)",
+      ) as HTMLInputElement;
+      const filterHint =
+        filterInput.parentElement?.querySelector("p")?.textContent ?? "";
+      const excludeHint =
+        excludeInput.parentElement?.querySelector("p")?.textContent ?? "";
+      const result = {
+        filterPlaceholder: filterInput.placeholder,
+        excludePlaceholder: excludeInput.placeholder,
+        filterHint,
+        excludeHint,
+      };
+      unmount();
+      return result;
+    };
+
+    const collectSourceRegexAndHint = async (lang: "zh" | "en") => {
+      await i18n.changeLanguage(lang);
+      const { unmount } = renderProxyRoute("/proxy/sources?instance=inst-1");
+      const addLabel = lang === "zh" ? "新增来源" : "Add Source";
+      fireEvent.click(await screen.findByRole("button", { name: addLabel }));
+      const excludeInput = (await screen.findByLabelText(
+        lang === "zh" ? "排除正则 (exclude)" : "Exclude regex",
+      )) as HTMLInputElement;
+      const excludeHint =
+        excludeInput.parentElement?.querySelector("p")?.textContent ?? "";
+      const result = {
+        excludePlaceholder: excludeInput.placeholder,
+        excludeHint,
+      };
+      unmount();
+      return result;
+    };
+
+    const zhGroup = await collectGroupRegexAndHints("zh");
+    const enGroup = await collectGroupRegexAndHints("en");
+    const zhSource = await collectSourceRegexAndHint("zh");
+    const enSource = await collectSourceRegexAndHint("en");
+
+    // 同一组合成节点名在中英文示例正则下的匹配集合完全一致
+    const zhGroupFilterMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(zhGroup.filterPlaceholder).test(n),
+    );
+    const enGroupFilterMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(enGroup.filterPlaceholder).test(n),
+    );
+    expect(zhGroupFilterMatches).toEqual([
+      "HK-01",
+      "Hong Kong IEPL",
+      "香港 BGP",
+    ]);
+    expect(enGroupFilterMatches).toEqual(zhGroupFilterMatches);
+    expect(enGroupFilterMatches).not.toContain("SG-01");
+
+    const zhGroupExcludeMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(zhGroup.excludePlaceholder).test(n),
+    );
+    const enGroupExcludeMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(enGroup.excludePlaceholder).test(n),
+    );
+    expect(zhGroupExcludeMatches).toEqual(["2x 倍率节点", "套餐过期提醒"]);
+    expect(enGroupExcludeMatches).toEqual(zhGroupExcludeMatches);
+
+    const zhSourceExcludeMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(zhSource.excludePlaceholder).test(n),
+    );
+    const enSourceExcludeMatches = syntheticNodes.filter((n) =>
+      compileMihomoRegex(enSource.excludePlaceholder).test(n),
+    );
+    expect(zhSourceExcludeMatches).toEqual(["官网地址", "剩余流量 20GB"]);
+    expect(enSourceExcludeMatches).toEqual(zhSourceExcludeMatches);
+
+    // 周边说明文本已按语言本地化
+    expect(zhGroup.filterHint).not.toBe("");
+    expect(enGroup.filterHint).not.toBe("");
+    expect(zhGroup.filterHint).not.toBe(enGroup.filterHint);
+    expect(zhGroup.excludeHint).not.toBe(enGroup.excludeHint);
+    expect(zhSource.excludeHint).not.toBe(enSource.excludeHint);
+  });
 });

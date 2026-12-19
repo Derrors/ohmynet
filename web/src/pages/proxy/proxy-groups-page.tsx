@@ -542,8 +542,11 @@ function ProxyGroupsPage() {
                   onChange={(e) =>
                     setForm((f) => ({ ...f, filter: e.target.value }))
                   }
-                  placeholder={t("proxy.groups.filterPlaceholder")}
+                  placeholder="(?i)HK|Hong Kong|香港"
                 />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("proxy.groups.filterHint")}
+                </p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="group-exclude">
@@ -555,8 +558,11 @@ function ProxyGroupsPage() {
                   onChange={(e) =>
                     setForm((f) => ({ ...f, excludeFilter: e.target.value }))
                   }
-                  placeholder={t("proxy.groups.excludeFilterPlaceholder")}
+                  placeholder="倍|过期"
                 />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("proxy.groups.excludeFilterHint")}
+                </p>
               </div>
             </div>
 

@@ -130,7 +130,9 @@
     "passwordTooShort": "Password must be at least 8 characters",
     "setupSuccess": "Administrator account created",
     "loginSuccess": "Signed in successfully",
-    "rateLimited": "Too many failed attempts. Please try again later."
+    "rateLimited": "Too many failed attempts. Please try again later.",
+    "rateLimitedWithRetry": "Too many failed attempts. Please try again in {{seconds}} seconds.",
+    "setupForbidden": "Initialization was rejected. Check your one-time setup token or refresh the page to see if setup is already complete."
   },
   "overview": {
     "title": "Overview",
@@ -2754,7 +2756,7 @@
       "allowPrivate": "Allow private / loopback targets (isolated tests only)",
       "filter": "Include regex (filter)",
       "excludeFilter": "Exclude regex",
-      "excludeFilterPlaceholder": "website|remaining|expire",
+      "excludeFilterHint": "Regex example: exclude info nodes matching website or remaining-traffic labels",
       "namePrefix": "Node name prefix",
       "renameRules": "Node rename rules",
       "addRenameRule": "Add rule",
@@ -2826,9 +2828,9 @@
       "regionPresets": "One-Click Region Presets",
       "useSources": "Use Sources",
       "filter": "Include regex (filter)",
-      "filterPlaceholder": "(?i)HK|Hong Kong|SG",
+      "filterHint": "Regex example: include only nodes matching Hong Kong labels",
       "excludeFilter": "Exclude regex (exclude-filter)",
-      "excludeFilterPlaceholder": "expire|traffic|notice",
+      "excludeFilterHint": "Regex example: exclude nodes matching multiplier or expiry labels",
       "previewMembersTitle": "Member Filter Preview",
       "previewMembers": "Preview Members",
       "matchedCount": "Matched {{count}} node(s)",

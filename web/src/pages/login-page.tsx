@@ -39,7 +39,9 @@ export function LoginPage() {
       toast.success(t("auth.loginSuccess"));
       navigate("/", { replace: true });
     } catch (err) {
-      setError(formatApiError(t, err, { domain: "auth" }));
+      setError(
+        formatApiError(t, err, { domain: "auth", authAction: "login" }),
+      );
     } finally {
       setSubmitting(false);
     }

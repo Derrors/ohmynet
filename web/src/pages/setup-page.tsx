@@ -65,7 +65,9 @@ export function SetupPage() {
       toast.success(t("auth.setupSuccess"));
       navigate("/", { replace: true });
     } catch (err) {
-      setError(formatApiError(t, err, { domain: "auth" }));
+      setError(
+        formatApiError(t, err, { domain: "auth", authAction: "setup" }),
+      );
     } finally {
       setSubmitting(false);
     }

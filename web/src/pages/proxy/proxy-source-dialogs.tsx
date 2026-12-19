@@ -470,8 +470,11 @@ export function ProxySourceFormDialog({
                         excludeFilter: e.target.value,
                       }))
                     }
-                    placeholder={t("proxy.sources.excludeFilterPlaceholder")}
+                    placeholder="官网|剩余流量"
                   />
+                  <p className="text-[11px] text-muted-foreground">
+                    {t("proxy.sources.excludeFilterHint")}
+                  </p>
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="source-prefix">

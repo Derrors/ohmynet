@@ -12,8 +12,10 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 interface FormatBytesOptions {
-  /** 是否保留固定小数位（如 1.50 GB），字节级（B）仍显示整数 */
+  /** 是否保留固定小数位（如 1.50 GB） */
   padDecimals?: boolean;
+  /** 是否在字节级（B）强制取整（适用于配额/用量展示；默认 false 以保留低速字节小数精度） */
+  integerBytes?: boolean;
   /** 是否将负数视作 0 B（适用于配额/用量展示） */
   clampNegativeToZero?: boolean;
   /** 当换算后的数值达到该阈值时省略小数位（如 100 表示 >=100 时取整） */
@@ -43,7 +45,7 @@ export function formatBytes(
   const scaled = normalizedBytes / Math.pow(k, i);
   const safeScaled = Number.isFinite(scaled) ? scaled : 0;
   const effectiveDecimals =
-    i === 0 ||
+    (i === 0 && options?.integerBytes) ||
     (options?.dropDecimalsAt !== undefined &&
       safeScaled >= options.dropDecimalsAt)
       ? 0
