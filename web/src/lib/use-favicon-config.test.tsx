@@ -1162,7 +1162,15 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     vi.useRealTimers();
 
     let nowMs = 1_760_000_000_000;
+    let monoMs = 10_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const monoSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => monoMs);
+    const advanceBoth = (deltaMs: number) => {
+      nowMs += deltaMs;
+      monoMs += deltaMs;
+    };
 
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
@@ -1302,7 +1310,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
 
     // 3. 在 60s 新鲜期与冷却窗口内，保留第一行并依次以不同 React key 挂载两个新行：
     //    新增观察者不得绕过合并按行重复发起配置 GET。
-    nowMs += 5_000;
+    advanceBoth(5_000);
     rerender(
       <QueryClientProvider client={qc}>
         <DynamicRowList
@@ -1321,7 +1329,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       );
     });
 
-    nowMs += 5_000;
+    advanceBoth(5_000);
     rerender(
       <QueryClientProvider client={qc}>
         <DynamicRowList
@@ -1365,7 +1373,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(configGetCount).toBe(1);
 
     // 4. 冷却期满（>60s）若后端仍返回 500：新挂载行最多探测 1 次并重新进入有界冷却，后续同窗新行依然不放大。
-    nowMs += 61_000;
+    advanceBoth(61_000);
     rerender(
       <QueryClientProvider client={qc}>
         <DynamicRowList
@@ -1386,7 +1394,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
         "idle",
       );
     });
-    nowMs += 5_000;
+    advanceBoth(5_000);
     rerender(
       <QueryClientProvider client={qc}>
         <DynamicRowList
@@ -1412,7 +1420,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(configGetCount).toBe(2);
 
     // 5. 冷却期满（>60s）且后端恢复返回 B：后续正常挂载行应自动触发重验并收敛全部已挂载行至 B。
-    nowMs += 61_000;
+    advanceBoth(61_000);
     configEndpointMode = "google";
     rerender(
       <QueryClientProvider client={qc}>
@@ -1443,6 +1451,7 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
 
     unmount();
     fetchSpy.mockRestore();
+    monoSpy.mockRestore();
     nowSpy.mockRestore();
   });
 
@@ -1700,5 +1709,880 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       unmount();
       fetchSpy.mockRestore();
     }
+  });
+
+  it("does not suppress ordinary stale refetch recovery after a prior conflict revalidation succeeded with unchanged provider", async () => {
+    vi.useRealTimers();
+
+    function RowObserver({ id, domain }: { id: string; domain: string }) {
+      const cfg = useFaviconConfig(true);
+      const { dataUrl } = useDomainFavicon(domain);
+      return (
+        <div>
+          <span data-testid={`prov-${id}`}>{cfg.provider}</span>
+          <span data-testid={`url-${id}`}>{dataUrl ?? "none"}</span>
+        </div>
+      );
+    }
+
+    const okBytes = "ordinary-ok-png-bytes";
+    const okDataUrl = `data:image/png;base64,${btoa(okBytes)}`;
+
+    // 同一测试对比：无历史冲突（阴性对照）与“历史 409 重验已成功确认仍为 A”（阳性对照），
+    // 二者在 61s 自然过期后遇到普通 500 再恢复时，均应在下一行挂载时立即完成 2 次普通 GET（失败 1 + 恢复 1）。
+    for (const withPriorSucceededConflict of [false, true]) {
+      clearFaviconMemoryCache();
+      let nowMs = 1_760_000_000_000;
+      let monoMs = 20_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+      const monoSpy = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => monoMs);
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+      });
+      qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+        enabled: true,
+        provider: "faviconim",
+        cache_clear_pending: false,
+      });
+
+      let configMode: "same-a" | "error-500" | "recovered-a" = "same-a";
+      let totalConfigGets = 0;
+      let ordinaryConfigGets = 0;
+      let inOrdinaryPhase = false;
+      let conflictIconCalls = 0;
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (input) => {
+          const url = String(input);
+          if (url.includes("/api/traffic/favicon/config")) {
+            totalConfigGets += 1;
+            if (inOrdinaryPhase) {
+              ordinaryConfigGets += 1;
+            }
+            if (configMode === "error-500") {
+              return new Response(
+                JSON.stringify({ error: "transient ordinary 500" }),
+                {
+                  status: 500,
+                  headers: { "Content-Type": "application/json" },
+                },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                enabled: true,
+                provider: "faviconim",
+                cache_clear_pending: false,
+              }),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            );
+          }
+          if (
+            withPriorSucceededConflict &&
+            !inOrdinaryPhase &&
+            url.includes("conflict-")
+          ) {
+            conflictIconCalls += 1;
+            return new Response(
+              JSON.stringify({
+                error: "favicon provider mismatch",
+                code: "favicon_provider_mismatch",
+                provider: "google",
+              }),
+              {
+                status: 409,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-store",
+                },
+              },
+            );
+          }
+          return new Response(okBytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "image/png",
+              "X-Favicon-Provider": "faviconim",
+              "Cache-Control": "private, max-age=86400",
+            },
+          });
+        });
+
+      const { rerender, unmount } = render(
+        <QueryClientProvider client={qc}>
+          <div>
+            <RowObserver
+              key="base"
+              id="base"
+              domain={
+                withPriorSucceededConflict
+                  ? "conflict-initial.example.com"
+                  : "healthy-initial.example.com"
+              }
+            />
+          </div>
+        </QueryClientProvider>,
+      );
+
+      if (withPriorSucceededConflict) {
+        // 历史 409 触发一次权威配置 GET，后端成功确认仍为 A（provider 未变，epoch 不递增）。
+        await vi.waitFor(() => {
+          expect(conflictIconCalls).toBe(1);
+          expect(totalConfigGets).toBe(1);
+          expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe(
+            "success",
+          );
+          expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+            "idle",
+          );
+        });
+        // 同代再次遇到 409 仍维持去重，不进入循环。
+        rerender(
+          <QueryClientProvider client={qc}>
+            <div>
+              <RowObserver
+                key="base"
+                id="base"
+                domain="conflict-initial.example.com"
+              />
+              <RowObserver
+                key="dup-conflict"
+                id="dup-conflict"
+                domain="conflict-second.example.com"
+              />
+            </div>
+          </QueryClientProvider>,
+        );
+        await vi.waitFor(() => {
+          expect(conflictIconCalls).toBe(2);
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(totalConfigGets).toBe(1);
+      } else {
+        await vi.waitFor(() => {
+          expect(screen.getByTestId("url-base").textContent).toBe(okDataUrl);
+        });
+        expect(totalConfigGets).toBe(0);
+      }
+
+      // 进入普通生命周期阶段：自然前进 61s 使缓存过期，后续图标全部有效 200（无新的 409）。
+      inOrdinaryPhase = true;
+      nowMs += 61_000;
+      monoMs += 61_000;
+      configMode = "error-500";
+
+      rerender(
+        <QueryClientProvider client={qc}>
+          <div>
+            <RowObserver
+              key="base"
+              id="base"
+              domain={
+                withPriorSucceededConflict
+                  ? "conflict-initial.example.com"
+                  : "healthy-initial.example.com"
+              }
+            />
+            <RowObserver
+              key="stale-fail"
+              id="stale-fail"
+              domain="ordinary-1.example.com"
+            />
+          </div>
+        </QueryClientProvider>,
+      );
+      await vi.waitFor(() => {
+        expect(ordinaryConfigGets).toBe(1);
+        expect(screen.getByTestId("url-stale-fail").textContent).toBe(
+          okDataUrl,
+        );
+        expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe(
+          "error",
+        );
+        expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+          "idle",
+        );
+      });
+
+      // 后端迅速恢复为 200（仅过去 1s，远小于 60s），新挂载一行应正常发起第 2 次普通 GET 并恢复 success。
+      nowMs += 1_000;
+      monoMs += 1_000;
+      configMode = "recovered-a";
+      rerender(
+        <QueryClientProvider client={qc}>
+          <div>
+            <RowObserver
+              key="base"
+              id="base"
+              domain={
+                withPriorSucceededConflict
+                  ? "conflict-initial.example.com"
+                  : "healthy-initial.example.com"
+              }
+            />
+            <RowObserver
+              key="stale-fail"
+              id="stale-fail"
+              domain="ordinary-1.example.com"
+            />
+            <RowObserver
+              key="recover"
+              id="recover"
+              domain="ordinary-2.example.com"
+            />
+          </div>
+        </QueryClientProvider>,
+      );
+      await vi.waitFor(() => {
+        expect(ordinaryConfigGets).toBe(2);
+        expect(screen.getByTestId("url-recover").textContent).toBe(okDataUrl);
+        expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe(
+          "success",
+        );
+      });
+
+      unmount();
+      fetchSpy.mockRestore();
+      monoSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("treats empty 204 and malformed favicon config responses during conflict revalidation as failures without amplifying mount refetches", async () => {
+    vi.useRealTimers();
+
+    let nowMs = 1_760_000_000_000;
+    let monoMs = 30_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const monoSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => monoMs);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+    });
+    qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const cachedABytes = "cached-a-for-204-test";
+    const cachedADataUrl = `data:image/png;base64,${btoa(cachedABytes)}`;
+    const googleBytes = "recovered-google-after-204";
+    const googleDataUrl = `data:image/png;base64,${btoa(googleBytes)}`;
+
+    let configMode: "empty-204" | "empty-200" | "malformed-json" | "google" =
+      "empty-204";
+    let configGetCount = 0;
+    const conflictIconFetches: string[] = [];
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/api/traffic/favicon/config")) {
+          configGetCount += 1;
+          if (configMode === "empty-204") {
+            return new Response(null, { status: 204 });
+          }
+          if (configMode === "empty-200") {
+            return new Response("", {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (configMode === "malformed-json") {
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              provider: "google",
+              cache_clear_pending: false,
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        if (
+          url.includes("domain=cached-204.example.com") &&
+          url.includes("provider=faviconim")
+        ) {
+          return new Response(cachedABytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "image/png",
+              "X-Favicon-Provider": "faviconim",
+              "Cache-Control": "private, max-age=86400",
+            },
+          });
+        }
+        if (url.includes("provider=faviconim")) {
+          conflictIconFetches.push(url);
+          return new Response(
+            JSON.stringify({
+              error: "favicon provider mismatch",
+              code: "favicon_provider_mismatch",
+              provider: "google",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            },
+          );
+        }
+        return new Response(googleBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "google",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+    function RowObserver({ id, domain }: { id: string; domain: string }) {
+      const cfg = useFaviconConfig(true);
+      const { dataUrl } = useDomainFavicon(domain);
+      return (
+        <div>
+          <span data-testid={`prov-${id}`}>{cfg.provider}</span>
+          <span data-testid={`url-${id}`}>{dataUrl ?? "none"}</span>
+        </div>
+      );
+    }
+
+    function DynamicRowList({
+      rows,
+    }: {
+      rows: Array<{ id: string; domain: string }>;
+    }) {
+      return (
+        <div>
+          {rows.map((r) => (
+            <RowObserver key={r.id} id={r.id} domain={r.domain} />
+          ))}
+        </div>
+      );
+    }
+
+    // 1. 预热已缓存图标。
+    const { rerender, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[{ id: "cached", domain: "cached-204.example.com" }]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("url-cached").textContent).toBe(cachedADataUrl);
+    });
+
+    // 2. 第一行收到 409，冲突重验返回空 204（httpRequest 返回 undefined）：
+    //    不得把空响应误当成功或 off，必须保留缓存 A 并计入冲突重验失败冷却。
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(conflictIconFetches.length).toBe(1);
+      expect(configGetCount).toBe(1);
+      const st = qc.getQueryState(FAVICON_CONFIG_QUERY_KEY);
+      expect(st?.status).toBe("error");
+      expect(st?.fetchStatus).toBe("idle");
+    });
+    expect(screen.getByTestId("prov-cached").textContent).toBe("faviconim");
+    expect(screen.getByTestId("url-cached").textContent).toBe(cachedADataUrl);
+
+    // 3. 冷却期内依次挂载两行不同 key 的观察者：配置 GET 必须维持 1 次而非 3 次。
+    nowMs += 5_000;
+    monoMs += 5_000;
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(conflictIconFetches.length).toBe(2);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+
+    nowMs += 5_000;
+    monoMs += 5_000;
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(conflictIconFetches.length).toBe(3);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(configGetCount).toBe(1);
+
+    // 4. 冷却期满（>60s）探针遇到空 200 同样按失败处理并重新武装冷却。
+    nowMs += 61_000;
+    monoMs += 61_000;
+    configMode = "empty-200";
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+            { id: "c4", domain: "empty-conflict-4.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(2);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+    nowMs += 5_000;
+    monoMs += 5_000;
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+            { id: "c4", domain: "empty-conflict-4.example.com" },
+            { id: "c5", domain: "empty-conflict-5.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(conflictIconFetches.length).toBe(5);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(configGetCount).toBe(2);
+
+    // 5. 冷却期满探针遇到缺少合法字段的 200 JSON 同样视为失败：保留缓存 A 不误判为 off，并重新武装冷却。
+    nowMs += 61_000;
+    monoMs += 61_000;
+    configMode = "malformed-json";
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+            { id: "c4", domain: "empty-conflict-4.example.com" },
+            { id: "c5", domain: "empty-conflict-5.example.com" },
+            { id: "c6", domain: "empty-conflict-6.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(3);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe("error");
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+    expect(screen.getByTestId("prov-cached").textContent).toBe("faviconim");
+    nowMs += 5_000;
+    monoMs += 5_000;
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+            { id: "c4", domain: "empty-conflict-4.example.com" },
+            { id: "c5", domain: "empty-conflict-5.example.com" },
+            { id: "c6", domain: "empty-conflict-6.example.com" },
+            { id: "c7", domain: "empty-conflict-7.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(conflictIconFetches.length).toBe(7);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(configGetCount).toBe(3);
+
+    // 6. 冷却期满后端恢复返回合法 google 配置：单次探针成功收敛。
+    nowMs += 61_000;
+    monoMs += 61_000;
+    configMode = "google";
+    rerender(
+      <QueryClientProvider client={qc}>
+        <DynamicRowList
+          rows={[
+            { id: "cached", domain: "cached-204.example.com" },
+            { id: "c1", domain: "empty-conflict-1.example.com" },
+            { id: "c2", domain: "empty-conflict-2.example.com" },
+            { id: "c3", domain: "empty-conflict-3.example.com" },
+            { id: "c4", domain: "empty-conflict-4.example.com" },
+            { id: "c5", domain: "empty-conflict-5.example.com" },
+            { id: "c6", domain: "empty-conflict-6.example.com" },
+            { id: "c7", domain: "empty-conflict-7.example.com" },
+            { id: "c8", domain: "empty-conflict-8.example.com" },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(4);
+      expect(screen.getByTestId("prov-cached").textContent).toBe("google");
+      expect(screen.getByTestId("url-cached").textContent).toBe(googleDataUrl);
+      expect(screen.getByTestId("url-c8").textContent).toBe(googleDataUrl);
+    });
+
+    unmount();
+    fetchSpy.mockRestore();
+    monoSpy.mockRestore();
+    nowSpy.mockRestore();
+  });
+
+  it("allows single probe after 60s monotonic elapsed even when wall clock rolls back by one hour", async () => {
+    vi.useRealTimers();
+
+    const initialWallMs = 1_760_000_000_000;
+    let wallMs = initialWallMs;
+    let monoMs = 50_000;
+    const wallSpy = vi.spyOn(Date, "now").mockImplementation(() => wallMs);
+    const monoSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => monoMs);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+    });
+    qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const googleBytes = "rollback-recovered-google";
+    const googleDataUrl = `data:image/png;base64,${btoa(googleBytes)}`;
+    let configMode: "error-500" | "google" = "error-500";
+    let configGetCount = 0;
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/api/traffic/favicon/config")) {
+          configGetCount += 1;
+          if (configMode === "error-500") {
+            return new Response(JSON.stringify({ error: "temporary 500" }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              provider: "google",
+              cache_clear_pending: false,
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        if (url.includes("provider=faviconim")) {
+          return new Response(
+            JSON.stringify({
+              error: "favicon provider mismatch",
+              code: "favicon_provider_mismatch",
+              provider: "google",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            },
+          );
+        }
+        return new Response(googleBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "google",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+    function RowObserver({ id, domain }: { id: string; domain: string }) {
+      const cfg = useFaviconConfig(true);
+      const { dataUrl } = useDomainFavicon(domain);
+      return (
+        <div>
+          <span data-testid={`prov-${id}`}>{cfg.provider}</span>
+          <span data-testid={`url-${id}`}>{dataUrl ?? "none"}</span>
+        </div>
+      );
+    }
+
+    const { rerender, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="rb1" id="rb1" domain="rollback-1.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(1);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe("error");
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+
+    // 单调时间前进 61s（超过 60s 冷却），同时墙钟向后回拨 1 小时，后端恢复为 google：
+    // 新挂载行应立即触发唯一一次探针（configGetCount 1 -> 2）并收敛所有行。
+    monoMs += 61_000;
+    wallMs = initialWallMs - 3_600_000;
+    configMode = "google";
+    rerender(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="rb1" id="rb1" domain="rollback-1.example.com" />
+          <RowObserver key="rb2" id="rb2" domain="rollback-2.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(2);
+      expect(screen.getByTestId("prov-rb1").textContent).toBe("google");
+      expect(screen.getByTestId("prov-rb2").textContent).toBe("google");
+      expect(screen.getByTestId("url-rb2").textContent).toBe(googleDataUrl);
+    });
+
+    // 收敛后再挂载一行不会多发配置 GET。
+    rerender(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="rb1" id="rb1" domain="rollback-1.example.com" />
+          <RowObserver key="rb2" id="rb2" domain="rollback-2.example.com" />
+          <RowObserver key="rb3" id="rb3" domain="rollback-3.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("url-rb3").textContent).toBe(googleDataUrl);
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(configGetCount).toBe(2);
+
+    unmount();
+    fetchSpy.mockRestore();
+    monoSpy.mockRestore();
+    wallSpy.mockRestore();
+  });
+
+  it("keeps conflict cooldown active before 60s monotonic elapsed even when wall clock jumps forward by one hour", async () => {
+    vi.useRealTimers();
+
+    const initialWallMs = 1_760_000_000_000;
+    let wallMs = initialWallMs;
+    let monoMs = 80_000;
+    const wallSpy = vi.spyOn(Date, "now").mockImplementation(() => wallMs);
+    const monoSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => monoMs);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 5 * 60_000 } },
+    });
+    qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const googleBytes = "forward-recovered-google";
+    const googleDataUrl = `data:image/png;base64,${btoa(googleBytes)}`;
+    let configMode: "error-500" | "google" = "error-500";
+    let configGetCount = 0;
+    const iconFetches: string[] = [];
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/api/traffic/favicon/config")) {
+          configGetCount += 1;
+          if (configMode === "error-500") {
+            return new Response(JSON.stringify({ error: "temporary 500" }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              provider: "google",
+              cache_clear_pending: false,
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        iconFetches.push(url);
+        if (url.includes("provider=faviconim")) {
+          return new Response(
+            JSON.stringify({
+              error: "favicon provider mismatch",
+              code: "favicon_provider_mismatch",
+              provider: "google",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            },
+          );
+        }
+        return new Response(googleBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "google",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+    function RowObserver({ id, domain }: { id: string; domain: string }) {
+      const cfg = useFaviconConfig(true);
+      const { dataUrl } = useDomainFavicon(domain);
+      return (
+        <div>
+          <span data-testid={`prov-${id}`}>{cfg.provider}</span>
+          <span data-testid={`url-${id}`}>{dataUrl ?? "none"}</span>
+        </div>
+      );
+    }
+
+    const { rerender, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="fw1" id="fw1" domain="forward-1.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(1);
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.status).toBe("error");
+      expect(qc.getQueryState(FAVICON_CONFIG_QUERY_KEY)?.fetchStatus).toBe(
+        "idle",
+      );
+    });
+
+    // 单调时间仅前进 10s（未满 60s），即使墙钟向前跳变 1 小时且后端已恢复，仍不得提前放行挂载重拉。
+    monoMs += 10_000;
+    wallMs = initialWallMs + 3_600_000;
+    configMode = "google";
+    rerender(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="fw1" id="fw1" domain="forward-1.example.com" />
+          <RowObserver key="fw2" id="fw2" domain="forward-2.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(iconFetches.length).toBe(2);
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(configGetCount).toBe(1);
+    expect(screen.getByTestId("prov-fw2").textContent).toBe("faviconim");
+
+    // 单调时间再前进 51s（累计 61s > 60s）：新挂载一行仅探测 1 次并收敛至 google。
+    monoMs += 51_000;
+    rerender(
+      <QueryClientProvider client={qc}>
+        <div>
+          <RowObserver key="fw1" id="fw1" domain="forward-1.example.com" />
+          <RowObserver key="fw2" id="fw2" domain="forward-2.example.com" />
+          <RowObserver key="fw3" id="fw3" domain="forward-3.example.com" />
+        </div>
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => {
+      expect(configGetCount).toBe(2);
+      expect(screen.getByTestId("prov-fw1").textContent).toBe("google");
+      expect(screen.getByTestId("prov-fw2").textContent).toBe("google");
+      expect(screen.getByTestId("prov-fw3").textContent).toBe("google");
+      expect(screen.getByTestId("url-fw3").textContent).toBe(googleDataUrl);
+    });
+
+    unmount();
+    fetchSpy.mockRestore();
+    monoSpy.mockRestore();
+    wallSpy.mockRestore();
   });
 });
