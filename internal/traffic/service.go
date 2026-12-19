@@ -83,6 +83,8 @@ type InstanceStatusView struct {
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
 	CapacityEvictions    int64     `json:"capacity_evictions"`
+	OverflowDegraded     bool      `json:"overflow_degraded,omitempty"`
+	OverflowBaselined    int64     `json:"overflow_baselined,omitempty"`
 	LastMessageAt        time.Time `json:"last_message_at,omitempty"`
 	LastSnapshotAt       time.Time `json:"last_snapshot_at,omitempty"`
 	LastFlushAt          time.Time `json:"last_flush_at,omitempty"`
@@ -147,8 +149,14 @@ type Service struct {
 	ws        *WSServer
 	favicon   *faviconProxy
 
-	settingsMu sync.RWMutex
-	settings   Settings
+	settingsWriteMu        sync.Mutex
+	settingsMu             sync.RWMutex
+	settings               Settings
+	settingsGen            uint64
+	startupPendingProvider string
+	startupPendingGen      uint64
+	clearMetaMu            sync.Mutex
+	saveSettingsFn         func(Settings) error
 
 	colMu      sync.Mutex
 	started    bool
@@ -158,11 +166,12 @@ type Service struct {
 	// commitStatesMu 保护按实例维度的无锁乐观提交代状态表：
 	// 写路径在 tx.Commit() 与清空 RealtimeStore 期间递增提交代为奇数（永不等待读者），
 	// 查询路径通过只读 WAL 事务 + RealtimeStore 零拷贝读锁视图校验提交代一致，彻底消除读写锁反转。
-	commitStatesMu        sync.Mutex
-	commitStates          map[string]*instanceCommitState
-	afterReadTxPinHook    func(instanceID string, attempt int)
-	afterRealtimePinHook  func(instanceID string, attempt int)
-	consistentReadRetries atomic.Int64
+	commitStatesMu           sync.Mutex
+	commitStates             map[string]*instanceCommitState
+	afterReadTxPinHook       func(instanceID string, attempt int)
+	afterRealtimePinHook     func(instanceID string, attempt int)
+	beforeSettingsUnlockHook func()
+	consistentReadRetries    atomic.Int64
 
 	// ownDomainsMu 缓存当前已启用 Exposure 的自有服务域名集合，
 	// 通过代计数器防并发失效回填旧值，并附 5 分钟兜底 TTL。
@@ -460,7 +469,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		defaultMMDBDir = filepath.Join(cfg.DataRootDir, defaultMMDBSubdir)
 	}
 
-	db, err := storage.Open(dbPath)
+	db, err := storage.OpenWithClock(dbPath, clock)
 	if err != nil {
 		return nil, fmt.Errorf("open traffic.db: %w", err)
 	}
@@ -472,6 +481,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 
 	initialSettings := loadSettingsFromApp(cfg.App, cfg.DataRootDir, logger)
 	rtStore := realtime.NewStore(180, logger)
+	rtStore.SetClock(clock)
 	w := writer.New(db, clock)
 	repo := query.NewRepository(db, clock)
 	geoSvc := geoip.NewService(geoip.ServiceOptions{
@@ -528,6 +538,27 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		if override.GoogleBase != "" {
 			favOpts.GoogleBase = override.GoogleBase
 		}
+		if override.clearRetryBase > 0 {
+			favOpts.clearRetryBase = override.clearRetryBase
+		}
+		if override.clearRetryMax > 0 {
+			favOpts.clearRetryMax = override.clearRetryMax
+		}
+		if override.afterRecoverySettledHook != nil {
+			favOpts.afterRecoverySettledHook = override.afterRecoverySettledHook
+		}
+		if override.readDirFn != nil {
+			favOpts.readDirFn = override.readDirFn
+		}
+		if override.readFileFn != nil {
+			favOpts.readFileFn = override.readFileFn
+		}
+		if override.atomicWriteFn != nil {
+			favOpts.atomicWriteFn = override.atomicWriteFn
+		}
+		if override.removeFileFn != nil {
+			favOpts.removeFileFn = override.removeFileFn
+		}
 	}
 
 	svc := &Service{
@@ -553,8 +584,59 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		retention:            retSvc,
 		favicon:              newFaviconProxy(favOpts),
 		settings:             initialSettings,
+		settingsGen:          1,
 		collectors:           make(map[string]*collector.Collector),
 		commitStates:         make(map[string]*instanceCommitState),
+	}
+	svc.favicon.confirmClearFn = svc.clearFaviconMetaIfDone
+	if cfg.FaviconOptions != nil && cfg.FaviconOptions.confirmClearWrap != nil {
+		svc.favicon.confirmClearFn = cfg.FaviconOptions.confirmClearWrap(svc.favicon.confirmClearFn)
+	}
+	svc.favicon.onRecoverySettled = svc.resumeStartupFaviconIfUnchanged
+	dbClearPending, pendingErr := db.GetFaviconClearPending(context.Background())
+	if pendingErr != nil {
+		logger.Warn("failed to load persisted favicon clear pending state; assuming clear pending conservatively", "error", pendingErr)
+		dbClearPending = true
+	}
+	if initialSettings.FaviconProvider == FaviconProviderOff {
+		_ = svc.favicon.SetProvider(FaviconProviderOff)
+		if clearErr := svc.favicon.ClearCache(); clearErr != nil {
+			logger.Warn("favicon cache clear incomplete at startup; proxy disabled and clear remains pending until filesystem recovers",
+				"error", clearErr)
+			if svc.favicon.ClearIntentPending() {
+				svc.persistFaviconClearIntent(context.Background())
+			}
+		}
+	} else {
+		if dbClearPending {
+			svc.favicon.MarkClearPending()
+		}
+		// 先在 settingsMu 写锁下安全登记启动待恢复目标与设置代次，再调用可能拉起后台恢复协程的 SetProvider：
+		// 即使后台协程在 SetProvider 返回前就完成核验/确认并触发回调，也能看到一致目标且零竞态收敛。
+		svc.settingsMu.Lock()
+		svc.startupPendingProvider = initialSettings.FaviconProvider
+		svc.startupPendingGen = svc.settingsGen
+		svc.settingsMu.Unlock()
+		if err := svc.favicon.SetProvider(initialSettings.FaviconProvider); err != nil {
+			// 启动阶段目录核验、旧清理或持久确认暂不可用时，保留已提交的管理员配置不被改写为 off，
+			// 仅将代理运行态暂时挂起并绑定当前设置代次；待后台恢复完成且期间无新的设置提交时自动恢复生效。
+			logger.Warn("favicon proxy temporarily paused at startup pending cache verification or clear confirmation",
+				"provider", initialSettings.FaviconProvider, "error", err)
+			if svc.favicon.ClearIntentPending() {
+				svc.persistFaviconClearIntent(context.Background())
+			}
+			// 若后台恢复已在 SetProvider 返回前提前收敛（ClearPending 变为 false），补做一次幂等恢复避免丢失通知。
+			if !svc.favicon.ClearPending() {
+				svc.resumeStartupFaviconIfUnchanged()
+			}
+		} else {
+			svc.settingsMu.Lock()
+			if svc.startupPendingGen == svc.settingsGen && svc.startupPendingProvider == initialSettings.FaviconProvider {
+				svc.startupPendingProvider = ""
+				svc.startupPendingGen = 0
+			}
+			svc.settingsMu.Unlock()
+		}
 	}
 	svc.ws = newWSServer(svc)
 
@@ -821,37 +903,58 @@ func (s *Service) handleInstanceAfterDelete(ctx context.Context, instanceID stri
 // Settings & Status
 // -----------------------------------------------------------------------------
 
+// faviconClearPendingLocked 报告对外可见的待清理/待核验/待持久确认或启动暂挂恢复状态（调用方须持有 s.settingsMu 读锁或写锁）。
+// 只要启动暂挂目标尚未与有效 provider 原子同步恢复，对外始终保持 pending=true，消除「提前退警为已关闭且清空」的观察窗口。
+func (s *Service) faviconClearPendingLocked() bool {
+	if s.favicon != nil && s.favicon.ClearPending() {
+		return true
+	}
+	return s.startupPendingProvider != ""
+}
+
 // GetFaviconConfig 返回只读网站图标开关视图（供已登录用户包括 viewer 查询，零出网请求）。
+// 反映代理当前实际生效状态（含启动临时挂起与待清理/待核验/待持久确认状态）。
 func (s *Service) GetFaviconConfig() FaviconConfigView {
 	s.settingsMu.RLock()
 	prov := s.settings.FaviconProvider
+	if s.favicon != nil {
+		prov = s.favicon.EffectiveProvider()
+	}
+	clearPending := s.faviconClearPendingLocked()
 	s.settingsMu.RUnlock()
 	if prov == "" {
 		prov = FaviconProviderOff
 	}
 	return FaviconConfigView{
-		Enabled:  prov != FaviconProviderOff,
-		Provider: prov,
+		Enabled:           prov != FaviconProviderOff,
+		Provider:          prov,
+		CacheClearPending: clearPending,
 	}
 }
 
 // FetchFavicon 按当前配置代理拉取指定域名的网站图标；关闭时直接返回 ErrFaviconDisabled。
+// 通过空 provider 交由 faviconProxy 在单锁内原子绑定当前生效配置与 clearGen，避免关闭竞态回写旧文件。
 func (s *Service) FetchFavicon(ctx context.Context, domain string) (*FaviconResult, error) {
-	cfg := s.GetFaviconConfig()
-	if !cfg.Enabled || s.favicon == nil {
+	return s.fetchFavicon(ctx, domain, "")
+}
+
+func (s *Service) fetchFavicon(ctx context.Context, domain, expectedProvider string) (*FaviconResult, error) {
+	if s.favicon == nil {
 		return nil, ErrFaviconDisabled
 	}
-	return s.favicon.Fetch(ctx, cfg.Provider, domain)
+	return s.favicon.FetchMatching(ctx, expectedProvider, domain)
 }
 
 // GetSettings 返回当前生效的流量与 GeoIP 配置及状态（若存在历史不安全 URL 则自动打码）。
 func (s *Service) GetSettings() SettingsResponse {
 	s.settingsMu.RLock()
 	cfg := s.settings
+	clearPending := s.faviconClearPendingLocked()
 	s.settingsMu.RUnlock()
 	return SettingsResponse{
-		Settings:    cfg.maskedForResponse(),
-		GeoIPStatus: s.geo.Status(),
+		Settings:                 cfg.maskedForResponse(),
+		GeoIPStatus:              s.geo.Status(),
+		FaviconCacheClearPending: clearPending,
 	}
 }
 
@@ -880,8 +983,96 @@ func (s *Service) FindSecretReferences(_ context.Context, secretID string) ([]st
 	return nil, nil
 }
 
+// persistFaviconClearIntent 在 clearMetaMu 串行保护下将已提交的待清理意图写入 traffic_meta。
+func (s *Service) persistFaviconClearIntent(ctx context.Context) {
+	if s.db == nil || s.favicon == nil {
+		return
+	}
+	s.clearMetaMu.Lock()
+	defer s.clearMetaMu.Unlock()
+	if !s.favicon.ClearIntentPending() {
+		return
+	}
+	if err := s.db.SetFaviconClearPending(ctx, true); err != nil {
+		s.logger.Warn("failed to persist favicon clear pending intent", "error", err)
+	}
+}
+
+// clearFaviconMetaIfDone 在 clearMetaMu 串行保护下按逻辑清理代次确认清除 traffic_meta 中的旧待清理标记：
+//   - 若期间已提交新的关闭清理意图或清理代次已推进，则跳过删除并显式返回 clearConfirmSuperseded（绝不返回成功覆写新代状态）；
+//   - 若底层写失败，返回 clearConfirmFailed 与错误，供 faviconProxy 保持 clearConfirmPending 按退避仅重试确认写；
+//   - 仅当同代持久标记成功清除时返回 clearConfirmDone。
+func (s *Service) clearFaviconMetaIfDone(ctx context.Context, expectedEpoch uint64) (clearConfirmOutcome, error) {
+	if s.db == nil || s.favicon == nil {
+		return clearConfirmDone, nil
+	}
+	s.clearMetaMu.Lock()
+	defer s.clearMetaMu.Unlock()
+	if s.favicon.ClearIntentPending() || s.favicon.ClearIntentEpoch() != expectedEpoch {
+		// 期间已提交新的关闭清理意图或代次已推进：保留 traffic_meta='1' 并显式回报已被新代取代。
+		return clearConfirmSuperseded, nil
+	}
+	if err := s.db.SetFaviconClearPending(ctx, false); err != nil {
+		return clearConfirmFailed, err
+	}
+	return clearConfirmDone, nil
+}
+
+// resumeStartupFaviconIfUnchanged 在后台目录核验、旧清理或持久确认全部收敛后，
+// 仅当启动阶段暂挂的已授权配置代次未被后续设置更新取代时，原子恢复原已授权的 favicon 服务商。
+func (s *Service) resumeStartupFaviconIfUnchanged() {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+	s.resumeStartupFaviconLocked()
+}
+
+// resumeStartupFaviconLocked 是后台回调与同步更新失败路径共享的启动暂挂收敛状态机（调用方须已持有 s.settingsWriteMu）。
+func (s *Service) resumeStartupFaviconLocked() {
+	s.colMu.Lock()
+	stopped := s.stopped
+	s.colMu.Unlock()
+	if stopped || s.favicon == nil {
+		return
+	}
+
+	s.settingsMu.RLock()
+	targetProv := s.startupPendingProvider
+	targetGen := s.startupPendingGen
+	curGen := s.settingsGen
+	curProv := s.settings.FaviconProvider
+	s.settingsMu.RUnlock()
+
+	if targetProv == "" || targetProv == FaviconProviderOff || targetGen != curGen || curProv != targetProv {
+		return
+	}
+	if err := s.favicon.EnsureClearCompleted(); err != nil {
+		return
+	}
+
+	s.settingsMu.Lock()
+	if s.startupPendingProvider == targetProv && s.startupPendingGen == s.settingsGen && s.settings.FaviconProvider == targetProv && !s.favicon.ClearPending() {
+		s.favicon.setEnabledProviderSync(targetProv)
+		s.startupPendingProvider = ""
+		s.startupPendingGen = 0
+	}
+	s.settingsMu.Unlock()
+}
+
 // UpdateSettings 校验、持久化并热应用流量与 GeoIP 设置，同时写入审计日志。
 func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in Settings) (SettingsResponse, error) {
+	return s.updateSettings(ctx, actor, sourceIP, in, true)
+}
+
+func (s *Service) updateSettings(ctx context.Context, actor, sourceIP string, in Settings, cumulativeProvided bool) (SettingsResponse, error) {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	if !cumulativeProvided {
+		s.settingsMu.RLock()
+		in.RetentionCumulativeDays = s.settings.RetentionCumulativeDays
+		s.settingsMu.RUnlock()
+	}
+
 	norm, err := normalizeAndValidateSettings(in, s.defaultMMDBDir)
 	if err != nil {
 		return SettingsResponse{}, err
@@ -900,18 +1091,62 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 		}
 	}
 
-	if s.app != nil {
+	// 重新启用网站图标代理前必须先完成任何尚未结束的旧缓存清理，避免越过失败清理重建或复用旧缓存。
+	ensuredClear := false
+	if s.favicon != nil && norm.FaviconProvider != FaviconProviderOff {
+		if err := s.favicon.EnsureClearCompleted(); err != nil {
+			return SettingsResponse{}, fmt.Errorf("%w: %w", ErrFaviconClearPending, err)
+		}
+		ensuredClear = true
+	}
+
+	// 先持久化正式设置（唯一事实源）：保存失败时直接返回错误，不写 traffic_meta、不修改内存配置与代理状态，
+	// 防止一次返回 500 的失败关闭请求在重启后留下未提交清理意图并误清有效缓存。
+	// 若上述同步 EnsureClearCompleted 刚刚消耗了启动暂挂的最后一个 pending，则在此复用同一把 settingsWriteMu
+	// 立即补做启动暂挂恢复，避免旧已授权 provider 停留在 off 且后台协程因无 pending 退出。
+	if s.saveSettingsFn != nil {
+		if err := s.saveSettingsFn(norm); err != nil {
+			if ensuredClear {
+				s.resumeStartupFaviconLocked()
+			}
+			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
+		}
+	} else if s.app != nil {
 		if err := settings.Set(s.app, SettingsKey, norm); err != nil {
+			if ensuredClear {
+				s.resumeStartupFaviconLocked()
+			}
 			return SettingsResponse{}, fmt.Errorf("save traffic settings: %w", err)
 		}
 	}
 
+	// 在同一把 settingsMu 写锁内同步推进设置代次、清除启动暂挂状态并切换内存配置与代理生效 provider/代次（零磁盘 I/O），
+	// 彻底闭合「配置已为 off 但代理仍按旧 provider 接收请求」的可见性窗口，并确保并发关闭决策绝不被启动恢复覆写。
 	s.settingsMu.Lock()
+	s.settingsGen++
+	s.startupPendingProvider = ""
+	s.startupPendingGen = 0
+	if s.favicon != nil {
+		if norm.FaviconProvider == FaviconProviderOff {
+			s.favicon.disableSyncLocked()
+		} else {
+			s.favicon.setEnabledProviderSync(norm.FaviconProvider)
+		}
+	}
 	s.settings = norm
+	if hook := s.beforeSettingsUnlockHook; hook != nil {
+		hook()
+	}
 	s.settingsMu.Unlock()
 
-	if norm.FaviconProvider == FaviconProviderOff && s.favicon != nil {
-		s.favicon.ClearCache()
+	// 仅在关闭设置已成功提交后才在独立于 favicons/ 目录的 traffic.db 中记录待清理意图并执行物理清理与持久确认；
+	// 若目录只读、I/O 异常或持久确认写失败，则保留待完成屏障并由后台退避协程自动重试收敛。
+	if s.favicon != nil && norm.FaviconProvider == FaviconProviderOff {
+		s.persistFaviconClearIntent(ctx)
+		if clearErr := s.favicon.ClearCache(); clearErr != nil {
+			s.logger.Warn("favicon cache clear or confirmation incomplete; proxy disabled and clear remains pending until recovery",
+				"error", clearErr)
+		}
 	}
 
 	s.geo.UpdateConfig(norm.toGeoIPConfig(s.defaultMMDBDir))
@@ -920,6 +1155,9 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 	s.repo.Router().SetHourlyRetentionDays(norm.RetentionHourlyDays)
 
 	if s.audit != nil {
+		s.settingsMu.RLock()
+		auditClearPending := s.faviconClearPendingLocked()
+		s.settingsMu.RUnlock()
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  actor,
 			Action: "traffic.settings.update",
@@ -927,12 +1165,14 @@ func (s *Service) UpdateSettings(ctx context.Context, actor, sourceIP string, in
 			Result: audit.ResultOK,
 			IP:     sourceIP,
 			Detail: map[string]any{
-				"retention_minute_days": norm.RetentionMinuteDays,
-				"retention_hourly_days": norm.RetentionHourlyDays,
-				"auto_cleanup":          norm.AutoCleanup,
-				"geoip_mode":            norm.GeoIPMode,
-				"geoip_auto_download":   norm.GeoIPAutoDownload,
-				"favicon_provider":      norm.FaviconProvider,
+				"retention_minute_days":       norm.RetentionMinuteDays,
+				"retention_hourly_days":       norm.RetentionHourlyDays,
+				"retention_cumulative_days":   norm.RetentionCumulativeDays,
+				"auto_cleanup":                norm.AutoCleanup,
+				"geoip_mode":                  norm.GeoIPMode,
+				"geoip_auto_download":         norm.GeoIPAutoDownload,
+				"favicon_provider":            norm.FaviconProvider,
+				"favicon_cache_clear_pending": auditClearPending,
 			},
 		})
 	}
@@ -1011,6 +1251,8 @@ func (s *Service) Status(ctx context.Context) (StatusResponse, error) {
 			v.CounterResets = cs.CounterResets
 			v.BaselinedConnections = cs.BaselinedConnections
 			v.CapacityEvictions = cs.CapacityEvictions
+			v.OverflowDegraded = cs.OverflowDegraded
+			v.OverflowBaselined = cs.OverflowBaselined
 			v.LastSnapshotAt = cs.LastSnapshotAt
 			v.LastFlushAt = cs.LastFlushAt
 			v.LastFlushError = cs.LastFlushError
@@ -1060,7 +1302,8 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 	qCtx, cancel := s.withQueryTimeout(ctx)
 	defer cancel()
 
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var (
 		sum         query.SummaryTotals
 		topDomains  []realtime.DomainStats
@@ -1098,13 +1341,12 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 		if err != nil {
 			return err
 		}
-		dbTodayUp, dbTodayDown, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End)
+		dbTodayUp, dbTodayDown, todayWin, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow)
 		if err != nil {
 			return err
 		}
 
 		if includeRT && rt != nil {
-			now := s.clock()
 			rt.WithRead(func(v *realtime.InstanceView) {
 				up, down, conns := v.SummaryDelta()
 				dbSum.TotalUpload += up
@@ -1114,7 +1356,7 @@ func (s *Service) GetSummary(ctx context.Context, inst *mihomo.InstanceDTO, tr q
 				dbTopIPs = v.MergeIPs(dbTopIPs, 10)
 				dbProxyStats = mergeProxyStatsFirstHop(v.MergeProxies(dbProxyStats))
 				dbRuleStats = v.MergeRules(dbRuleStats)
-				dUp, dDown := v.TodayDelta(now)
+				dUp, dDown := v.RangeDelta(todayWin.StartKey, todayWin.EndKey, todayWin.Hourly)
 				dbTodayUp += dUp
 				dbTodayDown += dDown
 			})
@@ -1610,19 +1852,19 @@ func (s *Service) RevokeUserIfTokenKeyChanged(userID, currentTokenKey string) in
 	return s.ws.RevokeUserIfTokenKeyChanged(userID, currentTokenKey)
 }
 
-// GetTrafficTrend 查询原始粒度流量趋势并合并实时增量。
+// GetTrafficTrend 查询原始粒度流量趋势并合并实时增量（统一参考时刻、闭区间及分钟/小时桶口径）。
 func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr query.TimeRange, minutes int) ([]realtime.TrafficTrendPoint, error) {
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var out []realtime.TrafficTrendPoint
 	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
-		base, err := txRepo.GetTrafficTrend(txCtx, instanceID, minutes, tr.Start, tr.End)
+		base, effBucket, win, err := txRepo.GetTrafficTrendAt(txCtx, instanceID, minutes, tr.Start, tr.End, refNow)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			nowMS := s.clock().UTC().UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
-				out = v.MergeTrend(base, minutes, 1, nowMS, 0)
+				out = v.MergeTrendInWindow(base, win.StartKey, win.EndKey, win.Hourly, effBucket, 0)
 			})
 			return nil
 		}
@@ -1635,7 +1877,7 @@ func (s *Service) GetTrafficTrend(ctx context.Context, instanceID string, tr que
 }
 
 // GetTrafficTrendAggregated 查询分桶聚合流量趋势；当实际分桶与请求分桶不同（如超过分钟保留期自动升档至 60m）
-// 时在每个点上标注 bucketMinutes（对照 stats.service.test.ts）。
+// 时在每个点上标注 bucketMinutes（对照 stats.service.test.ts），并以统一参考时刻对齐 SQLite 与实时窗口。
 func (s *Service) GetTrafficTrendAggregated(
 	ctx context.Context,
 	instanceID string,
@@ -1644,20 +1886,20 @@ func (s *Service) GetTrafficTrendAggregated(
 	bucketMinutes int,
 	tzOffsetMinutes int,
 ) ([]realtime.TrafficTrendPoint, error) {
-	includeRT := s.repo.Router().ShouldIncludeRealtime(tr)
+	refNow := s.clock().UTC()
+	includeRT := s.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 	var (
 		points          []realtime.TrafficTrendPoint
 		effectiveBucket int
 	)
 	if err := s.withConsistentRead(ctx, instanceID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
-		base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes)
+		base, effBucket, win, err := txRepo.GetTrafficTrendAggregatedAt(txCtx, instanceID, minutes, bucketMinutes, tr.Start, tr.End, tzOffsetMinutes, refNow)
 		if err != nil {
 			return err
 		}
 		if includeRT && rt != nil {
-			nowMS := s.clock().UTC().UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
-				base = v.MergeTrend(base, minutes, effBucket, nowMS, tzOffsetMinutes)
+				base = v.MergeTrendInWindow(base, win.StartKey, win.EndKey, win.Hourly, effBucket, tzOffsetMinutes)
 			})
 		}
 		points = base
@@ -1689,12 +1931,11 @@ func mergeProxyStatsFirstHop(rows []realtime.ProxyStats) []realtime.ProxyStats {
 			cur.TotalUpload += r.TotalUpload
 			cur.TotalDownload += r.TotalDownload
 			cur.TotalConnections += r.TotalConnections
-			if r.LastSeen > cur.LastSeen {
-				cur.LastSeen = r.LastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, r.LastSeen)
 			merged[hop] = cur
 		} else {
 			r.Chain = hop
+			r.LastSeen = normalize.CanonicalizeTimestamp(r.LastSeen)
 			merged[hop] = r
 		}
 	}

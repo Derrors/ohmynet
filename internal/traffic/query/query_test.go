@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -523,5 +524,189 @@ func TestAllTimeIPsExpandShortChainsAndNFKCRuleFlow(t *testing.T) {
 	}
 	if len(flow.Links) < 3 {
 		t.Fatalf("expected links covering both NodeUS and NodeJP paths, got %+v", flow)
+	}
+}
+
+func TestSameSecondMixedPrecisionLastSeenReadAndRealtimeMerge(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		tsWholeCanon    = "2026-12-18T12:00:03.000000000Z"
+		tsHalfCanon     = "2026-12-18T12:00:03.500000000Z"
+		tsStrippedWhole = "2026-12-18T12:00:03Z"
+	)
+
+	// 在同一个 proxy 首跳 NodeA 下分别写入整秒（.000000000Z）与半秒（.500000000Z）两行；
+	// 以及在 domain_stats / ip_stats 写入整秒行。
+	for _, stmt := range []string{
+		`INSERT INTO proxy_stats (instance_id, chain, total_upload, total_download, total_connections, last_seen) VALUES ('inst-1', 'NodeA > Group1', 10, 20, 1, '` + tsWholeCanon + `')`,
+		`INSERT INTO proxy_stats (instance_id, chain, total_upload, total_download, total_connections, last_seen) VALUES ('inst-1', 'NodeA > Group2', 30, 40, 2, '` + tsHalfCanon + `')`,
+		`INSERT INTO domain_stats (instance_id, domain, ips, total_upload, total_download, total_connections, last_seen, rules, chains) VALUES ('inst-1', 'a.example.com', '203.0.113.1', 10, 20, 1, '` + tsWholeCanon + `', 'Proxy', 'NodeA > Proxy')`,
+		`INSERT INTO ip_stats (instance_id, ip, domains, total_upload, total_download, total_connections, last_seen, asn, geoip, chains, rules) VALUES ('inst-1', '203.0.113.1', 'a.example.com', 10, 20, 1, '` + tsWholeCanon + `', '', '', 'NodeA > Proxy', 'Proxy')`,
+	} {
+		if _, err := db.WriteDB().Exec(stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	repo := query.NewRepository(db, nil)
+
+	// 1. 读路径与首跳聚合必须保留定长规范时间并正确选出 .500000000Z（而非被去尾零 "...03Z" > "...03.5Z" 反转）。
+	proxies, err := repo.GetProxyStats(ctx, "inst-1", "", "")
+	if err != nil || len(proxies) != 1 {
+		t.Fatalf("GetProxyStats: got %+v err=%v", proxies, err)
+	}
+	if proxies[0].LastSeen != tsHalfCanon {
+		t.Fatalf("GetProxyStats LastSeen = %q, want %q", proxies[0].LastSeen, tsHalfCanon)
+	}
+
+	domPage, err := repo.GetDomainStatsPaginated(ctx, "inst-1", realtime.PageOptions{Limit: 10}, "", "")
+	if err != nil || len(domPage.Data) != 1 {
+		t.Fatalf("GetDomainStatsPaginated: got %+v err=%v", domPage, err)
+	}
+	if domPage.Data[0].LastSeen != tsWholeCanon {
+		t.Fatalf("domain_stats read stripped trailing zeros: got %q, want %q", domPage.Data[0].LastSeen, tsWholeCanon)
+	}
+
+	// 2. 实时合并即使面对已被去尾零的 "...03Z" 基准值，也必须正确选出同秒内更晚的 "...03.500000000Z"，
+	//    且按 lastSeen 排序时精确按真实时刻排序。
+	rt := realtime.NewStore(60, nil)
+	halfTime := time.Date(2026, 12, 18, 12, 0, 3, 500_000_000, time.UTC)
+	rt.RecordTraffic("inst-1", realtime.TrafficMeta{
+		Domain:   "a.example.com",
+		IP:       "203.0.113.1",
+		SourceIP: "192.168.1.10",
+		Chains:   []string{"NodeA", "Proxy"},
+		Rule:     "Proxy",
+		Upload:   5,
+		Download: 5,
+	}, 1, halfTime.UnixMilli())
+
+	mergedDoms := rt.MergeDomains("inst-1", []realtime.DomainStats{{
+		Domain:           "a.example.com",
+		TotalUpload:      10,
+		TotalDownload:    20,
+		TotalConnections: 1,
+		LastSeen:         tsStrippedWhole,
+	}}, 10)
+	if len(mergedDoms) != 1 || mergedDoms[0].LastSeen != tsHalfCanon {
+		t.Fatalf("MergeDomains mixed-precision LastSeen = %+v, want %q", mergedDoms, tsHalfCanon)
+	}
+
+	mergedPage := rt.MergeDomainsPage("inst-1", realtime.PaginatedDomainStats{
+		Data: []realtime.DomainStats{
+			{Domain: "whole.example.com", TotalUpload: 10, TotalDownload: 10, LastSeen: tsStrippedWhole},
+			{Domain: "a.example.com", TotalUpload: 10, TotalDownload: 20, LastSeen: tsStrippedWhole},
+		},
+		Total: 2,
+	}, realtime.PageOptions{Limit: 10, SortBy: "lastSeen", SortOrder: "desc"})
+	if len(mergedPage.Data) != 2 || mergedPage.Data[0].Domain != "a.example.com" || mergedPage.Data[0].LastSeen != tsHalfCanon {
+		t.Fatalf("MergeDomainsPage sortBy=lastSeen desc inverted same-second precision: %+v", mergedPage.Data)
+	}
+}
+
+func TestGetTodayTrafficExcludesFutureSameHourAndCrossDaySkewUsingPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	refNow := time.Date(2026, 12, 19, 12, 10, 30, 0, time.UTC)
+	db, w, repo := openTestRepo(t, func() time.Time { return refNow })
+
+	seed := func(ts time.Time, up, down int64, domain string) {
+		t.Helper()
+		if err := w.WriteTrafficBatch(ctx, "inst-1", []writer.TrafficUpdate{{
+			Domain:      domain,
+			IP:          "192.0.2.10",
+			Chain:       "DIRECT",
+			Chains:      []string{"DIRECT"},
+			Rule:        "MATCH",
+			Upload:      up,
+			Download:    down,
+			Connections: writer.Int64Ptr(1),
+			TimestampMS: ts.UnixMilli(),
+		}}); err != nil {
+			t.Fatalf("WriteTrafficBatch(%s): %v", ts.Format(time.RFC3339), err)
+		}
+	}
+
+	// 昨日、今日已完成小时、当前小时 <= now、当前小时未来分钟、今日未来小时、跨日未来日期。
+	seed(time.Date(2026, 12, 18, 23, 30, 0, 0, time.UTC), 100, 200, "yesterday.example.com")
+	seed(time.Date(2026, 12, 19, 11, 30, 0, 0, time.UTC), 50, 60, "earlier-hour.example.com")
+	seed(time.Date(2026, 12, 19, 12, 5, 0, 0, time.UTC), 7, 8, "cur-hour-past.example.com")
+	seed(time.Date(2026, 12, 19, 12, 10, 0, 0, time.UTC), 11, 23, "cur-hour-now.example.com")
+	seed(time.Date(2026, 12, 19, 12, 20, 0, 0, time.UTC), 13, 27, "cur-hour-future.example.com")
+	seed(time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC), 300, 400, "later-hour-future.example.com")
+	seed(time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC), 500, 600, "tomorrow-future.example.com")
+
+	// 默认今日查询仅统计 [2026-12-19T00:00:00, 2026-12-19T12:10:00]：50+7+11=68, 60+8+23=91。
+	up, down, err := repo.GetTodayTraffic(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("GetTodayTraffic: %v", err)
+	}
+	if up != 68 || down != 91 {
+		t.Fatalf("GetTodayTraffic = (%d, %d), want (68, 91)", up, down)
+	}
+
+	rUp, rDown, err := repo.GetTrafficInRange(ctx, "inst-1", "", "")
+	if err != nil {
+		t.Fatalf("GetTrafficInRange empty: %v", err)
+	}
+	if rUp != 68 || rDown != 91 {
+		t.Fatalf("GetTrafficInRange empty = (%d, %d), want (68, 91)", rUp, rDown)
+	}
+
+	// 已落库的偏斜历史事实未被删除，显式时间范围查询仍按原契约完整可读。
+	exUp, exDown, err := repo.GetTrafficInRange(ctx, "inst-1", "2026-12-19T12:00:00Z", "2026-12-19T12:30:00Z")
+	if err != nil {
+		t.Fatalf("GetTrafficInRange explicit same hour: %v", err)
+	}
+	if exUp != 31 || exDown != 58 {
+		t.Fatalf("GetTrafficInRange explicit same hour = (%d, %d), want (31, 58)", exUp, exDown)
+	}
+	tomUp, tomDown, err := repo.GetTrafficInRange(ctx, "inst-1", "2026-12-20T00:00:00Z", "2026-12-20T02:00:00Z")
+	if err != nil {
+		t.Fatalf("GetTrafficInRange tomorrow: %v", err)
+	}
+	if tomUp != 500 || tomDown != 600 {
+		t.Fatalf("GetTrafficInRange tomorrow = (%d, %d), want (500, 600)", tomUp, tomDown)
+	}
+
+	// 正常时钟下的今日拼接查询必须命中两张表主键索引，不得退化为全表扫描。
+	rows, err := db.ReadDB().QueryContext(ctx, `
+		EXPLAIN QUERY PLAN
+		SELECT COALESCE(SUM(upload), 0), COALESCE(SUM(download), 0)
+		FROM (
+			SELECT upload, download
+			FROM hourly_stats
+			WHERE instance_id = ? AND hour >= ? AND hour < ?
+			UNION ALL
+			SELECT upload, download
+			FROM minute_stats
+			WHERE instance_id = ? AND minute >= ? AND minute <= ?
+		)
+	`, "inst-1", "2026-12-19T00:00:00", "2026-12-19T12:00:00",
+		"inst-1", "2026-12-19T12:00:00", "2026-12-19T12:10:00")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	planText := strings.Join(planLines, "\n")
+	if strings.Contains(planText, "SCAN hourly_stats") || strings.Contains(planText, "SCAN minute_stats") {
+		t.Fatalf("today query regressed to full table scan:\n%s", planText)
+	}
+	if !strings.Contains(planText, "SEARCH hourly_stats") || !strings.Contains(planText, "SEARCH minute_stats") {
+		t.Fatalf("expected index SEARCH on both hourly_stats and minute_stats, got:\n%s", planText)
 	}
 }

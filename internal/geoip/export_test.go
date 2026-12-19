@@ -3,6 +3,7 @@ package geoip
 import (
 	"crypto/x509"
 	"net/netip"
+	"time"
 )
 
 // SetCheckTargetIPForTest 仅在单元测试编译期暴露，允许本地 127.0.0.1 桩服务器测试正常流程。
@@ -27,4 +28,14 @@ func (s *Service) OnlineQueueLenForTest() int {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	return len(s.queue)
+}
+
+// SetClassifyIPForTest 仅在单元测试编译期暴露，允许使用 RFC 5737 保留地址批量演练本地 MMDB 与持久缓存路径。
+func (s *Service) SetClassifyIPForTest(fn func(string) (IPClass, netip.Addr)) {
+	s.testClassifyIP = fn
+}
+
+// EnqueuePersistForTest 仅在单元测试编译期暴露，用于以确定时间戳演练待落盘队列的新旧/未来偏斜合并序。
+func (s *Service) EnqueuePersistForTest(ip string, loc *Location, queriedAt time.Time) {
+	s.enqueuePersistWithTime(ip, loc, queriedAt)
 }

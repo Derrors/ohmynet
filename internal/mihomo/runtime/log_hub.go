@@ -124,10 +124,11 @@ type LogHub struct {
 	nowFn             func() time.Time
 	afterFunc         func(d time.Duration, fn func()) LogHubTimer
 
-	mu      sync.Mutex
-	closed  bool
-	nextSub uint64
-	runners map[string]*logInstanceRunner
+	mu       sync.Mutex
+	closed   bool
+	nextSub  uint64
+	runners  map[string]*logInstanceRunner
+	stopping map[string]chan struct{} // 按实例记录正在收尾的旧 runner 的 done 通道，供新 runner 在锁外串行交接
 
 	// 以下钩子仅供同包单测用于确定性驱动并发通知与心跳节拍。
 	afterResolveHook     func(instanceID string)
@@ -143,11 +144,14 @@ type logInstanceRunner struct {
 	mu          sync.Mutex
 	subs        map[uint64]*LogSubscription
 	ring        []LogEntry
+	ringHead    int
+	ringCount   int
 	nextSeq     uint64
 	upstreamLv  string
 	idleTimer   LogHubTimer
 	idleGen     uint64
 	cancel      context.CancelFunc
+	prevDone    <-chan struct{} // 同实例前任 runner 的完成通道；锁外等其彻底退出后才允许本 runner 拨号
 	done        chan struct{}
 	reloadCh    chan struct{}
 	reloadGen   uint64
@@ -213,6 +217,7 @@ func NewLogHub(opts LogHubOptions) *LogHub {
 		nowFn:             nowFn,
 		afterFunc:         afterFn,
 		runners:           make(map[string]*logInstanceRunner),
+		stopping:          make(map[string]chan struct{}),
 	}
 }
 
@@ -250,6 +255,7 @@ func (h *LogHub) Subscribe(instanceID, level string) (*LogSubscription, []LogEnt
 			subs:       map[uint64]*LogSubscription{sub.id: sub},
 			upstreamLv: cleanLv,
 			cancel:     cancel,
+			prevDone:   h.stopping[instanceID],
 			done:       make(chan struct{}),
 			reloadCh:   make(chan struct{}, 1),
 		}
@@ -266,17 +272,14 @@ func (h *LogHub) Subscribe(instanceID, level string) (*LogSubscription, []LogEnt
 	}
 	runner.subs[sub.id] = sub
 	history := runner.filteredHistoryLocked(sub.minRank)
-	// 若新订阅者请求了更详细的日志级别（如 debug < info），触发上游重连升级级别，保持每实例仅一条上游 WS。
-	if logLevelRank(cleanLv) < logLevelRank(runner.upstreamLv) {
-		runner.upstreamLv = cleanLv
-		runner.signalReloadLocked()
-	}
+	// 按当前仍在场订阅者的最详细级别收敛上游 WS 订阅级别；实际级别变化才触发重连，等价级别不抖动。
+	runner.reconcileUpstreamLevelLocked()
 	runner.mu.Unlock()
 
 	return sub, history, nil
 }
 
-// BufferedEntries 返回当前实例环形缓冲中保留的脱敏日志副本（供测试与诊断）。
+// BufferedEntries 返回当前实例环形缓冲中保留的脱敏日志独立副本（按从旧到新顺序，供测试与诊断）。
 func (h *LogHub) BufferedEntries(instanceID string) []LogEntry {
 	h.mu.Lock()
 	runner := h.runners[instanceID]
@@ -286,8 +289,14 @@ func (h *LogHub) BufferedEntries(instanceID string) []LogEntry {
 	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
-	out := make([]LogEntry, len(runner.ring))
-	copy(out, runner.ring)
+	if runner.ringCount == 0 {
+		return nil
+	}
+	out := make([]LogEntry, 0, runner.ringCount)
+	capN := len(runner.ring)
+	for i := 0; i < runner.ringCount; i++ {
+		out = append(out, runner.ring[(runner.ringHead+i)%capN])
+	}
 	return out
 }
 
@@ -307,16 +316,25 @@ func (h *LogHub) unsubscribe(instanceID string, subID uint64) {
 	}
 
 	runner.mu.Lock()
+	if _, exists := runner.subs[subID]; !exists {
+		runner.mu.Unlock()
+		return
+	}
 	delete(runner.subs, subID)
-	if len(runner.subs) == 0 && !runner.stopped {
-		if runner.idleTimer != nil {
-			runner.idleTimer.Stop()
+	if len(runner.subs) == 0 {
+		if !runner.stopped {
+			if runner.idleTimer != nil {
+				runner.idleTimer.Stop()
+			}
+			runner.idleGen++
+			gen := runner.idleGen
+			runner.idleTimer = h.afterFunc(h.idleDisconnect, func() {
+				h.stopRunnerIfIdle(instanceID, runner, gen)
+			})
 		}
-		runner.idleGen++
-		gen := runner.idleGen
-		runner.idleTimer = h.afterFunc(h.idleDisconnect, func() {
-			h.stopRunnerIfIdle(instanceID, runner, gen)
-		})
+	} else if !runner.stopped {
+		// 仍有在场订阅者时，如剩余订阅者只需更低详细度级别，则降级重连上游 WS；等价级别不触发重连。
+		runner.reconcileUpstreamLevelLocked()
 	}
 	runner.mu.Unlock()
 }
@@ -340,10 +358,17 @@ func (h *LogHub) stopRunnerIfIdle(instanceID string, target *logInstanceRunner, 
 	target.mu.Unlock()
 
 	delete(h.runners, instanceID)
+	h.stopping[instanceID] = target.done
+	cancel()
 	h.mu.Unlock()
 
-	cancel()
 	<-target.done
+
+	h.mu.Lock()
+	if h.stopping[instanceID] == target.done {
+		delete(h.stopping, instanceID)
+	}
+	h.mu.Unlock()
 }
 
 // NotifyInstanceChanged 在实例配置变更时触发活跃日志流重连。
@@ -363,14 +388,29 @@ func (h *LogHub) NotifyInstanceChanged(instanceID string) {
 func (h *LogHub) DisconnectInstance(instanceID string) {
 	h.mu.Lock()
 	runner, ok := h.runners[instanceID]
-	if ok {
-		delete(h.runners, instanceID)
-	}
-	h.mu.Unlock()
 	if !ok {
+		prevDone := h.stopping[instanceID]
+		h.mu.Unlock()
+		if prevDone != nil {
+			<-prevDone
+		}
 		return
 	}
-	runner.stopAndCloseAll()
+	delete(h.runners, instanceID)
+	h.stopping[instanceID] = runner.done
+	subs := runner.beginStop()
+	h.mu.Unlock()
+
+	<-runner.done
+	for _, s := range subs {
+		s.closeChan()
+	}
+
+	h.mu.Lock()
+	if h.stopping[instanceID] == runner.done {
+		delete(h.stopping, instanceID)
+	}
+	h.mu.Unlock()
 }
 
 // Close 优雅关闭 LogHub 及其全部上游日志连接。
@@ -385,15 +425,23 @@ func (h *LogHub) Close() {
 	for _, r := range h.runners {
 		runners = append(runners, r)
 	}
+	stoppingDones := make([]chan struct{}, 0, len(h.stopping))
+	for _, d := range h.stopping {
+		stoppingDones = append(stoppingDones, d)
+	}
 	h.runners = make(map[string]*logInstanceRunner)
+	h.stopping = make(map[string]chan struct{})
 	h.mu.Unlock()
 
 	for _, r := range runners {
 		r.stopAndCloseAll()
 	}
+	for _, d := range stoppingDones {
+		<-d
+	}
 }
 
-func (r *logInstanceRunner) stopAndCloseAll() {
+func (r *logInstanceRunner) beginStop() []*LogSubscription {
 	r.mu.Lock()
 	r.stopped = true
 	if r.idleTimer != nil {
@@ -409,6 +457,11 @@ func (r *logInstanceRunner) stopAndCloseAll() {
 	r.mu.Unlock()
 
 	cancel()
+	return subs
+}
+
+func (r *logInstanceRunner) stopAndCloseAll() {
+	subs := r.beginStop()
 	<-r.done
 	for _, s := range subs {
 		s.closeChan()
@@ -426,12 +479,52 @@ func (r *logInstanceRunner) signalReloadLocked() {
 	}
 }
 
+func (r *logInstanceRunner) reconcileUpstreamLevelLocked() {
+	if len(r.subs) == 0 || r.stopped {
+		return
+	}
+	bestRank := logLevelRank("silent") + 1
+	for _, s := range r.subs {
+		if s.minRank < bestRank {
+			bestRank = s.minRank
+		}
+	}
+	desired := rankToLogLevel(bestRank)
+	if logLevelRank(desired) == logLevelRank(r.upstreamLv) {
+		return
+	}
+	r.upstreamLv = desired
+	r.signalReloadLocked()
+}
+
+func (r *logInstanceRunner) appendRingLocked(entry LogEntry) {
+	capN := r.hub.maxBufferLines
+	if capN <= 0 {
+		return
+	}
+	if len(r.ring) != capN {
+		r.ring = make([]LogEntry, capN)
+		r.ringHead = 0
+		r.ringCount = 0
+	}
+	if r.ringCount < capN {
+		r.ring[(r.ringHead+r.ringCount)%capN] = entry
+		r.ringCount++
+		return
+	}
+	// 满时直接覆盖最旧槽位并推进头指针，O(1) 无整体搬移。
+	r.ring[r.ringHead] = entry
+	r.ringHead = (r.ringHead + 1) % capN
+}
+
 func (r *logInstanceRunner) filteredHistoryLocked(minRank int) []LogEntry {
-	if len(r.ring) == 0 {
+	if r.ringCount == 0 {
 		return nil
 	}
-	out := make([]LogEntry, 0, len(r.ring))
-	for _, ent := range r.ring {
+	capN := len(r.ring)
+	out := make([]LogEntry, 0, r.ringCount)
+	for i := 0; i < r.ringCount; i++ {
+		ent := r.ring[(r.ringHead+i)%capN]
 		if logLevelRank(ent.Type) >= minRank {
 			out = append(out, ent)
 		}
@@ -455,12 +548,7 @@ func (r *logInstanceRunner) appendAndBroadcast(logType, rawPayload string) {
 		Type:    cleanType,
 		Payload: cleanPayload,
 	}
-	if len(r.ring) >= r.hub.maxBufferLines {
-		copy(r.ring, r.ring[1:])
-		r.ring[len(r.ring)-1] = entry
-	} else {
-		r.ring = append(r.ring, entry)
-	}
+	r.appendRingLocked(entry)
 	subs := make([]*LogSubscription, 0, len(r.subs))
 	for _, s := range r.subs {
 		subs = append(subs, s)
@@ -474,6 +562,12 @@ func (r *logInstanceRunner) appendAndBroadcast(logType, rawPayload string) {
 
 func (r *logInstanceRunner) run(ctx context.Context) {
 	defer close(r.done)
+
+	// 严格串行化同实例前任 runner 的连接收尾：在 Hub 全局锁外等待前任 runner 彻底关闭旧 WS 并退出后，
+	// 才允许新 runner 解析/拨号；即便本 runner 期间已被取消，也先等前任退出再关闭 r.done，保证交接链严格传递。
+	if r.prevDone != nil {
+		<-r.prevDone
+	}
 
 	attempt := 0
 	for {
@@ -608,5 +702,22 @@ func logLevelRank(level string) int {
 		return 4
 	default:
 		return 1
+	}
+}
+
+func rankToLogLevel(rank int) string {
+	switch rank {
+	case 0:
+		return "debug"
+	case 1:
+		return "info"
+	case 2:
+		return "warning"
+	case 3:
+		return "error"
+	case 4:
+		return "silent"
+	default:
+		return "info"
 	}
 }

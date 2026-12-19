@@ -186,9 +186,7 @@ func aggregateProxyStatsByFirstHop(rows []realtime.ProxyStats) []realtime.ProxyS
 			cur.TotalUpload += row.TotalUpload
 			cur.TotalDownload += row.TotalDownload
 			cur.TotalConnections += row.TotalConnections
-			if row.LastSeen > cur.LastSeen {
-				cur.LastSeen = row.LastSeen
-			}
+			cur.LastSeen = normalize.MaxTimestamp(cur.LastSeen, row.LastSeen)
 			merged[hop] = cur
 		} else {
 			merged[hop] = realtime.ProxyStats{
@@ -196,7 +194,7 @@ func aggregateProxyStatsByFirstHop(rows []realtime.ProxyStats) []realtime.ProxyS
 				TotalUpload:      row.TotalUpload,
 				TotalDownload:    row.TotalDownload,
 				TotalConnections: row.TotalConnections,
-				LastSeen:         row.LastSeen,
+				LastSeen:         normalize.CanonicalizeTimestamp(row.LastSeen),
 			}
 		}
 	}

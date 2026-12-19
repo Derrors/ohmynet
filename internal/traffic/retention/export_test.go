@@ -13,3 +13,8 @@ func (s *Service) SetCheckpointThreshold(n int64) {
 		s.checkpointThreshold = n
 	}
 }
+
+// SetAfterBatchHook 仅供包内测试在每批写事务提交并释放写锁后注入确定性并发更新验证。
+func (s *Service) SetAfterBatchHook(fn func(table string, batchNum int)) {
+	s.afterBatchHook = fn
+}

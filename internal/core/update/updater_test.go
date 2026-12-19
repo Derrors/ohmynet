@@ -420,7 +420,7 @@ func TestUpdaterHTTPDownloadSizeLimitAndRedirectAllowlist(t *testing.T) {
 func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	dataDir := t.TempDir()
-	masterKey := seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
+	masterKey := seedTestDataDir(t, dataDir, CurrentTrafficDBSchema, "1700000016_m7_mihomo_sample_interval.go")
 	binPath := filepath.Join(t.TempDir(), "ohmynet")
 	origBin := []byte("ohmynet-binary-v0.1.0-payload")
 	if err := os.WriteFile(binPath, origBin, 0o755); err != nil {
@@ -429,7 +429,7 @@ func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T
 
 	// Build v0.2.0 (good) and v0.3.0-bad (will fail health check)
 	v2Bin := []byte("ohmynet-binary-v0.2.0-payload")
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", v2Bin)
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", v2Bin)
 
 	mgr := &fakeServiceManager{}
 	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
@@ -467,7 +467,7 @@ func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T
 
 	// Step B: Attempt v0.3.0-bad which mutates DB on start and fails health check -> MUST roll back byte-for-byte!
 	v3BadBin := []byte("ohmynet-binary-v0.3.0-bad")
-	v3BadDir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.3.0-bad", "linux_amd64", 2, CurrentPBMigration, "", v3BadBin)
+	v3BadDir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.3.0-bad", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", v3BadBin)
 
 	firstStart := true
 	badMgr := &fakeServiceManager{
@@ -542,12 +542,12 @@ func TestUpdaterApplySuccessAndHealthFailureFullByteForByteRollback(t *testing.T
 func TestUpdaterInsufficientDiskSpaceAbortsAndRestartsService(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	dataDir := t.TempDir()
-	seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
+	seedTestDataDir(t, dataDir, CurrentTrafficDBSchema, "1700000016_m7_mihomo_sample_interval.go")
 	binPath := filepath.Join(t.TempDir(), "ohmynet")
 	origBin := []byte("ohmynet-v0.1.0")
 	_ = os.WriteFile(binPath, origBin, 0o755)
 
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
 	mgr := &fakeServiceManager{}
 	u := newTestUpdater(t, pub, dataDir, binPath, mgr)
 	u.FreeSpaceFn = func(string) (uint64, error) { return 1024, nil }
@@ -798,10 +798,10 @@ func TestUpdaterDefaultHealthCheckClientIgnoresProxyEnv(t *testing.T) {
 func TestUpdaterFailurePreservesStoppedServiceState(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	dataDir := t.TempDir()
-	seedTestDataDir(t, dataDir, 2, "1700000016_m7_mihomo_sample_interval.go")
+	seedTestDataDir(t, dataDir, CurrentTrafficDBSchema, "1700000016_m7_mihomo_sample_interval.go")
 	binPath := filepath.Join(t.TempDir(), "ohmynet")
 	_ = os.WriteFile(binPath, []byte("ohmynet-v0.1.0"), 0o755)
-	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", 2, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
+	v2Dir, _ := buildSignedReleaseDir(t, priv, "Derrors/ohmynet", "v0.2.0", "linux_amd64", CurrentTrafficDBSchema, CurrentPBMigration, "", []byte("ohmynet-v0.2.0"))
 
 	// Case A: Service initially stopped -> snapshot space failure must NOT start service
 	mgr1 := &fakeServiceManager{inactive: true}

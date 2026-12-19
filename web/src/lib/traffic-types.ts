@@ -373,6 +373,7 @@ export interface GeoIPStatus {
 export interface TrafficSettings {
   retention_minute_days: number;
   retention_hourly_days: number;
+  retention_cumulative_days: number;
   auto_cleanup: boolean;
   geoip_mode: GeoIPMode;
   geoip_mmdb_dir: string;
@@ -389,11 +390,13 @@ export interface TrafficSettings {
 
 export interface TrafficSettingsResponse extends TrafficSettings {
   geoip_status: GeoIPStatus;
+  favicon_cache_clear_pending?: boolean;
 }
 
 export interface FaviconConfigView {
   enabled: boolean;
   provider: FaviconProvider;
+  cache_clear_pending?: boolean;
 }
 
 export interface InstanceStatusView {

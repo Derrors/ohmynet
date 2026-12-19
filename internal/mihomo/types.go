@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -228,20 +227,96 @@ func parseFlexibleID(raw json.RawMessage) string {
 	return ""
 }
 
+const maxFlexibleStartNumberLen = 128
+
 func parseFlexibleStart(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
+	b := trimJSONSpace(raw)
+	if len(b) == 0 || (len(b) == 4 && string(b) == "null") {
 		return ""
 	}
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		return str
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err == nil {
+			return str
+		}
+		return ""
 	}
-	var num float64
-	if err := json.Unmarshal(raw, &num); err == nil && !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 {
-		return strconv.FormatInt(int64(math.Round(num)), 10)
+	// 外层 json.Unmarshal 已校验 RawMessage 边界；直接按 RFC 8259 数字语法做零额外分配扫描，
+	// 保留正 JSON 裸数字的原始十进制文本（含小数秒与超过 2^53 的大整数），
+	// 与字符串表示统一交由下游 ParseConnectionStartMS 执行同口径有界归一化。
+	if isPositiveJSONNumberBytes(b) {
+		return string(b)
 	}
 	return ""
+}
+
+func trimJSONSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) && isJSONSpace(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isJSONSpace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// isPositiveJSONNumberBytes 按 RFC 8259 严格校验字节切片是否为单个正有限语法的 JSON 数字（零分配、长度有界）。
+func isPositiveJSONNumberBytes(b []byte) bool {
+	n := len(b)
+	if n == 0 || n > maxFlexibleStartNumberLen {
+		return false
+	}
+	i := 0
+	hasNonZero := false
+
+	switch {
+	case b[i] == '0':
+		i++
+	case b[i] >= '1' && b[i] <= '9':
+		hasNonZero = true
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	default:
+		return false
+	}
+
+	if i < n && b[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			if b[i] != '0' {
+				hasNonZero = true
+			}
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+
+	return i == n && hasNonZero
 }
 
 func parseFlexibleCounter(raw json.RawMessage) int64 {
@@ -269,10 +344,14 @@ func parseFlexibleCounter(raw json.RawMessage) int64 {
 }
 
 // Snapshot 封装从 mihomo /connections 收到的一次归一化连接快照及其接收时间。
+// SessionID 与 CompleteSeq 由 Hub 在生产端按 WS 会话与完整快照帧（Data.Connections != nil）单调递增，
+// 仅含 memory 的心跳帧不递增 CompleteSeq（保持为 0），供慢消费者准确区分连续观测、完整帧遗漏与重连断档。
 type Snapshot struct {
-	InstanceID string
-	ReceivedAt time.Time
-	Data       *ConnectionsData
+	InstanceID  string
+	ReceivedAt  time.Time
+	Data        *ConnectionsData
+	SessionID   uint64
+	CompleteSeq uint64
 }
 
 // HubInstanceStatus 描述 Hub 中某个 mihomo 实例的实时连接与订阅指标。

@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,144 +56,407 @@ func sha256Sum(b []byte) [32]byte {
 	return sha256.Sum256(b)
 }
 
+type refreshSecretCheck struct {
+	id      string
+	missing bool
+	rev     secret.ValueRevision
+}
+
+type refreshInputSnapshot struct {
+	instanceID      string
+	kind            string
+	enabled         bool
+	urlSecretID     string
+	headersSecretID string
+	urlSecret       refreshSecretCheck
+	headersSecret   refreshSecretCheck
+	userAgent       string
+	allowPrivate    bool
+	filter          string
+	excludeFilter   string
+	renameRules     []RenameRule
+	namePrefix      string
+}
+
+func isTransientSecretReadError(rev secret.ValueRevision, err error) bool {
+	return err != nil && rev.IsZero() && !errors.Is(err, secret.ErrNotFound)
+}
+
+func (s *Service) captureRefreshInputs(ctx context.Context, srcRec *core.Record) (refreshInputSnapshot, string, map[string]string, error, error) {
+	renameRules := nonNilRenameRules(decodeJSONField[[]RenameRule](srcRec, "rename_rules"))
+
+	snap := refreshInputSnapshot{
+		instanceID:      srcRec.GetString("instance"),
+		kind:            srcRec.GetString("kind"),
+		enabled:         srcRec.GetBool("enabled"),
+		urlSecretID:     strings.TrimSpace(srcRec.GetString("url_secret")),
+		headersSecretID: strings.TrimSpace(srcRec.GetString("headers_secret")),
+		userAgent:       srcRec.GetString("user_agent"),
+		allowPrivate:    srcRec.GetBool("allow_private"),
+		filter:          srcRec.GetString("filter"),
+		excludeFilter:   srcRec.GetString("exclude_filter"),
+		renameRules:     renameRules,
+		namePrefix:      srcRec.GetString("name_prefix"),
+	}
+
+	var firstErr error
+	rawURL, urlRev, urlErr := s.resolveProxySecretWithRevision(ctx, snap.urlSecretID)
+	if isTransientSecretReadError(urlRev, urlErr) {
+		return snap, "", nil, nil, fmt.Errorf("read url secret: %w", urlErr)
+	}
+	snap.urlSecret = refreshSecretCheck{
+		id:      snap.urlSecretID,
+		missing: errors.Is(urlErr, secret.ErrNotFound),
+		rev:     urlRev,
+	}
+	if urlErr != nil {
+		firstErr = fmt.Errorf("resolve url secret: %w", urlErr)
+	}
+
+	headers := map[string]string{}
+	if snap.headersSecretID != "" {
+		hdrJSON, hdrRev, hErr := s.resolveProxySecretWithRevision(ctx, snap.headersSecretID)
+		if isTransientSecretReadError(hdrRev, hErr) {
+			return snap, "", nil, nil, fmt.Errorf("read headers secret: %w", hErr)
+		}
+		snap.headersSecret = refreshSecretCheck{
+			id:      snap.headersSecretID,
+			missing: errors.Is(hErr, secret.ErrNotFound),
+			rev:     hdrRev,
+		}
+		if hErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("resolve headers secret: %w", hErr)
+			}
+		} else {
+			headers = decodeHeadersForFetch(hdrJSON)
+		}
+	}
+
+	return snap, rawURL, headers, firstErr, nil
+}
+
+func (s *Service) verifyRefreshSecretInTx(txApp core.App, chk refreshSecretCheck) error {
+	if chk.id == "" {
+		return nil
+	}
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
+	}
+	curRev, err := s.secrets.ValueRevisionInApp(txApp, chk.id)
+	if err != nil {
+		if errors.Is(err, secret.ErrNotFound) {
+			if chk.missing {
+				return nil
+			}
+			return fmt.Errorf("%w: proxy source secret changed during refresh", ErrConflict)
+		}
+		return fmt.Errorf("verify proxy source secret revision: %w", err)
+	}
+	if chk.missing || chk.rev.IsZero() || !curRev.Equal(chk.rev) {
+		return fmt.Errorf("%w: proxy source secret changed during refresh", ErrConflict)
+	}
+	return nil
+}
+
+func sourceRecordMatchesRefreshInputs(srcRec *core.Record, want refreshInputSnapshot) bool {
+	if srcRec.GetString("instance") != want.instanceID ||
+		srcRec.GetString("kind") != want.kind ||
+		srcRec.GetBool("enabled") != want.enabled ||
+		strings.TrimSpace(srcRec.GetString("url_secret")) != want.urlSecretID ||
+		strings.TrimSpace(srcRec.GetString("headers_secret")) != want.headersSecretID ||
+		srcRec.GetString("user_agent") != want.userAgent ||
+		srcRec.GetBool("allow_private") != want.allowPrivate ||
+		srcRec.GetString("filter") != want.filter ||
+		srcRec.GetString("exclude_filter") != want.excludeFilter ||
+		srcRec.GetString("name_prefix") != want.namePrefix {
+		return false
+	}
+	curRename, _ := json.Marshal(nonNilRenameRules(decodeJSONField[[]RenameRule](srcRec, "rename_rules")))
+	wantRename, _ := json.Marshal(nonNilRenameRules(want.renameRules))
+	return string(curRename) == string(wantRename)
+}
+
 // RefreshSource 抓取、解析并归档单个 subscription 来源的加密快照：
+//   - 按来源粒度串行化刷新，下载、解析、处理与快照加密均在实例锁外执行，避免慢上游阻塞同实例配置操作；
+//   - 短事务提交前重查实例、来源及全部请求/处理输入（含同一 secret ID 的原地密文更新），过期结果直接返回 ErrNotFound / ErrConflict 不留副作用；
 //   - 失败时保留上一份成功快照不变，累加 consecutive_failures；仅在连续失败刚好达到 3 次时通知一次；
 //   - 恢复成功时清零 consecutive_failures 并写审计日志，不发恢复通知；
-//   - 成功保留最近 10 份成功快照，失败快照清理早于 7 天的记录；
-//   - 若节点发生变动且实例开启 auto_apply_subscriptions，按自动应用三个条件判断是否自动 Apply，否则生成待确认 Plan。
+//   - 成功保留最近 10 份成功快照，失败快照清理严格早于 7 天的记录；
+//   - 若节点发生变动且实例开启 auto_apply_subscriptions，按提交时最新设置与部署基线判断是否自动 Apply，否则生成待确认 Plan。
 func (s *Service) RefreshSource(ctx context.Context, actor, ip, sourceID string) (*RefreshResult, error) {
-	srcRec, err := s.app.FindRecordById(collections.CollectionProxySources, strings.TrimSpace(sourceID))
-	if err != nil {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
 		return nil, ErrNotFound
 	}
+
+	// 阶段 0：按来源串行化并发刷新，防止同一来源旧请求后提交覆写新结果，同时绝不阻塞同实例其他操作。
+	releaseSourceLock, err := s.acquireSourceRefreshLock(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSourceLock()
+
+	// 阶段 1：短读来源配置与解密输入（不占实例锁）。
+	srcRec, err := s.app.FindRecordById(collections.CollectionProxySources, sourceID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("load proxy source %q: %w", sourceID, err)
+	}
+	if kind := srcRec.GetString("kind"); kind != SourceKindSubscription {
+		return nil, fmt.Errorf("%w: only subscription sources can be fetched (kind=%q)", ErrInvalidInput, kind)
+	}
 	instID := srcRec.GetString("instance")
+	if _, err := s.getInstance(ctx, instID); err != nil {
+		return nil, err
+	}
+
+	startInputs, rawURL, headers, opErr, readErr := s.captureRefreshInputs(ctx, srcRec)
+	if readErr != nil {
+		return nil, readErr
+	}
+
+	// 阶段 2：锁外执行网络下载、订阅解析、节点处理与快照加密。
+	var (
+		fetchRes    *FetchResult
+		procRes     *ProcessResult
+		allWarnings []string
+		snapID      string
+		cipher      string
+		nonce       string
+		keyVer      int
+	)
+	if opErr == nil {
+		fetchRes, opErr = s.fetcher.Fetch(ctx, FetchRequest{
+			URL:          rawURL,
+			Headers:      headers,
+			UserAgent:    startInputs.userAgent,
+			AllowPrivate: startInputs.allowPrivate,
+		})
+	}
+	if opErr == nil {
+		var parsed *ParseResult
+		parsed, opErr = ParseSubscription(fetchRes.Body)
+		if opErr == nil {
+			procRes, opErr = ProcessNodes(parsed.Nodes, ProcessOptions{
+				IsSubscription:      true,
+				PlaceholderKeywords: s.placeholderKeywords,
+				Filter:              startInputs.filter,
+				ExcludeFilter:       startInputs.excludeFilter,
+				RenameRules:         startInputs.renameRules,
+				NamePrefix:          startInputs.namePrefix,
+				Deduplicate:         true,
+			})
+			if opErr == nil {
+				allWarnings = append([]string(nil), parsed.Warnings...)
+				allWarnings = append(allWarnings, procRes.Warnings...)
+				snapID = core.GenerateDefaultRandomId()
+				var sealErr error
+				cipher, nonce, keyVer, sealErr = secret.SealRecord(s.masterKey, secret.ProxySnapshotDomain(), snapID, string(fetchRes.Body))
+				if sealErr != nil {
+					return nil, fmt.Errorf("encrypt subscription snapshot: %w", sealErr)
+				}
+			}
+		}
+	}
+	if opErr != nil && ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
+	}
+
+	// 阶段 3：获取实例锁，在单次短事务读视图下原子复核实例、来源记录与密钥值修订标记，再提交快照与来源状态。
 	lock := s.instanceLock(instID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	// 重新加载最新记录（锁内防并发竞争）
-	srcRec, err = s.app.FindRecordById(collections.CollectionProxySources, srcRec.Id)
-	if err != nil {
-		return nil, ErrNotFound
+	var (
+		commitNow      time.Time
+		commitNowStr   string
+		srcName        string
+		prevSnapID     string
+		prevSHA        string
+		prevNodeCount  int
+		prevConsecFail int
+		newStreak      int
+		errMsg         string
+		committedSnap  string
+		keepSnapID     string
+	)
+	if opErr != nil {
+		errMsg = truncateRunes(redact.TextWithKey(s.redactKey, opErr.Error()), 512)
 	}
-	return s.refreshSourceLocked(ctx, actor, ip, srcRec)
-}
 
-func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, srcRec *core.Record) (*RefreshResult, error) {
-	kind := srcRec.GetString("kind")
-	if kind != SourceKindSubscription {
-		return nil, fmt.Errorf("%w: only subscription sources can be fetched (kind=%q)", ErrInvalidInput, kind)
+	if s.beforeRefreshCommitTx != nil {
+		s.beforeRefreshCommitTx()
 	}
-	instID := srcRec.GetString("instance")
-	srcName := srcRec.GetString("name")
-	now := s.now().UTC()
-	nowStr := now.Format(time.RFC3339)
 
-	// 记录刷新前的成功快照哈希与有效节点数（用于判断是否变化及 50% 节点缩减阈值校验）。
-	prevSnapID := strings.TrimSpace(srcRec.GetString("last_success_snapshot"))
-	prevNodeCount := 0
-	prevSHA := ""
-	if prevSnapID != "" {
-		if prevSnap, err := s.app.FindRecordById(collections.CollectionProxySnapshots, prevSnapID); err == nil {
-			prevNodeCount = prevSnap.GetInt("node_count")
-			prevSHA = prevSnap.GetString("sha256")
+	if txErr := s.app.RunInTransaction(func(txApp core.App) error {
+		if _, instErr := s.getInstanceInTx(ctx, txApp, instID); instErr != nil {
+			return instErr
 		}
-	}
-	prevConsecFail := srcRec.GetInt("consecutive_failures")
-
-	// 从密钥库解密 URL 与可选 Header（仅驻留内存，绝不打日志）。
-	rawURL, err := s.resolveProxySecret(ctx, srcRec.GetString("url_secret"))
-	if err != nil {
-		return s.recordRefreshFailure(ctx, actor, ip, srcRec, prevNodeCount, prevConsecFail, nowStr, fmt.Errorf("resolve url secret: %w", err))
-	}
-	headers := map[string]string{}
-	if hdrSecID := strings.TrimSpace(srcRec.GetString("headers_secret")); hdrSecID != "" {
-		hdrJSON, hErr := s.resolveProxySecret(ctx, hdrSecID)
-		if hErr != nil {
-			return s.recordRefreshFailure(ctx, actor, ip, srcRec, prevNodeCount, prevConsecFail, nowStr, fmt.Errorf("resolve headers secret: %w", hErr))
+		txSrc, findErr := txApp.FindRecordById(collections.CollectionProxySources, sourceID)
+		if findErr != nil {
+			if errors.Is(findErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("reload proxy source %q: %w", sourceID, findErr)
 		}
-		headers = decodeHeadersForFetch(hdrJSON)
+		if txSrc.GetString("instance") != instID || txSrc.GetString("kind") != SourceKindSubscription ||
+			!sourceRecordMatchesRefreshInputs(txSrc, startInputs) {
+			return fmt.Errorf("%w: proxy source inputs changed during refresh", ErrConflict)
+		}
+		if err := s.verifyRefreshSecretInTx(txApp, startInputs.urlSecret); err != nil {
+			return err
+		}
+		if err := s.verifyRefreshSecretInTx(txApp, startInputs.headersSecret); err != nil {
+			return err
+		}
+
+		commitNow = s.now().UTC()
+		commitNowStr = commitNow.Format(time.RFC3339)
+		srcName = txSrc.GetString("name")
+		prevSnapID = strings.TrimSpace(txSrc.GetString("last_success_snapshot"))
+		prevConsecFail = txSrc.GetInt("consecutive_failures")
+		prevSHA, prevNodeCount, _ = s.loadSnapshotMeta(txApp.DB(), prevSnapID)
+
+		snapCol, colErr := txApp.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
+		if colErr != nil {
+			return colErr
+		}
+
+		if opErr == nil {
+			snRec := core.NewRecord(snapCol)
+			snRec.Id = snapID
+			snRec.Set("source", txSrc.Id)
+			snRec.Set("fetched_at", commitNowStr)
+			snRec.Set("status", SnapshotStatusOK)
+			snRec.Set("content", cipher)
+			snRec.Set("nonce", nonce)
+			snRec.Set("key_version", keyVer)
+			snRec.Set("sha256", fetchRes.SHA256)
+			snRec.Set("node_count", len(procRes.Nodes))
+			snRec.Set("parse_warnings", allWarnings)
+			if saveErr := txApp.Save(snRec); saveErr != nil {
+				return fmt.Errorf("save proxy snapshot: %w", saveErr)
+			}
+
+			txSrc.Set("last_fetch_at", commitNowStr)
+			txSrc.Set("last_success_snapshot", snRec.Id)
+			txSrc.Set("last_error", "")
+			txSrc.Set("consecutive_failures", 0)
+			if fetchRes.UserInfo != nil {
+				txSrc.Set("userinfo", fetchRes.UserInfo)
+			}
+			if saveErr := txApp.Save(txSrc); saveErr != nil {
+				return fmt.Errorf("update proxy source after refresh: %w", saveErr)
+			}
+			committedSnap = snRec.Id
+			keepSnapID = snRec.Id
+			return nil
+		}
+
+		newStreak = prevConsecFail + 1
+		snRec := core.NewRecord(snapCol)
+		snRec.Set("source", txSrc.Id)
+		snRec.Set("fetched_at", commitNowStr)
+		snRec.Set("status", SnapshotStatusFailed)
+		snRec.Set("error", errMsg)
+		snRec.Set("node_count", 0)
+		if saveErr := txApp.Save(snRec); saveErr != nil {
+			return fmt.Errorf("save failed proxy snapshot: %w", saveErr)
+		}
+
+		txSrc.Set("last_fetch_at", commitNowStr)
+		txSrc.Set("last_error", errMsg)
+		txSrc.Set("consecutive_failures", newStreak)
+		if saveErr := txApp.Save(txSrc); saveErr != nil {
+			return fmt.Errorf("update proxy source after failed refresh: %w", saveErr)
+		}
+		committedSnap = snRec.Id
+		keepSnapID = prevSnapID
+		return nil
+	}); txErr != nil {
+		return nil, txErr
 	}
 
-	fetchRes, fetchErr := s.fetcher.Fetch(ctx, FetchRequest{
-		URL:          rawURL,
-		Headers:      headers,
-		UserAgent:    srcRec.GetString("user_agent"),
-		AllowPrivate: srcRec.GetBool("allow_private"),
-	})
-	if fetchErr != nil {
-		return s.recordRefreshFailure(ctx, actor, ip, srcRec, prevNodeCount, prevConsecFail, nowStr, fetchErr)
-	}
+	// 阶段 4：短事务提交成功后的副作用（按最小列保留裁剪、审计、通知、标脏与基于最新基线的自动应用）。
+	s.pruneSnapshotsForSource(sourceID, commitNow, keepSnapID)
 
-	parsed, parseErr := ParseSubscription(fetchRes.Body)
-	if parseErr != nil {
-		return s.recordRefreshFailure(ctx, actor, ip, srcRec, prevNodeCount, prevConsecFail, nowStr, parseErr)
-	}
+	if opErr != nil {
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  actor,
+			Action: "proxy.source.refresh",
+			Target: sourceID,
+			Result: audit.ResultError,
+			Detail: map[string]any{
+				"instance_id":          instID,
+				"source_name":          srcName,
+				"consecutive_failures": newStreak,
+				"error":                errMsg,
+			},
+			IP: ip,
+		})
 
-	procRes, procErr := ProcessNodes(parsed.Nodes, ProcessOptions{
-		IsSubscription:      true,
-		PlaceholderKeywords: s.placeholderKeywords,
-		Filter:              srcRec.GetString("filter"),
-		ExcludeFilter:       srcRec.GetString("exclude_filter"),
-		RenameRules:         decodeJSONField[[]RenameRule](srcRec, "rename_rules"),
-		NamePrefix:          srcRec.GetString("name_prefix"),
-		Deduplicate:         true,
-	})
-	if procErr != nil {
-		return s.recordRefreshFailure(ctx, actor, ip, srcRec, prevNodeCount, prevConsecFail, nowStr, procErr)
-	}
+		// 仅在同一轮连续失败刚好达到第 3 次时发一次通知，之后不重复告警，直到成功后重置。
+		notified := false
+		if newStreak == ConsecutiveFailureNotify && s.notifier != nil {
+			_ = s.notifier.Notify(ctx, notify.Event{
+				Module:     ModuleName,
+				Event:      "subscription_fetch_failed",
+				Severity:   notify.SeverityWarn,
+				TargetID:   sourceID,
+				TargetName: srcName,
+				Title:      fmt.Sprintf("订阅 %s 连续抓取失败 %d 次", srcName, newStreak),
+				Message:    fmt.Sprintf("已保留上一份成功快照（%d 个节点），最新错误：%s", prevNodeCount, errMsg),
+				Detail: map[string]any{
+					"instance_id":          instID,
+					"source_id":            sourceID,
+					"source_name":          srcName,
+					"consecutive_failures": newStreak,
+					"prev_node_count":      prevNodeCount,
+				},
+				OccurredAt: s.now().UTC(),
+			})
+			notified = true
+		}
 
-	allWarnings := append([]string(nil), parsed.Warnings...)
-	allWarnings = append(allWarnings, procRes.Warnings...)
+		var autoApply *AutoApplyCheckResult
+		if instSettings, sErr := s.getInstanceSettings(s.app, instID); sErr == nil {
+			if instSettings.AutoApplySubscriptions || instSettings.ProxyMode == ProxyModeFull {
+				autoApply = &AutoApplyCheckResult{
+					Enabled:  instSettings.AutoApplySubscriptions,
+					Eligible: false,
+					Applied:  false,
+					Reason:   "subscription refresh failed; previous snapshot retained: " + errMsg,
+				}
+			}
+		}
 
-	// 加密归档成功快照。
-	snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
-	if err != nil {
-		return nil, err
+		return &RefreshResult{
+			SourceID:            sourceID,
+			SourceName:          srcName,
+			SnapshotID:          committedSnap,
+			Status:              SnapshotStatusFailed,
+			NodeCount:           0,
+			PrevNodeCount:       prevNodeCount,
+			ConsecutiveFailures: newStreak,
+			Notified:            notified,
+			Error:               errMsg,
+			AutoApply:           autoApply,
+		}, nil
 	}
-	snRec := core.NewRecord(snapCol)
-	snRec.Id = core.GenerateDefaultRandomId()
-	cipher, nonce, keyVer, err := secret.SealRecord(s.masterKey, secret.ProxySnapshotDomain(), snRec.Id, string(fetchRes.Body))
-	if err != nil {
-		return nil, fmt.Errorf("encrypt subscription snapshot: %w", err)
-	}
-	snRec.Set("source", srcRec.Id)
-	snRec.Set("fetched_at", nowStr)
-	snRec.Set("status", SnapshotStatusOK)
-	snRec.Set("content", cipher)
-	snRec.Set("nonce", nonce)
-	snRec.Set("key_version", keyVer)
-	snRec.Set("sha256", fetchRes.SHA256)
-	snRec.Set("node_count", len(procRes.Nodes))
-	snRec.Set("parse_warnings", allWarnings)
-	if err := s.app.Save(snRec); err != nil {
-		return nil, fmt.Errorf("save proxy snapshot: %w", err)
-	}
-
-	// 更新来源运行时状态；如果此前处于连续失败状态，记录恢复审计事件且不发通知。
-	srcRec.Set("last_fetch_at", nowStr)
-	srcRec.Set("last_success_snapshot", snRec.Id)
-	srcRec.Set("last_error", "")
-	srcRec.Set("consecutive_failures", 0)
-	if fetchRes.UserInfo != nil {
-		srcRec.Set("userinfo", fetchRes.UserInfo)
-	}
-	if err := s.app.Save(srcRec); err != nil {
-		return nil, fmt.Errorf("update proxy source after refresh: %w", err)
-	}
-
-	s.pruneSnapshotsForSource(srcRec.Id, now)
 
 	changed := prevSHA != fetchRes.SHA256 || prevNodeCount != len(procRes.Nodes)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "proxy.source.refresh",
-		Target: srcRec.Id,
+		Target: sourceID,
 		Result: audit.ResultOK,
 		Detail: map[string]any{
 			"instance_id":     instID,
 			"source_name":     srcName,
-			"snapshot_id":     snRec.Id,
+			"snapshot_id":     committedSnap,
 			"node_count":      len(procRes.Nodes),
 			"prev_node_count": prevNodeCount,
 			"changed":         changed,
@@ -205,7 +469,7 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 			Actor:  audit.SystemActor(ModuleName),
 			Action: "proxy.source.fetch_recovered",
-			Target: srcRec.Id,
+			Target: sourceID,
 			Result: audit.ResultOK,
 			Detail: map[string]any{
 				"instance_id":          instID,
@@ -218,9 +482,9 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 	}
 
 	res := &RefreshResult{
-		SourceID:            srcRec.Id,
+		SourceID:            sourceID,
 		SourceName:          srcName,
-		SnapshotID:          snRec.Id,
+		SnapshotID:          committedSnap,
 		Status:              SnapshotStatusOK,
 		NodeCount:           len(procRes.Nodes),
 		PrevNodeCount:       prevNodeCount,
@@ -230,108 +494,12 @@ func (s *Service) refreshSourceLocked(ctx context.Context, actor, ip string, src
 		UserInfo:            fetchRes.UserInfo,
 	}
 
-	// 若节点有变化且实例为 full 模式，评估订阅自动应用的三个条件。
+	// 若节点有变化且实例为 full 模式，按提交时最新设置与部署基线评估订阅自动应用（沿用 proxy -> managed 锁序）。
 	if changed {
 		s.markInstanceModelChanged(instID)
-		res.AutoApply = s.evaluateAndMaybeAutoApplySubscriptionLocked(ctx, instID, srcRec.Id, srcName, prevNodeCount, len(procRes.Nodes))
+		res.AutoApply = s.evaluateAndMaybeAutoApplySubscriptionLocked(ctx, instID, sourceID, srcName, prevNodeCount, len(procRes.Nodes))
 	}
 	return res, nil
-}
-
-func (s *Service) recordRefreshFailure(
-	ctx context.Context,
-	actor, ip string,
-	srcRec *core.Record,
-	prevNodeCount, prevConsecFail int,
-	nowStr string,
-	cause error,
-) (*RefreshResult, error) {
-	errMsg := redact.TextWithKey(s.redactKey, cause.Error())
-	// 按 UTF-8 rune 截断错误信息，避免在多字节字符中间截断。
-	errMsg = truncateRunes(errMsg, 512)
-	newStreak := prevConsecFail + 1
-
-	// 保存失败快照记录（不覆盖 last_success_snapshot，确保编译不受影响）。
-	snapID := ""
-	if snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots); err == nil {
-		snRec := core.NewRecord(snapCol)
-		snRec.Set("source", srcRec.Id)
-		snRec.Set("fetched_at", nowStr)
-		snRec.Set("status", SnapshotStatusFailed)
-		snRec.Set("error", errMsg)
-		snRec.Set("node_count", 0)
-		if err := s.app.Save(snRec); err == nil {
-			snapID = snRec.Id
-		}
-	}
-
-	srcRec.Set("last_fetch_at", nowStr)
-	srcRec.Set("last_error", errMsg)
-	srcRec.Set("consecutive_failures", newStreak)
-	_ = s.app.Save(srcRec)
-	s.pruneSnapshotsForSource(srcRec.Id, s.now().UTC())
-
-	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
-		Actor:  actor,
-		Action: "proxy.source.refresh",
-		Target: srcRec.Id,
-		Result: audit.ResultError,
-		Detail: map[string]any{
-			"instance_id":          srcRec.GetString("instance"),
-			"source_name":          srcRec.GetString("name"),
-			"consecutive_failures": newStreak,
-			"error":                errMsg,
-		},
-		IP: ip,
-	})
-
-	// 仅在同一轮连续失败刚好达到第 3 次时发一次通知，之后不重复告警，直到成功后重置。
-	notified := false
-	if newStreak == ConsecutiveFailureNotify && s.notifier != nil {
-		_ = s.notifier.Notify(ctx, notify.Event{
-			Module:     ModuleName,
-			Event:      "subscription_fetch_failed",
-			Severity:   notify.SeverityWarn,
-			TargetID:   srcRec.Id,
-			TargetName: srcRec.GetString("name"),
-			Title:      fmt.Sprintf("订阅 %s 连续抓取失败 %d 次", srcRec.GetString("name"), newStreak),
-			Message:    fmt.Sprintf("已保留上一份成功快照（%d 个节点），最新错误：%s", prevNodeCount, errMsg),
-			Detail: map[string]any{
-				"instance_id":          srcRec.GetString("instance"),
-				"source_id":            srcRec.Id,
-				"source_name":          srcRec.GetString("name"),
-				"consecutive_failures": newStreak,
-				"prev_node_count":      prevNodeCount,
-			},
-			OccurredAt: s.now().UTC(),
-		})
-		notified = true
-	}
-
-	var autoApply *AutoApplyCheckResult
-	if instSettings, sErr := s.getInstanceSettings(s.app, srcRec.GetString("instance")); sErr == nil {
-		if instSettings.AutoApplySubscriptions || instSettings.ProxyMode == ProxyModeFull {
-			autoApply = &AutoApplyCheckResult{
-				Enabled:  instSettings.AutoApplySubscriptions,
-				Eligible: false,
-				Applied:  false,
-				Reason:   "subscription refresh failed; previous snapshot retained: " + errMsg,
-			}
-		}
-	}
-
-	return &RefreshResult{
-		SourceID:            srcRec.Id,
-		SourceName:          srcRec.GetString("name"),
-		SnapshotID:          snapID,
-		Status:              SnapshotStatusFailed,
-		NodeCount:           0,
-		PrevNodeCount:       prevNodeCount,
-		ConsecutiveFailures: newStreak,
-		Notified:            notified,
-		Error:               errMsg,
-		AutoApply:           autoApply,
-	}, nil
 }
 
 // evaluateAndMaybeAutoApplySubscriptionLocked 严格校验订阅自动应用的三个条件：
@@ -561,32 +729,62 @@ func checkD6AutoApplyConditions(lastAppliedSHA, currentConfigSHA, afterConfigSHA
 	return true, ""
 }
 
-// pruneSnapshotsForSource 保留最近 10 份成功快照，并清理早于 7 天的失败快照。
-func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time) {
-	col, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
+// pruneSnapshotsForSource 仅通过最小列分批查询保留最近 10 份成功快照（且绝不删除 last_success_snapshot），
+// 并清理严格早于 7 天的非成功快照，不将历史加密正文载入内存。
+func (s *Service) pruneSnapshotsForSource(sourceID string, now time.Time, keepSnapID string) {
+	snapCol, err := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
 	if err != nil {
 		return
 	}
-	var all []*core.Record
-	if err := s.app.RecordQuery(col).
-		Where(dbx.HashExp{"source": sourceID}).
-		OrderBy("fetched_at DESC", "created DESC").
-		All(&all); err != nil {
-		return
+
+	keepID := strings.TrimSpace(keepSnapID)
+	if keepID == "" {
+		keepID = s.loadSourceLastSuccessSnapshotID(s.app.DB(), sourceID)
 	}
-	okCount := 0
-	cutoff := now.Add(-FailedSnapshotRetention)
-	for _, r := range all {
-		st := r.GetString("status")
-		if st == SnapshotStatusOK {
-			okCount++
-			if okCount > MaxSuccessSnapshotsPerSrc {
-				_ = s.app.Delete(r)
-			}
-			continue
+	keepOther := MaxSuccessSnapshotsPerSrc
+	excludeID := ""
+	if keepID != "" {
+		var exists proxySnapshotIDRow
+		if err := proxySnapshotOKExistsQuery(s.app.DB(), sourceID, keepID).One(&exists); err == nil && exists.ID == keepID {
+			excludeID = keepID
+			keepOther = MaxSuccessSnapshotsPerSrc - 1
 		}
-		if t, err := time.Parse(time.RFC3339, r.GetString("fetched_at")); err == nil && t.Before(cutoff) {
-			_ = s.app.Delete(r)
+	}
+
+	for {
+		var rows []proxySnapshotIDRow
+		if err := proxySnapshotExcessOKIDsQuery(s.app.DB(), sourceID, excludeID, keepOther, proxySnapshotDeleteBatchSize).All(&rows); err != nil || len(rows) == 0 {
+			break
+		}
+		ids := make([]string, len(rows))
+		for i, r := range rows {
+			ids[i] = r.ID
+		}
+		deleted, _ := deleteProxySnapshotIDs(s.app, snapCol, ids, false)
+		if deleted == 0 || len(rows) < proxySnapshotDeleteBatchSize {
+			break
+		}
+	}
+
+	cutoff := now.UTC().Add(-FailedSnapshotRetention)
+	afterID := ""
+	for {
+		var rows []proxySnapshotRetentionRow
+		if err := proxySnapshotNonOKBatchQuery(s.app.DB(), sourceID, afterID, proxySnapshotDeleteBatchSize).All(&rows); err != nil || len(rows) == 0 {
+			break
+		}
+		afterID = rows[len(rows)-1].ID
+		toDelete := make([]string, 0)
+		for _, r := range rows {
+			if t, ok := parseSnapshotTime(r.FetchedAt); ok && t.Before(cutoff) {
+				toDelete = append(toDelete, r.ID)
+			}
+		}
+		if len(toDelete) > 0 {
+			_, _ = deleteProxySnapshotIDs(s.app, snapCol, toDelete, false)
+		}
+		if len(rows) < proxySnapshotDeleteBatchSize {
+			break
 		}
 	}
 }

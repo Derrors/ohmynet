@@ -34,7 +34,7 @@ func (r *Repository) GetRuleStats(ctx context.Context, instanceID, start, end st
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT rule, final_proxy, total_upload, total_download, total_connections, last_seen
+		SELECT rule, final_proxy, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
 		FROM rule_stats
 		WHERE instance_id = ?
 		ORDER BY (total_upload + total_download) DESC
@@ -115,7 +115,7 @@ func (r *Repository) GetRuleDomains(ctx context.Context, instanceID, rule string
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT rdt.domain, rdt.total_upload, rdt.total_download, rdt.total_connections, rdt.last_seen,
+		SELECT rdt.domain, rdt.total_upload, rdt.total_download, rdt.total_connections, CAST(rdt.last_seen AS TEXT),
 		       ds.ips, ds.chains
 		FROM rule_domain_traffic rdt
 		LEFT JOIN domain_stats ds ON rdt.instance_id = ds.instance_id AND rdt.domain = ds.domain
@@ -191,7 +191,7 @@ func (r *Repository) GetRuleIPsWithRawGeo(ctx context.Context, instanceID, rule 
 	}
 
 	q := fmt.Sprintf(`
-		SELECT rit.ip, i.domains, rit.total_upload, rit.total_download, rit.total_connections, rit.last_seen,
+		SELECT rit.ip, i.domains, rit.total_upload, rit.total_download, rit.total_connections, CAST(rit.last_seen AS TEXT),
 		       COALESCE(i.asn, g.asn),
 		       %s,
 		       i.chains

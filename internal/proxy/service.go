@@ -47,6 +47,8 @@ type SecretStore interface {
 	Get(ctx context.Context, id string) (*secret.Metadata, error)
 	List(ctx context.Context) ([]secret.Metadata, error)
 	Resolve(ctx context.Context, id string) (string, error)
+	ResolveWithRevision(ctx context.Context, id string) (string, secret.ValueRevision, error)
+	ValueRevisionInApp(app core.App, id string) (secret.ValueRevision, error)
 }
 
 // ConfigSnapshotSummary 描述 mihomo_config 加密快照元数据（不含正文）。
@@ -140,22 +142,23 @@ type ServiceConfig struct {
 
 // Service 管理代理配置（订阅、快照、手动节点、策略组、规则、导入往返校验、预览、Apply、控制台与按设备订阅）。
 type Service struct {
-	app                 core.App
-	masterKey           *secret.MasterKey
-	netMgr              *netx.Manager
-	redactKey           []byte
-	secrets             SecretStore
-	audit               audit.Recorder
-	instances           MihomoInstanceReader
-	mihomoConfig        MihomoConfigBridge
-	runtimeConsole      RuntimeConsoleBridge
-	deviceLookup        func(ctx context.Context, deviceID string) (name string, exists bool, err error)
-	notifier            notify.Notifier
-	fetcher             *SubscriptionFetcher
-	placeholderKeywords []string
-	logger              *slog.Logger
-	planTTL             time.Duration
-	now                 func() time.Time
+	app                   core.App
+	masterKey             *secret.MasterKey
+	netMgr                *netx.Manager
+	redactKey             []byte
+	secrets               SecretStore
+	audit                 audit.Recorder
+	instances             MihomoInstanceReader
+	mihomoConfig          MihomoConfigBridge
+	runtimeConsole        RuntimeConsoleBridge
+	deviceLookup          func(ctx context.Context, deviceID string) (name string, exists bool, err error)
+	notifier              notify.Notifier
+	fetcher               *SubscriptionFetcher
+	placeholderKeywords   []string
+	logger                *slog.Logger
+	planTTL               time.Duration
+	beforeRefreshCommitTx func() // 仅单测使用的提交事务前屏障钩子，生产恒为 nil
+	now                   func() time.Time
 
 	console                         *consoleState
 	subLimit                        *subFailRateLimiter
@@ -173,6 +176,9 @@ type Service struct {
 
 	instLocksMu sync.Mutex
 	instLocks   map[string]*sync.Mutex
+
+	sourceRefreshMu    sync.Mutex
+	sourceRefreshLocks map[string]*sourceRefreshSlot
 
 	applyWarningsMu          sync.RWMutex
 	applyWarnings            map[string]applyWarningsEntry
@@ -244,6 +250,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		subLocalWarn:             netx.NewPeerWarnDeduper(subLocalWarnWindow, subLocalWarnMaxKeys),
 		subCache:                 newDeviceSubCache(deviceSubCacheMaxEntries, deviceSubCacheMaxBytes),
 		instLocks:                make(map[string]*sync.Mutex),
+		sourceRefreshLocks:       make(map[string]*sourceRefreshSlot),
 		applyWarnings:            make(map[string]applyWarningsEntry),
 		applyWarningsClearedUpTo: make(map[string]uint64),
 		dirtyInst:                make(map[string]bool),
@@ -726,26 +733,14 @@ func (s *Service) cleanupInstanceData(ctx context.Context, id, trigger string) e
 
 	var errs []error
 
-	// 先删除该实例下全部来源关联的快照，再删其他表；单步失败不中断其余表的尽力清理，但所有错误均汇总上报。
+	// 先按最小列分批删除该实例下全部来源关联的快照，再删其他表；单步失败不中断其余表的尽力清理，但所有错误均汇总上报。
 	srcs, srcErr := s.listSourceRecords(id)
 	if srcErr != nil {
 		errs = append(errs, fmt.Errorf("list proxy_sources for instance %s: %w", id, srcErr))
 	} else if len(srcs) > 0 {
-		snapCol, colErr := s.app.FindCollectionByNameOrId(collections.CollectionProxySnapshots)
-		if colErr != nil {
-			errs = append(errs, fmt.Errorf("find %s collection: %w", collections.CollectionProxySnapshots, colErr))
-		} else {
-			for _, src := range srcs {
-				var snaps []*core.Record
-				if qErr := s.app.RecordQuery(snapCol).Where(dbx.HashExp{"source": src.Id}).All(&snaps); qErr != nil {
-					errs = append(errs, fmt.Errorf("list %s for source %s: %w", collections.CollectionProxySnapshots, src.Id, qErr))
-					continue
-				}
-				for _, sn := range snaps {
-					if delErr := s.app.Delete(sn); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
-						errs = append(errs, fmt.Errorf("delete %s %s: %w", collections.CollectionProxySnapshots, sn.Id, delErr))
-					}
-				}
+		for _, src := range srcs {
+			if delErr := s.deleteAllSnapshotsForSource(s.app, src.Id, false); delErr != nil {
+				errs = append(errs, delErr)
 			}
 		}
 	}
@@ -1051,6 +1046,45 @@ func parsePBTimestamp(raw string) (time.Time, bool) {
 // 内部通用辅助函数
 // -----------------------------------------------------------------------------
 
+type sourceRefreshSlot struct {
+	ch   chan struct{}
+	refs int
+}
+
+// acquireSourceRefreshLock 按订阅源粒度串行化刷新（不占用实例锁），等待期间响应 ctx 取消，引用归零时回收槽位。
+// 锁序固定为 sourceRefreshLock(sourceID) -> instanceLock(instanceID) -> managed.instanceLock(instanceID)。
+func (s *Service) acquireSourceRefreshLock(ctx context.Context, sourceID string) (func(), error) {
+	s.sourceRefreshMu.Lock()
+	slot, ok := s.sourceRefreshLocks[sourceID]
+	if !ok {
+		slot = &sourceRefreshSlot{ch: make(chan struct{}, 1)}
+		s.sourceRefreshLocks[sourceID] = slot
+	}
+	slot.refs++
+	s.sourceRefreshMu.Unlock()
+
+	select {
+	case slot.ch <- struct{}{}:
+		return func() {
+			<-slot.ch
+			s.sourceRefreshMu.Lock()
+			slot.refs--
+			if slot.refs == 0 && s.sourceRefreshLocks[sourceID] == slot {
+				delete(s.sourceRefreshLocks, sourceID)
+			}
+			s.sourceRefreshMu.Unlock()
+		}, nil
+	case <-ctx.Done():
+		s.sourceRefreshMu.Lock()
+		slot.refs--
+		if slot.refs == 0 && s.sourceRefreshLocks[sourceID] == slot {
+			delete(s.sourceRefreshLocks, sourceID)
+		}
+		s.sourceRefreshMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Service) instanceLock(instanceID string) *sync.Mutex {
 	s.instLocksMu.Lock()
 	defer s.instLocksMu.Unlock()
@@ -1087,6 +1121,17 @@ func (s *Service) resolveProxySecret(ctx context.Context, secretID string) (stri
 		return "", errors.New("secret store unavailable")
 	}
 	return s.secrets.Resolve(secret.WithCaller(ctx, ModuleName), sid)
+}
+
+func (s *Service) resolveProxySecretWithRevision(ctx context.Context, secretID string) (string, secret.ValueRevision, error) {
+	sid := strings.TrimSpace(secretID)
+	if sid == "" {
+		return "", secret.ValueRevision{}, nil
+	}
+	if s.secrets == nil {
+		return "", secret.ValueRevision{}, errors.New("secret store unavailable")
+	}
+	return s.secrets.ResolveWithRevision(secret.WithCaller(ctx, ModuleName), sid)
 }
 
 func (s *Service) validateProxySecretRef(ctx context.Context, secretID string) error {

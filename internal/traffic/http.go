@@ -3,7 +3,9 @@
 package traffic
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -556,12 +558,26 @@ func (s *Service) handleGetFaviconConfig(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
-	domain := e.Request.URL.Query().Get("domain")
-	res, err := s.FetchFavicon(e.Request.Context(), domain)
+	q := e.Request.URL.Query()
+	domain := q.Get("domain")
+	expectedProvider := q.Get("provider")
+	res, err := s.fetchFavicon(e.Request.Context(), domain, expectedProvider)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrFaviconDisabled):
 			return e.JSON(http.StatusForbidden, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrFaviconProviderMismatch):
+			effective := ""
+			var mismatchErr *FaviconProviderMismatchError
+			if errors.As(err, &mismatchErr) {
+				effective = mismatchErr.EffectiveProvider
+			}
+			e.Response.Header().Set("Cache-Control", "no-store")
+			return e.JSON(http.StatusConflict, map[string]string{
+				"error":    err.Error(),
+				"code":     "favicon_provider_mismatch",
+				"provider": effective,
+			})
 		case errors.Is(err, ErrFaviconInvalidDomain):
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrFaviconRateLimited):
@@ -575,6 +591,9 @@ func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
 		default:
 			return e.JSON(http.StatusBadGateway, map[string]string{"error": "failed to fetch favicon"})
 		}
+	}
+	if res.Provider != "" {
+		e.Response.Header().Set("X-Favicon-Provider", res.Provider)
 	}
 	e.Response.Header().Set("Cache-Control", "private, max-age=86400")
 	e.Response.Header().Set("Content-Disposition", "inline")
@@ -612,12 +631,43 @@ func (s *Service) handleGetSettings(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, s.GetSettings())
 }
 
+type optionalInt struct {
+	present bool
+	value   int
+}
+
+func (o *optionalInt) UnmarshalJSON(data []byte) error {
+	o.present = true
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] == '"' || trimmed[0] == '{' || trimmed[0] == '[' || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("%w: retention_cumulative_days must be an integer between %d and %d", ErrInvalidSettings, minCumulativeDays, maxCumulativeDays)
+	}
+	v, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return fmt.Errorf("%w: retention_cumulative_days must be an integer between %d and %d", ErrInvalidSettings, minCumulativeDays, maxCumulativeDays)
+	}
+	o.value = v
+	return nil
+}
+
+type updateSettingsRequest struct {
+	Settings
+	RetentionCumulativeDays optionalInt `json:"retention_cumulative_days"`
+}
+
 func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
-	var in Settings
-	if err := e.BindBody(&in); err != nil {
+	var req updateSettingsRequest
+	if err := e.BindBody(&req); err != nil {
+		if errors.Is(err, ErrInvalidSettings) {
+			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 	}
-	res, err := s.UpdateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in)
+	in := req.Settings
+	if req.RetentionCumulativeDays.present {
+		in.RetentionCumulativeDays = req.RetentionCumulativeDays.value
+	}
+	res, err := s.updateSettings(e.Request.Context(), auth.ActorFromEvent(e), e.RealIP(), in, req.RetentionCumulativeDays.present)
 	if err != nil {
 		var mmdbErr *MissingMMDBError
 		if errors.As(err, &mmdbErr) {
@@ -625,6 +675,17 @@ func (s *Service) handleUpdateSettings(e *core.RequestEvent) error {
 				"error":              mmdbErr.Error(),
 				"missing_mmdb_files": mmdbErr.Missing,
 			})
+		}
+		if errors.Is(err, ErrFaviconClearPending) {
+			return httperr.Write5xx(
+				e,
+				s.logger,
+				http.StatusServiceUnavailable,
+				"favicon_cache_clear_pending",
+				"favicon cache clear is still pending",
+				err,
+				map[string]any{"favicon_cache_clear_pending": true},
+			)
 		}
 		if errors.Is(err, ErrInvalidSettings) {
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})

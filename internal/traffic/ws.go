@@ -849,8 +849,9 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		ownSet = s.svc.getOwnDomains(qCtx)
 	}
 
+	refNow := s.svc.clock().UTC()
 	tr := st.timeRange
-	includeRT := s.svc.repo.Router().ShouldIncludeRealtime(tr)
+	includeRT := s.svc.repo.Router().ShouldIncludeRealtimeAt(tr, refNow)
 
 	var summary realtime.StatsSummary
 	buildErr := s.svc.withConsistentRead(qCtx, inst.ID, includeRT, func(txCtx context.Context, txRepo *query.Repository, rt *realtime.PinnedInstance) error {
@@ -872,6 +873,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 			hasSumTotals   bool
 			todayUp        int64
 			todayDown      int64
+			todayWin       query.TrafficWindow
 			hasToday       bool
 			topDomains     []realtime.DomainStats
 			hasTopDomains  bool
@@ -887,6 +889,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 			hasDevices     bool
 			trendBase      []realtime.TrafficTrendPoint
 			trendEffBucket int
+			trendWin       query.TrafficWindow
 			hasTrend       bool
 			devDomains     []realtime.DomainStats
 			hasDevDomains  bool
@@ -913,8 +916,8 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 					sumTotals = v
 					hasSumTotals = true
 				}
-				if up, down, err := txRepo.GetTrafficInRange(txCtx, inst.ID, tr.Start, tr.End); err == nil {
-					todayUp, todayDown = up, down
+				if up, down, win, err := txRepo.GetTrafficInRangeAt(txCtx, inst.ID, tr.Start, tr.End, refNow); err == nil {
+					todayUp, todayDown, todayWin = up, down, win
 					hasToday = true
 				}
 			}
@@ -962,9 +965,10 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		}
 
 		if st.includeTrend {
-			if base, effBucket, err := txRepo.GetTrafficTrendAggregated(txCtx, inst.ID, st.trendMinutes, st.trendBucketMinutes, tr.Start, tr.End, st.tzOffsetMinutes); err == nil {
+			if base, effBucket, win, err := txRepo.GetTrafficTrendAggregatedAt(txCtx, inst.ID, st.trendMinutes, st.trendBucketMinutes, tr.Start, tr.End, st.tzOffsetMinutes, refNow); err == nil {
 				trendBase = base
 				trendEffBucket = effBucket
+				trendWin = win
 				hasTrend = true
 			}
 		}
@@ -1026,8 +1030,6 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 		// 在单次实时读锁内原子合并所有已订阅维度，避免重复克隆与跨组件撕裂。
 		var ruleChainRT []realtime.RuleChainRow
 		if includeRT && rt != nil {
-			nowClock := s.svc.clock()
-			nowMS := nowClock.UTC().UnixMilli()
 			rt.WithRead(func(v *realtime.InstanceView) {
 				if hasSumTotals {
 					up, down, conns := v.SummaryDelta()
@@ -1036,7 +1038,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 					sumTotals.TotalConnections += conns
 				}
 				if hasToday {
-					dUp, dDown := v.TodayDelta(nowClock)
+					dUp, dDown := v.RangeDelta(todayWin.StartKey, todayWin.EndKey, todayWin.Hourly)
 					todayUp += dUp
 					todayDown += dDown
 				}
@@ -1059,7 +1061,7 @@ func (s *WSServer) buildStatsPayload(ctx context.Context, inst *mihomo.InstanceD
 					deviceStats = v.MergeDevices(deviceStats, 50)
 				}
 				if hasTrend {
-					trendBase = v.MergeTrend(trendBase, st.trendMinutes, trendEffBucket, nowMS, st.tzOffsetMinutes)
+					trendBase = v.MergeTrendInWindow(trendBase, trendWin.StartKey, trendWin.EndKey, trendWin.Hourly, trendEffBucket, st.tzOffsetMinutes)
 				}
 				if hasDevDomains {
 					devDomains = v.MergeDeviceDomains(st.deviceSourceIP, devDomains, st.deviceDetailLimit)

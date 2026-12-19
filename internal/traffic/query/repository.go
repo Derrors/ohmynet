@@ -168,7 +168,7 @@ func (r *Repository) GetTopDomainsLight(ctx context.Context, instanceID string, 
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT domain, total_upload, total_download, total_connections, last_seen
+		SELECT domain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
 		FROM domain_stats
 		WHERE instance_id = ? AND domain != ''
 		ORDER BY (total_upload + total_download) DESC
@@ -325,7 +325,7 @@ func (r *Repository) GetDomainStatsPaginated(ctx context.Context, instanceID str
 	}
 
 	dataQ := fmt.Sprintf(`
-		SELECT domain, total_upload, total_download, total_connections, last_seen, ips, rules, chains
+		SELECT domain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT), ips, rules, chains
 		FROM domain_stats %s
 		ORDER BY %s %s
 		LIMIT ? OFFSET ?
@@ -511,7 +511,7 @@ func (r *Repository) getIPStatsByIPs(ctx context.Context, instanceID string, ips
 		args = append(args, ip)
 	}
 	q := fmt.Sprintf(`
-		SELECT i.ip, i.domains, i.total_upload, i.total_download, i.total_connections, i.last_seen,
+		SELECT i.ip, i.domains, i.total_upload, i.total_download, i.total_connections, CAST(i.last_seen AS TEXT),
 		       COALESCE(i.asn, g.asn),
 		       %s,
 		       i.chains
@@ -559,7 +559,7 @@ func (r *Repository) GetTopIPsLight(ctx context.Context, instanceID string, limi
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT ip, total_upload, total_download, total_connections, last_seen
+		SELECT ip, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
 		FROM ip_stats
 		WHERE instance_id = ? AND ip != ''
 		ORDER BY (total_upload + total_download) DESC
@@ -692,7 +692,7 @@ func (r *Repository) GetIPStatsPaginated(ctx context.Context, instanceID string,
 	}
 
 	dataQ := fmt.Sprintf(`
-		SELECT i.ip, i.domains, i.total_upload, i.total_download, i.total_connections, i.last_seen,
+		SELECT i.ip, i.domains, i.total_upload, i.total_download, i.total_connections, CAST(i.last_seen AS TEXT),
 		       COALESCE(i.asn, g.asn),
 		       %s,
 		       i.chains,
@@ -821,7 +821,7 @@ func (r *Repository) GetIPDomainDetails(ctx context.Context, instanceID, ip, sta
 		args = append(args, d)
 	}
 	q := fmt.Sprintf(`
-		SELECT domain, total_upload, total_download, total_connections, last_seen, ips, rules, chains
+		SELECT domain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT), ips, rules, chains
 		FROM domain_stats
 		WHERE instance_id = ? AND domain IN (%s)
 		ORDER BY (total_upload + total_download) DESC
@@ -942,7 +942,7 @@ func (r *Repository) GetProxyStats(ctx context.Context, instanceID, start, end s
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT chain, total_upload, total_download, total_connections, last_seen
+		SELECT chain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
 		FROM proxy_stats
 		WHERE instance_id = ?
 		ORDER BY (total_upload + total_download) DESC
@@ -991,7 +991,7 @@ func (r *Repository) GetProxyDomains(ctx context.Context, instanceID, chain stri
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT dps.domain, dps.total_upload, dps.total_download, dps.total_connections, dps.last_seen, ds.ips
+		SELECT dps.domain, dps.total_upload, dps.total_download, dps.total_connections, CAST(dps.last_seen AS TEXT), ds.ips
 		FROM domain_proxy_stats dps
 		LEFT JOIN domain_stats ds ON dps.instance_id = ds.instance_id AND dps.domain = ds.domain
 		WHERE dps.instance_id = ? AND (dps.chain = ? OR dps.chain LIKE ?)
@@ -1031,7 +1031,7 @@ func (r *Repository) GetProxyIPsWithRawGeo(ctx context.Context, instanceID, chai
 	}
 
 	q := fmt.Sprintf(`
-		SELECT ips.ip, ips.domains, ips.total_upload, ips.total_download, ips.total_connections, ips.last_seen,
+		SELECT ips.ip, ips.domains, ips.total_upload, ips.total_download, ips.total_connections, CAST(ips.last_seen AS TEXT),
 		       COALESCE(i.asn, g.asn),
 		       %s
 		FROM ip_proxy_stats ips
@@ -1179,7 +1179,7 @@ func (r *Repository) GetDevices(ctx context.Context, instanceID string, limit in
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT source_ip, total_upload, total_download, total_connections, last_seen
+		SELECT source_ip, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
 		FROM device_stats
 		WHERE instance_id = ?
 		ORDER BY (total_upload + total_download) DESC
@@ -1228,7 +1228,7 @@ func (r *Repository) GetDeviceDomains(ctx context.Context, instanceID, sourceIP 
 	}
 
 	rows, err := r.readDB().QueryContext(ctx, `
-		SELECT d.domain, d.total_upload, d.total_download, d.total_connections, d.last_seen, g.ips
+		SELECT d.domain, d.total_upload, d.total_download, d.total_connections, CAST(d.last_seen AS TEXT), g.ips
 		FROM device_domain_stats d
 		LEFT JOIN domain_stats g ON d.domain = g.domain AND d.instance_id = g.instance_id
 		WHERE d.instance_id = ? AND d.source_ip = ?
@@ -1272,7 +1272,7 @@ func (r *Repository) GetDeviceIPsWithRawGeo(ctx context.Context, instanceID, sou
 	}
 
 	q := fmt.Sprintf(`
-		SELECT d.ip, i.domains, d.total_upload, d.total_download, d.total_connections, d.last_seen,
+		SELECT d.ip, i.domains, d.total_upload, d.total_download, d.total_connections, CAST(d.last_seen AS TEXT),
 		       COALESCE(i.asn, g.asn),
 		       %s
 		FROM device_ip_stats d

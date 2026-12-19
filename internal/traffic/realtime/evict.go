@@ -125,6 +125,7 @@ func (s *Store) PruneIfNeeded(instanceID string) {
 
 func (s *Store) pruneAllLocked(inst *instanceDeltas) {
 	lim := s.limits
+	s.evictFutureSkewBucketsAtCapLocked(inst.trafficEpoch)
 	evictOldestMinuteBuckets(inst.minutes, lim.maxMinuteBuckets)
 	evictMap(inst.domains, lim.maxDomains, func(v *domainDelta) int64 { return v.totalUpload + v.totalDownload })
 	evictMap(inst.ips, lim.maxIPs, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
@@ -147,14 +148,54 @@ func (s *Store) pruneAllLocked(inst *instanceDeltas) {
 	inst.totalDeviceIPs = evictGlobalNestedMap(inst.deviceIPs, lim.maxTotalDeviceDetails, func(v *ipDelta) int64 { return v.totalUpload + v.totalDownload })
 }
 
-func (s *Store) pruneOldBucketsLocked(minutes map[string]*minuteBucket, nowMS int64) {
-	cutoff := normalize.ToMinuteKey(time.UnixMilli(nowMS - int64(s.maxMinutes)*60*1000).UTC())
-	for k := range minutes {
-		if k < cutoff {
-			delete(minutes, k)
+func (s *Store) pruneOldBucketsLocked(epoch *trafficEpoch, highWaterSec int64) {
+	if !epoch.hasPrunedWaterMin || highWaterSec > epoch.lastPrunedWaterMin {
+		cutoff := normalize.ToMinuteKey(time.Unix(highWaterSec-int64(s.maxMinutes)*60, 0).UTC())
+		highKey := normalize.ToMinuteKey(time.Unix(highWaterSec, 0).UTC())
+		for k := range epoch.minutes {
+			if k < cutoff || k > highKey {
+				delete(epoch.minutes, k)
+			}
+		}
+		epoch.lastPrunedWaterMin = highWaterSec
+		epoch.hasPrunedWaterMin = true
+	}
+	s.evictFutureSkewBucketsAtCapLocked(epoch)
+	evictOldestMinuteBuckets(epoch.minutes, s.limits.maxMinuteBuckets)
+}
+
+// evictFutureSkewBucketsAtCapLocked 仅在分钟桶超限时检查是否残留墙钟之后的未来偏斜桶：
+// 若同时存在墙钟以内与墙钟之后的桶（说明发生过小于窗口宽度的时钟回调），优先淘汰未来桶并回调高水位，
+// 避免容量裁剪误删当前有效分钟；全量未来合成时间戳测试不含 <= nowKey 的桶，不受影响。
+func (s *Store) evictFutureSkewBucketsAtCapLocked(epoch *trafficEpoch) {
+	maxEntries := s.limits.maxMinuteBuckets
+	if maxEntries <= 0 || len(epoch.minutes) <= maxEntries || !epoch.hasHighWaterMinute {
+		return
+	}
+	nowMin := s.nowLocked().UTC().Truncate(time.Minute).Unix()
+	if epoch.highWaterMinute <= nowMin {
+		return
+	}
+	nowKey := normalize.ToMinuteKey(time.Unix(nowMin, 0).UTC())
+	hasCurrentOrPast := false
+	for k := range epoch.minutes {
+		if k <= nowKey {
+			hasCurrentOrPast = true
+			break
 		}
 	}
-	evictOldestMinuteBuckets(minutes, s.limits.maxMinuteBuckets)
+	if !hasCurrentOrPast {
+		return
+	}
+	for k := range epoch.minutes {
+		if k > nowKey {
+			delete(epoch.minutes, k)
+		}
+	}
+	epoch.highWaterMinute = nowMin
+	epoch.lastPrunedWaterMin = nowMin
+	epoch.hasPrunedWaterMin = true
+	epoch.rollbackGuardActive = true
 }
 
 func evictOldestMinuteBuckets(minutes map[string]*minuteBucket, maxEntries int) {

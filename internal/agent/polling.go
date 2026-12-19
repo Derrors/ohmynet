@@ -50,9 +50,12 @@ func (s *Service) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop 优雅停止后台巡检循环。
+// Stop 优雅停止后台巡检循环并关闭 Agent 私有连接池的全部闲置连接。
 func (s *Service) Stop() {
 	s.schedRunner.Stop()
+	if s.client != nil {
+		s.client.Close()
+	}
 }
 
 // OnMihomoInstanceChanged 在 mihomo 实例新建或 manage_config 变更时补齐/清理 agent:<id> TUN 排除条目。
@@ -87,19 +90,30 @@ func (s *Service) PollAllAgents(ctx context.Context) {
 		if !rec.GetBool("enabled") {
 			continue
 		}
-		_, _ = s.PollAgent(ctx, rec.Id)
+		if hook := s.beforeScheduledPollLockHook; hook != nil {
+			hook(rec.Id)
+		}
+		_, _ = s.pollAgent(ctx, rec.Id, true)
 	}
 }
 
 // PollAgent 拉取单个 agent 的 /v1/info 与 /v1/frps/status，区分 online/offline/fingerprint_mismatch/auth_failed，
 // 并在 frps CA 证书变更时自动更新、写审计并联动热重载关联 frpc。
 func (s *Service) PollAgent(ctx context.Context, agentID string) (*AgentDTO, error) {
+	return s.pollAgent(ctx, agentID, false)
+}
+
+func (s *Service) pollAgent(ctx context.Context, agentID string, requireEnabled bool) (*AgentDTO, error) {
 	unlock := s.lockAgent(agentID)
 	defer unlock()
 
 	rec, err := s.findAgentRecord(agentID)
 	if err != nil {
 		return nil, err
+	}
+	// 定时巡检拿到 agent 锁后必须复查 enabled，避免与并发禁用竞争时继续发请求或重建连接。
+	if requireEnabled && !rec.GetBool("enabled") {
+		return nil, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -285,7 +299,7 @@ func (s *Service) ProbeTargets(ctx context.Context, agentID string, targets []ag
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Probe(ctx, rec.GetString("url"), rec.GetString("spki_sha256"), tok, agentproto.ProbeRequest{
+	resp, err := s.client.Probe(s.clientContextForRecord(ctx, rec), rec.GetString("url"), rec.GetString("spki_sha256"), tok, agentproto.ProbeRequest{
 		Targets: targets,
 	})
 	if err != nil {

@@ -339,6 +339,42 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	if rG.Code != http.StatusOK || googleHits.Load() != 1 {
 		t.Fatalf("expected google provider hit=1, got status=%d hits=%d", rG.Code, googleHits.Load())
 	}
+	if cc := rG.Header().Get("Cache-Control"); cc != "private, max-age=86400" {
+		t.Fatalf("expected default private cache header without provider param, got %q", cc)
+	}
+	if xp := rG.Header().Get("X-Favicon-Provider"); xp != "google" {
+		t.Fatalf("expected X-Favicon-Provider=google, got %q", xp)
+	}
+	rGMatch := doReq(http.MethodGet, "/api/traffic/favicon?domain=google-test.example.com&provider=google", viewerTok, "")
+	if rGMatch.Code != http.StatusOK || rGMatch.Header().Get("Cache-Control") != "private, max-age=86400" || rGMatch.Header().Get("X-Favicon-Provider") != "google" {
+		t.Fatalf("expected private 24h cache and X-Favicon-Provider=google for matching provider param, status=%d cc=%q xp=%q",
+			rGMatch.Code, rGMatch.Header().Get("Cache-Control"), rGMatch.Header().Get("X-Favicon-Provider"))
+	}
+	fimBeforeMismatch := fimHits.Load()
+	googleBeforeMismatch := googleHits.Load()
+	rGMismatch := doReq(http.MethodGet, "/api/traffic/favicon?domain=mismatch-probe.example.com&provider=faviconim", viewerTok, "")
+	if rGMismatch.Code != http.StatusConflict || rGMismatch.Header().Get("Cache-Control") != "no-store" ||
+		fimHits.Load() != fimBeforeMismatch || googleHits.Load() != googleBeforeMismatch {
+		t.Fatalf("expected 409 no-store with zero upstream hits on mismatched provider param, status=%d cc=%q fimDelta=%d googleDelta=%d body=%s",
+			rGMismatch.Code, rGMismatch.Header().Get("Cache-Control"), fimHits.Load()-fimBeforeMismatch, googleHits.Load()-googleBeforeMismatch, rGMismatch.Body.String())
+	}
+	var mismatchBody map[string]string
+	if err := json.Unmarshal(rGMismatch.Body.Bytes(), &mismatchBody); err != nil {
+		t.Fatalf("decode 409 mismatch body: %v", err)
+	}
+	if mismatchBody["code"] != "favicon_provider_mismatch" || mismatchBody["provider"] != "google" {
+		t.Fatalf("unexpected 409 mismatch body: %+v", mismatchBody)
+	}
+	// 切回 faviconim 后同一域名带 ?provider=faviconim 必须恢复 200 并命中 fimSrv。
+	if rBack := doReq(http.MethodPut, "/api/traffic/settings", adminTok, `{"favicon_provider":"faviconim"}`); rBack.Code != http.StatusOK {
+		t.Fatalf("switch back to faviconim failed: %d %s", rBack.Code, rBack.Body.String())
+	}
+	rRecovered := doReq(http.MethodGet, "/api/traffic/favicon?domain=mismatch-probe.example.com&provider=faviconim", viewerTok, "")
+	if rRecovered.Code != http.StatusOK || rRecovered.Header().Get("X-Favicon-Provider") != "faviconim" ||
+		rRecovered.Header().Get("Cache-Control") != "private, max-age=86400" || fimHits.Load() != fimBeforeMismatch+1 {
+		t.Fatalf("expected 200 from faviconim after switching back, status=%d xp=%q cc=%q fimDelta=%d",
+			rRecovered.Code, rRecovered.Header().Get("X-Favicon-Provider"), rRecovered.Header().Get("Cache-Control"), fimHits.Load()-fimBeforeMismatch)
+	}
 
 	// 9. 关闭 favicon（切回 off）时清空磁盘缓存目录，防止残留历史访问域名痕迹
 	rDisable := doReq(http.MethodPut, "/api/traffic/settings", adminTok, `{"favicon_provider":"off"}`)

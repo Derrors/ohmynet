@@ -482,8 +482,12 @@ export const trafficApi = {
   issueWSTicket: () =>
     fetchJson<WSTicketResponse>("/api/traffic/ws-ticket", "POST", {}),
 
-  getFaviconConfig: () =>
-    fetchJson<FaviconConfigView>("/api/traffic/favicon/config"),
+  getFaviconConfig: (signal?: AbortSignal) =>
+    httpRequest<FaviconConfigView>("/api/traffic/favicon/config", {
+      method: "GET",
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    }),
 
   // ---------- Mihomo instances (/api/mihomo/instances) ----------
 

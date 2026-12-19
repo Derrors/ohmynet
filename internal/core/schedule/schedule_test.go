@@ -191,3 +191,28 @@ func TestRunnerNaturalExitDuringStopStartPreservesNewRun(t *testing.T) {
 		t.Fatal("expected Running() to be false after stopping B")
 	}
 }
+
+func TestRunnerNaturalExitCancelsChildCtxBeforeRunningClears(t *testing.T) {
+	var r Runner
+	for i := range 200 {
+		var childCtx context.Context
+		ran := make(chan struct{})
+		if !r.Start(context.Background(), "oneshot-order", nil, func(ctx context.Context) {
+			childCtx = ctx
+			close(ran)
+		}) {
+			t.Fatalf("iter %d: expected Start to return true", i)
+		}
+		<-ran
+		deadline := time.Now().Add(2 * time.Second)
+		for r.Running() && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Microsecond)
+		}
+		if r.Running() {
+			t.Fatalf("iter %d: expected Running()=false after natural exit", i)
+		}
+		if childCtx.Err() == nil {
+			t.Fatalf("iter %d: observed Running()=false before childCtx was canceled", i)
+		}
+	}
+}

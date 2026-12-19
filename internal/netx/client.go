@@ -47,6 +47,8 @@ type Config struct {
 	Now func() time.Time
 	// LocalHostLookup 可选覆盖单标签本地主机名（无点号，如 localhost 或 Docker 容器名）的解析器（主要用于单元测试）。
 	LocalHostLookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	// DialFunc 可选覆盖底层拨号入口（用于隔离测试替换真实网络拨号，并可观测目标协议族与绑定物理源地址）。
+	DialFunc func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error)
 }
 
 type transportPoolKey struct {
@@ -140,6 +142,7 @@ func NewManager(cfg Config) *Manager {
 		overrideV4:        cfg.OverrideSourceV4.Unmap(),
 		overrideV6:        cfg.OverrideSourceV6.Unmap(),
 		localHostLookup:   cfg.LocalHostLookup,
+		dialHook:          cfg.DialFunc,
 		now:               nowFn,
 		egressCacheTTL:    cacheTTL,
 		directLANCacheTTL: directLANTTL,
@@ -205,6 +208,31 @@ func (m *Manager) InvalidateDirectLANCache() {
 	m.directLANCache = nil
 	m.directLANCacheAt = time.Time{}
 	m.directLANMu.Unlock()
+}
+
+// BindingScope 描述 Manager 当前生效的物理绑定源与自建解析器作用域快照，
+// 供上层专用连接池隔离不同物理绑定或 DNS 上游配置，避免配置变更后命中旧闲置连接；
+// 仅编码实际生效的身份而不绑定共享探测缓存的瞬时失效代次，避免其他模块或双栈回退引发无效池失效。
+type BindingScope struct {
+	SourceV4        netip.Addr
+	SourceV6        netip.Addr
+	DNSUpstreamsKey string
+}
+
+// BindingScope 返回当前生效的物理绑定源与 DNS 上游快照（只读）。
+func (m *Manager) BindingScope() BindingScope {
+	if m == nil {
+		return BindingScope{}
+	}
+	srcV4, srcV6 := m.currentSourceIPs()
+	m.mu.RLock()
+	dnsKey := strings.Join(m.dnsUpstreams, "\x00")
+	m.mu.RUnlock()
+	return BindingScope{
+		SourceV4:        srcV4.Unmap(),
+		SourceV6:        srcV6.Unmap(),
+		DNSUpstreamsKey: dnsKey,
+	}
 }
 
 // CloseIdleConnections 关闭管理器连接池内所有复用的 HTTP Transport 空闲连接（供服务优雅停机调用）。
@@ -486,12 +514,99 @@ func (m *Manager) NewHTTPClient(opts HTTPClientOptions) *http.Client {
 	return client
 }
 
+// NewUpgradeHTTPClient 构建专用于单次 WebSocket/Upgrade 握手的 HTTP 客户端：
+//   - 强制禁用 KeepAlive 与整体客户端超时，避免已取消的握手把残留 TCP 放回空闲池；
+//   - 返回的 abortFailedDial 用于握手失败或取消时同步关闭任何已建立/在途的底层 socket，
+//     并等待 net/http.Transport 后台拨号协程退出，消除同实例快速重连时新旧 socket 短暂重叠。
+func (m *Manager) NewUpgradeHTTPClient(opts HTTPClientOptions) (*http.Client, func()) {
+	opts.DisableKeepAlives = true
+	opts.DisableClientTimeout = true
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	minTLS := opts.TLSMinVersion
+	if minTLS == 0 {
+		minTLS = tls.VersionTLS12
+	}
+
+	dialOpts := opts
+	dialOpts.Timeout = timeout
+	if len(opts.DNSUpstreams) > 0 {
+		dialOpts.DNSUpstreams = append([]string(nil), opts.DNSUpstreams...)
+	}
+
+	var (
+		mu          sync.Mutex
+		aborted     bool
+		dialedConns []net.Conn
+		inFlight    sync.WaitGroup
+	)
+	transport := m.buildHTTPTransportWithDial(opts, timeout, minTLS, false, func(ctx context.Context, addr string) (net.Conn, error) {
+		mu.Lock()
+		if aborted {
+			mu.Unlock()
+			return nil, context.Canceled
+		}
+		inFlight.Add(1)
+		mu.Unlock()
+		defer inFlight.Done()
+
+		conn, err := m.dialResolved(ctx, addr, dialOpts)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		if aborted {
+			mu.Unlock()
+			_ = conn.Close()
+			return nil, context.Canceled
+		}
+		dialedConns = append(dialedConns, conn)
+		mu.Unlock()
+		return conn, nil
+	})
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   0,
+	}
+	if opts.DisableRedirect {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	} else if opts.CheckRedirect != nil {
+		client.CheckRedirect = opts.CheckRedirect
+	}
+
+	abortFailedDial := func() {
+		mu.Lock()
+		aborted = true
+		conns := dialedConns
+		dialedConns = nil
+		mu.Unlock()
+
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		transport.CloseIdleConnections()
+		inFlight.Wait()
+	}
+	return client, abortFailedDial
+}
+
 func (m *Manager) buildHTTPTransport(opts HTTPClientOptions, timeout time.Duration, minTLS uint16, pooled bool) *http.Transport {
 	dialOpts := opts
 	dialOpts.Timeout = timeout
 	if len(opts.DNSUpstreams) > 0 {
 		dialOpts.DNSUpstreams = append([]string(nil), opts.DNSUpstreams...)
 	}
+	return m.buildHTTPTransportWithDial(opts, timeout, minTLS, pooled, func(ctx context.Context, addr string) (net.Conn, error) {
+		return m.dialResolved(ctx, addr, dialOpts)
+	})
+}
+
+func (m *Manager) buildHTTPTransportWithDial(opts HTTPClientOptions, timeout time.Duration, minTLS uint16, pooled bool, dialFn func(ctx context.Context, addr string) (net.Conn, error)) *http.Transport {
 	maxIdle := 16
 	maxIdlePerHost := 0
 	if pooled {
@@ -516,7 +631,7 @@ func (m *Manager) buildHTTPTransport(opts HTTPClientOptions, timeout time.Durati
 			VerifyPeerCertificate: opts.VerifyPeerCertificate,
 		},
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return m.dialResolved(ctx, addr, dialOpts)
+			return dialFn(ctx, addr)
 		},
 	}
 }

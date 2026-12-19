@@ -20,9 +20,9 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **响应附加字段** | 概览无 `activeConnections`；单规则流向无 `maxLayer`/`layer` | `GET /api/traffic/summary` 附带 `activeConnections`（当前追踪活动连接数）；规则流向图节点含 `layer`、顶层含 `maxLayer` | 便于前端直接渲染连接数与多层流向图，向后兼容 |
 | **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（与 neko-master 行为保持一致，库中排在后续页但有实时增量的键会以增量值注入第 0 页，不影响落库准确性）；字符串排序与并列次序采用 Go UTF-8 字节序 | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
 | **实时 IP 的 `domains` 占位值** | 实时层当域名为空时会向 IP 的 `domains` 列表加入 `"unknown"` | 实时层忽略空域名，不写入 `"unknown"`（与数据库 `ip_stats` 表保持一致） | 避免未刷盘期间出现与落库后不一致的 `"unknown"` 占位域名 |
-| **分层保留清理与空间回收** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次（覆盖出站表与入站分钟/小时表）；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），配合保留期时间索引、被动 WAL checkpoint、`PRAGMA auto_vacuum = INCREMENTAL` 增量空间回收与 `PRAGMA optimize`，替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟并稳定回收已删除页面，避免大批量清理阻塞采集刷盘 |
+| **分层保留清理与空间回收** | 每 24 小时执行一次，整表删除 | 每 6 小时执行一次（覆盖出站时序表、入站分钟/小时表以及 13 张累计计数表 + `rule_proxy_map` 关系表，并独立收敛磁盘 `geoip_cache`）；按 `rowid` 每批 5,000 行分批删除（批间释放写锁），配合保留期时间索引、被动 WAL checkpoint、`PRAGMA auto_vacuum = INCREMENTAL` 增量空间回收与 `PRAGMA optimize`，替代写锁下整库 `VACUUM` | 缩短磁盘回收延迟并稳定回收已删除页面，避免大批量清理阻塞采集刷盘；累计行按 `last_seen` 清理（默认 90 天，`0` 永久），不改变已启用的时序保留期 |
 | **采样间隔与入站维度** | 固定 1000 ms，仅统计经 mihomo 的出站流量 | 受管 mihomo 实例支持 `sample_interval_ms` 两档可选（默认 `1000` ms，可选 `500` ms 以提升短连接捕获率）；另新增独立入站流量统计（`ingress` + 内嵌 `frpc`，`/api/traffic/inbound/*`），绝不持久化访客 IP | 覆盖出站与家庭服务入站两个方向，且口径严格分离 |
-| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；超限时驱逐最旧一条并记录被驱逐 ID（带代数的有界 FIFO），若该连接仍存活再次出现时按基线处理不重复计数；累计驱逐次数通过 `/api/traffic/status` 的 `capacity_evictions` 暴露 | 防止异常洪峰下内存无限增长，同时避免被驱逐长连接重复计入累计流量 |
+| **活动连接表上限与驱逐保护** | `activeConnections` Map 无上限 | 单实例上限 `50,000` 条活动连接；每帧先清理正常关闭连接并优先结算已跟踪连接增量，重基线连接无确认增量不占活跃位；合并后仍超限时按 `(lastSeenMS, lastActivityMS, id)` 单次批量裁剪并记录被驱逐 ID（带代数的有界 FIFO，容量与上限一致），仍存活连接再次出现时按基线处理不重复计数；当单帧驱逐量超出有界驱逐记忆容量时进入可观测超限降级（无法确认是新开的连接按基线建档而不重复全量累计，待单帧存活量重新落入跟踪表与驱逐记忆覆盖范围后自动退出）；通过 `/api/traffic/status` 暴露 `capacity_evictions`、`overflow_degraded` 与 `overflow_baselined` | 防止异常洪峰下内存无限增长，消除超限恒定帧重复累计，并避免无界历史表 |
 | **`connection_logs` 废弃表** | schema 仍保留旧表，已停写，`/connections` 返回 `[]` | `traffic.db` 不创建 `connection_logs` 表，亦不保留 `/api/traffic/connections` 空桩接口 | 避免维护已废弃表结构与无用空接口 |
 | **多引擎 / 代理范围** | 支持 ClickHouse、Surge、Agent | 仅 SQLite（`traffic.db` WAL）与 mihomo controller | 聚焦家庭网络 mihomo 场景 |
 | **mihomo 访问权限与密钥作用域** | 可访问任意 controller 路径 | 流量采集与 Gateway 代理仅允许只读 `GET`（方法白名单）、`Authorization: Bearer` 头传 secret，HTTP 与 WS 均禁用重定向；密钥库 `kind` 使用 14 种严格枚举（详见 [docs/development.md](development.md)）并按模块隔离作用域（mihomo 仅限 `mihomo`，GeoIP 仅限 `geoip`/`maxmind`）；若类型不符，在 Hub 状态与 `/api/traffic/status` 返回 `last_error_code: "secret_scope_mismatch"` 及明确指引 | 流量与只读代理路径禁止写操作，防止凭据跨模块或经重定向泄露 |
@@ -41,12 +41,17 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 ### 2.2 时间范围参数（`start`、`end`）
 
-- 两者同时省略：查询全量累计表（`domain_stats`、`ip_stats`、`proxy_stats` 等），并自动合并内存实时未刷盘增量。
+- 两者同时省略：查询累计统计表（`domain_stats`、`ip_stats`、`proxy_stats`、`rule_stats`、`country_stats`、`device_stats`、`device_domain_stats`、`device_ip_stats`、`domain_proxy_stats`、`ip_proxy_stats`、`rule_chain_traffic`、`rule_domain_traffic`、`rule_ip_traffic` 及 `rule_proxy_map`），并自动合并内存实时未刷盘增量。无时间范围查询返回当前**保留行的历史累计值**（并非滚动最近 N 天的流量）：仅当某一行最后活动时间（`last_seen`）严格早于累计保留截止点（默认 90 天，`0` 表示永久）时整行清理，仍活跃的行不会扣减早期流量。
 - 两者同时提供：必须为合法 ISO 8601 / RFC3339 时间且 `start <= end`，否则返回 `400 Bad Request`。仅传其一返回 `400`。
-- **事实表自动路由**：
-  - 跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）：读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`。
-  - 跨度 `> 6h` 或 `start` 早于分钟表保留窗口：自动切换至 `hourly_dim_stats` / `hourly_country_stats` / `hourly_stats`。
-- **实时增量合并**：当未指定时间范围，或 `end >= now - 120s` 时，自动叠加 `RealtimeStore` 中尚未刷盘的内存增量。
+- **事实表自动路由**（按接口区分）：
+  - **维度统计、汇总区间（`todayUpload`/`todayDownload`）与原始趋势（`GET /api/traffic/trend`）**：跨度 `<= 6h` 且 `start` 处于分钟表保留窗口内（默认 7 天）时读 `minute_dim_stats` / `minute_country_stats` / `minute_stats`；跨度 `> 6h` 或 `start` 早于分钟表保留窗口时自动切换至 `hourly_dim_stats` / `hourly_country_stats` / `hourly_stats`。
+  - **聚合趋势（`GET /api/traffic/trend/aggregated` 与 WebSocket `includeTrend`）**：按有效分桶粒度路由——当 `start` 处于分钟表保留窗口内且请求 `bucketMinutes < 60`（例如 8 小时范围请求 5 分钟桶）时读 `minute_stats` 并按请求粒度聚合；当请求 `bucketMinutes < 60` 但 `start` 早于分钟表保留窗口时切至 `hourly_stats`，将实际桶自动升档为 `60m` 并在响应点标注 `"bucketMinutes": 60`；当请求原本为 `bucketMinutes >= 60`（例如 14 天范围请求 `1440m` 日桶）时直接读 `hourly_stats` 并按**请求的**分桶粒度聚合（不改写为 `60m`，响应点亦不附加升档 `bucketMinutes` 字段）。
+- **实时增量合并与时间窗口径**：
+  - 未指定时间范围，或 `end >= refNow - 120s` 时，自动叠加 `RealtimeStore` 中尚未刷盘的内存增量。其中顶层维度排行、总计与分页等字段沿用原有近实时整表增量合并语义；下方「单次时钟采样与同一闭区间」契约特指已收口的 `todayUpload`/`todayDownload` 与趋势字段：
+  - **`todayUpload`/`todayDownload` 与趋势（REST `summary`/`trend`/`trend/aggregated` 与 WebSocket `stats`）**：每次查询只采样一次参考时钟 `refNow`（UTC），统一驱动 `ShouldIncludeRealtimeAt`、SQLite 查询与 `RealtimeStore` 合并使用同一闭区间与分钟/小时桶口径，避免刷盘前后或跨分钟边界出现跳变：
+    - **默认今日（未传 `start`/`end` 时的 `todayUpload`/`todayDownload`）**：统一按 UTC 闭区间 `[00:00, refNow_minute]` 计算（SQLite 通过主键范围 `hourly_stats [00:00, currentHour)` + `minute_stats [currentHour, currentMin]` 拼接，实时增量匹配同一 `[00:00, currentMin]` 区间，排除同小时或跨日未来行）。在正常配置（`retention_minute_days >= 1`）下当前小时分钟明细始终留存；若极端历史/裁剪状态下仅存 `hourly_stats` 而对应小时的分钟行物理不存在，则无法从小时汇总逆向重构小时内分钟子区间，接口仅按现有落库表事实如实返回，不将缺失伪称确认无流量。
+    - **显式范围的 `todayUpload`/`todayDownload`**：按上述汇总区间路由——路由至 `minute_stats` 时将起止时刻向下取整为 UTC 分钟键并在 SQLite 与实时侧共享含两侧边界桶的闭区间 `[startMin, endMin]`；路由至 `hourly_stats`（跨度 `> 6h` 或起点早于分钟保留期）时将起止时刻向下取整为 UTC 小时键并共享含两侧边界桶的闭区间 `[startHour, endHour]`。
+    - **趋势（原始趋势 `trend`、聚合趋势 `trend/aggregated` 与 WebSocket `includeTrend`）**：未传 `start`/`end` 时以单次采样的 `st = refNow - minutes`、`et = refNow` 作为窗口起止，传入 `start`/`end` 时以请求起止时刻作为窗口起止；两者均按上述各自实际路由将 `(st, et)` 向下取整为对应表精度键并在 SQLite 与实时侧共享含两侧边界桶的闭区间（读 `minute_stats` 用 `[startMin, endMin]`，读 `hourly_stats` 用 `[startHour, endHour]`），并非按精确秒级时刻切分字节。
 
 ### 2.3 鉴权要求
 
@@ -354,6 +359,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 {
   "retention_minute_days": 7,
   "retention_hourly_days": 30,
+  "retention_cumulative_days": 90,
   "auto_cleanup": true,
   "geoip_mode": "local_first",
   "geoip_mmdb_dir": "/app/data/geoip",
@@ -366,6 +372,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
   "geoip_custom_asn_url": "",
   "geoip_custom_country_url": "",
   "favicon_provider": "off",
+  "favicon_cache_clear_pending": false,
   "geoip_status": {
     "configured_mode": "local_first",
     "effective_mode": "local",
@@ -378,8 +385,11 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 }
 ```
 
-- 校验规则：
-  - `retention_minute_days` ∈ `[1, 90]`，`retention_hourly_days` ∈ `[1, 365]`，且 `retention_hourly_days >= retention_minute_days`。
+- 校验规则与保留语义：
+  - `retention_minute_days` ∈ `[1, 90]`（默认 `7`），`retention_hourly_days` ∈ `[1, 365]`（默认 `30`），且 `retention_hourly_days >= retention_minute_days`。
+  - `retention_cumulative_days` ∈ `[0, 3650]`（整数，默认 `90`，与分钟/小时级保留期独立）：按各行 `last_seen` 严格早于截止点清理 13 张累计计数表与 `rule_proxy_map` 关系表（每条 `(instance_id, rule, proxy)` 独立记录 `last_seen`，同规则下多个出口可分别过期）；设为 `0` 表示永久保留累计行，不影响已启用的分钟/小时级时序清理；`auto_cleanup=false` 时不自动清理任何时序或累计统计表。旧版主库 JSON 缺失该字段时首次加载默认 `90`；显式保存 `0` 重启后仍为 `0`；旧客户端 `PUT` 省略该字段时保留当前值（不因零值误设为永久或改回默认）。修改设置即时热生效，不隐式同步执行长时间全库清理。
+  - **GeoIP 磁盘缓存（`geoip_cache`）**：按 IP 合并批量落盘，独立于上述流量保留设置，采用内部有界上限（30 天、最多 100,000 个 IP，先清过期再按 `(queried_at ASC, ip ASC)` 淘汰最旧）；已退役只写不读的 `asn_cache` 表，ASN 字段统一归入 `geoip_cache`。缓存缺失仅导致当次展示暂无归属信息，不影响统计行留存，也不会在 `local` 模式下触发在线查询。
+  - **历史导入（`ohmynet traffic import-neko`）**：源库保持严格只读；若源库含旧 `asn_cache`，仅用于补齐新导入 `geoip_cache` 行的缺失 ASN/机构名（不覆写目标已有缓存，不导入纯 ASN 行）；导入的累计表与 `rule_proxy_map` 时间统一规整为规范 UTC，缺失/NULL/损坏时间及旧版无时间列的映射边赋予本次导入时刻的一次性宽限。
   - 切换 `geoip_mode` 为 `"local"` 时，若 `geoip_mmdb_dir` 缺少必需的 MMDB 文件，返回 `400 Bad Request` 与 `missing_mmdb_files` 列表；切换生效后立即清空在途与排队的在线查询。
   - `geoip_online_api_url` 与自定义 MMDB 下载 URL 严禁包含 userinfo（`user:pass@`）或凭据查询参数（按精确参数名或 `_`/`-` 分词匹配 `token`/`key`/`secret`/`license`/`auth`/`password`/`sig` 等，避免误伤 `design`/`author` 等无害参数）；自定义下载源仅允许 `https://`；若历史配置中存在不安全 URL，启动加载时会输出告警且在 GET 响应中自动打码。
   - `geoip_maxmind_license_secret` 仅保存密钥库记录 ID（且密钥 `kind` 必须为 `geoip` 或 `maxmind`），不接受也不保存明文 License Key；删除该密钥前会经 `FindSecretReferences` 阻断引用删除。全部 14 种密钥库 `kind` 枚举请参见 [docs/development.md](development.md)。
@@ -390,7 +400,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 ### `GET /api/traffic/status`
 
-返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐计数（`counter_resets`/`baselined_connections`/`capacity_evictions`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。
+返回各受管 mihomo 实例的连接状态、跟踪连接数、待刷盘缓冲大小、Hub 快照覆盖丢弃计数（`dropped_snapshots`）、重连次数、错误码与详情（`last_error_code` / `last_error`，如密钥类型不符返回 `secret_scope_mismatch`）、计数器回退/基线/容量驱逐与超限降级指标（`counter_resets`/`baselined_connections`/`capacity_evictions`/`overflow_degraded`/`overflow_baselined`）、刷盘指标（总次数、失败次数、最近/P95/最大刷盘耗时、超 5s 慢刷盘计数、以及提交锁等待的最近/P95/最大耗时 `last_lock_wait_ms`/`p95_lock_wait_ms`/`max_lock_wait_ms`）、GeoIP 状态及活跃 WS 客户端数。
 
 ---
 
@@ -413,17 +423,20 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 | 路径 | 权限 | 说明 |
 |---|---|---|
-| `GET /api/traffic/favicon/config` | `RequireUser` | 零出网轻量配置视图，返回 `{ "enabled": boolean, "provider": "off" \| "faviconim" \| "google" }`（供 `viewer` 与 `admin` 读取当前开关状态，不暴露 admin 流量设置） |
-| `GET /api/traffic/favicon?domain=<host>` | `RequireUser` | 后端代理拉取域名图标，返回二进制位图/ico 响应、`Cache-Control: private, max-age=86400`、`Content-Disposition: inline`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox` |
+| `GET /api/traffic/favicon/config` | `RequireUser` | 零出网轻量配置视图，返回 `{ "enabled": boolean, "provider": "off" \| "faviconim" \| "google", "cache_clear_pending": boolean }`（供 `viewer` 与 `admin` 读取当前开关状态，不暴露 admin 流量设置） |
+| `GET /api/traffic/favicon?domain=<host>[&provider=<provider>]` | `RequireUser` | 后端代理拉取域名图标，返回二进制位图/ico 响应、`X-Favicon-Provider: <effective_provider>`、`Cache-Control: private, max-age=86400`、`Content-Disposition: inline`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`；可选 `provider` 参数仅用于缓存分区校验而非选择出站服务商，与服务端实际生效服务商不符时直接返回 `409 Conflict`（`code: "favicon_provider_mismatch"`、`Cache-Control: no-store`，零出网且不附图片） |
 
 安全与隐私约束：
-- **默认关闭**（`favicon_provider: "off"`）：关闭时 `GET /api/traffic/favicon` 直接返回 `403 Forbidden`，零出网；前端不发起图标请求，统一渲染首字母占位头像。管理员将设置切回 `"off"` 时会立即清空磁盘缓存目录 `<dir>/favicons/` 与内存失败冷却表，避免残留历史访问域名痕迹。
+- **默认关闭与清理状态语义**（`favicon_provider: "off"`）：关闭时配置与代理生效状态原子同步生效，`GET /api/traffic/favicon` 立即返回 `403 Forbidden`（零出网），同时取消旧代次已登记或尚在途的上游请求并清空 `<dir>/favicons/` 磁盘缓存与内存失败冷却表。接口通过 `enabled`、`provider` 与 `cache_clear_pending`（以及 `/api/traffic/settings` 的 `favicon_cache_clear_pending`）显式区分三种状态：
+  1. **已启用**：`enabled: true`、`provider: "faviconim" | "google"`、`cache_clear_pending: false`；
+  2. **已禁用且物理清空完成**：`enabled: false`、`provider: "off"`、`cache_clear_pending: false`；
+  3. **已禁用或启动暂不可用（清理/核验/确认待完成）**：`enabled: false`、`provider: "off"`、`cache_clear_pending: true`（例如缓存目录临时只读或 I/O 异常导致删除失败、初次核验 `.clear-pending` 标记因 I/O 故障未能确认，或物理删除完成后清除 `traffic.db` 中旧待清理意图的持久确认写暂未成功时，代理运行态处于停用且拒绝一切旧缓存命中，绝不谎报物理清空完成，也不得带着仍可生效的旧清理意图打开新缓存；已提交的关闭/清理意图同步保存在独立于 `<dir>/favicons/` 的 `traffic.db` 与持久 `off` 设置中并在重启后延续；若管理员持久设置原为已启用服务商但启动核验/清理暂不可用，`GET /api/traffic/settings` 仍如实保留已提交的 `favicon_provider` 并附带 `favicon_cache_clear_pending: true`，避免误将临时暂停当作正式关闭持久化；后台单实例可取消恢复协程按退避自动重试物理清理、标记核验或仅重试持久确认（含未配置磁盘缓存目录时的确认专用重试，零目录重扫），在有效 provider 与已提交设置原子同步恢复前对外始终维持 `cache_clear_pending: true` 不提前退警，收敛后若未发生新的设置更新则按原设置代次自动恢复启用并退警；待完成期间尝试重新启用将返回 `503 Service Unavailable`（`code: "favicon_cache_clear_pending"`）；关闭或从一个已启用服务商切换至另一服务商时立即递增代次，取消旧代未发出的在途请求并阻断主请求与单飞等待者交付旧代已排队结果）。
 - 管理员在 `/settings/traffic` 开启前必须经过二次确认弹窗明确告知「开启后，访问过的域名会发送给 `<服务商>`」。
 - 开启后仅由后端通过 `netx` 出网请求所选服务商（`https://favicon.im/<domain>?larger=true` 或 `https://www.google.com/s2/favicons?domain=<domain>&sz=128`），**绝不直接访问目标域名**（无 SSRF）。
 - 域名校验严格拒绝 IP 字面量、URL/路径、单标签主机、尾标签全为数字的地址片段（如 `192.168.1`、`127.1`）及 `.local`/`.lan`/`.arpa`/`.internal`/`.localhost`/`.localdomain` 等内网与基础设施后缀；国际化域名（IDN）需由调用方先转为 punycode（`xn--...`）后再请求。
 - 强制关闭 HTTP 重定向（`DisableRedirect: true`）、响应体上限 **64 KiB**、仅接受常见位图与 ico 类型白名单（`image/png`、`image/x-icon`、`image/vnd.microsoft.icon`、`image/jpeg`、`image/gif`、`image/webp`、`image/bmp`、`image/avif`，显式拒绝 `image/svg+xml` 并通过内容嗅探拒绝 HTML/XML/SVG 伪装）。
 - 本地磁盘缓存于 `<dir>/favicons/`（文件名按 `sha256(provider + "\x00" + domain)` 哈希防路径穿越，TTL 7 天，总容量上限 **50 MiB**，超出时按写入时间淘汰最早条目）；单域名失败冷却 **10 分钟**（限流检查时顺带清理过期冷却项）；上游抓取全局限流 **60 次/分钟**（所有用户共享，含 viewer 亦计入同一配额；触发 `429 Too Many Requests` 时通过标准 HTTP `Retry-After` 响应头返回剩余等待秒数）。
-- 前端使用 `Authorization: Bearer <JWT>` 调用 `GET /api/traffic/favicon?domain=...`（票据与 JWT 绝不放进 URL）并转为 `data:` URI 渲染（满足严格 CSP `img-src 'self' data:`），配备有界 LRU 内存缓存（上限 200 条 / 4 MiB）、同域名并发去重及 60 秒失败缓存（`429` 与 `5xx` 永不缓存，允许后续重试）。
+- 前端使用 `Authorization: Bearer <JWT>` 调用 `GET /api/traffic/favicon?domain=...&provider=<effective_provider>`（票据与 JWT 绝不放进 URL；可选的 `provider` 参数仅用于浏览器按实际生效服务商分区私有 HTTP 缓存与防错归属校验，后端始终按服务端生效配置代理，失配时返回 `409 Conflict` + `Cache-Control: no-store` 且零出网，前端对 `409`、不匹配的 `X-Favicon-Provider` 或 `Cache-Control: no-store` 的正常与错误响应均直接丢弃且不写入正/负内存缓存；若仍属于当前代次的请求收到明确 `409` `favicon_provider_mismatch`，同一代次内合并触发一次权威 `GET /api/traffic/favicon/config` 重验以收敛至最新生效配置而不采信错误体中的 `provider`；若该次冲突重验失败（含空响应或缺少合法配置字段的异常响应），则在基于页面内单调计时的 60 秒有界冷却期内抑制同代新增行订阅的自动挂载重拉而不覆写已缓存配置，收到合法配置、冷却期满或本地设置发布后即结束恢复归属并恢复正常生命周期重验）并转为 `data:` URI 渲染（满足严格 CSP `img-src 'self' data:`），配备有界 LRU 内存缓存（上限 200 条 / 4 MiB）、同域名并发去重及 60 秒失败缓存（`409`、`429` 与 `5xx` 永不缓存，允许后续重试）；共享只读配置查询 `GET /api/traffic/favicon/config` 不参与前端 URL 级 GET 去重并在 `cache_clear_pending: true` 期间自动定时重新验证，恢复生效或正式关闭收敛后立即停止轮询。
 
 ### 7.3 设备清单（`/api/devices`）
 

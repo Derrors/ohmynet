@@ -75,8 +75,8 @@ func TestSlowSummaryQueryDoesNotBlockFlushesAndRemainsConsistent(t *testing.T) {
 		Connections: writer.Int64Ptr(1),
 		TimestampMS: now.Add(5 * time.Second).UnixMilli(),
 	}
-	bufA.AddWithHook(env.instID, updA, func(u writer.TrafficUpdate) {
-		rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
+	bufA.AddWithHook(env.instID, updA, func(u writer.TrafficUpdate) uint64 {
+		return rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
 			Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
 			Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
 			Upload: u.Upload, Download: u.Download,
@@ -114,15 +114,28 @@ func TestSlowSummaryQueryDoesNotBlockFlushesAndRemainsConsistent(t *testing.T) {
 		defer cancel()
 		out := bufA.FlushWithHooks(flushCtx, env.trafficSvc.Writer(), env.instID, buffer.FlushHooks{
 			CommitLock: func() func() { return env.trafficSvc.BeginInstanceCommit(env.instID) },
-			OnTrafficCommitted: func(remaining []writer.TrafficUpdate) {
-				rtStore.ClearTraffic(env.instID)
-				for _, u := range remaining {
-					rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
-						Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
-						Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
-						Upload: u.Upload, Download: u.Download,
-					}, writer.NormalizeConnections(u.Connections), u.TimestampMS)
+			OnTrafficCommitted: func(remaining []buffer.TrackedTraffic) []uint64 {
+				if len(remaining) == 0 {
+					rtStore.ClearTraffic(env.instID)
+					return nil
 				}
+				deltas := make([]realtime.TrafficDelta, len(remaining))
+				for i, item := range remaining {
+					u := item.Update
+					deltas[i] = realtime.TrafficDelta{
+						Meta: realtime.TrafficMeta{
+							Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
+							Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
+							Upload: u.Upload, Download: u.Download,
+						},
+						Connections:     writer.NormalizeConnections(u.Connections),
+						TimestampMS:     u.TimestampMS,
+						MinuteBucketGen: item.MinuteGen,
+						MinuteUpload:    item.MinuteUpload,
+						MinuteDownload:  item.MinuteDownload,
+					}
+				}
+				return rtStore.ReplaceTraffic(env.instID, deltas, time.Time{})
 			},
 		})
 		flushACh <- out
@@ -326,8 +339,8 @@ func TestConcurrentFlushesAndSnapshotQueriesRemainConsistent(t *testing.T) {
 			Connections: writer.Int64Ptr(1),
 			TimestampMS: now.Add(time.Duration(i) * time.Second).UnixMilli(),
 		}
-		buf.AddWithHook(env.instID, upd, func(u writer.TrafficUpdate) {
-			rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
+		buf.AddWithHook(env.instID, upd, func(u writer.TrafficUpdate) uint64 {
+			return rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
 				Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
 				Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
 				Upload: u.Upload, Download: u.Download,
@@ -335,15 +348,28 @@ func TestConcurrentFlushesAndSnapshotQueriesRemainConsistent(t *testing.T) {
 		})
 		out := buf.FlushWithHooks(ctx, env.trafficSvc.Writer(), env.instID, buffer.FlushHooks{
 			CommitLock: func() func() { return env.trafficSvc.BeginInstanceCommit(env.instID) },
-			OnTrafficCommitted: func(remaining []writer.TrafficUpdate) {
-				rtStore.ClearTraffic(env.instID)
-				for _, u := range remaining {
-					rtStore.RecordTraffic(env.instID, realtime.TrafficMeta{
-						Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
-						Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
-						Upload: u.Upload, Download: u.Download,
-					}, writer.NormalizeConnections(u.Connections), u.TimestampMS)
+			OnTrafficCommitted: func(remaining []buffer.TrackedTraffic) []uint64 {
+				if len(remaining) == 0 {
+					rtStore.ClearTraffic(env.instID)
+					return nil
 				}
+				deltas := make([]realtime.TrafficDelta, len(remaining))
+				for idx, item := range remaining {
+					u := item.Update
+					deltas[idx] = realtime.TrafficDelta{
+						Meta: realtime.TrafficMeta{
+							Domain: u.Domain, IP: u.IP, SourceIP: u.SourceIP,
+							Chains: u.Chains, Rule: u.Rule, RulePayload: u.RulePayload,
+							Upload: u.Upload, Download: u.Download,
+						},
+						Connections:     writer.NormalizeConnections(u.Connections),
+						TimestampMS:     u.TimestampMS,
+						MinuteBucketGen: item.MinuteGen,
+						MinuteUpload:    item.MinuteUpload,
+						MinuteDownload:  item.MinuteDownload,
+					}
+				}
+				return rtStore.ReplaceTraffic(env.instID, deltas, time.Time{})
 			},
 		})
 		if !out.TrafficOK {

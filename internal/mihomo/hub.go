@@ -161,12 +161,13 @@ type Hub struct {
 	reconnectMax      time.Duration
 	nowFn             func() time.Time
 
-	mu       sync.Mutex
-	closed   bool
-	nextSub  uint64
-	runners  map[string]*instanceRunner
-	statDrop map[string]*atomic.Int64
-	statRec  map[string]*atomic.Int64
+	mu         sync.Mutex
+	closed     bool
+	nextSub    uint64
+	sessionSeq atomic.Uint64
+	runners    map[string]*instanceRunner
+	statDrop   map[string]*atomic.Int64
+	statRec    map[string]*atomic.Int64
 
 	fbMu       sync.Mutex
 	fbCache    map[string]fallbackConnCacheEntry
@@ -459,8 +460,10 @@ func (h *Hub) getConnectionsSnapshot(ctx context.Context, instanceID string, run
 
 func cloneSnapshot(s Snapshot) Snapshot {
 	out := Snapshot{
-		InstanceID: s.InstanceID,
-		ReceivedAt: s.ReceivedAt,
+		InstanceID:  s.InstanceID,
+		ReceivedAt:  s.ReceivedAt,
+		SessionID:   s.SessionID,
+		CompleteSeq: s.CompleteSeq,
 	}
 	if s.Data == nil {
 		return out
@@ -746,6 +749,9 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 	r.setState(true, "", "")
 	r.hub.logger.Info("mihomo /connections websocket connected", "instance_id", r.instanceID)
 
+	sessionID := r.hub.sessionSeq.Add(1)
+	var completeSeq uint64
+
 	hb := StartWSHeartbeat(ctx, conn, WSHeartbeatOptions{
 		Interval:   r.hub.heartbeatInterval,
 		Timeout:    r.hub.heartbeatTimeout,
@@ -768,14 +774,24 @@ func (r *instanceRunner) runSession(ctx context.Context, cfg *ConnectionConfig) 
 
 		var data ConnectionsData
 		if err := json.Unmarshal(payload, &data); err != nil {
+			// 解析失败的帧可能携带完整快照，保守推进序号以打断下游无 Start 的连续性假设。
+			completeSeq++
 			r.hub.logger.Warn("failed to parse mihomo /connections message", "instance_id", r.instanceID, "error", err)
 			continue
 		}
 
+		var frameSeq uint64
+		if data.Connections != nil {
+			completeSeq++
+			frameSeq = completeSeq
+		}
+
 		snap := Snapshot{
-			InstanceID: r.instanceID,
-			ReceivedAt: now,
-			Data:       &data,
+			InstanceID:  r.instanceID,
+			ReceivedAt:  now,
+			Data:        &data,
+			SessionID:   sessionID,
+			CompleteSeq: frameSeq,
 		}
 
 		r.stateMu.Lock()

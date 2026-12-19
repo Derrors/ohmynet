@@ -19,8 +19,8 @@ import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
 import {
-  clearFaviconMemoryCache,
   FAVICON_CONFIG_QUERY_KEY,
+  syncFaviconConfigFromSettings,
 } from "@/lib/use-favicon";
 import { formatTimestamp } from "@/lib/utils";
 import type {
@@ -28,6 +28,7 @@ import type {
   GeoIPDownloadSource,
   GeoIPMode,
   TrafficSettings,
+  TrafficSettingsResponse,
 } from "@/lib/traffic-types";
 import { AdminOnlyGuard } from "./admin-only-guard";
 import { Badge } from "@/components/ui/badge";
@@ -80,6 +81,8 @@ export function TrafficSettingsPage() {
     queryKey: ["traffic", "settings"],
     queryFn: () => trafficApi.getTrafficSettings(),
     enabled: isAdmin,
+    refetchInterval: (query) =>
+      query.state.data?.favicon_cache_clear_pending ? 5_000 : false,
   });
 
   const statusQuery = useQuery({
@@ -107,7 +110,8 @@ export function TrafficSettingsPage() {
   // Local editable form state synced from server settings
   const [form, setForm] = React.useState<TrafficSettings>({
     retention_minute_days: 7,
-    retention_hourly_days: 90,
+    retention_hourly_days: 30,
+    retention_cumulative_days: 90,
     auto_cleanup: true,
     geoip_mode: "local_first",
     geoip_mmdb_dir: "",
@@ -121,6 +125,8 @@ export function TrafficSettingsPage() {
     geoip_custom_country_url: "",
     favicon_provider: "off",
   });
+  // 使用受控字符串保存累计天数输入，避免清空或输入 "0" 时被 falsy 回退覆盖。
+  const [cumulativeDaysInput, setCumulativeDaysInput] = React.useState("90");
   const [initialized, setInitialized] = React.useState(false);
   const [saveError, setSaveError] = React.useState("");
 
@@ -131,9 +137,11 @@ export function TrafficSettingsPage() {
   React.useEffect(() => {
     const data = settingsQuery.data;
     if (!data || initialized) return;
+    const cumulativeDays = data.retention_cumulative_days ?? 90;
     setForm({
       retention_minute_days: data.retention_minute_days,
       retention_hourly_days: data.retention_hourly_days,
+      retention_cumulative_days: cumulativeDays,
       auto_cleanup: data.auto_cleanup,
       geoip_mode: data.geoip_mode,
       geoip_mmdb_dir: data.geoip_mmdb_dir,
@@ -147,6 +155,7 @@ export function TrafficSettingsPage() {
       geoip_custom_country_url: data.geoip_custom_country_url || "",
       favicon_provider: data.favicon_provider || "off",
     });
+    setCumulativeDaysInput(String(cumulativeDays));
     setInitialized(true);
   }, [settingsQuery.data, initialized]);
 
@@ -155,9 +164,11 @@ export function TrafficSettingsPage() {
       trafficApi.updateTrafficSettings(body),
     onSuccess: (updated) => {
       setSaveError("");
+      const cumulativeDays = updated.retention_cumulative_days ?? 90;
       setForm({
         retention_minute_days: updated.retention_minute_days,
         retention_hourly_days: updated.retention_hourly_days,
+        retention_cumulative_days: cumulativeDays,
         auto_cleanup: updated.auto_cleanup,
         geoip_mode: updated.geoip_mode,
         geoip_mmdb_dir: updated.geoip_mmdb_dir,
@@ -172,13 +183,27 @@ export function TrafficSettingsPage() {
         geoip_custom_country_url: updated.geoip_custom_country_url || "",
         favicon_provider: updated.favicon_provider || "off",
       });
-      clearFaviconMemoryCache();
+      setCumulativeDaysInput(String(cumulativeDays));
+      const prevSettings = queryClient.getQueryData<TrafficSettingsResponse>([
+        "traffic",
+        "settings",
+      ]);
+
+      queryClient.setQueryData(["traffic", "settings"], updated);
+      // 形成一致的客户端发布边界：仅当服务商切换、停用或 pending 状态变化时，
+      // 先向 FAVICON_CONFIG_QUERY_KEY 同步发布可靠生效配置，再推进代次与绕过陈旧浏览器缓存；
+      // 同稳定启用服务商下修改保留天数/GeoIP 等无关设置时不作废在途图标请求。
+      syncFaviconConfigFromSettings(queryClient, prevSettings, updated);
       void queryClient.invalidateQueries({ queryKey: ["traffic", "settings"] });
       void queryClient.invalidateQueries({ queryKey: ["traffic", "status"] });
       void queryClient.invalidateQueries({
         queryKey: FAVICON_CONFIG_QUERY_KEY,
       });
-      toast.success(t("settings.traffic.savedToast"));
+      if (updated.favicon_cache_clear_pending) {
+        toast.warning(t("settings.traffic.savedFaviconClearPendingToast"));
+      } else {
+        toast.success(t("settings.traffic.savedToast"));
+      }
     },
     onError: (err) => {
       const msg = err instanceof APIError ? err.message : String(err);
@@ -212,8 +237,37 @@ export function TrafficSettingsPage() {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setSaveError("");
-    saveMutation.mutate(form);
+    const trimmed = cumulativeDaysInput.trim();
+    const parsedCumulative = trimmed === "" ? NaN : Number(trimmed);
+    if (
+      !/^\d+$/.test(trimmed) ||
+      !Number.isInteger(parsedCumulative) ||
+      parsedCumulative < 0 ||
+      parsedCumulative > 3650
+    ) {
+      const msg = t("settings.traffic.cumulativeDaysInvalid");
+      setSaveError(msg);
+      toast.error(msg);
+      return;
+    }
+    saveMutation.mutate({
+      ...form,
+      retention_cumulative_days: parsedCumulative,
+    });
   };
+
+  const faviconClearPending = Boolean(
+    settingsQuery.data?.favicon_cache_clear_pending,
+  );
+  const prevFaviconClearPendingRef = React.useRef(faviconClearPending);
+  React.useEffect(() => {
+    if (prevFaviconClearPendingRef.current && !faviconClearPending) {
+      void queryClient.invalidateQueries({
+        queryKey: FAVICON_CONFIG_QUERY_KEY,
+      });
+    }
+    prevFaviconClearPendingRef.current = faviconClearPending;
+  }, [faviconClearPending, queryClient]);
 
   if (!isAdmin) {
     return <AdminOnlyGuard />;
@@ -406,7 +460,7 @@ export function TrafficSettingsPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="retention-minute-days">
                     {t("settings.traffic.minuteDays")}
@@ -443,7 +497,34 @@ export function TrafficSettingsPage() {
                     }
                   />
                 </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="retention-cumulative-days">
+                    {t("settings.traffic.cumulativeDays")}
+                  </Label>
+                  <Input
+                    id="retention-cumulative-days"
+                    type="number"
+                    min={0}
+                    max={3650}
+                    step={1}
+                    value={cumulativeDaysInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCumulativeDaysInput(raw);
+                      const trimmed = raw.trim();
+                      if (/^\d+$/.test(trimmed)) {
+                        setForm((prev) => ({
+                          ...prev,
+                          retention_cumulative_days: Number(trimmed),
+                        }));
+                      }
+                    }}
+                  />
+                </div>
               </div>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.traffic.cumulativeDaysHint")}
+              </p>
 
               <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
                 <Label htmlFor="auto-cleanup" className="cursor-pointer">
@@ -772,6 +853,22 @@ export function TrafficSettingsPage() {
                   </label>
                 </RadioGroup>
               </div>
+
+              {faviconClearPending && (
+                <div
+                  role="alert"
+                  data-testid="favicon-clear-pending-alert"
+                  className="flex items-start gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium">
+                      {t("settings.traffic.faviconClearPendingTitle")}
+                    </div>
+                    <div>{t("settings.traffic.faviconClearPendingDesc")}</div>
+                  </div>
+                </div>
+              )}
 
               {form.favicon_provider !== "off" && (
                 <div className="flex items-start gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">

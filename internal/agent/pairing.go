@@ -161,6 +161,9 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		_ = s.secrets.Delete(ctx, actor, ip, secMeta.ID)
 		return nil, err
 	}
+	if s.client != nil {
+		s.client.AllowAgent(agentRec.Id)
+	}
 
 	// 立即解析 agent 地址并触发 TUN 排除同步（解析失败不阻塞保存）。
 	_ = s.RefreshAgentDNS(ctx, agentRec.Id)
@@ -257,8 +260,14 @@ func (s *Service) UpdateAgent(ctx context.Context, actor, ip, id string, in Upda
 	}
 	if prevEnabled != nextEnabled {
 		if !nextEnabled {
+			if s.client != nil {
+				s.client.DisableAgent(id)
+			}
 			s.syncAgentTUNExclude(ctx, id, fresh.GetString("name"), fresh.GetString("url"), false, nil)
 		} else {
+			if s.client != nil {
+				s.client.EnableAgent(id)
+			}
 			ips := decodeStringSlice(fresh, "resolved_ips")
 			if len(ips) > 0 {
 				s.syncAgentTUNExclude(ctx, id, fresh.GetString("name"), fresh.GetString("url"), true, ips)
@@ -297,9 +306,10 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 		return nil, err
 	}
 
+	agentCtx := s.clientContextForRecord(ctx, rec)
 	baseURL := rec.GetString("url")
 	spki := rec.GetString("spki_sha256")
-	rotResp, err := s.client.RotateToken(ctx, baseURL, spki, activeToken)
+	rotResp, err := s.client.RotateToken(agentCtx, baseURL, spki, activeToken)
 	if err != nil {
 		s.handleAgentCallFailure(ctx, rec, err)
 		return nil, err
@@ -337,7 +347,7 @@ func (s *Service) RotateToken(ctx context.Context, actor, ip, agentID string) (*
 	}
 
 	// 2. 用新 token 调 POST /v1/token/confirm 使新 token 正式生效并作废旧 token。
-	if err := s.client.ConfirmToken(ctx, baseURL, spki, rotResp.Token); err != nil {
+	if err := s.client.ConfirmToken(agentCtx, baseURL, spki, rotResp.Token); err != nil {
 		if errors.Is(err, ErrPendingTokenInvalid) {
 			_ = s.updateAgentRuntimeCols(agentID, map[string]any{"pending_token": ""})
 			_ = s.secrets.Delete(ctx, actor, ip, pendingMeta.ID)
@@ -427,7 +437,7 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 
 	revokedRemote := false
 	if activeTok, tokErr := s.resolveActiveTokenWithRecoveryLocked(ctx, rec); tokErr == nil && activeTok != "" {
-		if revErr := s.client.RevokeToken(ctx, baseURL, spki, activeTok); revErr != nil {
+		if revErr := s.client.RevokeToken(s.clientContextForRecord(ctx, rec), baseURL, spki, activeTok); revErr != nil {
 			if !force && !errors.Is(revErr, ErrAuthFailed) {
 				return fmt.Errorf("%w: revoke remote agent token failed (use force=true to remove local record): %v", ErrUnreachable, revErr)
 			}
@@ -458,6 +468,9 @@ func (s *Service) DeleteAgent(ctx context.Context, actor, ip, agentID string, fo
 	}
 	if err := s.app.Delete(rec); err != nil {
 		return fmt.Errorf("delete agent record: %w", err)
+	}
+	if s.client != nil {
+		s.client.DeleteAgent(agentID)
 	}
 
 	// 清理仅属于本 agent 的 token / pending_token 密钥。
@@ -535,7 +548,7 @@ func (s *Service) resolveActiveTokenWithRecoveryLocked(ctx context.Context, rec 
 				return "", fmt.Errorf("resolve pending agent token: %w", pErr)
 			}
 		} else {
-			confirmErr := s.client.ConfirmToken(ctx, baseURL, spki, strings.TrimSpace(pendingPlain))
+			confirmErr := s.client.ConfirmToken(s.clientContextForRecord(ctx, rec), baseURL, spki, strings.TrimSpace(pendingPlain))
 			if confirmErr == nil {
 				oldTokenID := strings.TrimSpace(rec.GetString("token"))
 				_ = s.updateAgentRuntimeCols(agentID, map[string]any{
@@ -572,12 +585,21 @@ func (s *Service) resolveActiveTokenWithRecoveryLocked(ctx context.Context, rec 
 	return strings.TrimSpace(plain), nil
 }
 
+// clientContextForRecord 仅对当前处于启用状态的 agent 标记池化归属；
+// 对已禁用记录（即使允许临时手动请求）省略 agent ID，确保走一次性连接且绝不重建常驻池项。
+func (s *Service) clientContextForRecord(ctx context.Context, rec *core.Record) context.Context {
+	if rec == nil || !rec.GetBool("enabled") {
+		return ctx
+	}
+	return WithAgentID(ctx, rec.Id)
+}
+
 func (s *Service) getInfoWithRecoveryLocked(ctx context.Context, rec *core.Record) (*agentproto.InfoResponse, error) {
 	tok, err := s.resolveActiveTokenWithRecoveryLocked(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
-	return s.client.GetInfo(ctx, rec.GetString("url"), rec.GetString("spki_sha256"), tok)
+	return s.client.GetInfo(s.clientContextForRecord(ctx, rec), rec.GetString("url"), rec.GetString("spki_sha256"), tok)
 }
 
 func (s *Service) getFRPSStatusWithRecoveryLocked(ctx context.Context, rec *core.Record) (*agentproto.FRPSStatusResponse, error) {
@@ -585,7 +607,7 @@ func (s *Service) getFRPSStatusWithRecoveryLocked(ctx context.Context, rec *core
 	if err != nil {
 		return nil, err
 	}
-	return s.client.GetFRPSStatus(ctx, rec.GetString("url"), rec.GetString("spki_sha256"), tok)
+	return s.client.GetFRPSStatus(s.clientContextForRecord(ctx, rec), rec.GetString("url"), rec.GetString("spki_sha256"), tok)
 }
 
 func (s *Service) getFRPSConfigWithRecovery(ctx context.Context, rec *core.Record) (*agentproto.GetFRPSConfigResponse, error) {
@@ -593,7 +615,7 @@ func (s *Service) getFRPSConfigWithRecovery(ctx context.Context, rec *core.Recor
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.GetFRPSConfig(ctx, rec.GetString("url"), rec.GetString("spki_sha256"), tok)
+	resp, err := s.client.GetFRPSConfig(s.clientContextForRecord(ctx, rec), rec.GetString("url"), rec.GetString("spki_sha256"), tok)
 	if err != nil {
 		s.handleAgentCallFailure(ctx, rec, err)
 		return nil, err
@@ -606,7 +628,7 @@ func (s *Service) putFRPSConfigWithRecovery(ctx context.Context, rec *core.Recor
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.PutFRPSConfig(ctx, rec.GetString("url"), rec.GetString("spki_sha256"), tok, ifMatch, req)
+	resp, err := s.client.PutFRPSConfig(s.clientContextForRecord(ctx, rec), rec.GetString("url"), rec.GetString("spki_sha256"), tok, ifMatch, req)
 	if err != nil {
 		if !errors.Is(err, ErrVersionConflict) && !errors.Is(err, ErrInvalidInput) {
 			s.handleAgentCallFailure(ctx, rec, err)

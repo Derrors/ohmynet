@@ -29,10 +29,16 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
   });
 
   it("evicts least-recently-used entries when exceeding FAVICON_MEMORY_MAX_ENTRIES", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      return makeImageResponse(`png-bytes-${url}`);
-    });
+    const cacheModesByUrl = new Map<string, Array<RequestCache | undefined>>();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const list = cacheModesByUrl.get(url) ?? [];
+        list.push(init?.cache);
+        cacheModesByUrl.set(url, list);
+        return makeImageResponse(`png-bytes-${url}`);
+      });
 
     // Fill cache to exact capacity
     for (let i = 0; i < FAVICON_MEMORY_MAX_ENTRIES; i++) {
@@ -56,9 +62,14 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     await fetchFaviconDataURL("faviconim", "d0.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 1);
 
-    // d1 was evicted (triggers a new fetch)
+    // d1 已被 LRU 淘汰，再次拉取会发起新请求并恢复正常浏览器 HTTP 缓存（同代不重复强制 reload）
     await fetchFaviconDataURL("faviconim", "d1.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 2);
+    expect(
+      cacheModesByUrl.get(
+        "/api/traffic/favicon?domain=d1.example.com&provider=faviconim",
+      ),
+    ).toEqual(["reload", undefined]);
   });
 
   it("never caches 429 or 5xx responses and retries immediately on next call", async () => {
@@ -115,5 +126,113 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     const recovered = await fetchFaviconDataURL("faviconim", "missing.example.com");
     expect(recovered).toMatch(/^data:image\/png;base64,/);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards mismatched provider responses (409, X-Favicon-Provider mismatch, or 200 no-store) without positive or negative cache pollution", async () => {
+    const aBytes = "provider-a-png";
+    const bBytes = "provider-b-png";
+    const expectedADataUrl = `data:image/png;base64,${btoa(aBytes)}`;
+
+    for (const mode of ["409_conflict", "header_mismatch", "200_no_store"] as const) {
+      clearFaviconMemoryCache();
+      let call = 0;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          if (mode === "409_conflict") {
+            return new Response(
+              JSON.stringify({
+                error: "favicon provider mismatch",
+                code: "favicon_provider_mismatch",
+                provider: "google",
+              }),
+              {
+                status: 409,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-store",
+                },
+              },
+            );
+          }
+          if (mode === "header_mismatch") {
+            return new Response(bBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "image/png",
+                "X-Favicon-Provider": "google",
+                "Cache-Control": "private, max-age=86400",
+              },
+            });
+          }
+          return new Response(bBytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "image/png",
+              "Cache-Control": "no-store",
+            },
+          });
+        }
+        return new Response(aBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "faviconim",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+      const domain = `mismatch-${mode}.example.com`;
+      // 第 1 次：客户端请求 A 但服务端处于 B（409 / 响应头不符 / 200 no-store），必须丢弃且既不写正缓存也不写负缓存。
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
+      expect(getFaviconCacheStats().entries).toBe(0);
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // 第 2 次：服务端切回 A 后同域名再次调用，必须真正发起第 2 次 GET 并缓存展示 A 的图片。
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(getFaviconCacheStats().entries).toBe(1);
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("never caches error responses carrying Cache-Control no-store or mismatched X-Favicon-Provider into negative cache", async () => {
+    for (const mode of ["error_no_store", "error_header_mismatch"] as const) {
+      clearFaviconMemoryCache();
+      const aBytes = "recovered-a-png";
+      const expectedADataUrl = `data:image/png;base64,${btoa(aBytes)}`;
+      let call = 0;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          return new Response("stale mismatch error", {
+            status: 400,
+            headers:
+              mode === "error_no_store"
+                ? { "Cache-Control": "no-store" }
+                : { "X-Favicon-Provider": "google" },
+          });
+        }
+        return new Response(aBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "faviconim",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+      const domain = `err-mismatch-${mode}.example.com`;
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      fetchSpy.mockRestore();
+    }
   });
 });

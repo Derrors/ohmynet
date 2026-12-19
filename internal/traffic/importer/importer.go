@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/datalock"
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	_ "modernc.org/sqlite"
 )
@@ -65,7 +66,8 @@ type Options struct {
 	BackendID       int64
 	InstanceID      string
 	Force           bool
-	SkipDataDirLock bool // 若调用方（如 CLI）已在打开 traffic.db 前持有 AcquireServeLock，则置 true 避免同进程重复加锁
+	SkipDataDirLock bool             // 若调用方（如 CLI）已在打开 traffic.db 前持有 AcquireServeLock，则置 true 避免同进程重复加锁
+	Now             func() time.Time // 可选时钟注入（为空时使用 time.Now，用于确定性宽限时间测试）
 }
 
 // Report 记录一次导入各表行数及汇总流量，用于导入后核对一致性。
@@ -90,9 +92,15 @@ type Report struct {
 
 // tableSpec 定义一张需要导入的表及其目标列（不含首个外键列 backend_id/instance_id）。
 type tableSpec struct {
-	name        string
-	instanceKey bool // true 表示按 backend_id -> instance_id 映射；false 表示全局缓存表
-	targetCols  []string
+	name         string
+	instanceKey  bool   // true 表示按 backend_id -> instance_id 映射；false 表示全局缓存表
+	timestampCol string // 需要规整为规范 UTC 并在缺失/损坏时赋予导入时刻宽限的时间列
+	targetCols   []string
+}
+
+type sourceASNInfo struct {
+	asn string
+	org string
 }
 
 var importTables = []tableSpec{
@@ -104,29 +112,29 @@ var importTables = []tableSpec{
 	{name: "hourly_dim_stats", instanceKey: true, targetCols: []string{"hour", "domain", "ip", "source_ip", "chain", "rule", "upload", "download", "connections"}},
 	{name: "hourly_country_stats", instanceKey: true, targetCols: []string{"hour", "country", "country_name", "continent", "upload", "download", "connections"}},
 
-	// 维度聚合表
-	{name: "domain_stats", instanceKey: true, targetCols: []string{"domain", "ips", "total_upload", "total_download", "total_connections", "last_seen", "rules", "chains"}},
-	{name: "ip_stats", instanceKey: true, targetCols: []string{"ip", "domains", "total_upload", "total_download", "total_connections", "last_seen", "asn", "geoip", "chains", "rules"}},
-	{name: "proxy_stats", instanceKey: true, targetCols: []string{"chain", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "rule_stats", instanceKey: true, targetCols: []string{"rule", "final_proxy", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "rule_proxy_map", instanceKey: true, targetCols: []string{"rule", "proxy"}},
-	{name: "country_stats", instanceKey: true, targetCols: []string{"country", "country_name", "continent", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "device_stats", instanceKey: true, targetCols: []string{"source_ip", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "device_domain_stats", instanceKey: true, targetCols: []string{"source_ip", "domain", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "device_ip_stats", instanceKey: true, targetCols: []string{"source_ip", "ip", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "domain_proxy_stats", instanceKey: true, targetCols: []string{"domain", "chain", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "ip_proxy_stats", instanceKey: true, targetCols: []string{"ip", "chain", "total_upload", "total_download", "total_connections", "last_seen", "domains"}},
-	{name: "rule_chain_traffic", instanceKey: true, targetCols: []string{"rule", "chain", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "rule_domain_traffic", instanceKey: true, targetCols: []string{"rule", "domain", "total_upload", "total_download", "total_connections", "last_seen"}},
-	{name: "rule_ip_traffic", instanceKey: true, targetCols: []string{"rule", "ip", "total_upload", "total_download", "total_connections", "last_seen"}},
+	// 维度聚合与映射表（统一规整 last_seen，源表缺失/空/损坏时间赋予导入时刻宽限）
+	{name: "domain_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"domain", "ips", "total_upload", "total_download", "total_connections", "last_seen", "rules", "chains"}},
+	{name: "ip_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"ip", "domains", "total_upload", "total_download", "total_connections", "last_seen", "asn", "geoip", "chains", "rules"}},
+	{name: "proxy_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"chain", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "rule_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"rule", "final_proxy", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "rule_proxy_map", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"rule", "proxy", "last_seen"}},
+	{name: "country_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"country", "country_name", "continent", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "device_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"source_ip", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "device_domain_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"source_ip", "domain", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "device_ip_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"source_ip", "ip", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "domain_proxy_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"domain", "chain", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "ip_proxy_stats", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"ip", "chain", "total_upload", "total_download", "total_connections", "last_seen", "domains"}},
+	{name: "rule_chain_traffic", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"rule", "chain", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "rule_domain_traffic", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"rule", "domain", "total_upload", "total_download", "total_connections", "last_seen"}},
+	{name: "rule_ip_traffic", instanceKey: true, timestampCol: "last_seen", targetCols: []string{"rule", "ip", "total_upload", "total_download", "total_connections", "last_seen"}},
 
-	// GeoIP / ASN 全局缓存表
-	{name: "geoip_cache", instanceKey: false, targetCols: []string{"ip", "country", "country_name", "city", "asn", "as_name", "as_domain", "continent", "continent_name", "queried_at"}},
-	{name: "asn_cache", instanceKey: false, targetCols: []string{"ip", "asn", "org", "queried_at"}},
+	// GeoIP 全局缓存表（独立 asn_cache 已退役；若源库含 asn_cache，仅用于补齐新导入 geoip_cache 行的缺失 ASN 字段）
+	{name: "geoip_cache", instanceKey: false, timestampCol: "queried_at", targetCols: []string{"ip", "country", "country_name", "city", "asn", "as_name", "as_domain", "continent", "continent_name", "queried_at"}},
 }
 
 // ImportNeko 以严格只读模式打开 neko-master 副本数据库，在一个事务内将指定 backend_id 的
-// 时间序列表、维度表与 geoip/asn 缓存完整导入目标 traffic.db 的指定 instance_id。
+// 时间序列表、维度/映射表与 geoip 缓存完整导入目标 traffic.db 的指定 instance_id；
+// 若源库含旧 asn_cache 表，仅只读读取用于补齐新导入 geoip_cache 行的缺失 ASN 字段。
 func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Report, error) {
 	if targetDB == nil {
 		return nil, fmt.Errorf("%w: target traffic.db is nil", ErrInvalidArgs)
@@ -166,6 +174,12 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 	}
 
 	startedAt := time.Now()
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	graceTS := normalize.FormatCanonicalUTC(nowFn().UTC())
+
 	// 将源库及其 -wal/-shm 只读复制到目标数据目录下的 .import-tmp-*，
 	// 复制前后比对 db 与 -wal 的 stat（size、mtime、inode），不一致最多重试 3 次，绝不触碰源目录。
 	stagedPath, cleanupStage, err := stageSourceCopy(ctx, absFrom, targetDir)
@@ -179,6 +193,12 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 		return nil, err
 	}
 	defer srcDB.Close()
+
+	// 若源 neko 库含旧 asn_cache 表，只读读取其非空 ASN/Org 映射，仅用于补齐新导入 geoip_cache 行的缺失字段。
+	sourceASNs, err := loadSourceASNCache(ctx, srcDB)
+	if err != nil {
+		return nil, fmt.Errorf("read source asn_cache: %w", err)
+	}
 
 	report := &Report{
 		SourcePath: absFrom,
@@ -213,7 +233,7 @@ func ImportNeko(ctx context.Context, targetDB *storage.DB, opts Options) (*Repor
 		}
 
 		for _, tbl := range importTables {
-			n, err := copyTable(ctx, srcDB, tx, tbl, opts.BackendID, opts.InstanceID)
+			n, err := copyTable(ctx, srcDB, tx, tbl, opts.BackendID, opts.InstanceID, graceTS, sourceASNs)
 			if err != nil {
 				return fmt.Errorf("import table %s: %w", tbl.name, err)
 			}
@@ -454,7 +474,56 @@ func sourceTableColumns(ctx context.Context, srcDB *sql.DB, table string) (map[s
 	return cols, rows.Err()
 }
 
-func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec, backendID int64, instanceID string) (int64, error) {
+func loadSourceASNCache(ctx context.Context, srcDB *sql.DB) (map[string]sourceASNInfo, error) {
+	cols, err := sourceTableColumns(ctx, srcDB, "asn_cache")
+	if err != nil || len(cols) == 0 || !cols["ip"] {
+		return nil, err
+	}
+	asnExpr := "''"
+	if cols["asn"] {
+		asnExpr = "COALESCE(CAST(asn AS TEXT), '')"
+	}
+	orgExpr := "''"
+	if cols["org"] {
+		orgExpr = "COALESCE(CAST(org AS TEXT), '')"
+	}
+	rows, err := srcDB.QueryContext(ctx, fmt.Sprintf(`SELECT CAST(ip AS TEXT), %s, %s FROM asn_cache`, asnExpr, orgExpr))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]sourceASNInfo)
+	for rows.Next() {
+		var ip, asn, org sql.NullString
+		if err := rows.Scan(&ip, &asn, &org); err != nil {
+			return nil, err
+		}
+		ipStr := strings.TrimSpace(ip.String)
+		asnStr := strings.TrimSpace(asn.String)
+		orgStr := strings.TrimSpace(org.String)
+		if ipStr == "" || (asnStr == "" && orgStr == "") {
+			continue
+		}
+		out[ipStr] = sourceASNInfo{asn: asnStr, org: orgStr}
+	}
+	return out, rows.Err()
+}
+
+func sqlValueString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec, backendID int64, instanceID, graceTS string, sourceASNs map[string]sourceASNInfo) (int64, error) {
 	srcCols, err := sourceTableColumns(ctx, srcDB, tbl.name)
 	if err != nil {
 		return 0, err
@@ -467,8 +536,16 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	}
 
 	common := make([]string, 0, len(tbl.targetCols))
+	selectExprs := make([]string, 0, len(tbl.targetCols))
+	srcTSIdx := -1
 	for _, col := range tbl.targetCols {
 		if srcCols[col] {
+			if col == tbl.timestampCol {
+				srcTSIdx = len(common)
+				selectExprs = append(selectExprs, fmt.Sprintf(`CAST(%s AS TEXT)`, col))
+			} else {
+				selectExprs = append(selectExprs, col)
+			}
 			common = append(common, col)
 		}
 	}
@@ -479,23 +556,72 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	var selectQ string
 	var selectArgs []any
 	if tbl.instanceKey {
-		selectQ = fmt.Sprintf(`SELECT %s FROM %s WHERE backend_id = ?`, strings.Join(common, ", "), tbl.name)
+		selectQ = fmt.Sprintf(`SELECT %s FROM %s WHERE backend_id = ?`, strings.Join(selectExprs, ", "), tbl.name)
 		selectArgs = []any{backendID}
 	} else {
-		selectQ = fmt.Sprintf(`SELECT %s FROM %s`, strings.Join(common, ", "), tbl.name)
+		selectQ = fmt.Sprintf(`SELECT %s FROM %s`, strings.Join(selectExprs, ", "), tbl.name)
 	}
 
-	dstCols := common
+	dstCols := make([]string, 0, len(common)+4)
 	if tbl.instanceKey {
-		dstCols = append([]string{"instance_id"}, common...)
+		dstCols = append(dstCols, "instance_id")
 	}
+	dstColIndex := make(map[string]int, len(common)+4)
+	for _, col := range common {
+		dstColIndex[col] = len(dstCols)
+		dstCols = append(dstCols, col)
+	}
+
+	// 若源表缺少时间列（如旧版 neko-master 的 rule_proxy_map 无 last_seen），
+	// 在目标列中补齐该列并赋予导入时刻的一次性宽限时间。
+	appendMissingTS := false
+	dstTSIdx := -1
+	if tbl.timestampCol != "" {
+		if idx, ok := dstColIndex[tbl.timestampCol]; ok {
+			dstTSIdx = idx
+		} else {
+			appendMissingTS = true
+			dstTSIdx = len(dstCols)
+			dstColIndex[tbl.timestampCol] = dstTSIdx
+			dstCols = append(dstCols, tbl.timestampCol)
+		}
+	}
+
+	// 导入 geoip_cache 且源库存在可选 asn_cache 时，确保目标插入列包含 asn / as_name，
+	// 以便对新导入的 geoip_cache 行补齐缺失 ASN 字段（已有目标行因 INSERT OR IGNORE 不会被覆盖）。
+	enrichGeoASN := tbl.name == "geoip_cache" && len(sourceASNs) > 0
+	geoIPIdx, geoASNIdx, geoASNameIdx := -1, -1, -1
+	if enrichGeoASN {
+		if idx, ok := dstColIndex["ip"]; ok {
+			geoIPIdx = idx
+		} else {
+			enrichGeoASN = false
+		}
+	}
+	if enrichGeoASN {
+		if idx, ok := dstColIndex["asn"]; ok {
+			geoASNIdx = idx
+		} else {
+			geoASNIdx = len(dstCols)
+			dstColIndex["asn"] = geoASNIdx
+			dstCols = append(dstCols, "asn")
+		}
+		if idx, ok := dstColIndex["as_name"]; ok {
+			geoASNameIdx = idx
+		} else {
+			geoASNameIdx = len(dstCols)
+			dstColIndex["as_name"] = geoASNameIdx
+			dstCols = append(dstCols, "as_name")
+		}
+	}
+
 	placeholders := make([]string, len(dstCols))
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
 	insertVerb := "INSERT OR REPLACE"
 	if !tbl.instanceKey {
-		// geoip_cache / asn_cache 为全局共享缓存表，导入历史库时不覆盖目标库已有缓存记录。
+		// geoip_cache 为全局共享缓存表，导入历史库时不覆盖目标库已有缓存记录。
 		insertVerb = "INSERT OR IGNORE"
 	}
 	insertQ := fmt.Sprintf(`%s INTO %s (%s) VALUES (%s)`,
@@ -520,17 +646,46 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	}
 
 	execArgs := make([]any, len(dstCols))
+	offset := 0
+	if tbl.instanceKey {
+		offset = 1
+	}
 	var count int64
 	for rows.Next() {
 		if err := rows.Scan(scanDest...); err != nil {
 			return count, err
 		}
+		for i := range execArgs {
+			execArgs[i] = nil
+		}
 		if tbl.instanceKey {
 			execArgs[0] = instanceID
-			copy(execArgs[1:], rawVals)
-		} else {
-			copy(execArgs, rawVals)
 		}
+		copy(execArgs[offset:offset+len(common)], rawVals)
+
+		// 统一规整时间列：保留已有合法时间语义；缺失、NULL 或损坏时间赋予本次导入宽限。
+		if dstTSIdx >= 0 {
+			if appendMissingTS || srcTSIdx < 0 {
+				execArgs[dstTSIdx] = graceTS
+			} else if parsed, ok := normalize.ParseAnyTimestampUTC(rawVals[srcTSIdx]); ok {
+				execArgs[dstTSIdx] = normalize.FormatCanonicalUTC(parsed)
+			} else {
+				execArgs[dstTSIdx] = graceTS
+			}
+		}
+
+		if enrichGeoASN {
+			ipStr := strings.TrimSpace(sqlValueString(execArgs[geoIPIdx]))
+			if info, ok := sourceASNs[ipStr]; ok {
+				if strings.TrimSpace(sqlValueString(execArgs[geoASNIdx])) == "" && info.asn != "" {
+					execArgs[geoASNIdx] = info.asn
+				}
+				if strings.TrimSpace(sqlValueString(execArgs[geoASNameIdx])) == "" && info.org != "" {
+					execArgs[geoASNameIdx] = info.org
+				}
+			}
+		}
+
 		res, err := stmt.ExecContext(ctx, execArgs...)
 		if err != nil {
 			return count, err

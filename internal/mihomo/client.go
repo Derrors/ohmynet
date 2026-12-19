@@ -356,19 +356,19 @@ func (c *ReadOnlyClient) DialConnectionsWithInterval(ctx context.Context, contro
 		headers.Set("Authorization", "Bearer "+secret)
 	}
 
-	httpClient := c.netMgr.NewHTTPClient(netx.HTTPClientOptions{
-		Timeout:              defaultDialTimeout,
-		DisableRedirect:      true, // 禁止跟随重定向，避免 Authorization: Bearer 头被转发到其他端口或降级到 HTTP
-		DisableClientTimeout: true, // WS 长连接不能设置整体 http.Client.Timeout
+	httpClient, abortFailedDial := c.netMgr.NewUpgradeHTTPClient(netx.HTTPClientOptions{
+		Timeout:         defaultDialTimeout,
+		DisableRedirect: true, // 禁止跟随重定向，避免 Authorization: Bearer 头被转发到其他端口或降级到 HTTP
 	})
 	dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)
-	defer cancel()
 
 	conn, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
 		HTTPClient: httpClient,
 		HTTPHeader: headers,
 	})
+	cancel()
 	if err != nil {
+		abortFailedDial()
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			return nil, fmt.Errorf("mihomo websocket authentication failed (HTTP %d)", resp.StatusCode)
 		}

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
+import i18n from "@/i18n";
 import { api } from "@/lib/api";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/traffic-api";
@@ -86,7 +87,8 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
 
     vi.spyOn(trafficApi, "getTrafficSettings").mockResolvedValue({
       retention_minute_days: 7,
-      retention_hourly_days: 90,
+      retention_hourly_days: 30,
+      retention_cumulative_days: 90,
       auto_cleanup: true,
       geoip_mode: "local_first",
       geoip_mmdb_dir: "/tmp/geoip",
@@ -212,5 +214,139 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
     expect(
       screen.getByRole("button", { name: /添加设备|Add Device/ }),
     ).toBeInTheDocument();
+  });
+
+  it("backfills, edits, and saves retention_cumulative_days including explicit 0 in both zh and en", async () => {
+    mockRole("admin");
+    const user = userEvent.setup();
+    const baseSettings = {
+      retention_minute_days: 7,
+      retention_hourly_days: 30,
+      retention_cumulative_days: 90,
+      auto_cleanup: true,
+      geoip_mode: "local_first" as const,
+      geoip_mmdb_dir: "/tmp/geoip",
+      geoip_online_api_url: "https://api.example.com/geoip",
+      geoip_auto_download: false,
+      geoip_download_source: "maxmind" as const,
+      geoip_maxmind_account_id: "",
+      geoip_maxmind_license_secret: "",
+      geoip_custom_city_url: "",
+      geoip_custom_asn_url: "",
+      geoip_custom_country_url: "",
+      favicon_provider: "off" as const,
+      geoip_status: {
+        configured_mode: "local_first" as const,
+        effective_mode: "local_first" as const,
+        mmdb_dir: "/tmp/geoip",
+        local_mmdb_ready: false,
+        missing_mmdb_files: ["GeoLite2-City.mmdb"],
+        online_api_url: "https://api.example.com/geoip",
+        auto_download: false,
+      },
+    };
+    const baseStatus = {
+      instances: [],
+      writer: {
+        flush_count: 1,
+        failed_flushes: 0,
+        slow_flush_count: 0,
+        last_duration_ms: 5,
+        p95_duration_ms: 8,
+        max_duration_ms: 10,
+        last_lock_wait_ms: 0,
+        p95_lock_wait_ms: 0,
+        max_lock_wait_ms: 0,
+      },
+      geoip: baseSettings.geoip_status,
+      ws_clients: 0,
+    };
+
+    const prevLang = i18n.language;
+    try {
+      for (const lang of ["zh", "en"] as const) {
+        await i18n.changeLanguage(lang);
+        vi.restoreAllMocks();
+        mockRole("admin");
+        vi.spyOn(trafficApi, "getTrafficStatus").mockResolvedValue(baseStatus);
+        vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+
+        // 1. GET 回填默认 90 -> 改为 0 -> 保存 PUT 携带精确数字 0 -> 保存后回填保持 "0"
+        const getSpy = vi
+          .spyOn(trafficApi, "getTrafficSettings")
+          .mockResolvedValue({ ...baseSettings, retention_cumulative_days: 90 });
+        const putSpy = vi
+          .spyOn(trafficApi, "updateTrafficSettings")
+          .mockImplementation(async (body) => ({
+            ...baseSettings,
+            ...body,
+            retention_cumulative_days: body.retention_cumulative_days ?? 90,
+          }));
+
+        const { unmount } = render(
+          <QueryClientProvider client={makeQC()}>
+            <MemoryRouter initialEntries={["/settings/traffic"]}>
+              <TrafficSettingsPage />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+
+        const cumInput = (await screen.findByLabelText(
+          lang === "zh"
+            ? /累计统计保留天数/
+            : /Cumulative Stats Retention Days/,
+        )) as HTMLInputElement;
+        await waitFor(() => {
+          expect(cumInput.value).toBe("90");
+        });
+        expect(
+          screen.getByText(
+            lang === "zh" ? /last_seen/ : /never truncate active rows/i,
+          ),
+        ).toBeInTheDocument();
+
+        await user.clear(cumInput);
+        await user.type(cumInput, "0");
+        expect(cumInput.value).toBe("0");
+
+        const saveBtn = screen.getByRole("button", {
+          name: lang === "zh" ? "保存设置" : "Save Settings",
+        });
+        await user.click(saveBtn);
+
+        await waitFor(() => {
+          expect(putSpy).toHaveBeenCalledTimes(1);
+        });
+        expect(putSpy.mock.calls[0][0].retention_cumulative_days).toBe(0);
+        await waitFor(() => {
+          expect(cumInput.value).toBe("0");
+        });
+        unmount();
+
+        // 2. 服务端已存 0 时，GET 打开页面必须直接回填 "0"，绝不能被 || 90 覆盖
+        getSpy.mockResolvedValue({
+          ...baseSettings,
+          retention_cumulative_days: 0,
+        });
+        const renderedZero = render(
+          <QueryClientProvider client={makeQC()}>
+            <MemoryRouter initialEntries={["/settings/traffic"]}>
+              <TrafficSettingsPage />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+        const zeroInput = (await screen.findByLabelText(
+          lang === "zh"
+            ? /累计统计保留天数/
+            : /Cumulative Stats Retention Days/,
+        )) as HTMLInputElement;
+        await waitFor(() => {
+          expect(zeroInput.value).toBe("0");
+        });
+        renderedZero.unmount();
+      }
+    } finally {
+      await i18n.changeLanguage(prevLang);
+    }
   });
 });

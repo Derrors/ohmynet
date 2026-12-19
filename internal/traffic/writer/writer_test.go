@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Derrors/ohmynet/internal/traffic/normalize"
 	"github.com/Derrors/ohmynet/internal/traffic/storage"
 	"github.com/Derrors/ohmynet/internal/traffic/writer"
 )
@@ -274,6 +275,87 @@ func TestTrafficWriterPortedFromNekoMaster(t *testing.T) {
 		_ = db.ReadDB().QueryRow(`SELECT COUNT(*) FROM domain_stats WHERE instance_id='inst-B'`).Scan(&cntB)
 		if cntB != 1 {
 			t.Fatalf("expected inst-B untouched, got %d", cntB)
+		}
+	})
+
+	t.Run("writes canonical UTC last_seen on all cumulative tables and renews rule_proxy_map per edge", func(t *testing.T) {
+		t1 := time.Date(2026, 6, 1, 10, 0, 0, 123456000, time.UTC)
+		t2 := time.Date(2026, 6, 20, 15, 30, 45, 500000000, time.UTC)
+		curNow := t1
+
+		db, err := storage.OpenWithClock(":memory:", func() time.Time { return curNow })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		w := writer.New(db, func() time.Time { return curNow })
+		defer w.Close()
+
+		// 第一次写入：同一规则 ProxyGroup 经由出口 NodeA，同时写国家累计表
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
+			Domain:      "alpha.example.com",
+			IP:          "192.0.2.10",
+			Chain:       "NodeA > ProxyGroup",
+			Chains:      []string{"NodeA", "ProxyGroup"},
+			Rule:        "RULE-SET",
+			RulePayload: "Apps",
+			Upload:      100,
+			Download:    200,
+			SourceIP:    "192.168.1.10",
+			TimestampMS: t1.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WriteCountryBatch(ctx, testInst, []writer.CountryUpdate{{
+			Country:     "US",
+			CountryName: "United States",
+			Continent:   "NA",
+			Upload:      100,
+			Download:    200,
+			TimestampMS: t1.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 校验全部 14 张累计/映射表均为精确的 30 字节规范 UTC（包含 country_stats 与 rule_proxy_map）
+		wantT1 := normalize.FormatCanonicalUTC(t1)
+		for _, tbl := range storage.CumulativeRetentionTables {
+			var gotTS string
+			if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM `+tbl+` WHERE instance_id=? LIMIT 1`, testInst).Scan(&gotTS); err != nil {
+				t.Fatalf("query %s.last_seen: %v", tbl, err)
+			}
+			if gotTS != wantT1 || !normalize.IsCanonicalUTC(gotTS) {
+				t.Fatalf("table %s last_seen = %q, want canonical %q", tbl, gotTS, wantT1)
+			}
+		}
+
+		// 第二次写入（t2）：同一规则 ProxyGroup 经由新出口 NodeB，NodeA 的 last_seen 保持 t1，NodeB 为 t2
+		curNow = t2
+		if err := w.WriteTrafficBatch(ctx, testInst, []writer.TrafficUpdate{{
+			Domain:      "alpha.example.com",
+			IP:          "192.0.2.10",
+			Chain:       "NodeB > ProxyGroup",
+			Chains:      []string{"NodeB", "ProxyGroup"},
+			Rule:        "RULE-SET",
+			RulePayload: "Apps",
+			Upload:      50,
+			Download:    60,
+			SourceIP:    "192.168.1.10",
+			TimestampMS: t2.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		wantT2 := normalize.FormatCanonicalUTC(t2)
+		var tsA, tsB string
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id=? AND rule='ProxyGroup' AND proxy='NodeA'`, testInst).Scan(&tsA); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.ReadDB().QueryRow(`SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id=? AND rule='ProxyGroup' AND proxy='NodeB'`, testInst).Scan(&tsB); err != nil {
+			t.Fatal(err)
+		}
+		if tsA != wantT1 || tsB != wantT2 {
+			t.Fatalf("rule_proxy_map per-edge last_seen mismatch: NodeA=%q (want %q), NodeB=%q (want %q)", tsA, wantT1, tsB, wantT2)
 		}
 	})
 }

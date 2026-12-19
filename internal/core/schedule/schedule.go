@@ -51,13 +51,14 @@ func (r *Runner) Start(ctx context.Context, name string, logger *slog.Logger, fn
 
 	go func() {
 		defer func() {
+			// 先释放子 context 再清空运行态，确保任何观测到 Running()==false 或立即重启的调用方都能稳定看到旧 runCtx 已取消。
+			cancel()
 			r.mu.Lock()
 			if r.done == done {
 				r.cancel = nil
 				r.done = nil
 			}
 			r.mu.Unlock()
-			cancel()
 			close(done)
 		}()
 		safeCall(name, logger, func() { fn(runCtx) })
