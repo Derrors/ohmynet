@@ -850,4 +850,311 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
     expect(browserHttpCache.get(googleUrl)).toBe("google-fresh");
     freshRender.unmount();
   });
+
+  it("coalesces one authoritative config revalidation across multiple rows on 409 favicon_provider_mismatch and recovers to B", async () => {
+    vi.useRealTimers();
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    // 预置已缓存的稳定 A 配置（staleTime=60s，不主动触发配置 GET，也无 pending 轮询）。
+    qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    });
+
+    const configSpy = vi
+      .spyOn(trafficApi, "getFaviconConfig")
+      .mockResolvedValue({
+        enabled: true,
+        provider: "google",
+        cache_clear_pending: false,
+      });
+
+    const googleBytes = "google-after-409";
+    const googleDataUrl = `data:image/png;base64,${btoa(googleBytes)}`;
+    const iconUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      iconUrls.push(url);
+      if (url.includes("provider=faviconim")) {
+        return new Response(
+          JSON.stringify({
+            error: "favicon provider mismatch",
+            code: "favicon_provider_mismatch",
+            provider: "google",
+          }),
+          {
+            status: 409,
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
+      return new Response(googleBytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "X-Favicon-Provider": "google",
+          "Cache-Control": "private, max-age=86400",
+        },
+      });
+    });
+
+    function MultiRowProbe() {
+      const cfg = useFaviconConfig(true);
+      const r1 = useDomainFavicon("row1.example.com");
+      const r2 = useDomainFavicon("row2.example.com");
+      const r3 = useDomainFavicon("row3.example.com");
+      return (
+        <div>
+          <span data-testid="multi-provider">{cfg.provider}</span>
+          <span data-testid="row-1">{r1.dataUrl ?? "none"}</span>
+          <span data-testid="row-2">{r2.dataUrl ?? "none"}</span>
+          <span data-testid="row-3">{r3.dataUrl ?? "none"}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <MultiRowProbe />
+      </QueryClientProvider>,
+    );
+
+    // 3 行同时收到 409：合并只发起 1 次权威 GET /favicon/config，随后自动切至 google 并显示新图。
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("multi-provider").textContent).toBe("google");
+      expect(screen.getByTestId("row-1").textContent).toBe(googleDataUrl);
+      expect(screen.getByTestId("row-2").textContent).toBe(googleDataUrl);
+      expect(screen.getByTestId("row-3").textContent).toBe(googleDataUrl);
+    });
+    expect(configSpy).toHaveBeenCalledTimes(1);
+    expect(iconUrls.filter((u) => u.includes("provider=faviconim")).length).toBe(3);
+    expect(iconUrls.filter((u) => u.includes("provider=google")).length).toBe(3);
+    expect(getFaviconCacheStats().failureEntries).toBe(0);
+    unmount();
+  });
+
+  it("handles 409 conflict without trusting error body provider, without looping on unchanged or failed revalidation, and ignores late old-epoch 409", async () => {
+    vi.useRealTimers();
+
+    // 子场景 A：错误体声称 provider=google，但权威配置 GET 返回 off -> 必须收敛到 off 且零 google 图标请求。
+    {
+      clearFaviconMemoryCache();
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+      qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+        enabled: true,
+        provider: "faviconim",
+        cache_clear_pending: false,
+      });
+      const configSpy = vi
+        .spyOn(trafficApi, "getFaviconConfig")
+        .mockResolvedValue({
+          enabled: false,
+          provider: "off",
+          cache_clear_pending: false,
+        });
+      const seenUrls: string[] = [];
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (input) => {
+          seenUrls.push(String(input));
+          return new Response(
+            JSON.stringify({
+              error: "favicon provider mismatch",
+              code: "favicon_provider_mismatch",
+              provider: "google",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            },
+          );
+        });
+
+      const { unmount } = render(
+        <QueryClientProvider client={qc}>
+          <ReadonlyViewerFaviconProbe domain="conflict-to-off.example.com" />
+        </QueryClientProvider>,
+      );
+
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("cfg-provider").textContent).toBe("off");
+        expect(screen.getByTestId("cfg-enabled").textContent).toBe("false");
+      });
+      expect(configSpy).toHaveBeenCalledTimes(1);
+      expect(seenUrls.some((u) => u.includes("provider=google"))).toBe(false);
+      expect(seenUrls.length).toBe(1);
+      unmount();
+      configSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+
+    // 子场景 B & C：权威配置重验返回未变或失败 -> 同代再次遇到 409 绝不循环发更多配置 GET。
+    for (const outcome of ["unchanged", "error"] as const) {
+      clearFaviconMemoryCache();
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+      qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+        enabled: true,
+        provider: "faviconim",
+        cache_clear_pending: false,
+      });
+      const configSpy = vi
+        .spyOn(trafficApi, "getFaviconConfig")
+        .mockImplementation(async () => {
+          if (outcome === "error") {
+            throw new Error("simulated config 500");
+          }
+          return {
+            enabled: true,
+            provider: "faviconim",
+            cache_clear_pending: false,
+          };
+        });
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: "favicon provider mismatch",
+              code: "favicon_provider_mismatch",
+              provider: "google",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            },
+          ),
+      );
+
+      const { rerender, unmount } = render(
+        <QueryClientProvider client={qc}>
+          <ReadonlyViewerFaviconProbe domain={`loop-a-${outcome}.example.com`} />
+        </QueryClientProvider>,
+      );
+
+      await vi.waitFor(() => {
+        expect(configSpy).toHaveBeenCalledTimes(1);
+      });
+      // 同代内挂载/切换另一域名再次遭遇 409：不得再触发新的配置 GET。
+      rerender(
+        <QueryClientProvider client={qc}>
+          <ReadonlyViewerFaviconProbe domain={`loop-b-${outcome}.example.com`} />
+        </QueryClientProvider>,
+      );
+      await vi.waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(configSpy).toHaveBeenCalledTimes(1);
+      unmount();
+      configSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+
+    // 子场景 D：旧代迟到的 409 绝不得触发新代配置重验，也不得破坏新代已加载图标。
+    {
+      clearFaviconMemoryCache();
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+      qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+        enabled: true,
+        provider: "faviconim",
+        cache_clear_pending: false,
+      });
+      const configSpy = vi
+        .spyOn(trafficApi, "getFaviconConfig")
+        .mockResolvedValue({
+          enabled: true,
+          provider: "google",
+          cache_clear_pending: false,
+        });
+
+      let resolveOldFetch!: (res: Response) => void;
+      const googleBytes = "late-409-google-png";
+      const googleDataUrl = `data:image/png;base64,${btoa(googleBytes)}`;
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation((input) => {
+          const url = String(input);
+          if (url.includes("provider=faviconim")) {
+            return new Promise<Response>((resolve) => {
+              resolveOldFetch = resolve;
+            });
+          }
+          return Promise.resolve(
+            new Response(googleBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "image/png",
+                "X-Favicon-Provider": "google",
+                "Cache-Control": "private, max-age=86400",
+              },
+            }),
+          );
+        });
+
+      const { unmount } = render(
+        <QueryClientProvider client={qc}>
+          <ReadonlyViewerFaviconProbe domain="late-409.example.com" />
+        </QueryClientProvider>,
+      );
+
+      await vi.waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // 切至新代 google（推进 epoch），让新代加载成功。
+      act(() => {
+        qc.setQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY, {
+          enabled: true,
+          provider: "google",
+          cache_clear_pending: false,
+        });
+        clearFaviconMemoryCache();
+      });
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("domain-url").textContent).toBe(googleDataUrl);
+      });
+      const configCallsBeforeLate409 = configSpy.mock.calls.length;
+
+      // 放行旧代迟到的 409：不得触发配置重验，且新代图标保持不变。
+      resolveOldFetch(
+        new Response(
+          JSON.stringify({
+            error: "favicon provider mismatch",
+            code: "favicon_provider_mismatch",
+            provider: "google",
+          }),
+          {
+            status: 409,
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
+          },
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(configSpy).toHaveBeenCalledTimes(configCallsBeforeLate409);
+      expect(screen.getByTestId("domain-url").textContent).toBe(googleDataUrl);
+      unmount();
+      configSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
 });

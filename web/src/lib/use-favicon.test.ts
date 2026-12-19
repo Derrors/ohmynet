@@ -199,4 +199,40 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("never caches error responses carrying Cache-Control no-store or mismatched X-Favicon-Provider into negative cache", async () => {
+    for (const mode of ["error_no_store", "error_header_mismatch"] as const) {
+      clearFaviconMemoryCache();
+      const aBytes = "recovered-a-png";
+      const expectedADataUrl = `data:image/png;base64,${btoa(aBytes)}`;
+      let call = 0;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          return new Response("stale mismatch error", {
+            status: 400,
+            headers:
+              mode === "error_no_store"
+                ? { "Cache-Control": "no-store" }
+                : { "X-Favicon-Provider": "google" },
+          });
+        }
+        return new Response(aBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "faviconim",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+      const domain = `err-mismatch-${mode}.example.com`;
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      fetchSpy.mockRestore();
+    }
+  });
 });

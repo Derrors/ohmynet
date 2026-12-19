@@ -1,5 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { type QueryClient, useQuery } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { getStoredToken } from "./api";
 import { isValidIP } from "./device-ip";
 import { trafficApi } from "./traffic-api";
@@ -42,6 +46,40 @@ let latestPublishedConfig: FaviconConfigView | null = null;
 let faviconBrowserReloadEpoch = -1;
 const faviconBrowserReloadedKeys = new Set<string>();
 const faviconEpochListeners = new Set<() => void>();
+// 记录已针对当前代次发起过冲突重验的 epoch，确保同一代次内多行同时 409 或重验未变/失败时最多合并发起一次权威配置重验。
+let lastConflictRevalidatedEpoch = -1;
+const activeFaviconConfigClients = new Map<QueryClient, number>();
+
+function registerFaviconConfigClient(client: QueryClient): () => void {
+  activeFaviconConfigClients.set(
+    client,
+    (activeFaviconConfigClients.get(client) ?? 0) + 1,
+  );
+  return () => {
+    const next = (activeFaviconConfigClients.get(client) ?? 0) - 1;
+    if (next <= 0) {
+      activeFaviconConfigClients.delete(client);
+    } else {
+      activeFaviconConfigClients.set(client, next);
+    }
+  };
+}
+
+function triggerCoalescedConflictRevalidation(conflictEpoch: number) {
+  // 仅对仍属于当前请求代次的明确 provider 冲突合并触发一次权威 GET /favicon/config，
+  // 防止旧代迟到触发重验、按域名重复拉取或在重验未变/失败时进入循环。
+  if (
+    faviconConfigEpoch !== conflictEpoch ||
+    lastConflictRevalidatedEpoch === conflictEpoch ||
+    activeFaviconConfigClients.size === 0
+  ) {
+    return;
+  }
+  lastConflictRevalidatedEpoch = conflictEpoch;
+  for (const client of activeFaviconConfigClients.keys()) {
+    void client.invalidateQueries({ queryKey: FAVICON_CONFIG_QUERY_KEY });
+  }
+}
 
 function subscribeFaviconEpoch(listener: () => void): () => void {
   faviconEpochListeners.add(listener);
@@ -167,6 +205,7 @@ export function clearFaviconMemoryCache() {
   observedClearPending = false;
   lastObservedConfig = null;
   latestPublishedConfig = null;
+  lastConflictRevalidatedEpoch = -1;
   faviconDataCache.clear();
   faviconCacheBytes = 0;
   faviconFailureCache.clear();
@@ -350,12 +389,40 @@ export async function fetchFaviconDataURL(
         `/api/traffic/favicon?domain=${encodeURIComponent(domain)}&provider=${encodeURIComponent(provider)}`,
         init,
       );
+      const respProvider = (res.headers.get("X-Favicon-Provider") || "")
+        .trim()
+        .toLowerCase();
+      const cacheControl = (
+        res.headers.get("Cache-Control") || ""
+      ).toLowerCase();
+      const isProviderHeaderMismatch =
+        respProvider !== "" && respProvider !== provider;
+      const isNoStore = cacheControl.includes("no-store");
+
       if (!res.ok) {
-        // 409（服务商失配）、429 与 5xx 绝不记入稳定负缓存，避免切回匹配服务商后无法合法重新拉取；
-        // 403（暂停/停用态拒绝）标记为 retryOnResume=true，仅在观测到 pending→恢复时清除；
-        // 其余 4xx（如 404/400）保留至完整 60s TTL；跨代请求绝不回写新代负缓存。
+        if (res.status === 409) {
+          // 仅对仍属于当前请求代次且明确声明 favicon_provider_mismatch 的 409，
+          // 合并发起一次权威 GET /api/traffic/favicon/config（绝不将错误体 provider 当作出站选择，也不写负缓存）。
+          let isExplicitProviderConflict = false;
+          try {
+            const body = (await res.json()) as { code?: unknown } | null;
+            isExplicitProviderConflict =
+              body?.code === "favicon_provider_mismatch";
+          } catch {
+            isExplicitProviderConflict = false;
+          }
+          if (isExplicitProviderConflict) {
+            triggerCoalescedConflictRevalidation(startEpoch);
+          }
+          return null;
+        }
+        // 携带不匹配 X-Favicon-Provider 或 Cache-Control: no-store 的错误响应绝不写入正常负缓存。
+        if (isProviderHeaderMismatch || isNoStore) {
+          return null;
+        }
+        // 429 与 5xx 绝不记入负缓存；403（暂停/停用态拒绝）标记为 retryOnResume=true，仅在观测到 pending→恢复时清除；
+        // 其余 4xx（如正常 404/400）保留至完整 60s TTL；跨代请求绝不回写新代负缓存。
         if (
-          res.status !== 409 &&
           res.status !== 429 &&
           res.status < 500 &&
           faviconConfigEpoch === startEpoch
@@ -364,16 +431,7 @@ export async function fetchFaviconDataURL(
         }
         return null;
       }
-      const respProvider = (res.headers.get("X-Favicon-Provider") || "")
-        .trim()
-        .toLowerCase();
-      const cacheControl = (
-        res.headers.get("Cache-Control") || ""
-      ).toLowerCase();
-      if (
-        (respProvider !== "" && respProvider !== provider) ||
-        cacheControl.includes("no-store")
-      ) {
+      if (isProviderHeaderMismatch || isNoStore) {
         // 纵深防御：即使遇到返回 200 但响应头声明其他服务商或 Cache-Control: no-store 的失配响应，
         // 亦直接丢弃，既不写入当前 provider 的 JS LRU 正缓存也不写入负缓存。
         return null;
@@ -434,6 +492,14 @@ const DEFAULT_FAVICON_CONFIG: FaviconConfigView = {
  * 自动按固定周期重新验证，恢复生效或正式关闭收敛后立即停止轮询。
  */
 export function useFaviconConfig(enabled = true) {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+    return registerFaviconConfigClient(queryClient);
+  }, [enabled, queryClient]);
+
   const query = useQuery({
     queryKey: FAVICON_CONFIG_QUERY_KEY,
     queryFn: async ({ signal }) => {
@@ -443,7 +509,10 @@ export function useFaviconConfig(enabled = true) {
         // 本次 GET 在途期间本地设置保存已同步发布了更新的权威生效配置，不倒灌回旧值。
         return latestPublishedConfig ?? next;
       }
-      const prevObserved = lastObservedConfig;
+      const prevObserved =
+        lastObservedConfig ??
+        queryClient.getQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY) ??
+        null;
       lastObservedConfig = next;
       if (next.cache_clear_pending) {
         observedClearPending = true;
