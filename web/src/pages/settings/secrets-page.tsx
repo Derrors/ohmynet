@@ -10,8 +10,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError, type SecretMetadata } from "@/lib/api";
+import { secretsApi, type SecretMetadata } from "@/lib/api/secrets-api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
+import { healthQueryOptions } from "@/lib/queries/health-queries";
+import {
+  invalidateSecretsQuery,
+  secretsQueryOptions,
+} from "@/lib/queries/secrets-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -91,17 +97,10 @@ export function SecretsPage() {
   const locale = i18n.language?.startsWith("en") ? "en-US" : "zh-CN";
   const isAdmin = user?.role === "admin";
 
-  const healthQuery = useQuery({
-    queryKey: ["health"],
-    queryFn: () => api.health(),
-    retry: 1,
-  });
+  const healthQuery = useQuery(healthQueryOptions({ retry: 1 }));
   const keyMismatch = Boolean(healthQuery.data?.data?.secrets_key_mismatch);
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-  });
+  const secretsQuery = useQuery(secretsQueryOptions());
 
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<SecretMetadata | null>(null);
@@ -141,14 +140,14 @@ export function SecretsPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: api.createSecret,
+    mutationFn: secretsApi.createSecret,
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.createdToast"));
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -164,26 +163,26 @@ export function SecretsPage() {
         description?: string;
         value?: string;
       };
-    }) => api.updateSecret(id, body),
+    }) => secretsApi.updateSecret(id, body),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.updatedToast"));
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.deleteSecret(id),
+    mutationFn: (id: string) => secretsApi.deleteSecret(id),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["secrets"] });
+      void invalidateSecretsQuery(queryClient);
       toast.success(t("settings.secrets.deletedToast"));
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

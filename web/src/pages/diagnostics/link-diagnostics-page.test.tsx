@@ -2,9 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { api, type LinkStatusResponse } from "@/lib/api";
+import { authApi } from "@/lib/api/auth-api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
 import { AuthProvider } from "@/lib/auth";
-import { LinkDiagnosticsPage } from "./link-diagnostics-page";
+import LinkDiagnosticsPage from "./link-diagnostics-page";
+
+type LinkStatusResponse = Awaited<ReturnType<typeof netdiagApi.linkStatus>>;
 
 function renderLinkPage() {
   const qc = new QueryClient({
@@ -125,15 +128,15 @@ describe("LinkDiagnosticsPage", () => {
 
   it("renders localized diagnosis banner, frpc status, disabled ICMP option, proxy rule, and port-22 warning", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "test-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u1",
       email: "admin@example.com",
       name: "Admin",
       role: "admin",
     });
-    vi.spyOn(api, "netdiagLinkStatus").mockResolvedValue(sampleStatus);
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "linkStatus").mockResolvedValue(sampleStatus);
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: ["https://a.example.com", "https://b.example.com", "https://c.example.com"],
         echo_sources_v6: ["https://a6.example.com", "https://b6.example.com"],
@@ -148,7 +151,7 @@ describe("LinkDiagnosticsPage", () => {
       },
       warnings: [],
     });
-    vi.spyOn(api, "netdiagLinkSamples").mockResolvedValue({
+    vi.spyOn(netdiagApi, "linkSamples").mockResolvedValue({
       target: "t1",
       path: "proxy",
       from: "2026-12-11T08:05:00Z",
@@ -222,21 +225,21 @@ describe("LinkDiagnosticsPage", () => {
 
   it("hides admin mutation buttons for viewer role", async () => {
     window.localStorage.setItem("ohmynet-auth-token", "viewer-tok");
-    vi.spyOn(api, "authStatus").mockResolvedValue({ initialized: true });
-    vi.spyOn(api, "me").mockResolvedValue({
+    vi.spyOn(authApi, "authStatus").mockResolvedValue({ initialized: true });
+    vi.spyOn(authApi, "me").mockResolvedValue({
       id: "u2",
       email: "viewer@example.com",
       name: "Viewer",
       role: "viewer",
     });
-    vi.spyOn(api, "netdiagLinkStatus").mockResolvedValue({
+    vi.spyOn(netdiagApi, "linkStatus").mockResolvedValue({
       ...sampleStatus,
       targets: sampleStatus.targets.map((ts) => ({
         ...ts,
         target: { ...ts.target, address: "" },
       })),
     });
-    vi.spyOn(api, "netdiagGetSettings").mockResolvedValue({
+    vi.spyOn(netdiagApi, "getSettings").mockResolvedValue({
       settings: {
         echo_sources_v4: ["https://a.example.com"],
         echo_sources_v6: ["https://a6.example.com"],

@@ -19,8 +19,8 @@ import {
 import {
   fillInboundTrendBuckets,
   type InboundChartPoint,
-} from "@/lib/traffic-api";
-import type { InboundGranularity } from "@/lib/traffic-types";
+} from "@/lib/api/traffic-api";
+import type { InboundGranularity } from "@/lib/api/traffic-types";
 import { formatBytes, formatNumber, parseApiTimestamp } from "@/lib/utils";
 
 const INBOUND_CHART_MARGIN = { top: 8, right: 12, left: 0, bottom: 0 };
@@ -99,7 +99,7 @@ function InboundChartTooltip({
   );
 }
 
-export interface InboundMetricBoxProps {
+interface InboundMetricBoxProps {
   label: string;
   value: string;
 }
@@ -115,7 +115,7 @@ export function InboundMetricBox({ label, value }: InboundMetricBoxProps) {
   );
 }
 
-export interface InboundTrendChartCardProps {
+interface InboundTrendChartCardProps {
   title: string;
   description: string;
   points: InboundChartPoint[];

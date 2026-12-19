@@ -4,7 +4,7 @@
  */
 
 import { InteractiveProxyStats } from "@/components/features/traffic/interactive-proxy-stats";
-import { useTrafficContext } from "./traffic-context";
+import { useTrafficContext } from "@/lib/traffic-context";
 
 export default function TrafficProxiesPage() {
   const {

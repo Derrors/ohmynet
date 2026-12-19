@@ -3,12 +3,13 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { netdiagApi } from "@/lib/api/netdiag-api";
+import { systemApi } from "@/lib/api/system-api";
 import * as authModule from "@/lib/auth";
-import { exposureApi } from "@/lib/exposure-api";
-import { m3aApi } from "@/lib/m3a-api";
-import { trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { exposureApi } from "@/lib/api/exposure-api";
+import { acmeApi } from "@/lib/api/acme-api";
+import { trafficApi } from "@/lib/api/traffic-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import { OverviewPage } from "./overview-page";
 
 function mockRole(role: "admin" | "viewer") {
@@ -53,7 +54,7 @@ describe("OverviewPage", () => {
 
   it("renders operational summary cards for admin with update badge, reachability, devices, traffic, and network profile", async () => {
     mockRole("admin");
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -62,7 +63,7 @@ describe("OverviewPage", () => {
         build_time: "2026-12-12T10:00:00Z",
       },
     });
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue({
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue({
       current_version: "v1.0.0",
       commit: "deadbeef1234",
       build_time: "2026-12-12T10:00:00Z",
@@ -148,7 +149,7 @@ describe("OverviewPage", () => {
         },
       ],
     });
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: false,
       items: [
         {
@@ -224,7 +225,7 @@ describe("OverviewPage", () => {
       topIPs: [],
       proxyStats: [],
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({
       report: {
         id: "rep1",
         created: "2026-12-12T10:05:00Z",
@@ -308,7 +309,7 @@ describe("OverviewPage", () => {
 
   it("is viewer-role safe: renders read-only badge and hides admin-only mihomo configure link when empty", async () => {
     mockRole("viewer");
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -317,7 +318,7 @@ describe("OverviewPage", () => {
         build_time: "2026-12-12T10:00:00Z",
       },
     });
-    vi.spyOn(api, "getUpdateStatus").mockResolvedValue({
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue({
       current_version: "v1.0.0",
       commit: "abcdef01",
       build_time: "2026-12-12T10:00:00Z",
@@ -327,7 +328,7 @@ describe("OverviewPage", () => {
     });
     vi.spyOn(exposureApi, "listExposures").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
-    vi.spyOn(m3aApi, "listCertificates").mockResolvedValue({
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
       export_enabled: false,
       items: [],
     });
@@ -339,7 +340,7 @@ describe("OverviewPage", () => {
     vi.spyOn(trafficApi, "listMihomoInstances").mockResolvedValue({
       items: [],
     });
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({ report: null });
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
 
     renderOverview();
 
@@ -358,7 +359,7 @@ describe("OverviewPage", () => {
 
   it("degrades cleanly on subsystem API errors and displays system DNS failure accurately", async () => {
     mockRole("admin");
-    vi.spyOn(api, "health").mockResolvedValue({
+    vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
       message: "API is healthy.",
       data: {
@@ -367,17 +368,17 @@ describe("OverviewPage", () => {
         build_time: "2026-12-12T10:00:00Z",
       },
     });
-    vi.spyOn(api, "getUpdateStatus").mockRejectedValue(new Error("offline"));
+    vi.spyOn(systemApi, "getUpdateStatus").mockRejectedValue(new Error("offline"));
     vi.spyOn(exposureApi, "listExposures").mockRejectedValue(new Error("err"));
     vi.spyOn(tunnelApi, "listServers").mockRejectedValue(new Error("err"));
-    vi.spyOn(m3aApi, "listCertificates").mockRejectedValue(new Error("err"));
+    vi.spyOn(acmeApi, "listCertificates").mockRejectedValue(new Error("err"));
     vi.spyOn(trafficApi, "listManagedDevices").mockRejectedValue(
       new Error("err"),
     );
     vi.spyOn(trafficApi, "listMihomoInstances").mockRejectedValue(
       new Error("err"),
     );
-    vi.spyOn(api, "netdiagLatest").mockResolvedValue({
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({
       report: {
         id: "rep2",
         created: "2026-12-12T01:00:00Z",

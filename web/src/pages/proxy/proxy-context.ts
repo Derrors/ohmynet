@@ -1,6 +1,6 @@
 import { useOutletContext } from "react-router-dom";
-import type { MihomoInstanceDTO } from "@/lib/traffic-types";
-import type { InstanceProxyStatus } from "@/lib/proxy-api";
+import type { MihomoInstanceDTO } from "@/lib/api/traffic-types";
+import type { InstanceProxyStatus } from "@/lib/api/proxy-api";
 
 export interface ProxyOutletContext {
   instanceId: string;

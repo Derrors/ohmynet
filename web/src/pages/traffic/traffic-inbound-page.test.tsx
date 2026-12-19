@@ -5,16 +5,16 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import i18n from "@/i18n";
-import { api } from "@/lib/api";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
-import { exposureApi, type ExposureDTO } from "@/lib/exposure-api";
-import { fillInboundTrendBuckets, trafficApi } from "@/lib/traffic-api";
-import { tunnelApi } from "@/lib/tunnel-api";
+import { exposureApi, type ExposureDTO } from "@/lib/api/exposure-api";
+import { fillInboundTrendBuckets, trafficApi } from "@/lib/api/traffic-api";
+import { tunnelApi } from "@/lib/api/tunnel-api";
 import { TrafficLayout } from "./traffic-layout";
-import { TrafficInboundPage } from "./traffic-inbound-page";
-import { ExposuresPage } from "@/pages/reachability/exposures-page";
+import TrafficInboundPage from "./traffic-inbound-page";
+import ExposuresPage from "@/pages/reachability/exposures-page";
 import { ExposureDetailDialog } from "@/pages/reachability/exposure-detail-dialog";
-import { FRPPage } from "@/pages/reachability/frp-page";
+import FRPPage from "@/pages/reachability/frp-page";
 
 function mockAuth(role: "admin" | "viewer" = "admin") {
   vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -508,7 +508,7 @@ describe("Inbound Traffic UI", () => {
   it("renders per-proxy connections, wire bytes, and XTCP P2P badge on FRPPage", async () => {
     mockAuth("admin");
     const mocks = mockInboundData();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 0,
       managed_instances: 0,
@@ -699,7 +699,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<TrafficInboundPage />);
     await waitFor(() => {
-      expect(screen.getByTestId("inbound-error-banner")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("inbound-error-banner");
+      expect(banner).toHaveTextContent("加载入站流量失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
 
     // 3) Error state + retention=3d disabling 7d on ExposuresPage & ExposureDetailDialog
@@ -721,7 +723,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<ExposuresPage />, "/reachability/exposures");
     await waitFor(() => {
-      expect(screen.getByTestId("exposure-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("exposure-inbound-error");
+      expect(banner).toHaveTextContent("加载入站流量统计失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.getByTestId("exposure-inbound-exp1")).toHaveTextContent("加载失败");
 
@@ -737,7 +741,9 @@ describe("Inbound Traffic UI", () => {
       "/reachability/exposures",
     );
     await waitFor(() => {
-      expect(screen.getByTestId("exposure-detail-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("exposure-detail-inbound-error");
+      expect(banner).toHaveTextContent("加载入站流量统计失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.queryByText("该时间窗口内暂无入站流量统计。")).not.toBeInTheDocument();
 
@@ -745,7 +751,7 @@ describe("Inbound Traffic UI", () => {
     cleanup();
     vi.restoreAllMocks();
     mockAuth("viewer");
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 0,
       managed_instances: 0,
@@ -827,7 +833,9 @@ describe("Inbound Traffic UI", () => {
 
     renderWithProviders(<FRPPage />, "/reachability/frp");
     await waitFor(() => {
-      expect(screen.getByTestId("frp-inbound-error")).toHaveTextContent(errMsg);
+      const banner = screen.getByTestId("frp-inbound-error");
+      expect(banner).toHaveTextContent("加载隧道入站流量失败");
+      expect(banner).not.toHaveTextContent(errMsg);
     });
     expect(screen.getByTestId("frp-proxy-inbound-web-tcp")).toHaveTextContent("加载失败");
 

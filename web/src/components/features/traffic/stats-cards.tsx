@@ -15,8 +15,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn, formatBytes, formatBytesPerSecond } from "@/lib/utils";
-import type { TransferRate } from "@/lib/transfer-rate";
-import type { StatsSummary } from "@/lib/traffic-types";
+import type { TransferRate } from "@/lib/hooks/transfer-rate";
+import type { StatsSummary } from "@/lib/api/traffic-types";
 
 interface StatsCardsProps {
   data: StatsSummary | null;

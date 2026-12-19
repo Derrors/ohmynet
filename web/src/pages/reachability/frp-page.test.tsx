@@ -10,16 +10,17 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { api, APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
+import { secretsApi } from "@/lib/api/secrets-api";
 import * as authModule from "@/lib/auth";
 import {
   tunnelApi,
   type FRPProxyDTO,
   type FRPServerDTO,
   type FRPVisitorDTO,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { formatTunnelAPIError } from "./frp-dialog-shared";
-import { FRPPage } from "./frp-page";
+import FRPPage from "./frp-page";
 
 function mockAdminAuth() {
   vi.spyOn(authModule, "useAuth").mockReturnValue({
@@ -64,7 +65,7 @@ describe("FRPPage", () => {
 
   it("renders TUN banners, server resolved/bound IPs, proxies, and credential warning in proxy dialog", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({
       items: [
         {
           id: "sec-frp-1",
@@ -178,7 +179,7 @@ describe("FRPPage", () => {
 
   it("previews podux import with vault secret badge and never echoes plaintext", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -252,7 +253,7 @@ describe("FRPPage", () => {
 
   it("previews and applies plan, closes dialog, refetches servers, and clears pending banner", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -442,7 +443,7 @@ describe("FRPPage", () => {
 
   it("handles 409 plan_drifted by re-previewing and displays manual_actions on 500 apply failure", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -688,7 +689,7 @@ describe("FRPPage", () => {
 
   it("discards pending changes with scope param, refetches, and clears banner", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -771,7 +772,7 @@ describe("FRPPage", () => {
 
   it("disables child proxy/visitor add, edit, and delete actions when server is pending delete", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -911,7 +912,7 @@ describe("FRPPage", () => {
 
   it("uses published_enabled for server Start button and displays diff hint when desired enabled differs", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -976,7 +977,7 @@ describe("FRPPage", () => {
 
   it("renders localized snapshot action/actor and formats owner_conflict error with i18n copy", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -1138,7 +1139,7 @@ describe("FRPPage", () => {
 
   it("disables single pending-delete child rows, keeps start enabled for draft unsupported protocol, and prunes batch selection when server becomes pending-delete", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -1438,7 +1439,7 @@ describe("FRPPage", () => {
 
     // 端到端验证 VisitorFormDialog 保存遇 409 validation_bind_conflict 时渲染本地化文案而非后端英文原文
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,
@@ -1527,7 +1528,7 @@ describe("FRPPage", () => {
 
   it("displays published_unsupported_reason in server card body when desired draft is supported", async () => {
     mockAdminAuth();
-    vi.spyOn(api, "listSecrets").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
     vi.spyOn(tunnelApi, "getManagedStatus").mockResolvedValue({
       total_instances: 1,
       managed_instances: 1,

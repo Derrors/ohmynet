@@ -3,16 +3,16 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Loader2, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
-  m3aApi,
+  acmeApi,
   type ACMEAccountDTO,
   type ACMEAccountInput,
   type ACMECAType,
-} from "@/lib/m3a-api";
+} from "@/lib/api/acme-api";
 import { formatTimestamp } from "@/lib/utils";
-import { AdminOnlyGuard } from "./admin-only-guard";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -58,7 +58,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-export function ACMESettingsPage() {
+function ACMESettingsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -67,7 +67,7 @@ export function ACMESettingsPage() {
 
   const accountsQuery = useQuery({
     queryKey: ["acme", "accounts"],
-    queryFn: () => m3aApi.listACMEAccounts(),
+    queryFn: () => acmeApi.listAccounts(),
     enabled: isAdmin,
   });
 
@@ -89,26 +89,26 @@ export function ACMESettingsPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: (body: ACMEAccountInput) => m3aApi.createACMEAccount(body),
+    mutationFn: (body: ACMEAccountInput) => acmeApi.createAccount(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "accounts"] });
       toast.success(t("settings.acme.createdToast"));
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => m3aApi.deleteACMEAccount(id),
+    mutationFn: (id: string) => acmeApi.deleteAccount(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["acme", "accounts"] });
       toast.success(t("settings.acme.deletedToast"));
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

@@ -1,12 +1,12 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { authApi, type UserInfo } from "./api/auth-api";
 import {
-  api,
   APIError,
   getStoredToken,
   setStoredToken,
-  type UserInfo,
-} from "./api";
+  UNAUTHORIZED_EVENT,
+} from "./http-client";
 
 interface AuthContextValue {
   initialized: boolean | null;
@@ -42,7 +42,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const refresh = React.useCallback(async () => {
     setLoading(true);
     try {
-      const status = await api.authStatus();
+      const status = await authApi.authStatus();
       setInitialized(status.initialized);
       if (!status.initialized) {
         setStoredToken(null);
@@ -63,7 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
-        const me = await api.me();
+        const me = await authApi.me();
         if (lastUserIdRef.current && lastUserIdRef.current !== me.id) {
           clearAuthCache();
         }
@@ -101,15 +101,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
       clearAuthCache();
     };
-    window.addEventListener("ohmynet:unauthorized", onUnauthorized);
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => {
-      window.removeEventListener("ohmynet:unauthorized", onUnauthorized);
+      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     };
   }, [clearAuthCache]);
 
   const setup = React.useCallback(
     async (token: string, email: string, password: string, name: string) => {
-      const res = await api.setup({ token, email, password, name });
+      const res = await authApi.setup({ token, email, password, name });
       clearAuthCache();
       setStoredToken(res.token);
       setInitialized(true);
@@ -121,7 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = React.useCallback(
     async (email: string, password: string) => {
-      const res = await api.login({ email, password });
+      const res = await authApi.login({ email, password });
       clearAuthCache();
       setStoredToken(res.token);
       setInitialized(true);
@@ -133,7 +133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = React.useCallback(async () => {
     try {
-      await api.logout();
+      await authApi.logout();
     } catch {
       // 即便服务端会话已失效也清理本地 token
     } finally {

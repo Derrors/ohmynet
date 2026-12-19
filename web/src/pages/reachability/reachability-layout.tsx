@@ -27,7 +27,7 @@ const REACHABILITY_TABS: ReachabilityTab[] = [
   { id: "frp", to: "/reachability/frp", icon: Network },
 ];
 
-export function ReachabilityLayout() {
+function ReachabilityLayout() {
   const { t } = useTranslation();
 
   return (

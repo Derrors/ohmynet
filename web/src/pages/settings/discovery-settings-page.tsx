@@ -12,17 +12,17 @@ import {
   Radar,
   RefreshCw,
   Save,
-  ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   deviceApi,
   type DiscoverySettingsDTO,
   type OrphanPortMappingScanResultDTO,
-} from "@/lib/device-api";
-import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/use-devices";
+} from "@/lib/api/device-api";
+import { MANAGED_DEVICES_QUERY_KEY } from "@/lib/hooks/use-devices";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -69,7 +69,7 @@ const DEFAULT_SETTINGS: DiscoverySettingsDTO = {
 
 const AUTO_IFACE = "__auto__";
 
-export function DiscoverySettingsPage() {
+function DiscoverySettingsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -125,7 +125,7 @@ export function DiscoverySettingsPage() {
       toast.success(t("portMappingSettings.savedToast"));
     },
     onError: (err) => {
-      setPmError(err instanceof APIError ? err.message : String(err));
+      setPmError(formatApiError(t, err));
     },
   });
 
@@ -148,7 +148,7 @@ export function DiscoverySettingsPage() {
       );
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setPmError(msg);
       toast.error(msg);
     },
@@ -175,7 +175,7 @@ export function DiscoverySettingsPage() {
       toast.success(t("discoverySettings.savedToast"));
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
@@ -200,19 +200,12 @@ export function DiscoverySettingsPage() {
       }
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 
   if (!isAdmin) {
-    return (
-      <Card>
-        <CardContent className="py-10 flex items-center justify-center gap-2 text-sm text-muted-foreground">
-          <ShieldAlert className="w-4 h-4" />
-          <span>{t("discoverySettings.adminOnly")}</span>
-        </CardContent>
-      </Card>
-    );
+    return <AdminOnlyGuard />;
   }
 
   const handleSave = (e: React.FormEvent) => {

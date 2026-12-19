@@ -13,14 +13,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { APIError } from "@/lib/api";
+import { formatApiError } from "@/lib/format-api-error";
 import {
-  agentApi,
   inboundApi,
   type CandidatePortResult,
   type CandidatePortsReport,
   type InboundReport,
-} from "@/lib/agent-api";
+} from "@/lib/api/agent-api";
+import { agentsQueryOptions } from "@/lib/queries/agent-queries";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -75,7 +75,7 @@ function probeStatusBadgeClass(status: string): string {
   }
 }
 
-export interface InboundReachabilitySectionProps {
+interface InboundReachabilitySectionProps {
   inbound?: InboundReport;
   isAdmin: boolean;
   locale: string;
@@ -98,16 +98,14 @@ export function InboundReachabilitySection({
   const [latestCandidateReport, setLatestCandidateReport] =
     React.useState<CandidatePortsReport | null>(null);
 
-  const agentsQuery = useQuery({
-    queryKey: ["agents"],
-    queryFn: () => agentApi.list(),
-    enabled: dialogOpen,
-  });
+  const agentsQuery = useQuery(
+    agentsQueryOptions({ enabled: dialogOpen && isAdmin }),
+  );
 
   const targetsQuery = useQuery({
     queryKey: ["netdiag-inbound-local-targets"],
     queryFn: () => inboundApi.localTargets(),
-    enabled: dialogOpen,
+    enabled: dialogOpen && isAdmin,
   });
 
   const availableAgents = React.useMemo(
@@ -161,7 +159,7 @@ export function InboundReachabilitySection({
       void queryClient.invalidateQueries({ queryKey: ["netdiag"] });
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 

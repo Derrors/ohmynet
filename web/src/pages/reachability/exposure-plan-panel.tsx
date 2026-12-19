@@ -11,7 +11,7 @@ import {
   type ExposureJobDTO,
   type OverwriteRecordSummary,
   type PlanPreviewDTO,
-} from "@/lib/exposure-api";
+} from "@/lib/api/exposure-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 

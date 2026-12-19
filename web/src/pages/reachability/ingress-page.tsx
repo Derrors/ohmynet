@@ -17,16 +17,17 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
+import { secretsQueryOptions } from "@/lib/queries/secrets-queries";
 import {
-  m3aApi,
+  ingressApi,
   type IngressAccessMode,
   type IngressCertStatus,
   type IngressRouteDTO,
   type IngressRouteInput,
   type IngressSettings,
-} from "@/lib/m3a-api";
+} from "@/lib/api/ingress-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -118,7 +119,7 @@ function CertStatusBadge({
   );
 }
 
-export function IngressPage() {
+function IngressPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -126,20 +127,16 @@ export function IngressPage() {
 
   const statusQuery = useQuery({
     queryKey: ["ingress", "status"],
-    queryFn: () => m3aApi.getIngressStatus(),
+    queryFn: () => ingressApi.getStatus(),
     refetchInterval: 15_000,
   });
 
   const routesQuery = useQuery({
     queryKey: ["ingress", "routes"],
-    queryFn: () => m3aApi.listIngressRoutes(),
+    queryFn: () => ingressApi.listRoutes(),
   });
 
-  const secretsQuery = useQuery({
-    queryKey: ["secrets"],
-    queryFn: () => api.listSecrets(),
-    enabled: isAdmin,
-  });
+  const secretsQuery = useQuery(secretsQueryOptions({ enabled: isAdmin }));
 
   const basicAuthSecrets = React.useMemo(
     () =>
@@ -165,7 +162,7 @@ export function IngressPage() {
   }, [statusQuery.data?.settings, settingsDirty]);
 
   const updateSettingsMutation = useMutation({
-    mutationFn: (body: IngressSettings) => m3aApi.updateIngressSettings(body),
+    mutationFn: (body: IngressSettings) => ingressApi.updateSettings(body),
     onSuccess: () => {
       setSettingsDirty(false);
       setSettingsError("");
@@ -173,7 +170,7 @@ export function IngressPage() {
       toast.success(t("ingress.settingsSaved"));
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setSettingsError(msg);
       toast.error(msg);
     },
@@ -224,39 +221,39 @@ export function IngressPage() {
   };
 
   const createRouteMutation = useMutation({
-    mutationFn: (body: IngressRouteInput) => m3aApi.createIngressRoute(body),
+    mutationFn: (body: IngressRouteInput) => ingressApi.createRoute(body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeCreated"));
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
   const updateRouteMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: IngressRouteInput }) =>
-      m3aApi.updateIngressRoute(id, body),
+      ingressApi.updateRoute(id, body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeUpdated"));
       setDialogOpen(false);
     },
     onError: (err) => {
-      setFormError(err instanceof APIError ? err.message : String(err));
+      setFormError(formatApiError(t, err));
     },
   });
 
   const deleteRouteMutation = useMutation({
-    mutationFn: (id: string) => m3aApi.deleteIngressRoute(id),
+    mutationFn: (id: string) => ingressApi.deleteRoute(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["ingress"] });
       toast.success(t("ingress.routeDeleted"));
       setDeleting(null);
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

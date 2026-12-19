@@ -6,13 +6,14 @@ import {
   Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { SecretMetadata } from "@/lib/api";
-import type { AgentDTO } from "@/lib/agent-api";
+import type { SecretMetadata } from "@/lib/api/secrets-api";
+import type { AgentDTO } from "@/lib/api/agent-api";
+import { SECRET_NONE } from "@/lib/queries/secrets-queries";
 import {
   tunnelApi,
   type FRPServerDTO,
   type FRPServerInput,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -34,7 +35,6 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   formatTunnelAPIError,
-  SECRET_NONE,
   AGENT_NONE,
   extractHostFromAgentURL,
   SERVER_PROTOCOLS,
@@ -44,7 +44,7 @@ import {
 
 // ==================== Server Form Dialog ====================
 
-export interface ServerFormDialogProps {
+interface ServerFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: FRPServerDTO | null;

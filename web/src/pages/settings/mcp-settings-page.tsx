@@ -15,9 +15,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, APIError } from "@/lib/api";
+import { systemApi } from "@/lib/api/system-api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAuth } from "@/lib/auth";
+import { formatApiError } from "@/lib/format-api-error";
 import {
   ALL_MCP_CATEGORIES,
   isPlaintextHttpDisallowedByCLI,
@@ -25,8 +26,8 @@ import {
   type CreateMCPTokenResult,
   type MCPCategory,
   type MCPTokenDTO,
-} from "@/lib/mcp-api";
-import { AdminOnlyGuard } from "./admin-only-guard";
+} from "@/lib/api/mcp-api";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -95,7 +96,7 @@ function isTokenExpired(tok: MCPTokenDTO): boolean {
   return Number.isFinite(ts) && ts <= Date.now();
 }
 
-export function MCPSettingsPage() {
+function MCPSettingsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -110,7 +111,7 @@ export function MCPSettingsPage() {
   const callsQuery = useQuery({
     queryKey: ["mcp", "audit-calls"],
     queryFn: () =>
-      api.queryAudit({
+      systemApi.queryAudit({
         action: "mcp.tool_call",
         page: 1,
         perPage: 50,
@@ -160,7 +161,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.createSuccess"));
     },
     onError: (err) => {
-      setCreateError(err instanceof APIError ? err.message : String(err));
+      setCreateError(formatApiError(t, err));
     },
   });
 
@@ -176,7 +177,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.updateSuccess"));
     },
     onError: (err) => {
-      const msg = err instanceof APIError ? err.message : String(err);
+      const msg = formatApiError(t, err);
       setEditError(msg);
       toast.error(msg);
     },
@@ -190,7 +191,7 @@ export function MCPSettingsPage() {
       toast.success(t("mcpSettings.revokeSuccess"));
     },
     onError: (err) => {
-      toast.error(err instanceof APIError ? err.message : String(err));
+      toast.error(formatApiError(t, err));
     },
   });
 

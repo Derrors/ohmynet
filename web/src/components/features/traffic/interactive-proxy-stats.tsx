@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/proxies/interactive-proxy-stats.tsx
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Link2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,10 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Favicon } from "@/components/common/favicon";
 import { CountryFlag } from "@/components/common/country-flag";
-import {
-  extractCountryCodeFromText,
-  stripLeadingFlagEmoji,
-} from "@/lib/country-code";
+import { extractCountryCodeFromText } from "@/lib/country-code";
 import {
   InsightChartSkeleton,
   InsightThreePanelSkeleton,
@@ -35,22 +32,36 @@ import {
 import { DomainStatsTable } from "./domain-stats-table";
 import { IPStatsTable } from "./ip-stats-table";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
-import { trafficApi } from "@/lib/traffic-api";
+import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
-import { useTrafficWebSocket } from "@/lib/use-traffic-ws";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
+import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getProxiesQueryKey,
   getProxyDomainsQueryKey,
   getProxyIPsQueryKey,
-} from "@/lib/stats-query-keys";
-import { QUERY_CONFIG } from "@/lib/query-config";
-import { COLORS, type PageSize } from "@/lib/stats-utils";
+} from "@/lib/queries/stats-query-keys";
+import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
+import {
+  COLORS,
+  normalizeProxyName,
+  simplifyProxyName as simplifyProxyNameBase,
+  type PageSize,
+} from "@/lib/stats-utils";
+import { renderTrafficBarLabel } from "./traffic-bar-label";
 import type {
   DeviceDTO,
   ProxyStats,
   StatsSummary,
   TimeRange,
-} from "@/lib/traffic-types";
+} from "@/lib/api/traffic-types";
 
 interface InteractiveProxyStatsProps {
   data?: ProxyStats[];
@@ -61,60 +72,23 @@ interface InteractiveProxyStatsProps {
   deviceIPMap?: ReadonlyMap<string, DeviceDTO>;
 }
 
-const PROXY_DETAIL_WS_MIN_PUSH_MS = 3_000;
 const PROXY_BAR_MARGIN = { left: 0, right: 70, top: 5, bottom: 5 };
 const PROXY_Y_TICK = { fontSize: 11 };
 const PROXY_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 const PROXY_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
 
-function normalizeProxyName(name: string): string {
-  const normalized = name
-    .trim()
-    .replace(/^\["?/, "")
-    .replace(/"?\]$/, "");
-  const parts = normalized
-    .split(">")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return parts[0] || normalized;
-}
-
 function simplifyProxyName(name: string): string {
-  if (!name) return "DIRECT";
-  return stripLeadingFlagEmoji(normalizeProxyName(name));
+  return simplifyProxyNameBase(name, {
+    unwrapBrackets: true,
+    stripLeadingFlag: true,
+    emptyFallback: "DIRECT",
+  });
 }
 
 function getProxyCountryCode(name: string): string {
   const cleaned = normalizeProxyName(name);
   if (cleaned === "DIRECT" || cleaned === "Direct") return "DIRECT";
   return extractCountryCodeFromText(cleaned) ?? "UNKNOWN";
-}
-
-function renderBarLabel(props: {
-  x?: number | string;
-  y?: number | string;
-  width?: number | string;
-  height?: number | string;
-  value?: number | string | boolean | null;
-}) {
-  const x = Number(props.x ?? 0);
-  const y = Number(props.y ?? 0);
-  const width = Number(props.width ?? 0);
-  const height = Number(props.height ?? 0);
-  const value = Number(props.value ?? 0);
-  return (
-    <text
-      x={x + width + 6}
-      y={y + height / 2}
-      fill="currentColor"
-      fontSize={11}
-      dominantBaseline="central"
-      textAnchor="start"
-      style={{ fontVariantNumeric: "tabular-nums" }}
-    >
-      {formatBytes(value, 0)}
-    </text>
-  );
 }
 
 export function InteractiveProxyStats({
@@ -189,76 +163,116 @@ export function InteractiveProxyStats({
     }
   }, [chartData, selectedProxy]);
 
+  const domainsQueryKey = useMemo(
+    () =>
+      getProxyDomainsQueryKey(selectedProxy, activeInstanceId, stableTimeRange),
+    [selectedProxy, activeInstanceId, stableTimeRange],
+  );
+  const ipsQueryKey = useMemo(
+    () => getProxyIPsQueryKey(selectedProxy, activeInstanceId, stableTimeRange),
+    [selectedProxy, activeInstanceId, stableTimeRange],
+  );
+  const domainsKeyStr = useMemo(
+    () => JSON.stringify(domainsQueryKey),
+    [domainsQueryKey],
+  );
+  const ipsKeyStr = useMemo(() => JSON.stringify(ipsQueryKey), [ipsQueryKey]);
+  const domainsKeyStrRef = useRef(domainsKeyStr);
+  domainsKeyStrRef.current = domainsKeyStr;
+  const ipsKeyStrRef = useRef(ipsKeyStr);
+  ipsKeyStrRef.current = ipsKeyStr;
+  const [wsSyncedDomainsKey, setWsSyncedDomainsKey] = useState<string | null>(
+    null,
+  );
+  const [wsSyncedIPsKey, setWsSyncedIPsKey] = useState<string | null>(null);
+
   const wsDetailEnabled =
     autoRefresh && !!activeInstanceId && !!selectedProxy;
-  const { status: wsDetailStatus } = useTrafficWebSocket({
-    instance: activeInstanceId,
-    range: stableTimeRange,
-    minPushIntervalMs: PROXY_DETAIL_WS_MIN_PUSH_MS,
-    includeSummary: false,
-    includeProxyDetails: wsDetailEnabled,
-    proxyChain: selectedProxy ?? undefined,
-    proxyDetailLimit: 5000,
-    enabled: wsDetailEnabled,
-    onMessage: useCallback(
-      (stats: StatsSummary) => {
-        if (!selectedProxy || stats.proxyDetailChain !== selectedProxy) return;
-        if (stats.proxyDomains) {
-          queryClient.setQueryData(
-            getProxyDomainsQueryKey(
-              selectedProxy,
-              activeInstanceId,
-              stableTimeRange,
-            ),
-            stats.proxyDomains,
-          );
+  const handleProxyDetailMessage = useCallback(
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
+      if (!selectedProxy || stats.proxyDetailChain !== selectedProxy) return;
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
+        return;
+      }
+      if (stats.proxyDomains) {
+        const key = getProxyDomainsQueryKey(
+          selectedProxy,
+          activeInstanceId,
+          stableTimeRange,
+        );
+        applyWsQueryData(queryClient, key, stats.proxyDomains);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === domainsKeyStrRef.current) {
+          setWsSyncedDomainsKey(keyStr);
         }
-        if (stats.proxyIPs) {
-          queryClient.setQueryData(
-            getProxyIPsQueryKey(
-              selectedProxy,
-              activeInstanceId,
-              stableTimeRange,
-            ),
-            stats.proxyIPs,
-          );
+      }
+      if (stats.proxyIPs) {
+        const key = getProxyIPsQueryKey(
+          selectedProxy,
+          activeInstanceId,
+          stableTimeRange,
+        );
+        applyWsQueryData(queryClient, key, stats.proxyIPs);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === ipsKeyStrRef.current) {
+          setWsSyncedIPsKey(keyStr);
         }
-      },
-      [selectedProxy, activeInstanceId, stableTimeRange, queryClient],
-    ),
-  });
+      }
+    },
+    [selectedProxy, activeInstanceId, stableTimeRange, queryClient],
+  );
+  const wsDetailStatus = useSharedTrafficWsSubscription(
+    "proxyDetails",
+    wsDetailEnabled,
+    {
+      includeProxyDetails: wsDetailEnabled,
+      proxyChain: selectedProxy ?? undefined,
+      proxyDetailLimit: 5000,
+    },
+    handleProxyDetailMessage,
+    {
+      expectedInstance: activeInstanceId,
+      expectedRange: stableTimeRange,
+    },
+  );
+
+  const wsDetailActive = wsDetailEnabled && wsDetailStatus === "connected";
+  const domainsWsSynced =
+    wsDetailActive && wsSyncedDomainsKey === domainsKeyStr;
+  const ipsWsSynced = wsDetailActive && wsSyncedIPsKey === ipsKeyStr;
 
   const domainsQuery = useQuery({
-    queryKey: getProxyDomainsQueryKey(
-      selectedProxy,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: domainsQueryKey,
     queryFn: () =>
-      trafficApi.getProxyDomains(
-        selectedProxy!,
-        activeInstanceId,
-        stableTimeRange,
+      fetchWithWsPrecedence(queryClient, domainsQueryKey, () =>
+        trafficApi.getProxyDomains(
+          selectedProxy!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
       ),
-    enabled:
-      !!selectedProxy &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+    enabled: !!selectedProxy && !!activeInstanceId && !domainsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
   const ipsQuery = useQuery({
-    queryKey: getProxyIPsQueryKey(
-      selectedProxy,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: ipsQueryKey,
     queryFn: () =>
-      trafficApi.getProxyIPs(selectedProxy!, activeInstanceId, stableTimeRange),
-    enabled:
-      !!selectedProxy &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      fetchWithWsPrecedence(queryClient, ipsQueryKey, () =>
+        trafficApi.getProxyIPs(
+          selectedProxy!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
+      ),
+    enabled: !!selectedProxy && !!activeInstanceId && !ipsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
@@ -641,7 +655,7 @@ export function InteractiveProxyStats({
                       <LabelList
                         dataKey="total"
                         position="right"
-                        content={renderBarLabel}
+                        content={renderTrafficBarLabel}
                       />
                     </Bar>
                   </BarChart>

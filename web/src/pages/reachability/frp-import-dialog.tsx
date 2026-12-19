@@ -12,7 +12,7 @@ import {
   tunnelApi,
   type FRPImportConflictMode,
   type FRPImportPreviewResponse,
-} from "@/lib/tunnel-api";
+} from "@/lib/api/tunnel-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,7 +39,7 @@ import {
 
 // ==================== Podux Import Dialog ====================
 
-export interface ImportPoduxDialogProps {
+interface ImportPoduxDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onImported: () => void;

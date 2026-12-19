@@ -1,13 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildDeviceIPMap,
-  getDeviceDisplayName,
   isValidIP,
   matchesDeviceSearch,
   normalizeIP,
   resolveDeviceByIP,
 } from "./device-ip";
-import type { DeviceDTO } from "./traffic-types";
+import type { DeviceDTO } from "./api/traffic-types";
 
 const SAMPLE_DEVICES: DeviceDTO[] = [
   {
@@ -67,13 +66,8 @@ describe("device-ip normalization and frontend merging", () => {
       "Living Room TV",
     );
 
-    // Unnamed device falls back to original IP
-    expect(getDeviceDisplayName("198.51.100.9", map)).toEqual({
-      name: "198.51.100.9",
-      ip: "198.51.100.9",
-      device: undefined,
-    });
-    expect(getDeviceDisplayName("2001:db8::20", map).name).toBe("Home NAS");
+    // Unnamed device resolves to undefined
+    expect(resolveDeviceByIP("198.51.100.9", map)).toBeUndefined();
   });
 
   it("supports searching by device name, IP, equivalent IPv6 form, MAC, and notes", () => {

@@ -113,7 +113,7 @@ export function Header({
                   variant="ghost"
                   size="icon"
                   className="h-9 w-9 rounded-full"
-                  aria-label="Menu"
+                  aria-label={t("nav.menu")}
                 >
                   <MoreVertical className="h-4 w-4" />
                 </Button>

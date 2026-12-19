@@ -15,7 +15,7 @@ const DEVICE_TABS: DeviceTab[] = [
   { id: "topology", to: "/devices/topology", icon: Network },
 ];
 
-export function DevicesLayout() {
+function DevicesLayout() {
   const { t } = useTranslation();
 
   return (

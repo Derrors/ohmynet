@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
-import { APIError } from "@/lib/api";
+import { APIError } from "@/lib/http-client";
+import { formatApiError } from "@/lib/format-api-error";
 
 export type DDNSTab = "records" | "sources" | "providers";
 
@@ -32,5 +33,5 @@ export function formatDDNSAPIError(
       return t(inUseKey, { records: list });
     }
   }
-  return err instanceof Error ? err.message : String(err);
+  return formatApiError(t, err, { domain: "ddns" });
 }

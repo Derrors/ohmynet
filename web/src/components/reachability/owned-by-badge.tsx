@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ExternalLink, Lock } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { parseExposureOwnerId } from "@/lib/exposure-api";
+import { parseExposureOwnerId } from "@/lib/api/exposure-api";
 import { cn } from "@/lib/utils";
 
 interface OwnedByBadgeProps {

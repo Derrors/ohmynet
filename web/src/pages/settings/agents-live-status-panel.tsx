@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Activity, History, RotateCcw } from "lucide-react";
-import type { AgentDTO, AgentSnapshotMetadata } from "@/lib/agent-api";
+import type { AgentDTO, AgentSnapshotMetadata } from "@/lib/api/agent-api";
 import { formatTimestamp } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
