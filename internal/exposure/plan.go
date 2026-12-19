@@ -351,6 +351,63 @@ func (s *Service) snapshotOwnerResources(ctx context.Context, owner string) (
 	return certs, routes, proxies, records, pm, nil
 }
 
+type fpCert struct {
+	ID      string   `json:"id"`
+	Domains []string `json:"domains"`
+	Status  string   `json:"status"`
+	Account string   `json:"account"`
+	Prov    string   `json:"prov"`
+	NotAft  string   `json:"not_after"`
+}
+
+type fpRoute struct {
+	ID       string `json:"id"`
+	Host     string `json:"host"`
+	Upstream string `json:"upstream"`
+	Skip     bool   `json:"skip"`
+	Access   string `json:"access"`
+	Auth     string `json:"auth"`
+	Admin    bool   `json:"admin"`
+	Enabled  bool   `json:"enabled"`
+}
+
+type fpProxy struct {
+	ID      string   `json:"id"`
+	Server  string   `json:"server"`
+	Name    string   `json:"name"`
+	Type    string   `json:"type"`
+	IP      string   `json:"ip"`
+	Port    int      `json:"port"`
+	Domains []string `json:"domains"`
+	PPV     string   `json:"ppv"`
+	Enabled bool     `json:"enabled"`
+}
+
+type fpDNS struct {
+	ID       string `json:"id"`
+	Prov     string `json:"prov"`
+	Zone     string `json:"zone"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Source   string `json:"source"`
+	TTL      int    `json:"ttl"`
+	Proxied  bool   `json:"proxied"`
+	Enabled  bool   `json:"enabled"`
+	LastIP   string `json:"last_ip"`
+	RemoteID string `json:"remote_id"`
+}
+
+type fpPortMapping struct {
+	Owner           string `json:"owner"`
+	IGDLocationHost string `json:"igd_location_host"`
+	ExternalPort    int    `json:"external_port"`
+	Protocol        string `json:"protocol"`
+	InternalClient  string `json:"internal_client"`
+	InternalPort    int    `json:"internal_port"`
+	Description     string `json:"description"`
+	LeaseSeconds    int    `json:"lease_seconds"`
+}
+
 // computeExposureFingerprint 计算 Exposure、Service、派生 agent 配置、被复用证书与相关模块所有者对象的稳定 SHA-256 摘要。
 // 绝不包含任何密钥明文，仅包含配置字段、secret ID 和受管对象元数据。
 func (s *Service) computeExposureFingerprint(
@@ -362,49 +419,24 @@ func (s *Service) computeExposureFingerprint(
 	records []ddns.RecordDTO,
 	pm *device.PortMappingDTO,
 ) string {
-	type fpCert struct {
-		ID      string   `json:"id"`
-		Domains []string `json:"domains"`
-		Status  string   `json:"status"`
-		Account string   `json:"account"`
-		Prov    string   `json:"prov"`
-		NotAft  string   `json:"not_after"`
+	// 将从 agent 派生的公网 IP / vhost 端口以及可能被复用的外部有效证书一并纳入指纹，避免预览后漂移。
+	payload := map[string]any{
+		"exposure":      buildExposureRecordFingerprintMap(expRec),
+		"service":       buildServiceRecordFingerprintMap(svcRec),
+		"derived_frp":   s.buildDerivedFRPFingerprint(ctx, expRec),
+		"covering_cert": s.buildCoveringCertFingerprint(ctx, expRec),
+		"certs":         buildFingerprintCerts(certs),
+		"routes":        buildFingerprintRoutes(routes),
+		"proxies":       buildFingerprintProxies(proxies),
+		"dns":           buildFingerprintDNS(records),
+		"port_mapping":  buildFingerprintPortMapping(pm),
 	}
-	type fpRoute struct {
-		ID       string `json:"id"`
-		Host     string `json:"host"`
-		Upstream string `json:"upstream"`
-		Skip     bool   `json:"skip"`
-		Access   string `json:"access"`
-		Auth     string `json:"auth"`
-		Admin    bool   `json:"admin"`
-		Enabled  bool   `json:"enabled"`
-	}
-	type fpProxy struct {
-		ID      string   `json:"id"`
-		Server  string   `json:"server"`
-		Name    string   `json:"name"`
-		Type    string   `json:"type"`
-		IP      string   `json:"ip"`
-		Port    int      `json:"port"`
-		Domains []string `json:"domains"`
-		PPV     string   `json:"ppv"`
-		Enabled bool     `json:"enabled"`
-	}
-	type fpDNS struct {
-		ID       string `json:"id"`
-		Prov     string `json:"prov"`
-		Zone     string `json:"zone"`
-		Name     string `json:"name"`
-		Type     string `json:"type"`
-		Source   string `json:"source"`
-		TTL      int    `json:"ttl"`
-		Proxied  bool   `json:"proxied"`
-		Enabled  bool   `json:"enabled"`
-		LastIP   string `json:"last_ip"`
-		RemoteID string `json:"remote_id"`
-	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
+func buildFingerprintCerts(certs []acme.CertificateDTO) []fpCert {
 	cList := make([]fpCert, 0, len(certs))
 	for _, c := range certs {
 		cList = append(cList, fpCert{
@@ -412,7 +444,10 @@ func (s *Service) computeExposureFingerprint(
 		})
 	}
 	sort.Slice(cList, func(i, j int) bool { return cList[i].ID < cList[j].ID })
+	return cList
+}
 
+func buildFingerprintRoutes(routes []ingress.RouteDTO) []fpRoute {
 	rList := make([]fpRoute, 0, len(routes))
 	for _, r := range routes {
 		rList = append(rList, fpRoute{
@@ -421,7 +456,10 @@ func (s *Service) computeExposureFingerprint(
 		})
 	}
 	sort.Slice(rList, func(i, j int) bool { return rList[i].Host < rList[j].Host })
+	return rList
+}
 
+func buildFingerprintProxies(proxies []tunnel.ProxyDTO) []fpProxy {
 	pList := make([]fpProxy, 0, len(proxies))
 	for _, p := range proxies {
 		pList = append(pList, fpProxy{
@@ -431,7 +469,10 @@ func (s *Service) computeExposureFingerprint(
 		})
 	}
 	sort.Slice(pList, func(i, j int) bool { return pList[i].Server+":"+pList[i].Name < pList[j].Server+":"+pList[j].Name })
+	return pList
+}
 
+func buildFingerprintDNS(records []ddns.RecordDTO) []fpDNS {
 	dList := make([]fpDNS, 0, len(records))
 	for _, d := range records {
 		dList = append(dList, fpDNS{
@@ -444,101 +485,94 @@ func (s *Service) computeExposureFingerprint(
 		return dnsTupleKey(dList[i].Prov, dList[i].Zone, dList[i].Name, dList[i].Type) <
 			dnsTupleKey(dList[j].Prov, dList[j].Zone, dList[j].Name, dList[j].Type)
 	})
+	return dList
+}
 
-	// 将从 agent 派生的公网 IP / vhost 端口以及可能被复用的外部有效证书一并纳入指纹，避免预览后漂移。
-	var derivedFRP map[string]any
-	if frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec); frpInfo != nil && frpInfo.agentLinked {
-		derivedFRP = map[string]any{
-			"agent_id":         frpInfo.agentID,
-			"public_ipv4":      frpInfo.publicIPv4,
-			"public_ipv6":      frpInfo.publicIPv6,
-			"vhost_https_port": frpInfo.vhostHTTPSPort,
-			"vhost_http_port":  frpInfo.vhostHTTPPort,
-		}
+func (s *Service) buildDerivedFRPFingerprint(ctx context.Context, expRec *core.Record) map[string]any {
+	frpInfo := s.resolveFRPInfoFromRecord(ctx, expRec)
+	if frpInfo == nil || !frpInfo.agentLinked {
+		return nil
 	}
-	var coveringCert map[string]any
-	if expRec.GetString("tls_mode") == TLSModeACME && s.acme != nil {
-		if cov, cErr := s.acme.FindCoveringCertificate(ctx, expRec.GetString("hostname")); cErr == nil && cov != nil {
-			coveringCert = map[string]any{
-				"id":        cov.ID,
-				"owned_by":  cov.OwnedBy,
-				"status":    cov.Status,
-				"not_after": cov.NotAfter,
-			}
-		}
+	return map[string]any{
+		"agent_id":         frpInfo.agentID,
+		"public_ipv4":      frpInfo.publicIPv4,
+		"public_ipv6":      frpInfo.publicIPv6,
+		"vhost_https_port": frpInfo.vhostHTTPSPort,
+		"vhost_http_port":  frpInfo.vhostHTTPPort,
 	}
+}
 
-	type fpPortMapping struct {
-		Owner           string `json:"owner"`
-		IGDLocationHost string `json:"igd_location_host"`
-		ExternalPort    int    `json:"external_port"`
-		Protocol        string `json:"protocol"`
-		InternalClient  string `json:"internal_client"`
-		InternalPort    int    `json:"internal_port"`
-		Description     string `json:"description"`
-		LeaseSeconds    int    `json:"lease_seconds"`
+func (s *Service) buildCoveringCertFingerprint(ctx context.Context, expRec *core.Record) map[string]any {
+	if expRec.GetString("tls_mode") != TLSModeACME || s.acme == nil {
+		return nil
 	}
-	var fpPM *fpPortMapping
-	if pm != nil {
-		fpPM = &fpPortMapping{
-			Owner:           pm.Owner,
-			IGDLocationHost: pm.IGDLocationHost,
-			ExternalPort:    pm.ExternalPort,
-			Protocol:        pm.Protocol,
-			InternalClient:  pm.InternalClient,
-			InternalPort:    pm.InternalPort,
-			Description:     pm.Description,
-			LeaseSeconds:    pm.LeaseSeconds,
-		}
+	cov, cErr := s.acme.FindCoveringCertificate(ctx, expRec.GetString("hostname"))
+	if cErr != nil || cov == nil {
+		return nil
 	}
+	return map[string]any{
+		"id":        cov.ID,
+		"owned_by":  cov.OwnedBy,
+		"status":    cov.Status,
+		"not_after": cov.NotAfter,
+	}
+}
 
-	payload := map[string]any{
-		"exposure": map[string]any{
-			"id":                   expRec.Id,
-			"service":              expRec.GetString("service"),
-			"hostname":             expRec.GetString("hostname"),
-			"strategy":             expRec.GetString("strategy"),
-			"resolved_strategy":    expRec.GetString("resolved_strategy"),
-			"tls_mode":             expRec.GetString("tls_mode"),
-			"access":               expRec.GetString("access"),
-			"basic_auth":           expRec.GetString("basic_auth"),
-			"allow_admin_ui":       expRec.GetBool("allow_admin_ui"),
-			"frp_server":           expRec.GetString("frp_server"),
-			"frp_public_ipv4":      expRec.GetString("frp_public_ipv4"),
-			"frp_public_ipv6":      expRec.GetString("frp_public_ipv6"),
-			"frp_enable_ipv6":      expRec.GetBool("frp_enable_ipv6"),
-			"frp_vhost_https_port": expRec.GetInt("frp_vhost_https_port"),
-			"frp_vhost_http_port":  expRec.GetInt("frp_vhost_http_port"),
-			"ipv6_port":            expRec.GetInt("ipv6_port"),
-			"ipv6_ip_source":       expRec.GetString("ipv6_ip_source"),
-			"pf_external_port":     expRec.GetInt("pf_external_port"),
-			"pf_internal_port":     expRec.GetInt("pf_internal_port"),
-			"dns_provider":         expRec.GetString("dns_provider"),
-			"dns_zone":             expRec.GetString("dns_zone"),
-			"dns_ttl":              expRec.GetInt("dns_ttl"),
-			"dns_proxied":          expRec.GetBool("dns_proxied"),
-			"acme_account":         expRec.GetString("acme_account"),
-			"mihomo_link":          expRec.GetBool("mihomo_link"),
-			"enabled":              expRec.GetBool("enabled"),
-		},
-		"service": map[string]any{
-			"id":                       svcRec.Id,
-			"scheme":                   svcRec.GetString("scheme"),
-			"host":                     svcRec.GetString("host"),
-			"port":                     svcRec.GetInt("port"),
-			"upstream_tls_skip_verify": svcRec.GetBool("upstream_tls_skip_verify"),
-		},
-		"derived_frp":   derivedFRP,
-		"covering_cert": coveringCert,
-		"certs":         cList,
-		"routes":        rList,
-		"proxies":       pList,
-		"dns":           dList,
-		"port_mapping":  fpPM,
+func buildFingerprintPortMapping(pm *device.PortMappingDTO) *fpPortMapping {
+	if pm == nil {
+		return nil
 	}
-	raw, _ := json.Marshal(payload)
-	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return &fpPortMapping{
+		Owner:           pm.Owner,
+		IGDLocationHost: pm.IGDLocationHost,
+		ExternalPort:    pm.ExternalPort,
+		Protocol:        pm.Protocol,
+		InternalClient:  pm.InternalClient,
+		InternalPort:    pm.InternalPort,
+		Description:     pm.Description,
+		LeaseSeconds:    pm.LeaseSeconds,
+	}
+}
+
+func buildExposureRecordFingerprintMap(expRec *core.Record) map[string]any {
+	return map[string]any{
+		"id":                   expRec.Id,
+		"service":              expRec.GetString("service"),
+		"hostname":             expRec.GetString("hostname"),
+		"strategy":             expRec.GetString("strategy"),
+		"resolved_strategy":    expRec.GetString("resolved_strategy"),
+		"tls_mode":             expRec.GetString("tls_mode"),
+		"access":               expRec.GetString("access"),
+		"basic_auth":           expRec.GetString("basic_auth"),
+		"allow_admin_ui":       expRec.GetBool("allow_admin_ui"),
+		"frp_server":           expRec.GetString("frp_server"),
+		"frp_public_ipv4":      expRec.GetString("frp_public_ipv4"),
+		"frp_public_ipv6":      expRec.GetString("frp_public_ipv6"),
+		"frp_enable_ipv6":      expRec.GetBool("frp_enable_ipv6"),
+		"frp_vhost_https_port": expRec.GetInt("frp_vhost_https_port"),
+		"frp_vhost_http_port":  expRec.GetInt("frp_vhost_http_port"),
+		"ipv6_port":            expRec.GetInt("ipv6_port"),
+		"ipv6_ip_source":       expRec.GetString("ipv6_ip_source"),
+		"pf_external_port":     expRec.GetInt("pf_external_port"),
+		"pf_internal_port":     expRec.GetInt("pf_internal_port"),
+		"dns_provider":         expRec.GetString("dns_provider"),
+		"dns_zone":             expRec.GetString("dns_zone"),
+		"dns_ttl":              expRec.GetInt("dns_ttl"),
+		"dns_proxied":          expRec.GetBool("dns_proxied"),
+		"acme_account":         expRec.GetString("acme_account"),
+		"mihomo_link":          expRec.GetBool("mihomo_link"),
+		"enabled":              expRec.GetBool("enabled"),
+	}
+}
+
+func buildServiceRecordFingerprintMap(svcRec *core.Record) map[string]any {
+	return map[string]any{
+		"id":                       svcRec.Id,
+		"scheme":                   svcRec.GetString("scheme"),
+		"host":                     svcRec.GetString("host"),
+		"port":                     svcRec.GetInt("port"),
+		"upstream_tls_skip_verify": svcRec.GetBool("upstream_tls_skip_verify"),
+	}
 }
 
 // portMappingSwitchDisabledWarning 在全局 UPnP 开关关闭且存在受管映射时生成拆除预览提示。

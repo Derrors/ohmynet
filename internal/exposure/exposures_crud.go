@@ -255,30 +255,72 @@ func applyNormalizedExposure(rec *core.Record, n normalizedExposure) {
 func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, excludeID string) (normalizedExposure, error) {
 	var out normalizedExposure
 
-	// 1. 校验关联 Service
+	// 1-2. 校验关联 Service 与 hostname 唯一性
+	svcRec, hostname, err := s.validateExposureServiceAndHost(in, excludeID)
+	if err != nil {
+		return out, err
+	}
+	out.serviceID = svcRec.Id
+	out.hostname = hostname
+
+	// 3. 校验 dns_provider、最长后缀 zone、TTL 与代理开关
+	if err := s.validateExposureDNSConfig(ctx, in, hostname, &out); err != nil {
+		return out, err
+	}
+
+	// 4. 校验 strategy / tls_mode / access 枚举、组合约束与端口转发外网端口
+	if err := s.validateExposureStrategyAndAccess(in, svcRec.GetString("scheme"), &out); err != nil {
+		return out, err
+	}
+
+	// 5. 校验管理界面保护（docs/design.md §1 原则 6）
+	if in.AllowAdminUI != nil {
+		out.allowAdminUI = *in.AllowAdminUI
+	}
+	if !out.allowAdminUI && s.ingress != nil {
+		if err := s.ingress.CheckAdminUIProtection(ctx, svcRec.GetString("host"), svcRec.GetInt("port")); err != nil {
+			if errors.Is(err, ingress.ErrAdminUIProtected) {
+				return out, ErrAdminUIProtected
+			}
+			return out, err
+		}
+	}
+
+	// 6. 校验 basic_auth 密钥引用（仅读元数据，绝不解析明文）
+	if err := s.validateExposureBasicAuthRef(ctx, in, &out); err != nil {
+		return out, err
+	}
+
+	// 7. 校验 frp_server 及关联/手动字段
+	if err := s.validateExposureFRPConfig(ctx, in, &out); err != nil {
+		return out, err
+	}
+
+	// 8-10. 校验可选 ipv6_ip_source、acme_account 与 mihomo_link 默认值
+	if err := s.validateExposureOptionalRefs(ctx, in, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (s *Service) validateExposureServiceAndHost(in ExposureInput, excludeID string) (*core.Record, string, error) {
 	svcID := strings.TrimSpace(in.Service)
 	if svcID == "" {
-		return out, fmt.Errorf("%w: service is required", ErrInvalidInput)
+		return nil, "", fmt.Errorf("%w: service is required", ErrInvalidInput)
 	}
 	svcRec, err := s.findServiceRecord(svcID)
 	if err != nil {
-		return out, fmt.Errorf("%w: referenced service %q not found", ErrInvalidInput, svcID)
+		return nil, "", fmt.Errorf("%w: referenced service %q not found", ErrInvalidInput, svcID)
 	}
-	out.serviceID = svcRec.Id
-	svcScheme := svcRec.GetString("scheme")
-	svcHost := svcRec.GetString("host")
-	svcPort := svcRec.GetInt("port")
 
-	// 2. 校验 hostname（非通配 FQDN、exposures 唯一、落在 dns_provider 管理的 zone 内）
 	hostname, err := normalizeFQDNNoWildcard(in.Hostname)
 	if err != nil {
-		return out, err
+		return nil, "", err
 	}
-	out.hostname = hostname
 
 	expCol, err := s.app.FindCollectionByNameOrId(collections.CollectionExposures)
 	if err != nil {
-		return out, err
+		return nil, "", err
 	}
 	var dup []*core.Record
 	q := s.app.RecordQuery(expCol).Where(dbx.HashExp{"hostname": hostname})
@@ -286,23 +328,25 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		q = q.AndWhere(dbx.Not(dbx.HashExp{"id": excludeID}))
 	}
 	if err := q.Limit(1).All(&dup); err != nil {
-		return out, err
+		return nil, "", err
 	}
 	if len(dup) > 0 {
-		return out, fmt.Errorf("%w: exposure for hostname %q already exists (id=%s)", ErrConflict, hostname, dup[0].Id)
+		return nil, "", fmt.Errorf("%w: exposure for hostname %q already exists (id=%s)", ErrConflict, hostname, dup[0].Id)
 	}
+	return svcRec, hostname, nil
+}
 
-	// 3. 校验 dns_provider 与最长后缀 zone
+func (s *Service) validateExposureDNSConfig(ctx context.Context, in ExposureInput, hostname string, out *normalizedExposure) error {
 	dnsProvID := strings.TrimSpace(in.DNSProvider)
 	if dnsProvID == "" {
-		return out, fmt.Errorf("%w: dns_provider is required", ErrInvalidInput)
+		return fmt.Errorf("%w: dns_provider is required", ErrInvalidInput)
 	}
 	if s.ddns == nil {
-		return out, errors.New("ddns manager unavailable")
+		return errors.New("ddns manager unavailable")
 	}
 	zone, provType, err := s.ddns.ResolveZoneForHostname(ctx, dnsProvID, hostname)
 	if err != nil {
-		return out, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	out.dnsProvider = dnsProvID
 	out.dnsZone = zone
@@ -312,22 +356,24 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 		ttl = *in.DNSTTL
 	}
 	if ttl < 1 || ttl > 86400 {
-		return out, fmt.Errorf("%w: dns_ttl must be between 1 and 86400", ErrInvalidInput)
+		return fmt.Errorf("%w: dns_ttl must be between 1 and 86400", ErrInvalidInput)
 	}
 	out.dnsTTL = ttl
 	if in.DNSProxied != nil && *in.DNSProxied {
 		if provType != provider.TypeCloudflare {
-			return out, fmt.Errorf("%w: dns_proxied is only supported for Cloudflare DNS providers", ErrInvalidInput)
+			return fmt.Errorf("%w: dns_proxied is only supported for Cloudflare DNS providers", ErrInvalidInput)
 		}
 		out.dnsProxied = true
 	}
+	return nil
+}
 
-	// 4. 校验 strategy / tls_mode / access 枚举与组合约束
+func (s *Service) validateExposureStrategyAndAccess(in ExposureInput, svcScheme string, out *normalizedExposure) error {
 	strategy := strings.ToLower(strings.TrimSpace(in.Strategy))
 	switch strategy {
 	case StrategyAuto, StrategyFRP, StrategyIPv6, StrategyHybrid, StrategyPortForward:
 	default:
-		return out, fmt.Errorf("%w: strategy must be auto, frp, ipv6, hybrid, or port_forward", ErrInvalidInput)
+		return fmt.Errorf("%w: strategy must be auto, frp, ipv6, hybrid, or port_forward", ErrInvalidInput)
 	}
 	out.strategy = strategy
 
@@ -338,7 +384,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	switch tlsMode {
 	case TLSModeACME, TLSModePassthrough, TLSModeNone:
 	default:
-		return out, fmt.Errorf("%w: tls_mode must be acme, passthrough, or none", ErrInvalidInput)
+		return fmt.Errorf("%w: tls_mode must be acme, passthrough, or none", ErrInvalidInput)
 	}
 	out.tlsMode = tlsMode
 
@@ -349,7 +395,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	switch access {
 	case AccessPublic, AccessBasicAuth, AccessLANOnly:
 	default:
-		return out, fmt.Errorf("%w: access must be public, basic_auth, or lan_only", ErrInvalidInput)
+		return fmt.Errorf("%w: access must be public, basic_auth, or lan_only", ErrInvalidInput)
 	}
 	out.access = access
 
@@ -357,165 +403,161 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	switch tlsMode {
 	case TLSModePassthrough:
 		if strategy != StrategyFRP {
-			return out, fmt.Errorf("%w: tls_mode=passthrough is only allowed with strategy=frp", ErrInvalidInput)
+			return fmt.Errorf("%w: tls_mode=passthrough is only allowed with strategy=frp", ErrInvalidInput)
 		}
 		if svcScheme != "https" {
-			return out, fmt.Errorf("%w: tls_mode=passthrough requires an https service (got %s)", ErrInvalidInput, svcScheme)
+			return fmt.Errorf("%w: tls_mode=passthrough requires an https service (got %s)", ErrInvalidInput, svcScheme)
 		}
 		if access != AccessPublic {
-			return out, fmt.Errorf("%w: tls_mode=passthrough bypasses ingress and only supports access=public", ErrInvalidInput)
+			return fmt.Errorf("%w: tls_mode=passthrough bypasses ingress and only supports access=public", ErrInvalidInput)
 		}
 	case TLSModeNone:
 		if strategy != StrategyFRP {
-			return out, fmt.Errorf("%w: tls_mode=none is only allowed with strategy=frp", ErrInvalidInput)
+			return fmt.Errorf("%w: tls_mode=none is only allowed with strategy=frp", ErrInvalidInput)
 		}
 		if access != AccessPublic {
-			return out, fmt.Errorf("%w: tls_mode=none bypasses ingress and only supports access=public", ErrInvalidInput)
+			return fmt.Errorf("%w: tls_mode=none bypasses ingress and only supports access=public", ErrInvalidInput)
 		}
 	}
 
 	// lan_only 不能用于 frp / hybrid / port_forward；port_forward 只允许 tls_mode=acme 与 access=public|basic_auth。
 	if strategy == StrategyPortForward {
 		if tlsMode != TLSModeACME {
-			return out, fmt.Errorf("%w: strategy=port_forward only supports tls_mode=acme", ErrInvalidInput)
+			return fmt.Errorf("%w: strategy=port_forward only supports tls_mode=acme", ErrInvalidInput)
 		}
 		if access != AccessPublic && access != AccessBasicAuth {
-			return out, fmt.Errorf("%w: strategy=port_forward only supports access=public or basic_auth (lan_only is not allowed)", ErrInvalidInput)
+			return fmt.Errorf("%w: strategy=port_forward only supports access=public or basic_auth (lan_only is not allowed)", ErrInvalidInput)
 		}
 	}
 	if access == AccessLANOnly && (strategy == StrategyFRP || strategy == StrategyHybrid) {
-		return out, fmt.Errorf("%w: access=lan_only cannot be combined with strategy=%s because ingress frp listener rejects lan_only traffic; use strategy=ipv6 instead", ErrInvalidInput, strategy)
+		return fmt.Errorf("%w: access=lan_only cannot be combined with strategy=%s because ingress frp listener rejects lan_only traffic; use strategy=ipv6 instead", ErrInvalidInput, strategy)
 	}
 
 	// 校验可选 pf_external_port（0 表示默认等于内部端口；非 0 须在 1024–65535 且不得与管理界面端口冲突）。
 	if in.PFExternalPort != nil && *in.PFExternalPort != 0 {
 		p := *in.PFExternalPort
 		if p < 1024 || p > 65535 {
-			return out, fmt.Errorf("%w: pf_external_port must be between 1024 and 65535", ErrInvalidInput)
+			return fmt.Errorf("%w: pf_external_port must be between 1024 and 65535", ErrInvalidInput)
 		}
 		if s.ingress != nil {
 			if adminPort := s.ingress.AdminHTTPPort(); adminPort > 0 && p == adminPort {
-				return out, fmt.Errorf("%w: pf_external_port %d conflicts with ohmynet admin UI port", ErrInvalidInput, p)
+				return fmt.Errorf("%w: pf_external_port %d conflicts with ohmynet admin UI port", ErrInvalidInput, p)
 			}
 		}
 		out.pfExternalPort = p
 	}
+	return nil
+}
 
-	// 5. 校验管理界面保护（docs/design.md §1 原则 6）
-	if in.AllowAdminUI != nil {
-		out.allowAdminUI = *in.AllowAdminUI
+func (s *Service) validateExposureBasicAuthRef(ctx context.Context, in ExposureInput, out *normalizedExposure) error {
+	if out.access != AccessBasicAuth {
+		return nil
 	}
-	if !out.allowAdminUI && s.ingress != nil {
-		if err := s.ingress.CheckAdminUIProtection(ctx, svcHost, svcPort); err != nil {
-			if errors.Is(err, ingress.ErrAdminUIProtected) {
-				return out, ErrAdminUIProtected
-			}
-			return out, err
-		}
+	secID := strings.TrimSpace(in.BasicAuth)
+	if secID == "" {
+		return fmt.Errorf("%w: basic_auth secret ID is required when access=basic_auth", ErrInvalidInput)
 	}
+	if s.secrets == nil {
+		return errors.New("secret metadata store unavailable")
+	}
+	meta, err := s.secrets.Get(ctx, secID)
+	if err != nil || meta == nil {
+		return fmt.Errorf("%w: referenced basic_auth secret %q not found", ErrInvalidInput, secID)
+	}
+	if meta.Kind != secret.KindBasicAuth {
+		return fmt.Errorf("%w: secret %q has kind %q, expected %q", ErrInvalidInput, secID, meta.Kind, secret.KindBasicAuth)
+	}
+	out.basicAuth = secID
+	return nil
+}
 
-	// 6. 校验 basic_auth 密钥引用（仅读元数据，绝不解析明文）
-	if access == AccessBasicAuth {
-		secID := strings.TrimSpace(in.BasicAuth)
-		if secID == "" {
-			return out, fmt.Errorf("%w: basic_auth secret ID is required when access=basic_auth", ErrInvalidInput)
-		}
-		if s.secrets == nil {
-			return out, errors.New("secret metadata store unavailable")
-		}
-		meta, err := s.secrets.Get(ctx, secID)
-		if err != nil || meta == nil {
-			return out, fmt.Errorf("%w: referenced basic_auth secret %q not found", ErrInvalidInput, secID)
-		}
-		if meta.Kind != secret.KindBasicAuth {
-			return out, fmt.Errorf("%w: secret %q has kind %q, expected %q", ErrInvalidInput, secID, meta.Kind, secret.KindBasicAuth)
-		}
-		out.basicAuth = secID
-	}
-
-	// 7. 校验 frp_server 及关联/手动字段
+func (s *Service) validateExposureFRPConfig(ctx context.Context, in ExposureInput, out *normalizedExposure) error {
 	frpServerID := strings.TrimSpace(in.FRPServer)
-	if (strategy == StrategyFRP || strategy == StrategyHybrid) && frpServerID == "" {
-		return out, fmt.Errorf("%w: frp_server is required when strategy=%s", ErrInvalidInput, strategy)
+	if (out.strategy == StrategyFRP || out.strategy == StrategyHybrid) && frpServerID == "" {
+		return fmt.Errorf("%w: frp_server is required when strategy=%s", ErrInvalidInput, out.strategy)
 	}
-	if frpServerID != "" {
-		if s.tunnel == nil {
-			return out, errors.New("tunnel manager unavailable")
-		}
-		frpInfo, err := s.resolveFRPServerInfo(ctx, frpServerID, in.FRPPublicIPv4, in.FRPPublicIPv6, in.FRPVhostHTTPSPort, in.FRPVhostHTTPPort)
+	if frpServerID == "" {
+		return nil
+	}
+	if s.tunnel == nil {
+		return errors.New("tunnel manager unavailable")
+	}
+	frpInfo, err := s.resolveFRPServerInfo(ctx, frpServerID, in.FRPPublicIPv4, in.FRPPublicIPv6, in.FRPVhostHTTPSPort, in.FRPVhostHTTPPort)
+	if err != nil {
+		return err
+	}
+	out.frpServer = frpServerID
+	if !frpInfo.agentLinked {
+		pubV4, err := validateOptionalPublicIP(in.FRPPublicIPv4, 4)
 		if err != nil {
-			return out, err
+			return fmt.Errorf("frp_public_ipv4: %w", err)
 		}
-		out.frpServer = frpServerID
-		if !frpInfo.agentLinked {
+		if (out.strategy == StrategyFRP || out.strategy == StrategyHybrid) && pubV4 == "" {
+			return fmt.Errorf("%w: frp_public_ipv4 is required when frp_server is not linked to an agent", ErrInvalidInput)
+		}
+		pubV6, err := validateOptionalPublicIP(in.FRPPublicIPv6, 6)
+		if err != nil {
+			return fmt.Errorf("frp_public_ipv6: %w", err)
+		}
+		out.frpPublicIPv4 = pubV4
+		out.frpPublicIPv6 = pubV6
+		if in.FRPVhostHTTPSPort != nil {
+			if *in.FRPVhostHTTPSPort < 0 || *in.FRPVhostHTTPSPort > 65535 {
+				return fmt.Errorf("%w: frp_vhost_https_port must be 0..65535", ErrInvalidInput)
+			}
+			out.frpVhostHTTPSPort = *in.FRPVhostHTTPSPort
+		}
+		if in.FRPVhostHTTPPort != nil {
+			if *in.FRPVhostHTTPPort < 0 || *in.FRPVhostHTTPPort > 65535 {
+				return fmt.Errorf("%w: frp_vhost_http_port must be 0..65535", ErrInvalidInput)
+			}
+			out.frpVhostHTTPPort = *in.FRPVhostHTTPPort
+		}
+	} else {
+		// 关联 agent 时从 agent 只读派生（若 agent 处于桥接容器未配置 --self-addr 导致 public_ips 为空，允许保留手填兜底）
+		if frpInfo.publicIPv4 != "" {
+			out.frpPublicIPv4 = frpInfo.publicIPv4
+		} else if strings.TrimSpace(in.FRPPublicIPv4) != "" {
 			pubV4, err := validateOptionalPublicIP(in.FRPPublicIPv4, 4)
 			if err != nil {
-				return out, fmt.Errorf("frp_public_ipv4: %w", err)
-			}
-			if (strategy == StrategyFRP || strategy == StrategyHybrid) && pubV4 == "" {
-				return out, fmt.Errorf("%w: frp_public_ipv4 is required when frp_server is not linked to an agent", ErrInvalidInput)
-			}
-			pubV6, err := validateOptionalPublicIP(in.FRPPublicIPv6, 6)
-			if err != nil {
-				return out, fmt.Errorf("frp_public_ipv6: %w", err)
+				return fmt.Errorf("frp_public_ipv4: %w", err)
 			}
 			out.frpPublicIPv4 = pubV4
+		}
+		if frpInfo.publicIPv6 != "" {
+			out.frpPublicIPv6 = frpInfo.publicIPv6
+		} else if strings.TrimSpace(in.FRPPublicIPv6) != "" {
+			pubV6, err := validateOptionalPublicIP(in.FRPPublicIPv6, 6)
+			if err != nil {
+				return fmt.Errorf("frp_public_ipv6: %w", err)
+			}
 			out.frpPublicIPv6 = pubV6
-			if in.FRPVhostHTTPSPort != nil {
-				if *in.FRPVhostHTTPSPort < 0 || *in.FRPVhostHTTPSPort > 65535 {
-					return out, fmt.Errorf("%w: frp_vhost_https_port must be 0..65535", ErrInvalidInput)
-				}
-				out.frpVhostHTTPSPort = *in.FRPVhostHTTPSPort
-			}
-			if in.FRPVhostHTTPPort != nil {
-				if *in.FRPVhostHTTPPort < 0 || *in.FRPVhostHTTPPort > 65535 {
-					return out, fmt.Errorf("%w: frp_vhost_http_port must be 0..65535", ErrInvalidInput)
-				}
-				out.frpVhostHTTPPort = *in.FRPVhostHTTPPort
-			}
-		} else {
-			// 关联 agent 时从 agent 只读派生（若 agent 处于桥接容器未配置 --self-addr 导致 public_ips 为空，允许保留手填兜底）
-			if frpInfo.publicIPv4 != "" {
-				out.frpPublicIPv4 = frpInfo.publicIPv4
-			} else if strings.TrimSpace(in.FRPPublicIPv4) != "" {
-				pubV4, err := validateOptionalPublicIP(in.FRPPublicIPv4, 4)
-				if err != nil {
-					return out, fmt.Errorf("frp_public_ipv4: %w", err)
-				}
-				out.frpPublicIPv4 = pubV4
-			}
-			if frpInfo.publicIPv6 != "" {
-				out.frpPublicIPv6 = frpInfo.publicIPv6
-			} else if strings.TrimSpace(in.FRPPublicIPv6) != "" {
-				pubV6, err := validateOptionalPublicIP(in.FRPPublicIPv6, 6)
-				if err != nil {
-					return out, fmt.Errorf("frp_public_ipv6: %w", err)
-				}
-				out.frpPublicIPv6 = pubV6
-			}
-			out.frpVhostHTTPSPort = frpInfo.vhostHTTPSPort
-			out.frpVhostHTTPPort = frpInfo.vhostHTTPPort
 		}
-		if in.FRPEnableIPv6 != nil {
-			out.frpEnableIPv6 = *in.FRPEnableIPv6
-		}
+		out.frpVhostHTTPSPort = frpInfo.vhostHTTPSPort
+		out.frpVhostHTTPPort = frpInfo.vhostHTTPPort
 	}
+	if in.FRPEnableIPv6 != nil {
+		out.frpEnableIPv6 = *in.FRPEnableIPv6
+	}
+	return nil
+}
 
+func (s *Service) validateExposureOptionalRefs(ctx context.Context, in ExposureInput, out *normalizedExposure) error {
 	// 8. 校验可选 ipv6_ip_source（只允许未托管、family=6、kind 为 interface 或 static）
 	v6SrcID := strings.TrimSpace(in.IPv6IPSource)
 	if v6SrcID != "" {
 		srcDTO, err := s.ddns.GetIPSource(v6SrcID)
 		if err != nil {
-			return out, fmt.Errorf("%w: referenced ipv6_ip_source %q not found", ErrInvalidInput, v6SrcID)
+			return fmt.Errorf("%w: referenced ipv6_ip_source %q not found", ErrInvalidInput, v6SrcID)
 		}
 		if srcDTO.OwnedBy != "" {
-			return out, fmt.Errorf("%w: ipv6_ip_source %q is owned by %q; choose an unmanaged IP source", ErrInvalidInput, srcDTO.Name, srcDTO.OwnedBy)
+			return fmt.Errorf("%w: ipv6_ip_source %q is owned by %q; choose an unmanaged IP source", ErrInvalidInput, srcDTO.Name, srcDTO.OwnedBy)
 		}
 		if srcDTO.Family != 6 {
-			return out, fmt.Errorf("%w: ipv6_ip_source %q must be an IPv6 (family=6) source", ErrInvalidInput, srcDTO.Name)
+			return fmt.Errorf("%w: ipv6_ip_source %q must be an IPv6 (family=6) source", ErrInvalidInput, srcDTO.Name)
 		}
 		if srcDTO.Kind != ipsource.KindInterface && srcDTO.Kind != ipsource.KindStatic {
-			return out, fmt.Errorf("%w: ipv6_ip_source %q must be kind interface or static (got %q)", ErrInvalidInput, srcDTO.Name, srcDTO.Kind)
+			return fmt.Errorf("%w: ipv6_ip_source %q must be kind interface or static (got %q)", ErrInvalidInput, srcDTO.Name, srcDTO.Kind)
 		}
 		out.ipv6IPSource = srcDTO.ID
 	}
@@ -524,7 +566,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	accID := strings.TrimSpace(in.ACMEAccount)
 	if accID != "" && s.acme != nil {
 		if _, err := s.acme.GetAccount(ctx, accID); err != nil {
-			return out, fmt.Errorf("%w: referenced acme_account %q not found", ErrInvalidInput, accID)
+			return fmt.Errorf("%w: referenced acme_account %q not found", ErrInvalidInput, accID)
 		}
 		out.acmeAccount = accID
 	}
@@ -534,7 +576,7 @@ func (s *Service) validateExposureInput(ctx context.Context, in ExposureInput, e
 	if in.MihomoLink != nil {
 		out.mihomoLink = *in.MihomoLink
 	}
-	return out, nil
+	return nil
 }
 
 func (s *Service) resolveFRPServerInfo(ctx context.Context, serverID, fallbackIPv4, fallbackIPv6 string, fallbackHTTPSPort, fallbackHTTPPort *int) (*resolvedFRPInfo, error) {

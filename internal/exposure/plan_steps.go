@@ -249,14 +249,7 @@ func (s *Service) appendDNSApplySteps(ctx context.Context, plan *reconcile.Plan,
 		key := dnsTupleKey(d.spec.ProviderID, d.spec.Zone, d.spec.Name, d.spec.Type)
 		st.desiredDNSKeys[key] = struct{}{}
 
-		var existingLocal *ddns.RecordDTO
-		for i := range ownedDNS {
-			if dnsTupleKey(ownedDNS[i].Provider, ownedDNS[i].Zone, ownedDNS[i].Name, ownedDNS[i].Type) == key {
-				existingLocal = &ownedDNS[i]
-				break
-			}
-		}
-
+		existingLocal := findOwnedDNSRecordByKey(ownedDNS, key)
 		knownRemoteID := ""
 		if existingLocal != nil {
 			knownRemoteID = existingLocal.RemoteID
@@ -266,127 +259,11 @@ func (s *Service) appendDNSApplySteps(ctx context.Context, plan *reconcile.Plan,
 			return fmt.Errorf("inspect remote DNS record %s/%s: %w", d.spec.Name, d.spec.Type, rErr)
 		}
 
-		after := &ddns.ChangeState{
-			ProviderID:       d.spec.ProviderID,
-			ProviderType:     d.providerType,
-			Zone:             d.spec.Zone,
-			Name:             d.spec.Name,
-			Type:             d.spec.Type,
-			Value:            d.resolvedIP,
-			TTL:              d.spec.TTL,
-			Proxied:          d.spec.Proxied,
-			Owner:            owner,
-			SourceKind:       d.spec.SourceKind,
-			StaticIP:         d.spec.StaticIP,
-			ExistingSourceID: d.spec.ExistingSourceID,
-			VerifyNS:         d.spec.VerifyNS,
-		}
-		if remote != nil {
-			after.RemoteID = remote.ID
-		} else if existingLocal != nil {
-			after.RemoteID = existingLocal.RemoteID
-		}
-		if existingLocal != nil {
-			after.LocalRecordID = existingLocal.ID
-		}
-
+		after := buildDesiredDNSChangeState(d, owner, existingLocal, remote)
 		target := fmt.Sprintf("dns:%s:%s/%s", d.providerType, d.spec.Name, d.spec.Type)
-		var (
-			change     reconcile.Change
-			prevVal    string
-			overwrites bool
-		)
-
-		switch {
-		case existingLocal == nil && remote == nil:
-			change = reconcile.Change{
-				Module:     ddns.ModuleName,
-				Target:     target,
-				Op:         reconcile.OpCreate,
-				Before:     nil,
-				After:      after,
-				Reversible: true,
-			}
-
-		case existingLocal == nil && remote != nil:
-			// 远端存在非 ohmynet 管理的同名同类型记录：标记覆盖，携带 ExistingRemote 与 Before(Owner="")，
-			// 使 Apply 校验 ID 一致性且回滚时恢复原值并移除本地记录。
-			overwrites = true
-			prevVal = remote.Value
-			remoteCopy := *remote
-			after.ExistingRemote = &remoteCopy
-			before := &ddns.ChangeState{
-				ProviderID:   d.spec.ProviderID,
-				ProviderType: d.providerType,
-				Zone:         d.spec.Zone,
-				Name:         d.spec.Name,
-				Type:         d.spec.Type,
-				Value:        remote.Value,
-				TTL:          remote.TTL,
-				Proxied:      remote.Proxied,
-				RemoteID:     remote.ID,
-				Owner:        "",
-			}
-			change = reconcile.Change{
-				Module:     ddns.ModuleName,
-				Target:     target,
-				Op:         reconcile.OpUpdate,
-				Before:     before,
-				After:      after,
-				Reversible: true,
-			}
-			st.overwriteRecs = append(st.overwriteRecs, OverwriteRecordSummary{
-				ProviderID: d.spec.ProviderID,
-				Zone:       d.spec.Zone,
-				Name:       d.spec.Name,
-				Type:       d.spec.Type,
-				OldValue:   remote.Value,
-				NewValue:   d.resolvedIP,
-				RemoteID:   remote.ID,
-			})
-
-		default:
-			// 本地已存在同 owner 的受管 DNS 记录
-			before := s.dnsDTOToChangeState(*existingLocal, owner)
-			if remote != nil {
-				before.Value = remote.Value
-				before.TTL = remote.TTL
-				before.Proxied = remote.Proxied
-				before.RemoteID = remote.ID
-				prevVal = remote.Value
-			} else {
-				prevVal = existingLocal.LastIP
-			}
-			remoteMatches := remote != nil &&
-				strings.EqualFold(strings.TrimSpace(remote.Value), d.resolvedIP) &&
-				(remote.TTL == 0 || remote.TTL == d.spec.TTL) &&
-				(d.providerType != provider.TypeCloudflare || remote.Proxied == d.spec.Proxied)
-			localMatches := existingLocal.Enabled &&
-				existingLocal.TTL == d.spec.TTL &&
-				existingLocal.Proxied == d.spec.Proxied &&
-				existingLocal.VerifyNS == d.spec.VerifyNS &&
-				strings.EqualFold(strings.TrimSpace(existingLocal.LastIP), d.resolvedIP) &&
-				dnsLocalSourceMatches(*existingLocal, d.spec)
-
-			if remoteMatches && localMatches {
-				change = reconcile.Change{
-					Module:     ddns.ModuleName,
-					Target:     target,
-					Op:         reconcile.OpNoop,
-					Before:     before,
-					After:      after,
-					Reversible: false,
-				}
-			} else {
-				change = reconcile.Change{
-					Module:     ddns.ModuleName,
-					Target:     target,
-					Op:         reconcile.OpUpdate,
-					Before:     before,
-					After:      after,
-					Reversible: true,
-				}
-			}
+		change, prevVal, overwrite := s.resolveDNSApplyChange(d, owner, target, existingLocal, remote, after)
+		if overwrite != nil {
+			st.overwriteRecs = append(st.overwriteRecs, *overwrite)
 		}
 
 		idx := len(plan.Changes)
@@ -401,27 +278,177 @@ func (s *Service) appendDNSApplySteps(ctx context.Context, plan *reconcile.Plan,
 			PreviousValue:     prevVal,
 			TTL:               d.spec.TTL,
 			Proxied:           d.spec.Proxied,
-			OverwriteExisting: overwrites,
+			OverwriteExisting: overwrite != nil,
 		})
 		if existingLocal == nil {
-			chk := plannedDNSCheck{
-				ProviderID:    d.spec.ProviderID,
-				Zone:          d.spec.Zone,
-				Name:          d.spec.Name,
-				Type:          d.spec.Type,
-				ExpectedValue: d.resolvedIP,
-				KnownRemoteID: knownRemoteID,
-				ChangeIndex:   idx,
-			}
-			if remote != nil {
-				chk.PreviewHadRemote = true
-				chk.PreviewRemoteVal = remote.Value
-				chk.PreviewRemoteID = remote.ID
-			}
-			st.dnsChecks = append(st.dnsChecks, chk)
+			st.dnsChecks = append(st.dnsChecks, buildPlannedDNSCheck(d, knownRemoteID, idx, remote))
 		}
 	}
 	return nil
+}
+
+func findOwnedDNSRecordByKey(ownedDNS []ddns.RecordDTO, key string) *ddns.RecordDTO {
+	for i := range ownedDNS {
+		if dnsTupleKey(ownedDNS[i].Provider, ownedDNS[i].Zone, ownedDNS[i].Name, ownedDNS[i].Type) == key {
+			return &ownedDNS[i]
+		}
+	}
+	return nil
+}
+
+func buildDesiredDNSChangeState(d desiredDNSItem, owner string, existingLocal *ddns.RecordDTO, remote *provider.Record) *ddns.ChangeState {
+	after := &ddns.ChangeState{
+		ProviderID:       d.spec.ProviderID,
+		ProviderType:     d.providerType,
+		Zone:             d.spec.Zone,
+		Name:             d.spec.Name,
+		Type:             d.spec.Type,
+		Value:            d.resolvedIP,
+		TTL:              d.spec.TTL,
+		Proxied:          d.spec.Proxied,
+		Owner:            owner,
+		SourceKind:       d.spec.SourceKind,
+		StaticIP:         d.spec.StaticIP,
+		ExistingSourceID: d.spec.ExistingSourceID,
+		VerifyNS:         d.spec.VerifyNS,
+	}
+	if remote != nil {
+		after.RemoteID = remote.ID
+	} else if existingLocal != nil {
+		after.RemoteID = existingLocal.RemoteID
+	}
+	if existingLocal != nil {
+		after.LocalRecordID = existingLocal.ID
+	}
+	return after
+}
+
+func (s *Service) resolveDNSApplyChange(
+	d desiredDNSItem,
+	owner, target string,
+	existingLocal *ddns.RecordDTO,
+	remote *provider.Record,
+	after *ddns.ChangeState,
+) (reconcile.Change, string, *OverwriteRecordSummary) {
+	switch {
+	case existingLocal == nil && remote == nil:
+		return reconcile.Change{
+			Module:     ddns.ModuleName,
+			Target:     target,
+			Op:         reconcile.OpCreate,
+			Before:     nil,
+			After:      after,
+			Reversible: true,
+		}, "", nil
+
+	case existingLocal == nil && remote != nil:
+		// 远端存在非 ohmynet 管理的同名同类型记录：标记覆盖，携带 ExistingRemote 与 Before(Owner="")，
+		// 使 Apply 校验 ID 一致性且回滚时恢复原值并移除本地记录。
+		remoteCopy := *remote
+		after.ExistingRemote = &remoteCopy
+		before := &ddns.ChangeState{
+			ProviderID:   d.spec.ProviderID,
+			ProviderType: d.providerType,
+			Zone:         d.spec.Zone,
+			Name:         d.spec.Name,
+			Type:         d.spec.Type,
+			Value:        remote.Value,
+			TTL:          remote.TTL,
+			Proxied:      remote.Proxied,
+			RemoteID:     remote.ID,
+			Owner:        "",
+		}
+		change := reconcile.Change{
+			Module:     ddns.ModuleName,
+			Target:     target,
+			Op:         reconcile.OpUpdate,
+			Before:     before,
+			After:      after,
+			Reversible: true,
+		}
+		overwrite := &OverwriteRecordSummary{
+			ProviderID: d.spec.ProviderID,
+			Zone:       d.spec.Zone,
+			Name:       d.spec.Name,
+			Type:       d.spec.Type,
+			OldValue:   remote.Value,
+			NewValue:   d.resolvedIP,
+			RemoteID:   remote.ID,
+		}
+		return change, remote.Value, overwrite
+
+	default:
+		change, prevVal := s.resolveOwnedDNSApplyChange(d, owner, target, existingLocal, remote, after)
+		return change, prevVal, nil
+	}
+}
+
+func (s *Service) resolveOwnedDNSApplyChange(
+	d desiredDNSItem,
+	owner, target string,
+	existingLocal *ddns.RecordDTO,
+	remote *provider.Record,
+	after *ddns.ChangeState,
+) (reconcile.Change, string) {
+	// 本地已存在同 owner 的受管 DNS 记录
+	before := s.dnsDTOToChangeState(*existingLocal, owner)
+	var prevVal string
+	if remote != nil {
+		before.Value = remote.Value
+		before.TTL = remote.TTL
+		before.Proxied = remote.Proxied
+		before.RemoteID = remote.ID
+		prevVal = remote.Value
+	} else {
+		prevVal = existingLocal.LastIP
+	}
+	remoteMatches := remote != nil &&
+		strings.EqualFold(strings.TrimSpace(remote.Value), d.resolvedIP) &&
+		(remote.TTL == 0 || remote.TTL == d.spec.TTL) &&
+		(d.providerType != provider.TypeCloudflare || remote.Proxied == d.spec.Proxied)
+	localMatches := existingLocal.Enabled &&
+		existingLocal.TTL == d.spec.TTL &&
+		existingLocal.Proxied == d.spec.Proxied &&
+		existingLocal.VerifyNS == d.spec.VerifyNS &&
+		strings.EqualFold(strings.TrimSpace(existingLocal.LastIP), d.resolvedIP) &&
+		dnsLocalSourceMatches(*existingLocal, d.spec)
+
+	if remoteMatches && localMatches {
+		return reconcile.Change{
+			Module:     ddns.ModuleName,
+			Target:     target,
+			Op:         reconcile.OpNoop,
+			Before:     before,
+			After:      after,
+			Reversible: false,
+		}, prevVal
+	}
+	return reconcile.Change{
+		Module:     ddns.ModuleName,
+		Target:     target,
+		Op:         reconcile.OpUpdate,
+		Before:     before,
+		After:      after,
+		Reversible: true,
+	}, prevVal
+}
+
+func buildPlannedDNSCheck(d desiredDNSItem, knownRemoteID string, idx int, remote *provider.Record) plannedDNSCheck {
+	chk := plannedDNSCheck{
+		ProviderID:    d.spec.ProviderID,
+		Zone:          d.spec.Zone,
+		Name:          d.spec.Name,
+		Type:          d.spec.Type,
+		ExpectedValue: d.resolvedIP,
+		KnownRemoteID: knownRemoteID,
+		ChangeIndex:   idx,
+	}
+	if remote != nil {
+		chk.PreviewHadRemote = true
+		chk.PreviewRemoteVal = remote.Value
+		chk.PreviewRemoteID = remote.ID
+	}
+	return chk
 }
 
 // appendPhase2CleanupSteps 构建 Phase 2 清理不再需要的旧 owned 对象步骤（逆序：ddns → port_mapping → tunnel → ingress → acme）。

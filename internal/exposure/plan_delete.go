@@ -32,8 +32,21 @@ func (s *Service) buildTeardownReconcilePlan(
 		Source: owner,
 	}
 
-	var dnsPreviews []DNSPreviewItem
 	// 逆序拆除：ddns -> port_mapping -> tunnel -> ingress -> (delete 时) acme
+	dnsPreviews := s.appendTeardownDNSChanges(plan, owner, ownedDNS)
+	pmPreview, warnings, err := s.appendTeardownPortMappingChanges(ctx, plan, owner, ownedPM)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, err
+	}
+	frpPreview := appendTeardownTunnelChanges(plan, owner, ownedProxies)
+	appendTeardownIngressChanges(plan, owner, ownedRoutes)
+	certPreview := appendTeardownCertChanges(plan, action, owner, ownedCerts)
+
+	return plan, dnsPreviews, pmPreview, frpPreview, certPreview, warnings, nil
+}
+
+func (s *Service) appendTeardownDNSChanges(plan *reconcile.Plan, owner string, ownedDNS []ddns.RecordDTO) []DNSPreviewItem {
+	var dnsPreviews []DNSPreviewItem
 	for _, r := range ownedDNS {
 		st := s.dnsDTOToChangeState(r, owner)
 		plan.Changes = append(plan.Changes, reconcile.Change{
@@ -55,32 +68,43 @@ func (s *Service) buildTeardownReconcilePlan(
 			Proxied:       r.Proxied,
 		})
 	}
+	return dnsPreviews
+}
 
+func (s *Service) appendTeardownPortMappingChanges(
+	ctx context.Context,
+	plan *reconcile.Plan,
+	owner string,
+	ownedPM *device.PortMappingDTO,
+) (*PortMappingPreviewInfo, []string, error) {
+	if ownedPM == nil || s.portMappings == nil {
+		return nil, nil, nil
+	}
 	var warnings []string
-	var pmPreview *PortMappingPreviewInfo
-	if ownedPM != nil && s.portMappings != nil {
-		if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
-			if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
-				warnings = append(warnings, w)
-			}
-		}
-		pmDelChanges, pmErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
-		if pmErr != nil {
-			return nil, nil, nil, nil, nil, nil, pmErr
-		}
-		plan.Changes = append(plan.Changes, pmDelChanges...)
-		pmPreview = &PortMappingPreviewInfo{
-			Op:              reconcile.OpDelete,
-			IGDLocationHost: ownedPM.IGDLocationHost,
-			ExternalPort:    ownedPM.ExternalPort,
-			InternalClient:  ownedPM.InternalClient,
-			InternalPort:    ownedPM.InternalPort,
-			Protocol:        ownedPM.Protocol,
-			LeaseSeconds:    ownedPM.LeaseSeconds,
-			Description:     ownedPM.Description,
+	if avail := s.portMappings.EvaluatePortForwardAvailability(ctx); !avail.SwitchEnabled {
+		if w := portMappingSwitchDisabledWarning(ownedPM); w != "" {
+			warnings = append(warnings, w)
 		}
 	}
+	pmDelChanges, pmErr := s.portMappings.PlanDeleteOwnedPortMappings(ctx, owner)
+	if pmErr != nil {
+		return nil, nil, pmErr
+	}
+	plan.Changes = append(plan.Changes, pmDelChanges...)
+	pmPreview := &PortMappingPreviewInfo{
+		Op:              reconcile.OpDelete,
+		IGDLocationHost: ownedPM.IGDLocationHost,
+		ExternalPort:    ownedPM.ExternalPort,
+		InternalClient:  ownedPM.InternalClient,
+		InternalPort:    ownedPM.InternalPort,
+		Protocol:        ownedPM.Protocol,
+		LeaseSeconds:    ownedPM.LeaseSeconds,
+		Description:     ownedPM.Description,
+	}
+	return pmPreview, warnings, nil
+}
 
+func appendTeardownTunnelChanges(plan *reconcile.Plan, owner string, ownedProxies []tunnel.ProxyDTO) *FRPProxyPreviewInfo {
 	var frpPreview *FRPProxyPreviewInfo
 	for _, p := range ownedProxies {
 		st := proxyDTOToChangeState(p, owner)
@@ -103,7 +127,10 @@ func (s *Service) buildTeardownReconcilePlan(
 			}
 		}
 	}
+	return frpPreview
+}
 
+func appendTeardownIngressChanges(plan *reconcile.Plan, owner string, ownedRoutes []ingress.RouteDTO) {
 	for _, rt := range ownedRoutes {
 		st := routeDTOToChangeState(rt, owner)
 		plan.Changes = append(plan.Changes, reconcile.Change{
@@ -115,10 +142,12 @@ func (s *Service) buildTeardownReconcilePlan(
 			Reversible: true,
 		})
 	}
+}
 
-	var certPreview *CertPreviewInfo
+func appendTeardownCertChanges(plan *reconcile.Plan, action, owner string, ownedCerts []acme.CertificateDTO) *CertPreviewInfo {
 	if action == PlanActionDelete {
 		// 删除 Exposure 时连同 owned 证书一起删除（私钥删除后无法恢复，故 Reversible=false）。
+		var certPreview *CertPreviewInfo
 		for _, c := range ownedCerts {
 			st := &acme.OwnedCertChangeState{
 				Owner:         owner,
@@ -147,25 +176,22 @@ func (s *Service) buildTeardownReconcilePlan(
 			}
 		}
 		if certPreview == nil {
-			certPreview = &CertPreviewInfo{Mode: "none"}
+			return &CertPreviewInfo{Mode: "none"}
 		}
-	} else {
-		// 禁用（disable）或首次 Apply 补偿清理时保留 owned 证书，避免重新启用或重试时再次签发。
-		if len(ownedCerts) > 0 {
-			c := ownedCerts[0]
-			certPreview = &CertPreviewInfo{
-				Mode:          "keep",
-				CertificateID: c.ID,
-				Domains:       append([]string(nil), c.Domains...),
-				OwnedBy:       c.OwnedBy,
-				NotAfter:      c.NotAfter,
-			}
-		} else {
-			certPreview = &CertPreviewInfo{Mode: "none"}
+		return certPreview
+	}
+	// 禁用（disable）或首次 Apply 补偿清理时保留 owned 证书，避免重新启用或重试时再次签发。
+	if len(ownedCerts) > 0 {
+		c := ownedCerts[0]
+		return &CertPreviewInfo{
+			Mode:          "keep",
+			CertificateID: c.ID,
+			Domains:       append([]string(nil), c.Domains...),
+			OwnedBy:       c.OwnedBy,
+			NotAfter:      c.NotAfter,
 		}
 	}
-
-	return plan, dnsPreviews, pmPreview, frpPreview, certPreview, warnings, nil
+	return &CertPreviewInfo{Mode: "none"}
 }
 
 func (s *Service) buildTeardownPlan(
