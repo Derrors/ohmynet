@@ -364,158 +364,25 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		return nil, ErrNotFound
 	}
 
-	cur := recordToDTO(rec)
-	name := cur.Name
-	nameSource := cur.NameSource
-	kind := cur.Kind
-	kindSource := cur.KindSource
-	mac := cur.MAC
-	aliasMACs := append([]string(nil), cur.AliasMACs...)
-	ips := cur.IPs
-	vendor := cur.Vendor
-	vendorSource := cur.VendorSource
-	model := cur.Model
-	modelSource := cur.ModelSource
-	notes := cur.Notes
-	site := cur.Site
-
-	if in.Name != nil {
-		name = strings.TrimSpace(*in.Name)
-		if name == "" {
-			return nil, fmt.Errorf("%w: name cannot be empty", ErrInvalidInput)
-		}
-		if utf8.RuneCountInString(name) > maxNameLength {
-			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
-		}
-		// 仅在名称相对原值发生实际变更时置为 manual，避免完整编辑表单只改备注时误锁待确认设备名称。
-		if name != cur.Name {
-			nameSource = NameSourceManual
-		}
+	fields, err := s.buildUpdatedDeviceFieldsLocked(rec, recordToDTO(rec), in)
+	if err != nil {
+		return nil, err
 	}
-	if in.Kind != nil {
-		k, err := ValidateKind(*in.Kind, false)
-		if err != nil {
-			return nil, err
-		}
-		kind = k
-		// 仅在设备类型相对原值发生实际变更时置为 manual。
-		if kind != cur.Kind {
-			kindSource = KindSourceManual
-		}
-	}
-	if in.MAC != nil {
-		m, err := NormalizeMAC(*in.MAC)
-		if err != nil {
-			return nil, err
-		}
-		mac = m
-		// 若新主 MAC 原先在 alias_macs 中，自动去重
-		normAliases, aErr := NormalizeAliasMACs(mac, aliasMACs)
-		if aErr != nil {
-			return nil, aErr
-		}
-		aliasMACs = normAliases
-	}
-	if in.AliasMACs != nil {
-		normAliases, err := NormalizeAliasMACs(mac, *in.AliasMACs)
-		if err != nil {
-			return nil, err
-		}
-		aliasMACs = normAliases
-	}
-	if in.IPs != nil {
-		normIPs, err := NormalizeIPs(*in.IPs)
-		if err != nil {
-			return nil, err
-		}
-		ips = normIPs
-	}
-	if in.ResetVendorAuto != nil && *in.ResetVendorAuto {
-		// 用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
-		vendor = ""
-		vendorSource = VendorSourceOUI
-		if mac != "" && !IsRandomizedMAC(mac) {
-			if v := s.lookupOUI(mac); v != "" {
-				vendor = truncateRunes(v, maxVendorLength)
-			}
-		}
-	} else if in.Vendor != nil {
-		v := strings.TrimSpace(*in.Vendor)
-		if utf8.RuneCountInString(v) > maxVendorLength {
-			return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
-		}
-		// 用户清空 vendor 也视为手动编辑，vendor_source 保持 manual，OUI 不再回填。
-		vendor = v
-		vendorSource = VendorSourceManual
-	}
-	if in.ResetModelAuto != nil && *in.ResetModelAuto {
-		model, modelSource = s.lookupObservedModelLocked(rec, mac, aliasMACs, ips)
-	} else if in.Model != nil {
-		m := strings.TrimSpace(*in.Model)
-		if utf8.RuneCountInString(m) > maxModelLength {
-			return nil, fmt.Errorf("%w: model exceeds %d characters", ErrInvalidInput, maxModelLength)
-		}
-		model = m
-		modelSource = ModelSourceManual
-	}
-	if in.Notes != nil {
-		notes = strings.TrimSpace(*in.Notes)
-		if utf8.RuneCountInString(notes) > maxNotesLength {
-			return nil, fmt.Errorf("%w: notes exceeds %d characters", ErrInvalidInput, maxNotesLength)
-		}
-	}
-	if in.Site != nil {
-		site = strings.TrimSpace(*in.Site)
-		if utf8.RuneCountInString(site) > maxSiteLength {
-			return nil, fmt.Errorf("%w: site exceeds %d characters", ErrInvalidInput, maxSiteLength)
-		}
-	}
-
-	if err := s.checkUniquenessLocked(col, rec.Id, mac, aliasMACs, ips); err != nil {
+	if err := s.checkUniquenessLocked(col, rec.Id, fields.mac, fields.aliasMACs, fields.ips); err != nil {
 		return nil, err
 	}
 
-	rec.Set("name", name)
-	rec.Set("name_source", nameSource)
-	rec.Set("kind", kind)
-	rec.Set("kind_source", kindSource)
-	rec.Set("mac", mac)
-	rec.Set("alias_macs", aliasMACs)
-	rec.Set("mac_randomized", IsRandomizedMAC(mac))
-	rec.Set("ips", ips)
-	rec.Set("vendor", vendor)
-	rec.Set("vendor_source", vendorSource)
-	rec.Set("model", model)
-	rec.Set("model_source", modelSource)
-	rec.Set("notes", notes)
-	rec.Set("site", site)
-
-	// 若新设置的手动 IP 也在本设备的 discovered_ips 中，从 discovered_ips 清理避免重复。
-	if len(ips) > 0 {
-		dips := decodeDiscoveredIPsField(rec)
-		if len(dips) > 0 {
-			manualSet := make(map[string]struct{}, len(ips))
-			for _, ipItem := range ips {
-				manualSet[ipItem] = struct{}{}
-			}
-			kept := make([]DiscoveredIP, 0, len(dips))
-			for _, d := range dips {
-				if _, dup := manualSet[d.IP]; !dup {
-					kept = append(kept, d)
-				}
-			}
-			rec.Set("discovered_ips", kept)
-		}
-	}
+	applyUpdatedDeviceFields(rec, fields)
+	stripManualIPsFromDeviceDiscovered(rec, fields.ips)
 
 	if err := s.app.Save(rec); err != nil {
 		if isUniqueConstraintErr(err) {
-			return nil, fmt.Errorf("%w: MAC address %q is already in use", ErrConflict, mac)
+			return nil, fmt.Errorf("%w: MAC address %q is already in use", ErrConflict, fields.mac)
 		}
 		return nil, fmt.Errorf("update device: %w", err)
 	}
 
-	if err := s.stripManualIPsFromOtherDiscoveredLocked(col, rec.Id, ips); err != nil {
+	if err := s.stripManualIPsFromOtherDiscoveredLocked(col, rec.Id, fields.ips); err != nil {
 		s.logger.Warn("failed to strip manual IPs from other discovered devices", "device_id", rec.Id, "error", err)
 	}
 
@@ -534,6 +401,172 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 		},
 	})
 	return &dto, nil
+}
+
+type updatedDeviceFields struct {
+	name         string
+	nameSource   string
+	kind         string
+	kindSource   string
+	mac          string
+	aliasMACs    []string
+	ips          []string
+	vendor       string
+	vendorSource string
+	model        string
+	modelSource  string
+	notes        string
+	site         string
+}
+
+func (s *Service) buildUpdatedDeviceFieldsLocked(rec *core.Record, cur DeviceDTO, in UpdateInput) (updatedDeviceFields, error) {
+	f := updatedDeviceFields{
+		name:         cur.Name,
+		nameSource:   cur.NameSource,
+		kind:         cur.Kind,
+		kindSource:   cur.KindSource,
+		mac:          cur.MAC,
+		aliasMACs:    append([]string(nil), cur.AliasMACs...),
+		ips:          cur.IPs,
+		vendor:       cur.Vendor,
+		vendorSource: cur.VendorSource,
+		model:        cur.Model,
+		modelSource:  cur.ModelSource,
+		notes:        cur.Notes,
+		site:         cur.Site,
+	}
+
+	if in.Name != nil {
+		f.name = strings.TrimSpace(*in.Name)
+		if f.name == "" {
+			return updatedDeviceFields{}, fmt.Errorf("%w: name cannot be empty", ErrInvalidInput)
+		}
+		if utf8.RuneCountInString(f.name) > maxNameLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, maxNameLength)
+		}
+		// 仅在名称相对原值发生实际变更时置为 manual，避免完整编辑表单只改备注时误锁待确认设备名称。
+		if f.name != cur.Name {
+			f.nameSource = NameSourceManual
+		}
+	}
+	if in.Kind != nil {
+		k, err := ValidateKind(*in.Kind, false)
+		if err != nil {
+			return updatedDeviceFields{}, err
+		}
+		f.kind = k
+		// 仅在设备类型相对原值发生实际变更时置为 manual。
+		if f.kind != cur.Kind {
+			f.kindSource = KindSourceManual
+		}
+	}
+	if in.MAC != nil {
+		m, err := NormalizeMAC(*in.MAC)
+		if err != nil {
+			return updatedDeviceFields{}, err
+		}
+		f.mac = m
+		// 若新主 MAC 原先在 alias_macs 中，自动去重
+		normAliases, aErr := NormalizeAliasMACs(f.mac, f.aliasMACs)
+		if aErr != nil {
+			return updatedDeviceFields{}, aErr
+		}
+		f.aliasMACs = normAliases
+	}
+	if in.AliasMACs != nil {
+		normAliases, err := NormalizeAliasMACs(f.mac, *in.AliasMACs)
+		if err != nil {
+			return updatedDeviceFields{}, err
+		}
+		f.aliasMACs = normAliases
+	}
+	if in.IPs != nil {
+		normIPs, err := NormalizeIPs(*in.IPs)
+		if err != nil {
+			return updatedDeviceFields{}, err
+		}
+		f.ips = normIPs
+	}
+	if in.ResetVendorAuto != nil && *in.ResetVendorAuto {
+		// 用户主动点击「恢复自动识别」将 vendor_source 改回 oui 并立即尝试用 OUI 填充。
+		f.vendor = ""
+		f.vendorSource = VendorSourceOUI
+		if f.mac != "" && !IsRandomizedMAC(f.mac) {
+			if v := s.lookupOUI(f.mac); v != "" {
+				f.vendor = truncateRunes(v, maxVendorLength)
+			}
+		}
+	} else if in.Vendor != nil {
+		v := strings.TrimSpace(*in.Vendor)
+		if utf8.RuneCountInString(v) > maxVendorLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
+		}
+		// 用户清空 vendor 也视为手动编辑，vendor_source 保持 manual，OUI 不再回填。
+		f.vendor = v
+		f.vendorSource = VendorSourceManual
+	}
+	if in.ResetModelAuto != nil && *in.ResetModelAuto {
+		f.model, f.modelSource = s.lookupObservedModelLocked(rec, f.mac, f.aliasMACs, f.ips)
+	} else if in.Model != nil {
+		m := strings.TrimSpace(*in.Model)
+		if utf8.RuneCountInString(m) > maxModelLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: model exceeds %d characters", ErrInvalidInput, maxModelLength)
+		}
+		f.model = m
+		f.modelSource = ModelSourceManual
+	}
+	if in.Notes != nil {
+		f.notes = strings.TrimSpace(*in.Notes)
+		if utf8.RuneCountInString(f.notes) > maxNotesLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: notes exceeds %d characters", ErrInvalidInput, maxNotesLength)
+		}
+	}
+	if in.Site != nil {
+		f.site = strings.TrimSpace(*in.Site)
+		if utf8.RuneCountInString(f.site) > maxSiteLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: site exceeds %d characters", ErrInvalidInput, maxSiteLength)
+		}
+	}
+	return f, nil
+}
+
+func applyUpdatedDeviceFields(rec *core.Record, f updatedDeviceFields) {
+	rec.Set("name", f.name)
+	rec.Set("name_source", f.nameSource)
+	rec.Set("kind", f.kind)
+	rec.Set("kind_source", f.kindSource)
+	rec.Set("mac", f.mac)
+	rec.Set("alias_macs", f.aliasMACs)
+	rec.Set("mac_randomized", IsRandomizedMAC(f.mac))
+	rec.Set("ips", f.ips)
+	rec.Set("vendor", f.vendor)
+	rec.Set("vendor_source", f.vendorSource)
+	rec.Set("model", f.model)
+	rec.Set("model_source", f.modelSource)
+	rec.Set("notes", f.notes)
+	rec.Set("site", f.site)
+}
+
+// stripManualIPsFromDeviceDiscovered 在新设置的手动 IP 同时存在于本设备 discovered_ips 时清理重复项。
+func stripManualIPsFromDeviceDiscovered(rec *core.Record, ips []string) {
+	if len(ips) == 0 {
+		return
+	}
+	dips := decodeDiscoveredIPsField(rec)
+	if len(dips) == 0 {
+		return
+	}
+	manualSet := make(map[string]struct{}, len(ips))
+	for _, ipItem := range ips {
+		manualSet[ipItem] = struct{}{}
+	}
+	kept := make([]DiscoveredIP, 0, len(dips))
+	for _, d := range dips {
+		if _, dup := manualSet[d.IP]; !dup {
+			kept = append(kept, d)
+		}
+	}
+	rec.Set("discovered_ips", kept)
 }
 
 // Delete 删除设备记录、在释放设备写锁后清理关联的光猫 device 凭据，并写入审计日志。

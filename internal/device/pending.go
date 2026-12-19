@@ -136,39 +136,78 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 	if aErr != nil {
 		return nil, fmt.Errorf("%w: %v", ErrConflict, aErr)
 	}
-
-	// 校验合并后的全部 MAC（主 MAC + alias_macs）不与任何第三台设备冲突（返回 409）。
-	wantMACs := make(map[string]struct{}, 1+len(finalAliases))
-	if finalPrimaryMAC != "" {
-		wantMACs[finalPrimaryMAC] = struct{}{}
+	if err := s.ensureMergedMACsUniqueLocked(devCol, srcRec.Id, dstRec.Id, finalPrimaryMAC, finalAliases); err != nil {
+		return nil, err
 	}
-	for _, am := range finalAliases {
+	dstDips := s.mergeSourceDiscoveredIPs(srcRec, dstRec)
+
+	// 事务中先删除源设备以释放 MAC 唯一约束，再保存目标设备。
+	err = s.app.RunInTransaction(func(txApp core.App) error {
+		if err := txApp.Delete(srcRec); err != nil {
+			return fmt.Errorf("delete merged source device: %w", err)
+		}
+		applyMergedSourceFields(srcRec, dstRec, migratedPrimary, finalPrimaryMAC, finalAliases, dstDips)
+		if err := txApp.Save(dstRec); err != nil {
+			return fmt.Errorf("save merge target device: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	dto := recordToDTO(dstRec)
+	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+		Actor:  actor,
+		Action: ActionDeviceMerge,
+		Target: dstRec.Id,
+		Result: audit.ResultOK,
+		IP:     ip,
+		Detail: map[string]any{
+			"source_id": sourceID,
+			"target_id": targetID,
+		},
+	})
+	return &dto, nil
+}
+
+// ensureMergedMACsUniqueLocked 校验合并后的全部 MAC（主 MAC + alias_macs）不与任何第三台设备冲突（返回 409）。
+func (s *Service) ensureMergedMACsUniqueLocked(devCol *core.Collection, srcID, dstID, primaryMAC string, aliases []string) error {
+	wantMACs := make(map[string]struct{}, 1+len(aliases))
+	if primaryMAC != "" {
+		wantMACs[primaryMAC] = struct{}{}
+	}
+	for _, am := range aliases {
 		wantMACs[am] = struct{}{}
 	}
-	if len(wantMACs) > 0 {
-		var allDevs []*core.Record
-		if err := s.app.RecordQuery(devCol).All(&allDevs); err != nil {
-			return nil, fmt.Errorf("check merge MAC uniqueness: %w", err)
+	if len(wantMACs) == 0 {
+		return nil
+	}
+	var allDevs []*core.Record
+	if err := s.app.RecordQuery(devCol).All(&allDevs); err != nil {
+		return fmt.Errorf("check merge MAC uniqueness: %w", err)
+	}
+	for _, r := range allDevs {
+		if r.Id == srcID || r.Id == dstID {
+			continue
 		}
-		for _, r := range allDevs {
-			if r.Id == srcRec.Id || r.Id == dstRec.Id {
-				continue
+		if em, mErr := NormalizeMAC(r.GetString("mac")); mErr == nil && em != "" {
+			if _, conflict := wantMACs[em]; conflict {
+				return fmt.Errorf("%w: MAC address %q is already assigned to device %q (%s)", ErrConflict, em, r.GetString("name"), r.Id)
 			}
-			if em, mErr := NormalizeMAC(r.GetString("mac")); mErr == nil && em != "" {
-				if _, conflict := wantMACs[em]; conflict {
-					return nil, fmt.Errorf("%w: MAC address %q is already assigned to device %q (%s)", ErrConflict, em, r.GetString("name"), r.Id)
-				}
-			}
-			for _, ea := range decodeStringArrayField(r, "alias_macs") {
-				if na, mErr := NormalizeMAC(ea); mErr == nil && na != "" {
-					if _, conflict := wantMACs[na]; conflict {
-						return nil, fmt.Errorf("%w: MAC address %q is already assigned as alias to device %q (%s)", ErrConflict, na, r.GetString("name"), r.Id)
-					}
+		}
+		for _, ea := range decodeStringArrayField(r, "alias_macs") {
+			if na, mErr := NormalizeMAC(ea); mErr == nil && na != "" {
+				if _, conflict := wantMACs[na]; conflict {
+					return fmt.Errorf("%w: MAC address %q is already assigned as alias to device %q (%s)", ErrConflict, na, r.GetString("name"), r.Id)
 				}
 			}
 		}
 	}
+	return nil
+}
 
+func (s *Service) mergeSourceDiscoveredIPs(srcRec, dstRec *core.Record) []DiscoveredIP {
 	srcDips := decodeDiscoveredIPsField(srcRec)
 	dstDips := decodeDiscoveredIPsField(dstRec)
 
@@ -195,67 +234,47 @@ func (s *Service) MergeInto(ctx context.Context, actor, ip, sourceID, targetID s
 			}
 		}
 	}
+	return dstDips
+}
 
-	// 事务中先删除源设备以释放 MAC 唯一约束，再保存目标设备。
-	err = s.app.RunInTransaction(func(txApp core.App) error {
-		if err := txApp.Delete(srcRec); err != nil {
-			return fmt.Errorf("delete merged source device: %w", err)
-		}
-
-		if migratedPrimary {
-			dstRec.Set("mac", finalPrimaryMAC)
-			dstRec.Set("mac_randomized", IsRandomizedMAC(finalPrimaryMAC))
-		}
-		dstRec.Set("alias_macs", finalAliases)
-		dstRec.Set("discovered_ips", dstDips)
-		if strings.TrimSpace(dstRec.GetString("hostname")) == "" && strings.TrimSpace(srcRec.GetString("hostname")) != "" {
-			dstRec.Set("hostname", srcRec.GetString("hostname"))
-			dstRec.Set("hostname_source", srcRec.GetString("hostname_source"))
-		}
-		if strings.TrimSpace(dstRec.GetString("vendor")) == "" &&
-			strings.TrimSpace(dstRec.GetString("vendor_source")) != VendorSourceManual &&
-			strings.TrimSpace(srcRec.GetString("vendor")) != "" {
-			dstRec.Set("vendor", srcRec.GetString("vendor"))
-			dstRec.Set("vendor_source", srcRec.GetString("vendor_source"))
-		}
-		if strings.TrimSpace(dstRec.GetString("model")) == "" &&
-			strings.TrimSpace(dstRec.GetString("model_source")) != ModelSourceManual &&
-			strings.TrimSpace(srcRec.GetString("model")) != "" {
-			dstRec.Set("model", srcRec.GetString("model"))
-			dstRec.Set("model_source", srcRec.GetString("model_source"))
-		}
-		if srcFirst := srcRec.GetDateTime("first_seen").Time(); !srcFirst.IsZero() {
-			dstFirst := dstRec.GetDateTime("first_seen").Time()
-			if dstFirst.IsZero() || srcFirst.Before(dstFirst) {
-				dstRec.Set("first_seen", srcFirst)
-			}
-		}
-		if srcLast := srcRec.GetDateTime("last_seen").Time(); !srcLast.IsZero() {
-			advanceLastSeen(dstRec, srcLast)
-		}
-
-		if err := txApp.Save(dstRec); err != nil {
-			return fmt.Errorf("save merge target device: %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+func applyMergedSourceFields(
+	srcRec, dstRec *core.Record,
+	migratedPrimary bool,
+	finalPrimaryMAC string,
+	finalAliases []string,
+	dstDips []DiscoveredIP,
+) {
+	if migratedPrimary {
+		dstRec.Set("mac", finalPrimaryMAC)
+		dstRec.Set("mac_randomized", IsRandomizedMAC(finalPrimaryMAC))
 	}
-
-	dto := recordToDTO(dstRec)
-	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
-		Actor:  actor,
-		Action: ActionDeviceMerge,
-		Target: dstRec.Id,
-		Result: audit.ResultOK,
-		IP:     ip,
-		Detail: map[string]any{
-			"source_id": sourceID,
-			"target_id": targetID,
-		},
-	})
-	return &dto, nil
+	dstRec.Set("alias_macs", finalAliases)
+	dstRec.Set("discovered_ips", dstDips)
+	if strings.TrimSpace(dstRec.GetString("hostname")) == "" && strings.TrimSpace(srcRec.GetString("hostname")) != "" {
+		dstRec.Set("hostname", srcRec.GetString("hostname"))
+		dstRec.Set("hostname_source", srcRec.GetString("hostname_source"))
+	}
+	if strings.TrimSpace(dstRec.GetString("vendor")) == "" &&
+		strings.TrimSpace(dstRec.GetString("vendor_source")) != VendorSourceManual &&
+		strings.TrimSpace(srcRec.GetString("vendor")) != "" {
+		dstRec.Set("vendor", srcRec.GetString("vendor"))
+		dstRec.Set("vendor_source", srcRec.GetString("vendor_source"))
+	}
+	if strings.TrimSpace(dstRec.GetString("model")) == "" &&
+		strings.TrimSpace(dstRec.GetString("model_source")) != ModelSourceManual &&
+		strings.TrimSpace(srcRec.GetString("model")) != "" {
+		dstRec.Set("model", srcRec.GetString("model"))
+		dstRec.Set("model_source", srcRec.GetString("model_source"))
+	}
+	if srcFirst := srcRec.GetDateTime("first_seen").Time(); !srcFirst.IsZero() {
+		dstFirst := dstRec.GetDateTime("first_seen").Time()
+		if dstFirst.IsZero() || srcFirst.Before(dstFirst) {
+			dstRec.Set("first_seen", srcFirst)
+		}
+	}
+	if srcLast := srcRec.GetDateTime("last_seen").Time(); !srcLast.IsZero() {
+		advanceLastSeen(dstRec, srcLast)
+	}
 }
 
 // IgnoreDevice 将待确认设备的 MAC 加入忽略列表并删除该待确认记录。
