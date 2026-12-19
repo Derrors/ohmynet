@@ -36,13 +36,12 @@
 - **最小文件能力与零 setuid/setgid 校验**：构建阶段对 `/usr/local/bin/ohmynet-agent` 授予 `setcap cap_net_bind_service=+ep`，随后立即卸载临时工具 `libcap-setcap`，并强制校验镜像内零 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空）；
 - **exec 形式 `ENTRYPOINT`**：镜像使用 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]` 直接启动 PID 1，确保在 `no-new-privileges:true` 下仍可按需继承 `CAP_NET_BIND_SERVICE`。
 
-可直接拉取 GHCR 已发布的多架构镜像 `ghcr.io/derrors/ohmynet-agent:v0.1.2`（`linux/amd64`、`linux/arm64`），也可按如下命令在本地源码目录构建本地测试镜像（与 GHCR 发布镜像名区分）：
+可直接拉取 GHCR 已发布的多架构镜像 `ghcr.io/derrors/ohmynet-agent:v0.1.2`（`linux/amd64`、`linux/arm64`）。若需在本地源码目录为当前宿主架构构建并加载本地测试镜像（与 GHCR 发布镜像名区分；多架构 `buildx` 仅用于推送到镜像仓库，不会直接加载到本机 Docker daemon），可执行：
 
 ```bash
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  -f Dockerfile.agent \
-  -t ohmynet-agent:local .
+docker build -f Dockerfile.agent -t ohmynet-agent:local .
+# 或使用 buildx 为当前宿主架构显式加载到本地 Docker：
+# docker buildx build --load -f Dockerfile.agent -t ohmynet-agent:local .
 ```
 
 ### 3.2 准备数据目录并启动容器

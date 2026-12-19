@@ -7,20 +7,20 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 ## [Unreleased]
 
 ### Security, RBAC & Reliability
-- **Device discovery & adapter permissions:** Tightened `GET /api/devices/discovery/status` to administrators and redacted `adapter_config.{address,username,account_type}` in read-only viewer device responses.
+- **Device discovery & ONT hardening:** Added an independent default-off PTR lookup toggle (`ptr_enabled`) with address/host exclusions, preserved manual device kinds and tightened SSDP `serviceType` validation, and hardened ONT session-expiry confirmation, rate-limit backoff, and config/polling serialization.
 - **Stream authentication & redaction:** Enforced `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` exclusively on traffic and console log WebSockets (scrubbing and rejecting URL `?ticket=` / `?token=`), while retaining scrubbed one-time tickets for browser SSE tunnel log streams; hardened log/audit secret redaction across Unicode control characters and custom marshalers.
-- **ACME, LAN isolation, ONT, `frp` & self-updates:** Enforced symlink-aware uniqueness and crash-leftover recovery for ACME certificate file exports; tightened `/sub` and ingress `lan_only` direct-LAN peer checks (including container fallback-uplink gateway blocking and UI warnings); hardened ONT session detection, `frpc` failover/supervision, and systemd self-update rollback and signal handling.
+- **ACME, LAN isolation, ONT, `frp` & self-updates:** Enforced symlink-aware uniqueness and crash-leftover recovery for ACME certificate file exports; tightened `/sub` and ingress `lan_only` direct-LAN peer checks (including container fallback-uplink gateway blocking and UI warnings); hardened `frpc` failover/supervision and systemd self-update rollback and signal handling.
 
 ### Reachability, Proxy & Module Boundaries
-- **Declarative manual `frp` publishing:** Moved manual `frp` server, proxy, and visitor edits to a preview/apply/discard/snapshot `Reconciler` flow isolated from Exposure-owned proxies and VPS Agent sync, protecting secrets referenced by applied configs.
+- **Declarative manual `frp` publishing:** Moved manual `frp` server, proxy, and visitor edits to a declarative `Reconciler` workflow (preview/apply, draft discard, and encrypted snapshot rollback) isolated from Exposure-owned proxies and VPS Agent sync, protecting secrets referenced by applied configs.
 - **Managed `mihomo` & boundary enforcement:** Hardened config reload error isolation, noop-apply disk rechecks, and static Go AST guards for collection ownership, `_params` access, and outbound dial confinement.
 
 ### Storage, Traffic & Performance
-- **Traffic retention & accounting:** Added configurable cumulative retention pruning across traffic summary tables and bounded `geoip_cache`, hardened connection eviction and overflow degradation accounting, and unified `Start` timestamp parsing.
-- **Favicon & ingress limiter:** Partitioned backend and browser favicon caches across provider switches with 409 mismatch revalidation, and switched ingress connection-limiter slot eviction to O(1) deterministic FIFO wakeups.
+- **Traffic retention & accounting:** Added configurable cumulative retention pruning across traffic summary tables and internal bounds for `geoip_cache` (30 days / 100k entries), hardened connection eviction and overflow degradation accounting, and unified `Start` timestamp parsing.
+- **Favicon & ingress limiter:** Partitioned backend and browser favicon caches across provider switches with 409 mismatch revalidation, and switched ordinary ingress connection-limiter slot releases and single-evictor wakeups to O(1) FIFO dispatch instead of scanning the wait queue on every close.
 
 ### Web UI & Frontend Engineering
-- **Unified traffic WebSocket & cache safety:** Consolidated traffic workspace live updates over a single shared WebSocket with server-echoed subscription attribution, in-flight cache precedence, and safe placeholder retention across instance, range, and filter changes.
+- **Unified traffic WebSocket & cache safety:** Consolidated traffic workspace live updates over a single shared WebSocket with server-echoed subscription attribution, fresh-WS precedence over stale in-flight HTTP responses, and safe placeholder retention across instance, range, and filter changes.
 - **Console, dialog & formatting UX:** Preserved proxy console tab selections and pre-pause logs, kept dialog drafts and device merge targets intact across background refreshes, restored sub-KB rate precision, unified auth/tunnel API error handling, and fixed UTC timezone offset normalization.
 - **Modularization & quality guards:** Split monolithic frontend API clients and heavy pages, decoupled shared D3 utilities from Recharts with static bundle-graph isolation checks, pruned unused exports and orphaned i18n keys, and added an offline TypeScript reachability guard.
 

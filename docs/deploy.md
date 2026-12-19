@@ -220,6 +220,7 @@ docker compose up -d
 
 ```bash
 # 升级前建议先备份 ./data 目录（停止容器后复制 pb_data 与 traffic.db）
+# 示意：请将 v0.2.0 替换为 GitHub Releases / GHCR 中已发布的目标版本号
 OHMYNET_VERSION=v0.2.0 docker compose pull
 OHMYNET_VERSION=v0.2.0 docker compose up -d
 ```
@@ -265,7 +266,7 @@ sudo ohmynet update status
 # 手动检查最新签名版本并写入 /var/lib/ohmynet/update-status.json
 sudo ohmynet update check
 
-# 应用最新签名版本（或指定 --version / 离线 --from-dir）
+# 应用最新签名版本（或指定 --version / 离线 --from-dir；示意中的 v0.2.0 请替换为已发布的目标版本）
 sudo ohmynet update apply
 sudo ohmynet update apply --version v0.2.0
 sudo ohmynet update apply --from-dir /path/to/release --version v0.2.0

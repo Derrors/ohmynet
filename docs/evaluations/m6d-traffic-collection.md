@@ -24,7 +24,7 @@ ohmynet 的出站流量统计（M2a）与 neko-master 相同，通过订阅 miho
 ### 1.1 方法与前置核验
 
 - **受测 mihomo 版本**：通过只读 `GET /version` 确认为 **`v1.19.34`**（`meta: true`）。核查上游源码 `hub/route/connections.go` 确认该版本原生支持 `/connections?interval=<ms>`（默认 `1000`，无下限拦截，按指定毫秒周期推送快照）。
-- **实验工具**：独立只读工具 `tools/collect-bench/`（评估结项后已归档至本地 Git 标签 `archive/eval-tools`，不再保留于主干；生产 500 ms 采样与采集逻辑位于 `internal/traffic/`），不监听端口；通过方法白名单（仅 `GET`）与路径白名单（仅 `/version`、`/connections`、`/traffic`）硬性禁止任何写操作；凭据仅经环境变量 `MIHOMO_SECRET` 传入，不落盘、不写日志。如需在本地复现，可检出本地归档标签 `archive/eval-tools`，或在公众克隆中直接以 `main` 历史中的同一提交只读检出：`git worktree add --detach /tmp/ohmynet-eval ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2`（或 `git checkout ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2 -- tools/collect-bench`）。
+- **实验工具**：独立只读工具 `tools/collect-bench/`（评估结项后已归档至本地 Git 标签 `archive/eval-tools`，不再保留于主干；生产 500 ms 采样与采集逻辑位于 `internal/traffic/`），不监听端口；通过方法白名单（仅 `GET`）与路径白名单（仅 `/version`、`/connections`、`/traffic`）硬性禁止任何写操作；凭据仅经环境变量 `MIHOMO_SECRET` 传入，不落盘、不写日志。如需在本地复现，可检出本地归档标签 `archive/eval-tools`，或在公众克隆中直接以 `main` 历史中的同一提交创建独立只读工作树：`git worktree add --detach /tmp/ohmynet-eval ac6ecf72f80d08ddcd21c4225cb3306f5e4e0bf2`（使用完毕后执行 `git worktree remove /tmp/ohmynet-eval` 清理）。
 - **采集口径与匿名化**：直接复用生产 `internal/traffic/collector.Collector` 的增量、启动前旧连接基线、计数器回退和驱逐语义，但在进入 collector 前剥离所有域名、IP、进程名和设备字段，原始数据（仅存 `.local/stages/M6d/data/`，不入库）只记录分钟级数值计数和连接寿命分组。
 - **真值与对照归一**：
   - **真值**：`/connections` 快照中的全局 `uploadTotal` / `downloadTotal` 分钟差值，并以 `/traffic` WebSocket 每秒速率积分做交叉核对（三档总差值偏差均 `< 0.01%`）。
