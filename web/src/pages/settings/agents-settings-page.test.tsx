@@ -317,14 +317,64 @@ describe("AgentsSettingsPage", () => {
     fireEvent.change(screen.getByLabelText("SPKI SHA-256 指纹"), {
       target: { value: "sha256:0000expected" },
     });
-    fireEvent.change(screen.getByLabelText("一次性配对码"), {
+    const pairCodeInput = screen.getByLabelText(
+      "一次性配对码",
+    ) as HTMLInputElement;
+    expect(pairCodeInput.type).toBe("password");
+    fireEvent.change(pairCodeInput, {
       target: { value: "PAIR-CODE-1234" },
     });
     fireEvent.click(screen.getByRole("button", { name: "验证指纹并配对" }));
 
-    expect(await screen.findByText(/SPKI 公钥指纹不匹配/)).toBeTruthy();
-    expect(screen.getByText(/sha256:0000expected/)).toBeTruthy();
-    expect(screen.getByText(/sha256:9999observed/)).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/SPKI 公钥指纹不匹配/);
+    expect(alert.textContent).toContain("sha256:0000expected");
+    expect(alert.textContent).toContain("sha256:9999observed");
+    // 敏感配对码不得回显在错误提示或可见文本中
+    expect(alert.textContent).not.toContain("PAIR-CODE-1234");
+    expect(document.body.textContent).not.toContain("PAIR-CODE-1234");
+  });
+
+  it("keeps pair dialog zero-write on cancel and never echoes secret pair code on auth failure", async () => {
+    mockRole("admin");
+    vi.spyOn(agentApi, "list").mockResolvedValue({ items: [] });
+    vi.spyOn(secretsApi, "listSecrets").mockResolvedValue({ items: [] });
+    const pairSpy = vi
+      .spyOn(agentApi, "pair")
+      .mockRejectedValue(new APIError("pair code rejected", 401));
+
+    renderAgentsPage();
+    const pairBtns = await screen.findAllByRole("button", {
+      name: "配对新 Agent",
+    });
+    fireEvent.click(pairBtns[0]);
+
+    fireEvent.change(screen.getByLabelText("名称"), {
+      target: { value: "edge-cancel" },
+    });
+    fireEvent.change(screen.getByLabelText("Agent HTTPS 地址"), {
+      target: { value: "https://203.0.113.11:9443" },
+    });
+    fireEvent.change(screen.getByLabelText("SPKI SHA-256 指纹"), {
+      target: { value: "sha256:1111expected" },
+    });
+    fireEvent.change(screen.getByLabelText("一次性配对码"), {
+      target: { value: "SECRET-PAIR-9999" },
+    });
+
+    // 取消时不发起任何配对写请求
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(pairSpy).not.toHaveBeenCalled();
+
+    // 重新打开并提交后，即使后端报错也不回显敏感配对码
+    fireEvent.click(pairBtns[0]);
+    fireEvent.click(screen.getByRole("button", { name: "验证指纹并配对" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(pairSpy).toHaveBeenCalledTimes(1);
+    expect(alert.textContent).toBeTruthy();
+    expect(alert.textContent).not.toContain("SECRET-PAIR-9999");
+    expect(document.body.textContent).not.toContain("SECRET-PAIR-9999");
   });
 
   it("preserves user-edited dirty frps config fields across background agent list refreshes", async () => {
