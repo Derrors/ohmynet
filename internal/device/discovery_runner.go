@@ -216,38 +216,10 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	}
 
 	now := s.now().UTC()
-	s.discState.mu.Lock()
-	if s.discState.running {
-		s.discState.mu.Unlock()
-		return nil, fmt.Errorf("%w: discovery run already in progress", ErrConflict)
+	runActive, activeRateLimited, needPrune, err := s.acquireDiscoveryTickSlot(st, now, manual)
+	if err != nil {
+		return nil, err
 	}
-	s.discState.running = true
-
-	// 判断本轮是否允许发起主动查询（mDNS / SSDP / PTR）
-	wantActive := st.MDNSEnabled || st.SSDPEnabled || st.PTREnabled
-	runActive := false
-	activeRateLimited := false
-	if wantActive {
-		minGap := activeQueryMinInterval
-		if !manual {
-			cfgGap := time.Duration(st.ActiveIntervalSec) * time.Second
-			if cfgGap > minGap {
-				minGap = cfgGap
-			}
-		}
-		if s.discState.lastActiveQueryAt.IsZero() || now.Sub(s.discState.lastActiveQueryAt) >= minGap {
-			runActive = true
-			s.discState.lastActiveQueryAt = now
-		} else if manual {
-			activeRateLimited = true
-		}
-	}
-	needPrune := s.discState.lastPruneAt.IsZero() || now.Sub(s.discState.lastPruneAt) >= 6*time.Hour
-	if needPrune {
-		s.discState.lastPruneAt = now
-	}
-	s.discState.mu.Unlock()
-
 	defer func() {
 		s.discState.mu.Lock()
 		s.discState.running = false
@@ -255,78 +227,13 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	}()
 
 	start := time.Now()
-	deps := s.getDiscoveryDeps()
-	allObs := make([]ObservationInput, 0, 32)
 	sum := &DiscoveryRunSummary{
 		RunAt:             now.Format(time.RFC3339),
 		ActiveQueried:     runActive,
 		ActiveRateLimited: activeRateLimited,
 	}
-
-	if st.NeighborEnabled && deps.Neighbors != nil {
-		obs, nst, err := deps.Neighbors(ctx, st.Interface, now)
-		sum.NeighborStats = nst
-		if err != nil {
-			sum.SourceErrors = append(sum.SourceErrors, "neighbor: "+err.Error())
-		} else {
-			allObs = append(allObs, obs...)
-		}
-	}
-
-	if runActive && st.MDNSEnabled && deps.MDNS != nil {
-		obs, mst, err := deps.MDNS(ctx, st.Interface, now)
-		sum.MDNSStats = mst
-		if err != nil {
-			sum.SourceErrors = append(sum.SourceErrors, "mdns: "+err.Error())
-		} else {
-			allObs = append(allObs, obs...)
-		}
-	}
-
-	if runActive && st.SSDPEnabled && deps.SSDP != nil {
-		obs, sst, err := deps.SSDP(ctx, st.Interface, now)
-		sum.SSDPStats = sst
-		if err != nil {
-			sum.SourceErrors = append(sum.SourceErrors, "ssdp: "+err.Error())
-		} else {
-			allObs = append(allObs, obs...)
-		}
-	}
-
-	if runActive && st.PTREnabled && deps.PTR != nil {
-		ptrIPs := s.collectPTRCandidateIPs(allObs)
-		if len(ptrIPs) > 0 {
-			obs, pst, err := deps.PTR(ctx, st.Interface, ptrIPs, now)
-			sum.PTRStats = pst
-			if err != nil {
-				sum.SourceErrors = append(sum.SourceErrors, "ptr: "+err.Error())
-			} else {
-				allObs = append(allObs, obs...)
-			}
-		}
-	}
-
-	if st.TrafficEnabled && deps.Traffic != nil {
-		obs, err := deps.Traffic(ctx, defaultTrafficWindow, now)
-		if err != nil {
-			sum.SourceErrors = append(sum.SourceErrors, "traffic: "+err.Error())
-		} else {
-			sum.TrafficRows = len(obs)
-			allObs = append(allObs, obs...)
-		}
-	}
-
-	var gatewayIPs []string
-	if s.netMgr != nil {
-		if eg, egErr := s.netMgr.PhysicalEgressFor(st.Interface); egErr == nil && eg != nil {
-			if eg.GatewayV4.IsValid() {
-				gatewayIPs = append(gatewayIPs, eg.GatewayV4.Unmap().String())
-			}
-			if eg.GatewayV6.IsValid() && !eg.GatewayV6.IsLinkLocalUnicast() {
-				gatewayIPs = append(gatewayIPs, eg.GatewayV6.Unmap().String())
-			}
-		}
-	}
+	allObs := s.collectDiscoveryObservations(ctx, st, now, runActive, sum)
+	gatewayIPs := s.resolveDiscoveryGatewayIPs(st.Interface)
 
 	mergeRes, err := s.ApplyObservations(ctx, allObs, MergeOptions{
 		Now:        now,
@@ -353,6 +260,115 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	sum.ConflictCount = len(mergeRes.Conflicts)
 	sum.UnmatchedTrafficIPCount = len(mergeRes.UnmatchedTrafficIPs)
 
+	s.recordDiscoveryRunStats(sum, runActive)
+	return sum, nil
+}
+
+func (s *Service) acquireDiscoveryTickSlot(st DiscoverySettings, now time.Time, manual bool) (runActive, activeRateLimited, needPrune bool, err error) {
+	s.discState.mu.Lock()
+	defer s.discState.mu.Unlock()
+
+	if s.discState.running {
+		return false, false, false, fmt.Errorf("%w: discovery run already in progress", ErrConflict)
+	}
+	s.discState.running = true
+
+	// 判断本轮是否允许发起主动查询（mDNS / SSDP / PTR）
+	wantActive := st.MDNSEnabled || st.SSDPEnabled || st.PTREnabled
+	if wantActive {
+		minGap := activeQueryMinInterval
+		if !manual {
+			cfgGap := time.Duration(st.ActiveIntervalSec) * time.Second
+			if cfgGap > minGap {
+				minGap = cfgGap
+			}
+		}
+		if s.discState.lastActiveQueryAt.IsZero() || now.Sub(s.discState.lastActiveQueryAt) >= minGap {
+			runActive = true
+			s.discState.lastActiveQueryAt = now
+		} else if manual {
+			activeRateLimited = true
+		}
+	}
+	needPrune = s.discState.lastPruneAt.IsZero() || now.Sub(s.discState.lastPruneAt) >= 6*time.Hour
+	if needPrune {
+		s.discState.lastPruneAt = now
+	}
+	return runActive, activeRateLimited, needPrune, nil
+}
+
+func (s *Service) collectDiscoveryObservations(ctx context.Context, st DiscoverySettings, now time.Time, runActive bool, sum *DiscoveryRunSummary) []ObservationInput {
+	deps := s.getDiscoveryDeps()
+	allObs := make([]ObservationInput, 0, 32)
+
+	if st.NeighborEnabled && deps.Neighbors != nil {
+		obs, nst, err := deps.Neighbors(ctx, st.Interface, now)
+		sum.NeighborStats = nst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "neighbor: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+	if runActive && st.MDNSEnabled && deps.MDNS != nil {
+		obs, mst, err := deps.MDNS(ctx, st.Interface, now)
+		sum.MDNSStats = mst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "mdns: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+	if runActive && st.SSDPEnabled && deps.SSDP != nil {
+		obs, sst, err := deps.SSDP(ctx, st.Interface, now)
+		sum.SSDPStats = sst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "ssdp: "+err.Error())
+		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+	if runActive && st.PTREnabled && deps.PTR != nil {
+		ptrIPs := s.collectPTRCandidateIPs(allObs)
+		if len(ptrIPs) > 0 {
+			obs, pst, err := deps.PTR(ctx, st.Interface, ptrIPs, now)
+			sum.PTRStats = pst
+			if err != nil {
+				sum.SourceErrors = append(sum.SourceErrors, "ptr: "+err.Error())
+			} else {
+				allObs = append(allObs, obs...)
+			}
+		}
+	}
+	if st.TrafficEnabled && deps.Traffic != nil {
+		obs, err := deps.Traffic(ctx, defaultTrafficWindow, now)
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "traffic: "+err.Error())
+		} else {
+			sum.TrafficRows = len(obs)
+			allObs = append(allObs, obs...)
+		}
+	}
+	return allObs
+}
+
+func (s *Service) resolveDiscoveryGatewayIPs(iface string) []string {
+	var gatewayIPs []string
+	if s.netMgr == nil {
+		return nil
+	}
+	if eg, egErr := s.netMgr.PhysicalEgressFor(iface); egErr == nil && eg != nil {
+		if eg.GatewayV4.IsValid() {
+			gatewayIPs = append(gatewayIPs, eg.GatewayV4.Unmap().String())
+		}
+		if eg.GatewayV6.IsValid() && !eg.GatewayV6.IsLinkLocalUnicast() {
+			gatewayIPs = append(gatewayIPs, eg.GatewayV6.Unmap().String())
+		}
+	}
+	return gatewayIPs
+}
+
+func (s *Service) recordDiscoveryRunStats(sum *DiscoveryRunSummary, runActive bool) {
 	s.discState.mu.Lock()
 	copySum := *sum
 	s.discState.lastRun = &copySum
@@ -379,8 +395,6 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		"conflicts", sum.ConflictCount,
 		"errors", len(sum.SourceErrors),
 	)
-
-	return sum, nil
 }
 
 // collectPTRCandidateIPs 从当前轮已采集观测中筛出需要 PTR 反查的非链路本地 IP，

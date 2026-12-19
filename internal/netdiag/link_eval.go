@@ -254,59 +254,24 @@ type evalPathEntry struct {
 	frpStatus *FrpServerStatus
 }
 
+type evalPartition struct {
+	directAll       []evalPathEntry
+	cnDirect        []evalPathEntry
+	intlDirect      []evalPathEntry
+	vpsDirect       []evalPathEntry
+	otherDirect     []evalPathEntry
+	dnsDirect       []evalPathEntry
+	ipLiteralDirect []evalPathEntry
+	proxyAll        []evalPathEntry
+	nonVPSProxy     []evalPathEntry
+	downVPS         []evalPathEntry
+	baselineOK      bool
+}
+
 // EvaluateDiagnosis 按固定优先级规则顺序（① → ② → ④ → ⑤ → ③ → ⑥）生成可解释的综合定位结论。
 func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
-	var (
-		directAll       []evalPathEntry
-		cnDirect        []evalPathEntry
-		intlDirect      []evalPathEntry
-		vpsDirect       []evalPathEntry
-		otherDirect     []evalPathEntry
-		dnsDirect       []evalPathEntry
-		ipLiteralDirect []evalPathEntry
-		proxyAll        []evalPathEntry
-		nonVPSProxy     []evalPathEntry
-	)
-
-	isEvaluated := func(st string) bool {
-		return st != "" && st != LinkPathStateUnknown && st != LinkPathStateUnconfigured
-	}
-
-	for _, ts := range targets {
-		if !ts.Target.Enabled {
-			continue
-		}
-		if ts.Direct != nil && isEvaluated(ts.Direct.State) {
-			entry := evalPathEntry{target: ts.Target, state: ts.Direct.State, frpStatus: ts.FRPStatus}
-			directAll = append(directAll, entry)
-			switch ts.Target.Region {
-			case linkprobe.RegionCN:
-				cnDirect = append(cnDirect, entry)
-			case linkprobe.RegionIntl:
-				intlDirect = append(intlDirect, entry)
-			case linkprobe.RegionVPS:
-				vpsDirect = append(vpsDirect, entry)
-			default:
-				otherDirect = append(otherDirect, entry)
-			}
-			if ts.Target.Kind == linkprobe.KindDNS {
-				dnsDirect = append(dnsDirect, entry)
-			}
-			if (ts.Target.Kind == linkprobe.KindTCP || ts.Target.Kind == linkprobe.KindHTTPS) &&
-				isTargetAddressIPLiteral(ts.Target.Kind, ts.Target.Address) {
-				ipLiteralDirect = append(ipLiteralDirect, entry)
-			}
-		}
-		if ts.Proxy != nil && isEvaluated(ts.Proxy.State) {
-			entry := evalPathEntry{target: ts.Target, state: ts.Proxy.State, frpStatus: ts.FRPStatus}
-			proxyAll = append(proxyAll, entry)
-			if ts.Target.Region != linkprobe.RegionVPS {
-				nonVPSProxy = append(nonVPSProxy, entry)
-			}
-		}
-	}
-
-	if len(directAll) == 0 && len(proxyAll) == 0 {
+	p := partitionDiagnosisTargets(targets)
+	if len(p.directAll) == 0 && len(p.proxyAll) == 0 {
 		return LinkDiagnosis{
 			Code:     DiagNoData,
 			Rule:     0,
@@ -316,154 +281,238 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 		}
 	}
 
+	if d, ok := evalRuleLocalEgressDown(p); ok {
+		return d
+	}
+	if d, ok := evalRuleDNSFailure(p); ok {
+		return d
+	}
+	if d, ok := evalRuleVPSFailure(p); ok {
+		return d
+	}
+	if d, ok := evalRuleProxyError(p); ok {
+		return d
+	}
+	if d, ok := evalRuleIntlDirectRestricted(p); ok {
+		return d
+	}
+	if d, ok := evalRulePartialFailure(targets); ok {
+		return d
+	}
+
+	return LinkDiagnosis{
+		Code:     DiagHealthy,
+		Rule:     0,
+		Alert:    false,
+		Summary:  "All configured targets are healthy",
+		Evidence: []string{},
+	}
+}
+
+func partitionDiagnosisTargets(targets []LinkTargetStatus) evalPartition {
+	var p evalPartition
+	isEvaluated := func(st string) bool {
+		return st != "" && st != LinkPathStateUnknown && st != LinkPathStateUnconfigured
+	}
+	for _, ts := range targets {
+		if !ts.Target.Enabled {
+			continue
+		}
+		if ts.Direct != nil && isEvaluated(ts.Direct.State) {
+			entry := evalPathEntry{target: ts.Target, state: ts.Direct.State, frpStatus: ts.FRPStatus}
+			p.directAll = append(p.directAll, entry)
+			switch ts.Target.Region {
+			case linkprobe.RegionCN:
+				p.cnDirect = append(p.cnDirect, entry)
+			case linkprobe.RegionIntl:
+				p.intlDirect = append(p.intlDirect, entry)
+			case linkprobe.RegionVPS:
+				p.vpsDirect = append(p.vpsDirect, entry)
+			default:
+				p.otherDirect = append(p.otherDirect, entry)
+			}
+			if ts.Target.Kind == linkprobe.KindDNS {
+				p.dnsDirect = append(p.dnsDirect, entry)
+			}
+			if (ts.Target.Kind == linkprobe.KindTCP || ts.Target.Kind == linkprobe.KindHTTPS) &&
+				isTargetAddressIPLiteral(ts.Target.Kind, ts.Target.Address) {
+				p.ipLiteralDirect = append(p.ipLiteralDirect, entry)
+			}
+		}
+		if ts.Proxy != nil && isEvaluated(ts.Proxy.State) {
+			entry := evalPathEntry{target: ts.Target, state: ts.Proxy.State, frpStatus: ts.FRPStatus}
+			p.proxyAll = append(p.proxyAll, entry)
+			if ts.Target.Region != linkprobe.RegionVPS {
+				p.nonVPSProxy = append(p.nonVPSProxy, entry)
+			}
+		}
+	}
+
 	// 基准正常：所有 cn direct 都不是 down；若未配置 cn 目标，退而要求至少一个 direct 不是 down。
-	baselineOK := false
-	if len(cnDirect) > 0 {
-		baselineOK = true
-		for _, e := range cnDirect {
+	if len(p.cnDirect) > 0 {
+		p.baselineOK = true
+		for _, e := range p.cnDirect {
 			if e.state == LinkPathStateDown {
-				baselineOK = false
+				p.baselineOK = false
 				break
 			}
 		}
-	} else if len(directAll) > 0 {
-		for _, e := range directAll {
+	} else if len(p.directAll) > 0 {
+		for _, e := range p.directAll {
 			if e.state != LinkPathStateDown {
-				baselineOK = true
+				p.baselineOK = true
 				break
 			}
 		}
 	}
 
-	var downVPS []evalPathEntry
-	for _, e := range vpsDirect {
+	for _, e := range p.vpsDirect {
 		if e.state == LinkPathStateDown {
-			downVPS = append(downVPS, e)
+			p.downVPS = append(p.downVPS, e)
 		}
 	}
-	anyVPSDown := len(downVPS) > 0
+	return p
+}
 
-	// 规则 ①：所有 direct 目标 down（按字面含 intl）-> 本机出口中断
-	if len(directAll) > 0 && allMatchState(directAll, LinkPathStateDown) {
-		ev := make([]string, 0, len(directAll))
-		for _, e := range directAll {
-			ev = append(ev, fmt.Sprintf("%s (direct): down", e.target.Name))
-		}
-		return LinkDiagnosis{
-			Code:     DiagLocalEgressDown,
-			Rule:     1,
-			Alert:    true,
-			Summary:  "Local egress appears down (all direct targets failed)",
-			Evidence: ev,
+// evalRuleLocalEgressDown 对应规则 ①：所有 direct 目标 down（按字面含 intl）-> 本机出口中断。
+func evalRuleLocalEgressDown(p evalPartition) (LinkDiagnosis, bool) {
+	if len(p.directAll) == 0 || !allMatchState(p.directAll, LinkPathStateDown) {
+		return LinkDiagnosis{}, false
+	}
+	ev := make([]string, 0, len(p.directAll))
+	for _, e := range p.directAll {
+		ev = append(ev, fmt.Sprintf("%s (direct): down", e.target.Name))
+	}
+	return LinkDiagnosis{
+		Code:     DiagLocalEgressDown,
+		Rule:     1,
+		Alert:    true,
+		Summary:  "Local egress appears down (all direct targets failed)",
+		Evidence: ev,
+	}, true
+}
+
+// evalRuleDNSFailure 对应规则 ②：direct DNS 全部失败，但 direct TCP/HTTPS 到 IP 字面量的目标正常 -> DNS 故障。
+func evalRuleDNSFailure(p evalPartition) (LinkDiagnosis, bool) {
+	if len(p.dnsDirect) == 0 || !allMatchState(p.dnsDirect, LinkPathStateDown) ||
+		len(p.ipLiteralDirect) == 0 || !anyMatchState(p.ipLiteralDirect, LinkPathStateOK) {
+		return LinkDiagnosis{}, false
+	}
+	ev := make([]string, 0, len(p.dnsDirect)+len(p.ipLiteralDirect))
+	for _, e := range p.dnsDirect {
+		ev = append(ev, fmt.Sprintf("%s (dns/direct): down", e.target.Name))
+	}
+	for _, e := range p.ipLiteralDirect {
+		if e.state == LinkPathStateOK {
+			ev = append(ev, fmt.Sprintf("%s (%s/direct IP): ok", e.target.Name, e.target.Kind))
 		}
 	}
+	return LinkDiagnosis{
+		Code:     DiagDNSFailure,
+		Rule:     2,
+		Alert:    true,
+		Summary:  "DNS resolution failure (all direct DNS probes down while direct IP probes succeed)",
+		Evidence: ev,
+	}, true
+}
 
-	// 规则 ②：direct DNS 全部失败，但 direct TCP/HTTPS 到 IP 字面量的目标正常 -> DNS 故障
-	if len(dnsDirect) > 0 && allMatchState(dnsDirect, LinkPathStateDown) && len(ipLiteralDirect) > 0 && anyMatchState(ipLiteralDirect, LinkPathStateOK) {
-		ev := make([]string, 0, len(dnsDirect)+len(ipLiteralDirect))
-		for _, e := range dnsDirect {
-			ev = append(ev, fmt.Sprintf("%s (dns/direct): down", e.target.Name))
-		}
-		for _, e := range ipLiteralDirect {
-			if e.state == LinkPathStateOK {
-				ev = append(ev, fmt.Sprintf("%s (%s/direct IP): ok", e.target.Name, e.target.Kind))
-			}
-		}
-		return LinkDiagnosis{
-			Code:     DiagDNSFailure,
-			Rule:     2,
-			Alert:    true,
-			Summary:  "DNS resolution failure (all direct DNS probes down while direct IP probes succeed)",
-			Evidence: ev,
-		}
+// evalRuleVPSFailure 对应规则 ④（优先级高于 ⑤/③）：存在 vps 目标 direct 为 down + 基准正常 + 非 vps proxy 若有配置则至少一个未失败。
+func evalRuleVPSFailure(p evalPartition) (LinkDiagnosis, bool) {
+	if len(p.downVPS) == 0 || !p.baselineOK {
+		return LinkDiagnosis{}, false
 	}
-
-	// 规则 ④（优先级高于 ⑤/③）：存在 vps 目标 direct 为 down + 基准正常 + 非 vps proxy 若有配置则至少一个未失败（intl direct 不参与）
-	if anyVPSDown && baselineOK {
-		nonVPSProxyOK := true
-		if len(nonVPSProxy) > 0 {
-			nonVPSProxyOK = false
-			for _, e := range nonVPSProxy {
-				if e.state != LinkPathStateDown && e.state != LinkPathStateProxyError {
-					nonVPSProxyOK = true
-					break
-				}
-			}
-		}
-		if nonVPSProxyOK {
-			ev := make([]string, 0, len(downVPS)+2)
-			var affectedFRP []FrpServerStatus
-			seenFRP := make(map[string]bool)
-			for _, e := range downVPS {
-				ev = append(ev, fmt.Sprintf("%s (vps/direct): down", e.target.Name))
-				if e.frpStatus != nil && !seenFRP[e.frpStatus.ID] {
-					seenFRP[e.frpStatus.ID] = true
-					affectedFRP = append(affectedFRP, *e.frpStatus)
-					ev = append(ev, fmt.Sprintf("frpc %s: %s", e.frpStatus.Name, e.frpStatus.State))
-				}
-			}
-			ev = append(ev, "baseline direct targets healthy")
-			return LinkDiagnosis{
-				Code:        DiagVPSFailure,
-				Rule:        4,
-				Alert:       true,
-				Summary:     "Path to VPS or VPS itself is unreachable",
-				Evidence:    ev,
-				AffectedFRP: affectedFRP,
+	nonVPSProxyOK := true
+	if len(p.nonVPSProxy) > 0 {
+		nonVPSProxyOK = false
+		for _, e := range p.nonVPSProxy {
+			if e.state != LinkPathStateDown && e.state != LinkPathStateProxyError {
+				nonVPSProxyOK = true
+				break
 			}
 		}
 	}
-
-	// 规则 ⑤：所有启用了 proxy 路径的目标 proxy 都失败（含 proxy_error）+ 基准正常 -> 代理（mihomo）异常
-	if len(proxyAll) > 0 && baselineOK && allProxyFailed(proxyAll) {
-		ev := make([]string, 0, len(proxyAll)+1)
-		for _, e := range proxyAll {
-			ev = append(ev, fmt.Sprintf("%s (proxy): %s", e.target.Name, e.state))
-		}
-		ev = append(ev, "baseline direct targets healthy")
-		return LinkDiagnosis{
-			Code:     DiagProxyError,
-			Rule:     5,
-			Alert:    true,
-			Summary:  "Local proxy (mihomo) appears abnormal (all proxy paths failed while baseline direct is healthy)",
-			Evidence: ev,
+	if !nonVPSProxyOK {
+		return LinkDiagnosis{}, false
+	}
+	ev := make([]string, 0, len(p.downVPS)+2)
+	var affectedFRP []FrpServerStatus
+	seenFRP := make(map[string]bool)
+	for _, e := range p.downVPS {
+		ev = append(ev, fmt.Sprintf("%s (vps/direct): down", e.target.Name))
+		if e.frpStatus != nil && !seenFRP[e.frpStatus.ID] {
+			seenFRP[e.frpStatus.ID] = true
+			affectedFRP = append(affectedFRP, *e.frpStatus)
+			ev = append(ev, fmt.Sprintf("frpc %s: %s", e.frpStatus.Name, e.frpStatus.State))
 		}
 	}
+	ev = append(ev, "baseline direct targets healthy")
+	return LinkDiagnosis{
+		Code:        DiagVPSFailure,
+		Rule:        4,
+		Alert:       true,
+		Summary:     "Path to VPS or VPS itself is unreachable",
+		Evidence:    ev,
+		AffectedFRP: affectedFRP,
+	}, true
+}
 
-	// 规则 ③（优先级低于 ④/⑤，且显式要求 !anyVPSDown；无任何 proxy 路径参与评估时若其余条件满足同样命中 ③）：
-	// 国内目标正常、无 vps/other/proxy 异常、国外 direct 失败，且（全部 proxy 正常 或 未配置代理/无 proxy 路径参与评估）-> 正常（国外直连受限），不告警。
-	if !anyVPSDown &&
-		len(cnDirect) > 0 && allMatchState(cnDirect, LinkPathStateOK) &&
-		allMatchState(vpsDirect, LinkPathStateOK) &&
-		allMatchState(otherDirect, LinkPathStateOK) &&
-		(len(proxyAll) == 0 || allMatchState(proxyAll, LinkPathStateOK)) &&
-		anyAbnormal(intlDirect) {
-		ev := make([]string, 0, len(intlDirect)+2)
-		for _, e := range intlDirect {
-			if e.state != LinkPathStateOK {
-				ev = append(ev, fmt.Sprintf("%s (intl/direct): %s", e.target.Name, e.state))
-			}
-		}
-		ev = append(ev, fmt.Sprintf("cn direct: %d/%d ok", len(cnDirect), len(cnDirect)))
-		proxyUncompared := len(proxyAll) == 0
-		summary := "Normal (international direct restricted; domestic direct and proxy paths are healthy)"
-		if proxyUncompared {
-			summary = "Normal (international direct restricted; proxy not configured, unable to compare / 未配置代理，无法对比)"
-			ev = append(ev, "proxy: not configured, unable to compare (未配置代理，无法对比)")
-		} else {
-			ev = append(ev, fmt.Sprintf("proxy paths: %d/%d ok", len(proxyAll), len(proxyAll)))
-		}
-		return LinkDiagnosis{
-			Code:            DiagIntlDirectRestricted,
-			Rule:            3,
-			Alert:           false,
-			ProxyUncompared: proxyUncompared,
-			Summary:         summary,
-			Evidence:        ev,
+// evalRuleProxyError 对应规则 ⑤：所有启用了 proxy 路径的目标 proxy 都失败（含 proxy_error）+ 基准正常 -> 代理（mihomo）异常。
+func evalRuleProxyError(p evalPartition) (LinkDiagnosis, bool) {
+	if len(p.proxyAll) == 0 || !p.baselineOK || !allProxyFailed(p.proxyAll) {
+		return LinkDiagnosis{}, false
+	}
+	ev := make([]string, 0, len(p.proxyAll)+1)
+	for _, e := range p.proxyAll {
+		ev = append(ev, fmt.Sprintf("%s (proxy): %s", e.target.Name, e.state))
+	}
+	ev = append(ev, "baseline direct targets healthy")
+	return LinkDiagnosis{
+		Code:     DiagProxyError,
+		Rule:     5,
+		Alert:    true,
+		Summary:  "Local proxy (mihomo) appears abnormal (all proxy paths failed while baseline direct is healthy)",
+		Evidence: ev,
+	}, true
+}
+
+// evalRuleIntlDirectRestricted 对应规则 ③（优先级低于 ④/⑤，显式要求 !anyVPSDown）：
+// 国内目标正常、无 vps/other/proxy 异常、国外 direct 失败，且（全部 proxy 正常 或 未配置代理）-> 正常（国外直连受限），不告警。
+func evalRuleIntlDirectRestricted(p evalPartition) (LinkDiagnosis, bool) {
+	if len(p.downVPS) > 0 ||
+		len(p.cnDirect) == 0 || !allMatchState(p.cnDirect, LinkPathStateOK) ||
+		!allMatchState(p.vpsDirect, LinkPathStateOK) ||
+		!allMatchState(p.otherDirect, LinkPathStateOK) ||
+		(len(p.proxyAll) > 0 && !allMatchState(p.proxyAll, LinkPathStateOK)) ||
+		!anyAbnormal(p.intlDirect) {
+		return LinkDiagnosis{}, false
+	}
+	ev := make([]string, 0, len(p.intlDirect)+2)
+	for _, e := range p.intlDirect {
+		if e.state != LinkPathStateOK {
+			ev = append(ev, fmt.Sprintf("%s (intl/direct): %s", e.target.Name, e.state))
 		}
 	}
+	ev = append(ev, fmt.Sprintf("cn direct: %d/%d ok", len(p.cnDirect), len(p.cnDirect)))
+	proxyUncompared := len(p.proxyAll) == 0
+	summary := "Normal (international direct restricted; domestic direct and proxy paths are healthy)"
+	if proxyUncompared {
+		summary = "Normal (international direct restricted; proxy not configured, unable to compare / 未配置代理，无法对比)"
+		ev = append(ev, "proxy: not configured, unable to compare (未配置代理，无法对比)")
+	} else {
+		ev = append(ev, fmt.Sprintf("proxy paths: %d/%d ok", len(p.proxyAll), len(p.proxyAll)))
+	}
+	return LinkDiagnosis{
+		Code:            DiagIntlDirectRestricted,
+		Rule:            3,
+		Alert:           false,
+		ProxyUncompared: proxyUncompared,
+		Summary:         summary,
+		Evidence:        ev,
+	}, true
+}
 
-	// 规则 ⑥：其他存在异常目标的情况，列出各个异常目标。
+// evalRulePartialFailure 对应规则 ⑥：其他存在异常目标的情况，列出各个异常目标。
+func evalRulePartialFailure(targets []LinkTargetStatus) (LinkDiagnosis, bool) {
 	var abnormal []string
 	for _, ts := range targets {
 		if !ts.Target.Enabled {
@@ -476,23 +525,16 @@ func EvaluateDiagnosis(targets []LinkTargetStatus) LinkDiagnosis {
 			abnormal = append(abnormal, fmt.Sprintf("%s (proxy): %s", ts.Target.Name, ts.Proxy.State))
 		}
 	}
-	if len(abnormal) > 0 {
-		return LinkDiagnosis{
-			Code:     DiagPartialFailure,
-			Rule:     6,
-			Alert:    true,
-			Summary:  "Partial link degradation or outage detected",
-			Evidence: abnormal,
-		}
+	if len(abnormal) == 0 {
+		return LinkDiagnosis{}, false
 	}
-
 	return LinkDiagnosis{
-		Code:     DiagHealthy,
-		Rule:     0,
-		Alert:    false,
-		Summary:  "All configured targets are healthy",
-		Evidence: []string{},
-	}
+		Code:     DiagPartialFailure,
+		Rule:     6,
+		Alert:    true,
+		Summary:  "Partial link degradation or outage detected",
+		Evidence: abnormal,
+	}, true
 }
 
 func isTargetAddressIPLiteral(kind, addr string) bool {

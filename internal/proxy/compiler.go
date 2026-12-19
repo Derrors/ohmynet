@@ -3,16 +3,12 @@
 package proxy
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // ManagedTopLevelKeys 定义代理配置接管的 5 个顶层键及固定渲染顺序。
@@ -146,101 +142,6 @@ type CompileOutput struct {
 	Warnings []CompileWarning
 }
 
-// ValidateRawOptionsNoSecrets 校验 passthrough_http 的 raw_options 不得包含顶层 url、任何 header 或任何敏感键。
-// 允许 health-check.url 作为测速探测地址，前提是不得包含 userinfo 或 query 凭据参数。
-func ValidateRawOptionsNoSecrets(raw map[string]any) error {
-	return scanMapForSensitiveKeys(raw, "raw_options", 0)
-}
-
-func scanMapForSensitiveKeys(v any, path string, depth int) error {
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			kl := NormalizeMihomoKey(k)
-			if kl == "header" || kl == "headers" || SensitiveRedactKeys[kl] {
-				return fmt.Errorf("%w: %s contains forbidden sensitive key %q (store in secret store instead)", ErrForbiddenField, path, k)
-			}
-			if kl == "url" {
-				// 顶层 url 必须存进 url_secret；仅放行 health-check.url 且不含 userinfo/query 的纯探测地址。
-				if depth == 1 && strings.HasSuffix(NormalizeMihomoKey(path), ".health-check") {
-					s, ok := val.(string)
-					if ok && isSafeHealthCheckURL(s) {
-						continue
-					}
-				}
-				return fmt.Errorf("%w: %s contains forbidden key %q (store URL in secret store instead)", ErrForbiddenField, path, k)
-			}
-			if err := scanMapForSensitiveKeys(val, path+"."+k, depth+1); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for i, item := range x {
-			if err := scanMapForSensitiveKeys(item, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func isSafeHealthCheckURL(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return true
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	return u.User == nil && u.RawQuery == ""
-}
-
-// ValidateProviderOverride 校验 subscription / local_file 的 override 字段是否在白名单内。
-func ValidateProviderOverride(override map[string]any) error {
-	for k := range override {
-		kl := NormalizeMihomoKey(k)
-		if ForbiddenProviderOverrideKeys[kl] {
-			return fmt.Errorf("%w: override key %q is forbidden on managed proxy sources", ErrForbiddenField, k)
-		}
-		if !AllowedProviderOverrideKeys[kl] {
-			return fmt.Errorf("%w: override key %q is not in whitelist", ErrForbiddenField, k)
-		}
-	}
-	return nil
-}
-
-// ValidateGroupOptions 校验策略组 options 中不含被禁字段 interface-name / routing-mark。
-func ValidateGroupOptions(opts map[string]any) error {
-	return scanGroupOptionsForForbidden(opts, "")
-}
-
-func scanGroupOptionsForForbidden(v any, prefix string) error {
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			kl := NormalizeMihomoKey(k)
-			if ForbiddenGroupOptionKeys[kl] {
-				return fmt.Errorf("%w: group option %q is forbidden and must be removed", ErrForbiddenField, k)
-			}
-			if err := scanGroupOptionsForForbidden(val, prefix+"."+k); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if err := scanGroupOptionsForForbidden(item, prefix); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // FormatManagedDirectRuleLine 按 managed/editor.go 逐字节一致的格式渲染单条托管 rule_direct 行。
 // 输出不含前导缩进，格式为：
 //   - `- DOMAIN,<value>,DIRECT # ohmynet:managed`（ownedBy 为空）
@@ -254,22 +155,40 @@ func FormatManagedDirectRuleLine(value, ownedBy string) string {
 	return fmt.Sprintf("- DOMAIN,%s,DIRECT %s", val, marker)
 }
 
-// Compile 是纯函数代理配置编译器：相同输入保证逐字节完全相同的输出。
-func Compile(in CompileInput) (*CompileOutput, error) {
-	now := in.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+type sortedCompileInputs struct {
+	sources       []CompileSourceInput
+	manualNodes   []CompileManualNodeInput
+	groups        []CompileGroupInput
+	ruleProviders []CompileRuleProviderInput
+	rules         []CompileRuleInput
+}
 
-	out := &CompileOutput{
-		Sections:           make(map[string]string, len(ManagedTopLevelKeys)),
-		SectionPresent:     make(map[string]bool, len(ManagedTopLevelKeys)),
-		ProviderFiles:      make(map[string]*CompiledProviderFile),
-		ProviderNodeCounts: make(map[string]int),
-		SourceNodes:        make(map[string][]ProxyNode),
-	}
+type compileNamespaceIndex struct {
+	namespace            map[string]string
+	groupNames           map[string]bool
+	manualNodeNames      map[string]bool
+	activeSourceNames    map[string]bool
+	sourceKinds          map[string]string
+	allProviderNodeNames map[string]bool
+}
 
-	// 按固定顺序拷贝输入切片（order ASC, name/id ASC），确保纯函数确定性。
+func (idx *compileNamespaceIndex) claimName(name, kind string) error {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return fmt.Errorf("%w: %s name cannot be empty", ErrCompileFailed, kind)
+	}
+	if BuiltinPolicies[n] {
+		return fmt.Errorf("%w: %s name %q conflicts with built-in policy", ErrCompileFailed, kind, n)
+	}
+	if prev, exists := idx.namespace[n]; exists {
+		return fmt.Errorf("%w: duplicate name %q across %s and %s", ErrCompileFailed, n, prev, kind)
+	}
+	idx.namespace[n] = kind
+	return nil
+}
+
+// sortCompileInputs 按固定顺序（order ASC, name/raw ASC, id ASC）拷贝编译输入，保证纯函数确定性。
+func sortCompileInputs(in CompileInput) sortedCompileInputs {
 	sources := append([]CompileSourceInput(nil), in.Sources...)
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Order != sources[j].Order {
@@ -325,38 +244,39 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		return rules[i].ID < rules[j].ID
 	})
 
-	// 1. 共享命名空间唯一性校验：组名、启用手动节点名、启用来源名不得重名。
-	namespace := make(map[string]string) // name -> kind
-	claimName := func(name, kind string) error {
-		n := strings.TrimSpace(name)
-		if n == "" {
-			return fmt.Errorf("%w: %s name cannot be empty", ErrCompileFailed, kind)
-		}
-		if BuiltinPolicies[n] {
-			return fmt.Errorf("%w: %s name %q conflicts with built-in policy", ErrCompileFailed, kind, n)
-		}
-		if prev, exists := namespace[n]; exists {
-			return fmt.Errorf("%w: duplicate name %q across %s and %s", ErrCompileFailed, n, prev, kind)
-		}
-		namespace[n] = kind
-		return nil
+	return sortedCompileInputs{
+		sources:       sources,
+		manualNodes:   manualNodes,
+		groups:        groups,
+		ruleProviders: ruleProviders,
+		rules:         rules,
+	}
+}
+
+// indexGroupsAndManualNodes 校验策略组与启用手动节点的命名空间唯一性、类型及合法选项。
+func indexGroupsAndManualNodes(groups []CompileGroupInput, manualNodes []CompileManualNodeInput) (*compileNamespaceIndex, []ProxyNode, error) {
+	idx := &compileNamespaceIndex{
+		namespace:            make(map[string]string),
+		groupNames:           make(map[string]bool, len(groups)),
+		manualNodeNames:      make(map[string]bool, len(manualNodes)),
+		activeSourceNames:    make(map[string]bool),
+		sourceKinds:          make(map[string]string),
+		allProviderNodeNames: make(map[string]bool),
 	}
 
-	groupNames := make(map[string]bool, len(groups))
 	for _, g := range groups {
-		if err := claimName(g.Name, "proxy_group"); err != nil {
-			return nil, err
+		if err := idx.claimName(g.Name, "proxy_group"); err != nil {
+			return nil, nil, err
 		}
 		if !AllowedGroupTypes[strings.ToLower(strings.TrimSpace(g.Type))] {
-			return nil, fmt.Errorf("%w: unsupported group type %q for group %q", ErrCompileFailed, g.Type, g.Name)
+			return nil, nil, fmt.Errorf("%w: unsupported group type %q for group %q", ErrCompileFailed, g.Type, g.Name)
 		}
 		if err := ValidateGroupOptions(g.Options); err != nil {
-			return nil, fmt.Errorf("%w: group %q: %v", ErrCompileFailed, g.Name, err)
+			return nil, nil, fmt.Errorf("%w: group %q: %v", ErrCompileFailed, g.Name, err)
 		}
-		groupNames[strings.TrimSpace(g.Name)] = true
+		idx.groupNames[strings.TrimSpace(g.Name)] = true
 	}
 
-	manualNodeNames := make(map[string]bool, len(manualNodes))
 	activeManualNodes := make([]ProxyNode, 0, len(manualNodes))
 	for _, mn := range manualNodes {
 		if !mn.Enabled {
@@ -366,155 +286,178 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		if nName == "" && mn.Node != nil {
 			nName = mn.Node.Name()
 		}
-		if err := claimName(nName, "manual_node"); err != nil {
-			return nil, err
+		if err := idx.claimName(nName, "manual_node"); err != nil {
+			return nil, nil, err
 		}
 		if mn.Node == nil {
-			return nil, fmt.Errorf("%w: manual node %q has empty definition", ErrCompileFailed, nName)
+			return nil, nil, fmt.Errorf("%w: manual node %q has empty definition", ErrCompileFailed, nName)
 		}
 		node := mn.Node.Clone()
 		node["name"] = nName
 		typ := node.Type()
 		if !AllowedProxyTypes[typ] {
-			return nil, fmt.Errorf("%w: manual node %q has unsupported type %q", ErrCompileFailed, nName, typ)
+			return nil, nil, fmt.Errorf("%w: manual node %q has unsupported type %q", ErrCompileFailed, nName, typ)
 		}
 		node["type"] = typ
-		manualNodeNames[nName] = true
+		idx.manualNodeNames[nName] = true
 		activeManualNodes = append(activeManualNodes, node)
 	}
+	return idx, activeManualNodes, nil
+}
 
-	// 2. 处理来源并生成 provider 文件与 proxy-providers 映射。
-	activeSourceNames := make(map[string]bool, len(sources))
-	sourceKinds := make(map[string]string, len(sources))
+// compileProxySources 校验并编译所有启用来源，生成托管 provider 文件与 proxy-providers 映射。
+func compileProxySources(
+	sources []CompileSourceInput,
+	placeholderKeywords []string,
+	now time.Time,
+	idx *compileNamespaceIndex,
+	out *CompileOutput,
+) ([]namedMapEntry, error) {
 	compiledProviders := make([]namedMapEntry, 0, len(sources))
-	// 用于检测组内直接引用的节点是否被去重或过滤删掉。
-	allProviderNodeNames := make(map[string]bool)
-
 	for _, src := range sources {
 		if !src.Enabled {
 			continue
 		}
 		sName := strings.TrimSpace(src.Name)
-		if err := claimName(sName, "proxy_source"); err != nil {
+		if err := idx.claimName(sName, "proxy_source"); err != nil {
 			return nil, err
 		}
-		activeSourceNames[sName] = true
-		sourceKinds[sName] = src.Kind
+		idx.activeSourceNames[sName] = true
+		idx.sourceKinds[sName] = src.Kind
 
 		switch src.Kind {
 		case SourceKindSubscription, SourceKindLocalFile:
-			if err := ValidateProviderOverride(src.Override); err != nil {
-				return nil, fmt.Errorf("%w: source %q: %v", ErrCompileFailed, sName, err)
-			}
-			if !src.HasSnapshot {
-				out.Warnings = append(out.Warnings, CompileWarning{
-					Code:    "source_no_snapshot",
-					Message: fmt.Sprintf("source %q has no successful snapshot yet; referencing groups will have fewer nodes", sName),
-					Detail:  map[string]any{"source": sName, "source_id": src.ID},
-				})
-			}
-			// 订阅到期与低流量告警（<5% 或 7 天内到期）。
-			if src.UserInfo != nil {
-				checkUserInfoWarnings(src.Name, src.UserInfo, now, &out.Warnings)
-			}
-
-			procOpts := ProcessOptions{
-				IsSubscription:      src.Kind == SourceKindSubscription,
-				PlaceholderKeywords: in.PlaceholderKeywords,
-				Filter:              src.Filter,
-				ExcludeFilter:       src.ExcludeFilter,
-				RenameRules:         src.RenameRules,
-				NamePrefix:          src.NamePrefix,
-				Deduplicate:         src.Kind == SourceKindSubscription,
-			}
-			procRes, err := ProcessNodes(src.SnapshotNodes, procOpts)
+			entry, err := compileManagedFileSource(src, sName, placeholderKeywords, now, idx, out)
 			if err != nil {
-				return nil, fmt.Errorf("%w: process source %q: %v", ErrCompileFailed, sName, err)
+				return nil, err
 			}
-			for _, w := range procRes.Warnings {
-				out.Warnings = append(out.Warnings, CompileWarning{
-					Code:    "source_node_warning",
-					Message: fmt.Sprintf("source %q: %s", sName, w),
-					Detail:  map[string]any{"source": sName},
-				})
-			}
-
-			out.SourceNodes[sName] = procRes.Nodes
-			nodeNames := make([]string, 0, len(procRes.Nodes))
-			for _, n := range procRes.Nodes {
-				nodeNames = append(nodeNames, n.Name())
-				allProviderNodeNames[n.Name()] = true
-			}
-
-			// 渲染确定性 provider 文件内容（proxies: [...]）
-			provFileBytes, err := renderProviderFileYAML(procRes.Nodes)
-			if err != nil {
-				return nil, fmt.Errorf("%w: render provider file for %q: %v", ErrCompileFailed, sName, err)
-			}
-			sum := sha256.Sum256(provFileBytes)
-			fname := src.ID + ".yaml"
-			relPath := "./" + ManagedProvidersDirName + "/" + fname
-			out.ProviderFiles[fname] = &CompiledProviderFile{
-				SourceID:   src.ID,
-				SourceName: sName,
-				Filename:   fname,
-				RelPath:    relPath,
-				Content:    provFileBytes,
-				SHA256:     hex.EncodeToString(sum[:]),
-				NodeCount:  len(procRes.Nodes),
-				NodeNames:  nodeNames,
-			}
-			out.ProviderNodeCounts[sName] = len(procRes.Nodes)
-
-			provMap := map[string]any{
-				"type": "file",
-				"path": relPath,
-			}
-			if len(src.HealthCheck) > 0 {
-				provMap["health-check"] = deepCopyValue(src.HealthCheck)
-			}
-			if len(src.Override) > 0 {
-				provMap["override"] = deepCopyValue(src.Override)
-			}
-			compiledProviders = append(compiledProviders, namedMapEntry{Name: sName, Value: provMap})
-
+			compiledProviders = append(compiledProviders, entry)
 		case SourceKindPassthroughHTTP:
-			// passthrough_http 仅使用 raw_options（校验不含敏感键）+ 密钥库还原的 url/header。
-			if err := ValidateRawOptionsNoSecrets(src.RawOptions); err != nil {
-				return nil, fmt.Errorf("%w: source %q: %v", ErrCompileFailed, sName, err)
+			entry, err := compilePassthroughHTTPSource(src, sName)
+			if err != nil {
+				return nil, err
 			}
-			provMap := map[string]any{}
-			if m, ok := deepCopyValue(src.RawOptions).(map[string]any); ok {
-				for k, v := range m {
-					provMap[k] = v
-				}
-			}
-			provMap["type"] = "http"
-			if strings.TrimSpace(src.ResolvedURL) != "" {
-				provMap["url"] = src.ResolvedURL
-			}
-			if len(src.ResolvedHdrs) > 0 {
-				provMap["header"] = deepCopyValue(src.ResolvedHdrs)
-			} else if len(src.ExtraHeaders) > 0 {
-				hdrMap := make(map[string]any, len(src.ExtraHeaders))
-				for k, v := range src.ExtraHeaders {
-					hdrMap[k] = []string{v}
-				}
-				provMap["header"] = hdrMap
-			}
-			compiledProviders = append(compiledProviders, namedMapEntry{Name: sName, Value: provMap})
-
+			compiledProviders = append(compiledProviders, entry)
 		default:
 			return nil, fmt.Errorf("%w: unsupported source kind %q for source %q", ErrCompileFailed, src.Kind, sName)
 		}
 	}
+	return compiledProviders, nil
+}
 
-	// 3. 策略组引用环检测。
-	if err := detectGroupCycles(groups, groupNames); err != nil {
-		return nil, err
+func compileManagedFileSource(
+	src CompileSourceInput,
+	sName string,
+	placeholderKeywords []string,
+	now time.Time,
+	idx *compileNamespaceIndex,
+	out *CompileOutput,
+) (namedMapEntry, error) {
+	if err := ValidateProviderOverride(src.Override); err != nil {
+		return namedMapEntry{}, fmt.Errorf("%w: source %q: %v", ErrCompileFailed, sName, err)
+	}
+	if !src.HasSnapshot {
+		out.Warnings = append(out.Warnings, CompileWarning{
+			Code:    "source_no_snapshot",
+			Message: fmt.Sprintf("source %q has no successful snapshot yet; referencing groups will have fewer nodes", sName),
+			Detail:  map[string]any{"source": sName, "source_id": src.ID},
+		})
+	}
+	// 订阅到期与低流量告警（<5% 或 7 天内到期）。
+	if src.UserInfo != nil {
+		checkUserInfoWarnings(src.Name, src.UserInfo, now, &out.Warnings)
 	}
 
-	// 4. 校验策略组成员与 use，生成确定性 proxy-groups 列表。
+	procOpts := ProcessOptions{
+		IsSubscription:      src.Kind == SourceKindSubscription,
+		PlaceholderKeywords: placeholderKeywords,
+		Filter:              src.Filter,
+		ExcludeFilter:       src.ExcludeFilter,
+		RenameRules:         src.RenameRules,
+		NamePrefix:          src.NamePrefix,
+		Deduplicate:         src.Kind == SourceKindSubscription,
+	}
+	procRes, err := ProcessNodes(src.SnapshotNodes, procOpts)
+	if err != nil {
+		return namedMapEntry{}, fmt.Errorf("%w: process source %q: %v", ErrCompileFailed, sName, err)
+	}
+	for _, w := range procRes.Warnings {
+		out.Warnings = append(out.Warnings, CompileWarning{
+			Code:    "source_node_warning",
+			Message: fmt.Sprintf("source %q: %s", sName, w),
+			Detail:  map[string]any{"source": sName},
+		})
+	}
+
+	out.SourceNodes[sName] = procRes.Nodes
+	nodeNames := make([]string, 0, len(procRes.Nodes))
+	for _, n := range procRes.Nodes {
+		nodeNames = append(nodeNames, n.Name())
+		idx.allProviderNodeNames[n.Name()] = true
+	}
+
+	// 渲染确定性 provider 文件内容（proxies: [...]）
+	provFileBytes, err := renderProviderFileYAML(procRes.Nodes)
+	if err != nil {
+		return namedMapEntry{}, fmt.Errorf("%w: render provider file for %q: %v", ErrCompileFailed, sName, err)
+	}
+	sum := sha256.Sum256(provFileBytes)
+	fname := src.ID + ".yaml"
+	relPath := "./" + ManagedProvidersDirName + "/" + fname
+	out.ProviderFiles[fname] = &CompiledProviderFile{
+		SourceID:   src.ID,
+		SourceName: sName,
+		Filename:   fname,
+		RelPath:    relPath,
+		Content:    provFileBytes,
+		SHA256:     hex.EncodeToString(sum[:]),
+		NodeCount:  len(procRes.Nodes),
+		NodeNames:  nodeNames,
+	}
+	out.ProviderNodeCounts[sName] = len(procRes.Nodes)
+
+	provMap := map[string]any{
+		"type": "file",
+		"path": relPath,
+	}
+	if len(src.HealthCheck) > 0 {
+		provMap["health-check"] = deepCopyValue(src.HealthCheck)
+	}
+	if len(src.Override) > 0 {
+		provMap["override"] = deepCopyValue(src.Override)
+	}
+	return namedMapEntry{Name: sName, Value: provMap}, nil
+}
+
+func compilePassthroughHTTPSource(src CompileSourceInput, sName string) (namedMapEntry, error) {
+	// passthrough_http 仅使用 raw_options（校验不含敏感键）+ 密钥库还原的 url/header。
+	if err := ValidateRawOptionsNoSecrets(src.RawOptions); err != nil {
+		return namedMapEntry{}, fmt.Errorf("%w: source %q: %v", ErrCompileFailed, sName, err)
+	}
+	provMap := map[string]any{}
+	if m, ok := deepCopyValue(src.RawOptions).(map[string]any); ok {
+		for k, v := range m {
+			provMap[k] = v
+		}
+	}
+	provMap["type"] = "http"
+	if strings.TrimSpace(src.ResolvedURL) != "" {
+		provMap["url"] = src.ResolvedURL
+	}
+	if len(src.ResolvedHdrs) > 0 {
+		provMap["header"] = deepCopyValue(src.ResolvedHdrs)
+	} else if len(src.ExtraHeaders) > 0 {
+		hdrMap := make(map[string]any, len(src.ExtraHeaders))
+		for k, v := range src.ExtraHeaders {
+			hdrMap[k] = []string{v}
+		}
+		provMap["header"] = hdrMap
+	}
+	return namedMapEntry{Name: sName, Value: provMap}, nil
+}
+
+// compileProxyGroups 校验策略组成员与 use 引用、跳过缺失成员并生成确定性 proxy-groups 列表。
+func compileProxyGroups(groups []CompileGroupInput, idx *compileNamespaceIndex, out *CompileOutput) ([]map[string]any, error) {
 	compiledGroups := make([]map[string]any, 0, len(groups))
 	for _, g := range groups {
 		gName := strings.TrimSpace(g.Name)
@@ -527,7 +470,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			if uName == "" {
 				continue
 			}
-			if !activeSourceNames[uName] {
+			if !idx.activeSourceNames[uName] {
 				return nil, fmt.Errorf("%w: group %q references unknown or disabled provider %q in use", ErrCompileFailed, gName, uName)
 			}
 			validUse = append(validUse, uName)
@@ -540,7 +483,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			if mName == "" {
 				continue
 			}
-			if BuiltinPolicies[mName] || groupNames[mName] || manualNodeNames[mName] || allProviderNodeNames[mName] {
+			if BuiltinPolicies[mName] || idx.groupNames[mName] || idx.manualNodeNames[mName] || idx.allProviderNodeNames[mName] {
 				validMembers = append(validMembers, mName)
 				continue
 			}
@@ -560,7 +503,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 
 		// 若该组设置了 filter / exclude-filter 且仅依赖已知快照的托管来源，检查过滤后是否为空并告警。
-		if err := checkGroupFilterEmptiness(g, validMembers, validUse, sourceKinds, out.SourceNodes, &out.Warnings); err != nil {
+		if err := checkGroupFilterEmptiness(g, validMembers, validUse, idx.sourceKinds, out.SourceNodes, &out.Warnings); err != nil {
 			return nil, err
 		}
 
@@ -591,17 +534,20 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 		compiledGroups = append(compiledGroups, gm)
 	}
+	return compiledGroups, nil
+}
 
-	// 5. rule-providers 透传编译。
+// compileRuleProviders 校验唯一性并透传编译 rule-providers 映射。
+func compileRuleProviders(ruleProviders []CompileRuleProviderInput) ([]namedMapEntry, map[string]bool, error) {
 	ruleProviderNames := make(map[string]bool, len(ruleProviders))
 	compiledRuleProviders := make([]namedMapEntry, 0, len(ruleProviders))
 	for _, rp := range ruleProviders {
 		rpName := strings.TrimSpace(rp.Name)
 		if rpName == "" {
-			return nil, fmt.Errorf("%w: rule-provider name cannot be empty", ErrCompileFailed)
+			return nil, nil, fmt.Errorf("%w: rule-provider name cannot be empty", ErrCompileFailed)
 		}
 		if ruleProviderNames[rpName] {
-			return nil, fmt.Errorf("%w: duplicate rule-provider name %q", ErrCompileFailed, rpName)
+			return nil, nil, fmt.Errorf("%w: duplicate rule-provider name %q", ErrCompileFailed, rpName)
 		}
 		ruleProviderNames[rpName] = true
 
@@ -619,9 +565,17 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 		compiledRuleProviders = append(compiledRuleProviders, namedMapEntry{Name: rpName, Value: rpm})
 	}
+	return compiledRuleProviders, ruleProviderNames, nil
+}
 
-	// 6. 先校验业务规则并收集非托管 DOMAIN,...,DIRECT 等价键（与 managed filterUnmanagedDuplicates 保持 100% 一致），
-	// 再对托管块 rule_direct 按 (Value, OwnedBy) 排序并去重过滤，确保 full <-> off 切换零 diff。
+// compileRulesAndManagedDirect 校验业务规则、检测 MATCH 之后不可达规则，并去重排序托管 rule_direct。
+func compileRulesAndManagedDirect(
+	rules []CompileRuleInput,
+	managedDirectInputs []ManagedDirectRule,
+	idx *compileNamespaceIndex,
+	ruleProviderNames map[string]bool,
+	out *CompileOutput,
+) ([]string, []string, error) {
 	validUserRules := make([]string, 0, len(rules))
 	unmanagedDirectEquiv := make(map[string]string)
 	for _, r := range rules {
@@ -630,13 +584,13 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 		parsed, err := ParseAndValidateRule(r.Raw)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if !BuiltinPolicies[parsed.Policy] && !groupNames[parsed.Policy] && !manualNodeNames[parsed.Policy] {
-			return nil, fmt.Errorf("%w: rule %q references unknown policy %q", ErrCompileFailed, parsed.Raw, parsed.Policy)
+		if !BuiltinPolicies[parsed.Policy] && !idx.groupNames[parsed.Policy] && !idx.manualNodeNames[parsed.Policy] {
+			return nil, nil, fmt.Errorf("%w: rule %q references unknown policy %q", ErrCompileFailed, parsed.Raw, parsed.Policy)
 		}
 		if parsed.RuleSetName != "" && !ruleProviderNames[parsed.RuleSetName] {
-			return nil, fmt.Errorf("%w: RULE-SET rule %q references unknown rule-provider %q", ErrCompileFailed, parsed.Raw, parsed.RuleSetName)
+			return nil, nil, fmt.Errorf("%w: RULE-SET rule %q references unknown rule-provider %q", ErrCompileFailed, parsed.Raw, parsed.RuleSetName)
 		}
 		validUserRules = append(validUserRules, parsed.Raw)
 		if eq := canonicalDirectRuleEquivKey(parsed.Raw); eq != "" {
@@ -663,9 +617,9 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		})
 	}
 
-	managedDirect := make([]ManagedDirectRule, 0, len(in.ManagedDirectRules))
-	seenManagedVal := make(map[string]bool, len(in.ManagedDirectRules))
-	for _, m := range in.ManagedDirectRules {
+	managedDirect := make([]ManagedDirectRule, 0, len(managedDirectInputs))
+	seenManagedVal := make(map[string]bool, len(managedDirectInputs))
+	for _, m := range managedDirectInputs {
 		val := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(m.Value), "."))
 		if val == "" {
 			continue
@@ -703,89 +657,66 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	}
 	out.ManagedRuleLines = managedLines
 	out.ExpectedRuleCount = len(managedLines) + len(validUserRules)
+	return managedLines, validUserRules, nil
+}
 
-	// 7. 渲染 5 个顶层键的确定性 YAML 块（保留导入时的原始键序、空键占位与风格）。
-	renderEmptyIfImported := func(secKey string) {
-		if in.Layout == nil || in.Layout.EmptySections == nil {
-			return
-		}
-		if lit, ok := in.Layout.EmptySections[secKey]; ok {
-			if lit == "" {
-				out.Sections[secKey] = secKey + ":"
-			} else {
-				out.Sections[secKey] = secKey + ": " + lit
-			}
-			out.SectionPresent[secKey] = true
-		}
+// Compile 是纯函数代理配置编译器：相同输入保证逐字节完全相同的输出。
+func Compile(in CompileInput) (*CompileOutput, error) {
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 
-	if len(activeManualNodes) > 0 {
-		var fmts map[string]*YAMLFormatNode
-		if in.Layout != nil {
-			fmts = in.Layout.ManualNodes
-		}
-		s, err := renderTopLevelProxiesYAMLWithLayout(activeManualNodes, fmts)
-		if err != nil {
-			return nil, err
-		}
-		out.Sections["proxies"] = s
-		out.SectionPresent["proxies"] = true
-	} else {
-		renderEmptyIfImported("proxies")
-	}
-	if len(compiledProviders) > 0 {
-		var fmts map[string]*YAMLFormatNode
-		if in.Layout != nil {
-			fmts = in.Layout.Providers
-		}
-		s, err := renderTopLevelNamedMappingYAMLWithLayout("proxy-providers", compiledProviders, providerFieldOrder, fmts)
-		if err != nil {
-			return nil, err
-		}
-		out.Sections["proxy-providers"] = s
-		out.SectionPresent["proxy-providers"] = true
-	} else {
-		renderEmptyIfImported("proxy-providers")
-	}
-	if len(compiledGroups) > 0 {
-		var fmts map[string]*YAMLFormatNode
-		if in.Layout != nil {
-			fmts = in.Layout.Groups
-		}
-		s, err := renderTopLevelGroupsYAMLWithLayout(compiledGroups, fmts)
-		if err != nil {
-			return nil, err
-		}
-		out.Sections["proxy-groups"] = s
-		out.SectionPresent["proxy-groups"] = true
-	} else {
-		renderEmptyIfImported("proxy-groups")
-	}
-	if len(compiledRuleProviders) > 0 {
-		var fmts map[string]*YAMLFormatNode
-		if in.Layout != nil {
-			fmts = in.Layout.RuleProviders
-		}
-		s, err := renderTopLevelNamedMappingYAMLWithLayout("rule-providers", compiledRuleProviders, ruleProviderFieldOrder, fmts)
-		if err != nil {
-			return nil, err
-		}
-		out.Sections["rule-providers"] = s
-		out.SectionPresent["rule-providers"] = true
-	} else {
-		renderEmptyIfImported("rule-providers")
-	}
-	if len(managedLines) > 0 || len(validUserRules) > 0 {
-		var ruleStyles map[string]uint32
-		if in.Layout != nil {
-			ruleStyles = in.Layout.RuleStyles
-		}
-		out.Sections["rules"] = renderTopLevelRulesYAMLWithLayout(managedLines, validUserRules, ruleStyles)
-		out.SectionPresent["rules"] = true
-	} else {
-		renderEmptyIfImported("rules")
+	out := &CompileOutput{
+		Sections:           make(map[string]string, len(ManagedTopLevelKeys)),
+		SectionPresent:     make(map[string]bool, len(ManagedTopLevelKeys)),
+		ProviderFiles:      make(map[string]*CompiledProviderFile),
+		ProviderNodeCounts: make(map[string]int),
+		SourceNodes:        make(map[string][]ProxyNode),
 	}
 
+	// 0. 按固定顺序拷贝输入切片，确保纯函数确定性。
+	sorted := sortCompileInputs(in)
+
+	// 1. 共享命名空间唯一性校验：组名与启用手动节点名不得重名。
+	idx, activeManualNodes, err := indexGroupsAndManualNodes(sorted.groups, sorted.manualNodes)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. 处理来源并生成 provider 文件与 proxy-providers 映射。
+	compiledProviders, err := compileProxySources(sorted.sources, in.PlaceholderKeywords, now, idx, out)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. 策略组引用环检测。
+	if err := detectGroupCycles(sorted.groups, idx.groupNames); err != nil {
+		return nil, err
+	}
+
+	// 4. 校验策略组成员与 use，生成确定性 proxy-groups 列表。
+	compiledGroups, err := compileProxyGroups(sorted.groups, idx, out)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. rule-providers 透传编译。
+	compiledRuleProviders, ruleProviderNames, err := compileRuleProviders(sorted.ruleProviders)
+	if err != nil {
+		return nil, err
+	}
+
+	// 6. 校验业务规则并对托管 rule_direct 排序去重。
+	managedLines, validUserRules, err := compileRulesAndManagedDirect(sorted.rules, in.ManagedDirectRules, idx, ruleProviderNames, out)
+	if err != nil {
+		return nil, err
+	}
+
+	// 7. 渲染 5 个顶层键的确定性 YAML 块。
+	if err := renderCompiledSections(in.Layout, activeManualNodes, compiledProviders, compiledGroups, compiledRuleProviders, managedLines, validUserRules, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -794,395 +725,7 @@ type namedMapEntry struct {
 	Value map[string]any
 }
 
-func detectGroupCycles(groups []CompileGroupInput, groupNames map[string]bool) error {
-	adj := make(map[string][]string, len(groups))
-	for _, g := range groups {
-		gName := strings.TrimSpace(g.Name)
-		for _, m := range g.Members {
-			mName := strings.TrimSpace(m)
-			if groupNames[mName] {
-				adj[gName] = append(adj[gName], mName)
-			}
-		}
-	}
-	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
-	)
-	state := make(map[string]int, len(groups))
-	var path []string
-
-	var dfs func(u string) error
-	dfs = func(u string) error {
-		state[u] = visiting
-		path = append(path, u)
-		for _, v := range adj[u] {
-			if state[v] == visiting {
-				return fmt.Errorf("%w: proxy group cycle detected involving %q -> %q", ErrCompileFailed, u, v)
-			}
-			if state[v] == unvisited {
-				if err := dfs(v); err != nil {
-					return err
-				}
-			}
-		}
-		path = path[:len(path)-1]
-		state[u] = visited
-		return nil
-	}
-
-	for _, g := range groups {
-		name := strings.TrimSpace(g.Name)
-		if state[name] == unvisited {
-			if err := dfs(name); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func checkGroupFilterEmptiness(
-	g CompileGroupInput,
-	validMembers []string,
-	validUse []string,
-	sourceKinds map[string]string,
-	sourceNodes map[string][]ProxyNode,
-	warnings *[]CompileWarning,
-) error {
-	if strings.TrimSpace(g.Filter) == "" && strings.TrimSpace(g.ExcludeFilter) == "" {
-		return nil
-	}
-	gf, err := compileMihomoGroupFilter(g.Filter, g.ExcludeFilter, "")
-	if err != nil {
-		return fmt.Errorf("%w: group %q invalid filter/exclude-filter regex: %v", ErrCompileFailed, g.Name, err)
-	}
-	if len(validUse) == 0 || len(validMembers) > 0 {
-		return nil
-	}
-	// 仅当该组引用的所有 provider 均为 ohmynet 已知节点集合（非 passthrough_http）时才统计过滤结果。
-	var candidateNames []string
-	nodeTypes := make(map[string]string)
-	for _, u := range validUse {
-		if sourceKinds[u] == SourceKindPassthroughHTTP {
-			return nil
-		}
-		for _, n := range sourceNodes[u] {
-			name := n.Name()
-			candidateNames = append(candidateNames, name)
-			nodeTypes[name] = n.Type()
-		}
-	}
-	if len(candidateNames) == 0 {
-		return nil
-	}
-	matched, err := gf.apply(candidateNames, nodeTypes)
-	if err != nil {
-		return fmt.Errorf("%w: group %q filter/exclude-filter evaluation failed: %v", ErrCompileFailed, g.Name, err)
-	}
-	if len(matched) == 0 {
-		*warnings = append(*warnings, CompileWarning{
-			Code:    "group_filter_empty",
-			Message: fmt.Sprintf("proxy group %q matched 0 nodes after filter/exclude-filter", g.Name),
-			Detail:  map[string]any{"group": g.Name},
-		})
-	}
-	return nil
-}
-
-// collectUnreachableRulesAfterMatch 找出最终规则序列中位于第一条 MATCH 之后的全部规则。
-// 仅用于生成告警，不修改或删除原规则。
-func collectUnreachableRulesAfterMatch(rules []string) []string {
-	seenMatch := false
-	var unreachable []string
-	for _, raw := range rules {
-		parsed, err := ParseAndValidateRule(raw)
-		if err != nil {
-			continue
-		}
-		if seenMatch {
-			unreachable = append(unreachable, parsed.Raw)
-			continue
-		}
-		if strings.EqualFold(parsed.Type, "MATCH") {
-			seenMatch = true
-		}
-	}
-	return unreachable
-}
-
-func checkUserInfoWarnings(sourceName string, info *UserInfo, now time.Time, warnings *[]CompileWarning) {
-	if info == nil {
-		return
-	}
-	if info.Total > 0 {
-		used := info.Upload + info.Download
-		remaining := info.Total - used
-		if remaining < 0 {
-			remaining = 0
-		}
-		if float64(remaining)/float64(info.Total) < 0.05 {
-			*warnings = append(*warnings, CompileWarning{
-				Code:    "subscription_low_traffic",
-				Message: fmt.Sprintf("subscription %q remaining traffic is below 5%%", sourceName),
-				Detail:  map[string]any{"source": sourceName, "remaining": remaining, "total": info.Total},
-			})
-		}
-	}
-	if info.Expire > 0 {
-		expTime := time.Unix(info.Expire, 0).UTC()
-		if expTime.Before(now) {
-			*warnings = append(*warnings, CompileWarning{
-				Code:    "subscription_expired",
-				Message: fmt.Sprintf("subscription %q has expired at %s", sourceName, expTime.Format(time.RFC3339)),
-				Detail:  map[string]any{"source": sourceName, "expire": info.Expire},
-			})
-		} else if expTime.Sub(now) <= 7*24*time.Hour {
-			*warnings = append(*warnings, CompileWarning{
-				Code:    "subscription_expiring_soon",
-				Message: fmt.Sprintf("subscription %q will expire within 7 days (%s)", sourceName, expTime.Format(time.RFC3339)),
-				Detail:  map[string]any{"source": sourceName, "expire": info.Expire},
-			})
-		}
-	}
-}
-
 func anyToBool(v any) bool {
 	b, _ := v.(bool)
 	return b
-}
-
-// -----------------------------------------------------------------------------
-// 确定性 YAML 渲染辅助（固定键序，确保相同输入产生逐字节相同的输出）
-// -----------------------------------------------------------------------------
-
-var (
-	proxyNodeFieldOrder = []string{
-		"name", "type", "server", "port",
-		"cipher", "password", "uuid", "alterId", "username",
-		"udp", "tls", "sni", "servername", "skip-cert-verify",
-		"client-fingerprint", "fingerprint", "alpn", "flow",
-		"network", "ws-opts", "grpc-opts", "h2-opts", "http-opts", "reality-opts",
-		"plugin", "plugin-opts",
-		"obfs", "obfs-password", "ports",
-		"congestion-controller", "udp-relay-mode", "disable-sni",
-		"dialer-proxy",
-	}
-	providerFieldOrder = []string{
-		"type", "url", "path", "interval", "header",
-		"proxy", "size-limit", "filter", "exclude-filter", "exclude-type",
-		"health-check", "override", "payload",
-	}
-	groupFieldOrder = []string{
-		"name", "type", "proxies", "use",
-		"filter", "exclude-filter", "exclude-type",
-		"include-all", "include-all-proxies", "include-all-providers",
-		"url", "interval", "tolerance", "lazy", "timeout", "max-failed-times",
-		"strategy", "disable-udp", "hidden", "icon", "expected-status",
-	}
-	ruleProviderFieldOrder = []string{
-		"type", "behavior", "format", "url", "path", "interval", "header", "proxy", "size-limit", "payload",
-	}
-)
-
-func renderProviderFileYAML(nodes []ProxyNode) ([]byte, error) {
-	root := &yaml.Node{Kind: yaml.MappingNode}
-	seq := &yaml.Node{Kind: yaml.SequenceNode}
-	for _, n := range nodes {
-		seq.Content = append(seq.Content, buildOrderedMapNode(map[string]any(n), proxyNodeFieldOrder))
-	}
-	root.Content = append(root.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"},
-		seq,
-	)
-	return encodeYAMLNode(root)
-}
-
-func renderTopLevelProxiesYAMLWithLayout(nodes []ProxyNode, fmts map[string]*YAMLFormatNode) (string, error) {
-	root := &yaml.Node{Kind: yaml.MappingNode}
-	seq := &yaml.Node{Kind: yaml.SequenceNode}
-	for _, n := range nodes {
-		var fn *YAMLFormatNode
-		if fmts != nil {
-			fn = fmts[n.Name()]
-		}
-		seq.Content = append(seq.Content, buildOrderedMapNodeWithFormat(map[string]any(n), proxyNodeFieldOrder, fn))
-	}
-	root.Content = append(root.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"},
-		seq,
-	)
-	b, err := encodeYAMLNode(root)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(string(b), "\n"), nil
-}
-
-func renderTopLevelNamedMappingYAMLWithLayout(topKey string, entries []namedMapEntry, fieldOrder []string, fmts map[string]*YAMLFormatNode) (string, error) {
-	root := &yaml.Node{Kind: yaml.MappingNode}
-	outer := &yaml.Node{Kind: yaml.MappingNode}
-	for _, ent := range entries {
-		var fn *YAMLFormatNode
-		if fmts != nil {
-			fn = fmts[ent.Name]
-		}
-		outer.Content = append(outer.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: ent.Name},
-			buildOrderedMapNodeWithFormat(ent.Value, fieldOrder, fn),
-		)
-	}
-	root.Content = append(root.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: topKey},
-		outer,
-	)
-	b, err := encodeYAMLNode(root)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(string(b), "\n"), nil
-}
-
-func renderTopLevelGroupsYAMLWithLayout(groups []map[string]any, fmts map[string]*YAMLFormatNode) (string, error) {
-	root := &yaml.Node{Kind: yaml.MappingNode}
-	seq := &yaml.Node{Kind: yaml.SequenceNode}
-	for _, g := range groups {
-		var fn *YAMLFormatNode
-		if fmts != nil {
-			if gName, _ := g["name"].(string); gName != "" {
-				fn = fmts[gName]
-			}
-		}
-		seq.Content = append(seq.Content, buildOrderedMapNodeWithFormat(g, groupFieldOrder, fn))
-	}
-	root.Content = append(root.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxy-groups"},
-		seq,
-	)
-	b, err := encodeYAMLNode(root)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(string(b), "\n"), nil
-}
-
-func renderTopLevelRulesYAMLWithLayout(managedLines, userRules []string, ruleStyles map[string]uint32) string {
-	var buf strings.Builder
-	buf.WriteString("rules:\n")
-	for _, ml := range managedLines {
-		buf.WriteString("  ")
-		buf.WriteString(ml)
-		buf.WriteByte('\n')
-	}
-	for _, ur := range userRules {
-		buf.WriteString("  - ")
-		if ruleStyles != nil {
-			if st, ok := ruleStyles[ur]; ok && st != 0 {
-				buf.WriteString(renderYAMLScalarInlineWithStyle(ur, st))
-				buf.WriteByte('\n')
-				continue
-			}
-		}
-		buf.WriteString(renderYAMLScalarInline(ur))
-		buf.WriteByte('\n')
-	}
-	return strings.TrimRight(buf.String(), "\n")
-}
-
-func renderYAMLScalarInline(s string) string {
-	n := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	_ = enc.Encode(n)
-	_ = enc.Close()
-	return strings.TrimSpace(buf.String())
-}
-
-func buildOrderedMapNode(m map[string]any, priorityKeys []string) *yaml.Node {
-	node := &yaml.Node{Kind: yaml.MappingNode}
-	seen := make(map[string]bool, len(m))
-	for _, k := range priorityKeys {
-		if v, ok := m[k]; ok {
-			node.Content = append(node.Content,
-				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
-				buildValueNode(v),
-			)
-			seen[k] = true
-		}
-	}
-	rest := make([]string, 0, len(m))
-	for k := range m {
-		if !seen[k] {
-			rest = append(rest, k)
-		}
-	}
-	sort.Strings(rest)
-	for _, k := range rest {
-		node.Content = append(node.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
-			buildValueNode(m[k]),
-		)
-	}
-	return node
-}
-
-func buildValueNode(v any) *yaml.Node {
-	switch x := v.(type) {
-	case map[string]any:
-		return buildOrderedMapNode(x, nil)
-	case []string:
-		seq := &yaml.Node{Kind: yaml.SequenceNode}
-		for _, item := range x {
-			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: item})
-		}
-		return seq
-	case []any:
-		seq := &yaml.Node{Kind: yaml.SequenceNode}
-		for _, item := range x {
-			seq.Content = append(seq.Content, buildValueNode(item))
-		}
-		return seq
-	default:
-		var n yaml.Node
-		if err := n.Encode(x); err != nil {
-			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: fmt.Sprint(x)}
-		}
-		return &n
-	}
-}
-
-func encodeYAMLNode(root *yaml.Node) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(root); err != nil {
-		_ = enc.Close()
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// canonicalDirectRuleEquivKey 返回与 managed/editor.go canonicalEquivKey(KindRuleDirect, raw) 完全一致的等价键，
-// 用于在编译阶段跳过已被用户非托管规则覆盖的 DOMAIN,<domain>,DIRECT 条目。
-func canonicalDirectRuleEquivKey(raw string) string {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return ""
-	}
-	parts := strings.Split(v, ",")
-	if len(parts) < 3 {
-		return ""
-	}
-	ruleType := strings.ToUpper(strings.TrimSpace(parts[0]))
-	payload := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parts[1]), "."))
-	target := strings.ToUpper(strings.TrimSpace(parts[2]))
-	if ruleType == "DOMAIN" && target == "DIRECT" && payload != "" {
-		return "DOMAIN," + payload + ",DIRECT"
-	}
-	return ""
 }

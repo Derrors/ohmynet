@@ -97,6 +97,20 @@ type TopologyDTO struct {
 	Summary     TopologySummary       `json:"summary"`
 }
 
+type topologyNetworkContext struct {
+	diag       *NetdiagTopologySnapshot
+	nasIface   string
+	nasIPv4    string
+	nasV4Pref  int
+	nasIPv6    string
+	nasMAC     string
+	gatewayV4  string
+	gatewayV6  string
+	natType    string
+	lanPrefix  netip.Prefix
+	lanCIDRStr string
+}
+
 func (s *Service) getNetdiagProvider() NetdiagTopologyProvider {
 	s.netdiagMu.RLock()
 	defer s.netdiagMu.RUnlock()
@@ -116,78 +130,107 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 		return nil, err
 	}
 
-	var diag *NetdiagTopologySnapshot
+	netCtx := s.resolveTopologyNetworkContext(ctx, st.Interface)
+	ontDevs, routerDevs, lanDevs := partitionDevicesByTopologyRole(devices)
+
+	nodes := make([]TopologyNode, 0, len(devices)+5)
+	edges := make([]TopologyEdge, 0, len(devices)+5)
+
+	// 1. 构建上游 / 光猫节点
+	upstreamNode, upstreamID, hasONT := buildTopologyUpstreamNode(ontDevs, netCtx, now, ipv4TTL, ipv6TTL)
+	nodes = append(nodes, upstreamNode)
+
+	// 2. 构建路由器节点（来自 kind=router 设备或 netdiag 网关 / UPnP IGD）
+	routerNode, routerEdge, routerID, hasRouter := buildTopologyRouterNodeAndEdge(routerDevs, upstreamID, hasONT, netCtx, now, ipv4TTL, ipv6TTL)
+	if routerNode != nil {
+		nodes = append(nodes, *routerNode)
+	}
+	if routerEdge != nil {
+		edges = append(edges, *routerEdge)
+	}
+
+	parentForSubnets := routerID
+	if parentForSubnets == "" {
+		parentForSubnets = upstreamID
+	}
+
+	// 3. 按网段分组设备（包含 NAS 本机所在主网段）并汇总全局统计
+	subnetBuckets, subnetOrder := groupDevicesBySubnet(lanDevs, netCtx.lanPrefix, netCtx.lanCIDRStr)
+	summary := summarizeTopologyDevices(devices, hasONT, hasRouter, netCtx.natType, now, ipv4TTL, ipv6TTL)
+	subnets, subnetNodes, subnetEdges := buildTopologySubnetGraph(
+		subnetBuckets, subnetOrder, parentForSubnets, hasRouter, netCtx, now, ipv4TTL, ipv6TTL,
+	)
+	nodes = append(nodes, subnetNodes...)
+	edges = append(edges, subnetEdges...)
+
+	return &TopologyDTO{
+		GeneratedAt: now.Format(time.RFC3339),
+		NATType:     netCtx.natType,
+		Nodes:       nodes,
+		Edges:       edges,
+		Subnets:     subnets,
+		Summary:     summary,
+	}, nil
+}
+
+func (s *Service) resolveTopologyNetworkContext(ctx context.Context, discIface string) topologyNetworkContext {
+	netCtx := topologyNetworkContext{
+		natType:    "unknown",
+		lanCIDRStr: "lan",
+	}
 	if np := s.getNetdiagProvider(); np != nil {
 		if snap, nErr := np.LatestTopologySnapshot(ctx); nErr == nil && snap != nil && snap.Available {
-			diag = snap
+			netCtx.diag = snap
 		}
 	}
-
+	if netCtx.diag != nil {
+		netCtx.nasIface = netCtx.diag.Interface
+		netCtx.nasIPv4 = netCtx.diag.NASIPv4
+		netCtx.nasV4Pref = netCtx.diag.NASIPv4Prefix
+		netCtx.nasIPv6 = netCtx.diag.NASIPv6
+		netCtx.gatewayV4 = netCtx.diag.GatewayV4
+		netCtx.gatewayV6 = netCtx.diag.GatewayV6
+		if netCtx.diag.NATType != "" {
+			netCtx.natType = netCtx.diag.NATType
+		}
+	}
 	// 回退从 netx 物理出口获取 NAS 网段与网关（即使尚未运行过 netdiag）
-	var (
-		nasIface   string
-		nasIPv4    string
-		nasV4Pref  int
-		nasIPv6    string
-		nasMAC     string
-		gatewayV4  string
-		gatewayV6  string
-		natType    = "unknown"
-		lanPrefix  netip.Prefix
-		lanCIDRStr = "lan"
-	)
-
-	if diag != nil {
-		nasIface = diag.Interface
-		nasIPv4 = diag.NASIPv4
-		nasV4Pref = diag.NASIPv4Prefix
-		nasIPv6 = diag.NASIPv6
-		gatewayV4 = diag.GatewayV4
-		gatewayV6 = diag.GatewayV6
-		if diag.NATType != "" {
-			natType = diag.NATType
-		}
-	}
 	if s.netMgr != nil {
-		if eg, egErr := s.netMgr.PhysicalEgressFor(st.Interface); egErr == nil && eg != nil {
-			if nasIface == "" {
-				nasIface = eg.Interface
+		if eg, egErr := s.netMgr.PhysicalEgressFor(discIface); egErr == nil && eg != nil {
+			if netCtx.nasIface == "" {
+				netCtx.nasIface = eg.Interface
 			}
 			// 仅当实时物理出口与已存储画像指向同一网卡时才补充缺省字段与 MAC，避免混入不同接口的本机信息。
-			if eg.Interface == nasIface {
-				if nasIPv4 == "" && eg.IPv4.IsValid() {
-					nasIPv4 = eg.IPv4.String()
-					nasV4Pref = eg.IPv4Prefix
+			if eg.Interface == netCtx.nasIface {
+				if netCtx.nasIPv4 == "" && eg.IPv4.IsValid() {
+					netCtx.nasIPv4 = eg.IPv4.String()
+					netCtx.nasV4Pref = eg.IPv4Prefix
 				}
-				if nasIPv6 == "" && eg.IPv6.IsValid() {
-					nasIPv6 = eg.IPv6.String()
+				if netCtx.nasIPv6 == "" && eg.IPv6.IsValid() {
+					netCtx.nasIPv6 = eg.IPv6.String()
 				}
-				if gatewayV4 == "" && eg.GatewayV4.IsValid() {
-					gatewayV4 = eg.GatewayV4.String()
+				if netCtx.gatewayV4 == "" && eg.GatewayV4.IsValid() {
+					netCtx.gatewayV4 = eg.GatewayV4.String()
 				}
-				if gatewayV6 == "" && eg.GatewayV6.IsValid() {
-					gatewayV6 = eg.GatewayV6.String()
+				if netCtx.gatewayV6 == "" && eg.GatewayV6.IsValid() {
+					netCtx.gatewayV6 = eg.GatewayV6.String()
 				}
-				nasMAC = eg.HardwareMAC
+				netCtx.nasMAC = eg.HardwareMAC
 			}
 		}
 	}
-
-	if ip, pErr := netip.ParseAddr(nasIPv4); pErr == nil && ip.Is4() {
-		bits := nasV4Pref
+	if ip, pErr := netip.ParseAddr(netCtx.nasIPv4); pErr == nil && ip.Is4() {
+		bits := netCtx.nasV4Pref
 		if bits <= 0 || bits > 32 {
 			bits = 24
 		}
-		lanPrefix = netip.PrefixFrom(ip.Unmap(), bits).Masked()
-		lanCIDRStr = lanPrefix.String()
+		netCtx.lanPrefix = netip.PrefixFrom(ip.Unmap(), bits).Masked()
+		netCtx.lanCIDRStr = netCtx.lanPrefix.String()
 	}
+	return netCtx
+}
 
-	// 将设备按角色分类：ONT、Router 与其余 LAN 设备
-	var (
-		ontDevs    []DeviceDTO
-		routerDevs []DeviceDTO
-		lanDevs    []DeviceDTO
-	)
+func partitionDevicesByTopologyRole(devices []DeviceDTO) (ontDevs, routerDevs, lanDevs []DeviceDTO) {
 	for _, d := range devices {
 		switch d.Kind {
 		case KindONT:
@@ -198,16 +241,18 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			lanDevs = append(lanDevs, d)
 		}
 	}
+	return ontDevs, routerDevs, lanDevs
+}
 
-	nodes := make([]TopologyNode, 0, len(devices)+5)
-	edges := make([]TopologyEdge, 0, len(devices)+5)
-
-	// 1. 构建上游 / 光猫节点
-	var upstreamID string
-	hasONT := len(ontDevs) > 0
-	if hasONT {
+func buildTopologyUpstreamNode(
+	ontDevs []DeviceDTO,
+	netCtx topologyNetworkContext,
+	now time.Time,
+	ipv4TTL, ipv6TTL time.Duration,
+) (TopologyNode, string, bool) {
+	if len(ontDevs) > 0 {
 		ont := ontDevs[0]
-		upstreamID = "ont:" + ont.ID
+		upstreamID := "ont:" + ont.ID
 		ontStatus := "unknown"
 		subtitle := ont.Vendor
 		meta := map[string]any{}
@@ -258,7 +303,7 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 				meta["error_category"] = as.ErrorCategory
 			}
 		}
-		nodes = append(nodes, TopologyNode{
+		return TopologyNode{
 			ID:        upstreamID,
 			Role:      "ont",
 			Label:     ont.Name,
@@ -271,132 +316,138 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			MAC:       ont.MAC,
 			Status:    ontStatus,
 			Meta:      meta,
-		})
-	} else {
-		// 缺失光猫设备时放置「未知上游」占位节点（若 netdiag 判为双重 NAT，则附带推测提示）。
-		upstreamID = "upstream:unknown"
-		meta := map[string]any{"nat_type": natType}
-		subtitle := "ISP / Upstream"
-		if natType == "double_nat" {
-			subtitle = "Double NAT Upstream (ONT)"
-		} else if diag != nil && diag.PublicIPv4 != "" {
-			subtitle = diag.PublicIPv4
-			meta["public_ipv4"] = diag.PublicIPv4
+		}, upstreamID, true
+	}
+
+	// 缺失光猫设备时放置「未知上游」占位节点（若 netdiag 判为双重 NAT，则附带推测提示）。
+	upstreamID := "upstream:unknown"
+	meta := map[string]any{"nat_type": netCtx.natType}
+	subtitle := "ISP / Upstream"
+	if netCtx.natType == "double_nat" {
+		subtitle = "Double NAT Upstream (ONT)"
+	} else if netCtx.diag != nil && netCtx.diag.PublicIPv4 != "" {
+		subtitle = netCtx.diag.PublicIPv4
+		meta["public_ipv4"] = netCtx.diag.PublicIPv4
+	}
+	return TopologyNode{
+		ID:        upstreamID,
+		Role:      "unknown_upstream",
+		Label:     "Unknown Upstream",
+		Subtitle:  subtitle,
+		Confirmed: true,
+		Online:    true,
+		Status:    "unknown",
+		Meta:      meta,
+	}, upstreamID, false
+}
+
+func buildTopologyRouterNodeAndEdge(
+	routerDevs []DeviceDTO,
+	upstreamID string,
+	hasONT bool,
+	netCtx topologyNetworkContext,
+	now time.Time,
+	ipv4TTL, ipv6TTL time.Duration,
+) (*TopologyNode, *TopologyEdge, string, bool) {
+	diag := netCtx.diag
+	hasRouter := len(routerDevs) > 0 || netCtx.gatewayV4 != "" || netCtx.gatewayV6 != "" || (diag != nil && diag.RouterFound)
+	if !hasRouter {
+		return nil, nil, "", false
+	}
+
+	meta := map[string]any{"nat_type": netCtx.natType}
+	if netCtx.gatewayV4 != "" {
+		meta["gateway_v4"] = netCtx.gatewayV4
+	}
+	if netCtx.gatewayV6 != "" {
+		meta["gateway_v6"] = netCtx.gatewayV6
+	}
+	if diag != nil && diag.RouterFound {
+		if diag.RouterModel != "" {
+			meta["upnp_model"] = diag.RouterModel
 		}
-		nodes = append(nodes, TopologyNode{
-			ID:        upstreamID,
-			Role:      "unknown_upstream",
-			Label:     "Unknown Upstream",
-			Subtitle:  subtitle,
+		if diag.RouterVendor != "" {
+			meta["upnp_vendor"] = diag.RouterVendor
+		}
+		if diag.RouterWANIPv4 != "" {
+			meta["wan_ipv4"] = diag.RouterWANIPv4
+		}
+	}
+
+	var node TopologyNode
+	if len(routerDevs) > 0 {
+		rd := routerDevs[0]
+		sub := rd.Vendor
+		if diag != nil && diag.RouterModel != "" {
+			sub = diag.RouterModel
+		} else if sub == "" && netCtx.gatewayV4 != "" {
+			sub = netCtx.gatewayV4
+		}
+		node = TopologyNode{
+			ID:        "router:" + rd.ID,
+			Role:      "router",
+			Label:     rd.Name,
+			Subtitle:  sub,
+			DeviceID:  rd.ID,
+			Kind:      rd.Kind,
+			Confirmed: rd.Confirmed,
+			Online:    isDeviceOnline(rd, now, ipv4TTL, ipv6TTL),
+			IPs:       collectAllDeviceIPs(rd),
+			MAC:       rd.MAC,
+			Status:    "ok",
+			Meta:      meta,
+		}
+	} else {
+		label := "Router"
+		sub := netCtx.gatewayV4
+		if diag != nil && diag.RouterFound {
+			if diag.RouterFriendly != "" {
+				label = diag.RouterFriendly
+			} else if diag.RouterModel != "" {
+				label = diag.RouterModel
+			}
+			if diag.RouterModel != "" && sub != "" {
+				sub = diag.RouterModel + " · " + sub
+			} else if diag.RouterModel != "" {
+				sub = diag.RouterModel
+			}
+		}
+		ips := []string{}
+		if netCtx.gatewayV4 != "" {
+			ips = append(ips, netCtx.gatewayV4)
+		}
+		if netCtx.gatewayV6 != "" {
+			ips = append(ips, netCtx.gatewayV6)
+		}
+		node = TopologyNode{
+			ID:        "router:gateway",
+			Role:      "router",
+			Label:     label,
+			Subtitle:  sub,
+			Kind:      KindRouter,
 			Confirmed: true,
 			Online:    true,
-			Status:    "unknown",
+			IPs:       ips,
+			Status:    "ok",
 			Meta:      meta,
-		})
+		}
 	}
 
-	// 2. 构建路由器节点（来自 kind=router 设备或 netdiag 网关 / UPnP IGD）
-	var routerID string
-	hasRouter := len(routerDevs) > 0 || gatewayV4 != "" || gatewayV6 != "" || (diag != nil && diag.RouterFound)
-	if hasRouter {
-		meta := map[string]any{"nat_type": natType}
-		if gatewayV4 != "" {
-			meta["gateway_v4"] = gatewayV4
-		}
-		if gatewayV6 != "" {
-			meta["gateway_v6"] = gatewayV6
-		}
-		if diag != nil && diag.RouterFound {
-			if diag.RouterModel != "" {
-				meta["upnp_model"] = diag.RouterModel
-			}
-			if diag.RouterVendor != "" {
-				meta["upnp_vendor"] = diag.RouterVendor
-			}
-			if diag.RouterWANIPv4 != "" {
-				meta["wan_ipv4"] = diag.RouterWANIPv4
-			}
-		}
-
-		if len(routerDevs) > 0 {
-			rd := routerDevs[0]
-			routerID = "router:" + rd.ID
-			sub := rd.Vendor
-			if diag != nil && diag.RouterModel != "" {
-				sub = diag.RouterModel
-			} else if sub == "" && gatewayV4 != "" {
-				sub = gatewayV4
-			}
-			nodes = append(nodes, TopologyNode{
-				ID:        routerID,
-				Role:      "router",
-				Label:     rd.Name,
-				Subtitle:  sub,
-				DeviceID:  rd.ID,
-				Kind:      rd.Kind,
-				Confirmed: rd.Confirmed,
-				Online:    isDeviceOnline(rd, now, ipv4TTL, ipv6TTL),
-				IPs:       collectAllDeviceIPs(rd),
-				MAC:       rd.MAC,
-				Status:    "ok",
-				Meta:      meta,
-			})
-		} else {
-			routerID = "router:gateway"
-			label := "Router"
-			sub := gatewayV4
-			if diag != nil && diag.RouterFound {
-				if diag.RouterFriendly != "" {
-					label = diag.RouterFriendly
-				} else if diag.RouterModel != "" {
-					label = diag.RouterModel
-				}
-				if diag.RouterModel != "" && sub != "" {
-					sub = diag.RouterModel + " · " + sub
-				} else if diag.RouterModel != "" {
-					sub = diag.RouterModel
-				}
-			}
-			ips := []string{}
-			if gatewayV4 != "" {
-				ips = append(ips, gatewayV4)
-			}
-			if gatewayV6 != "" {
-				ips = append(ips, gatewayV6)
-			}
-			nodes = append(nodes, TopologyNode{
-				ID:        routerID,
-				Role:      "router",
-				Label:     label,
-				Subtitle:  sub,
-				Kind:      KindRouter,
-				Confirmed: true,
-				Online:    true,
-				IPs:       ips,
-				Status:    "ok",
-				Meta:      meta,
-			})
-		}
-
-		edgeLabel := "WAN"
-		if natType == "double_nat" {
-			edgeLabel = "Double NAT"
-		}
-		edges = append(edges, TopologyEdge{
-			ID:     upstreamID + "->" + routerID,
-			Source: upstreamID,
-			Target: routerID,
-			Label:  edgeLabel,
-			Dashed: !hasONT,
-		})
+	edgeLabel := "WAN"
+	if netCtx.natType == "double_nat" {
+		edgeLabel = "Double NAT"
 	}
-
-	parentForSubnets := routerID
-	if parentForSubnets == "" {
-		parentForSubnets = upstreamID
+	edge := TopologyEdge{
+		ID:     upstreamID + "->" + node.ID,
+		Source: upstreamID,
+		Target: node.ID,
+		Label:  edgeLabel,
+		Dashed: !hasONT,
 	}
+	return &node, &edge, node.ID, true
+}
 
-	// 3. 按网段分组设备（包含 NAS 本机所在主网段）
+func groupDevicesBySubnet(lanDevs []DeviceDTO, lanPrefix netip.Prefix, lanCIDRStr string) (map[string][]DeviceDTO, []string) {
 	subnetBuckets := make(map[string][]DeviceDTO)
 	subnetOrder := []string{lanCIDRStr}
 	subnetSeen := map[string]bool{lanCIDRStr: true}
@@ -414,8 +465,16 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 		sort.Strings(rest)
 		subnetOrder = append(subnetOrder[:1], rest...)
 	}
+	return subnetBuckets, subnetOrder
+}
 
-	// 汇总统计
+func summarizeTopologyDevices(
+	devices []DeviceDTO,
+	hasONT, hasRouter bool,
+	natType string,
+	now time.Time,
+	ipv4TTL, ipv6TTL time.Duration,
+) TopologySummary {
 	summary := TopologySummary{
 		TotalDevices: len(devices),
 		HasONT:       hasONT,
@@ -434,21 +493,27 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			summary.OfflineDevices++
 		}
 	}
+	return summary
+}
 
+func buildTopologySubnetGraph(
+	subnetBuckets map[string][]DeviceDTO,
+	subnetOrder []string,
+	parentForSubnets string,
+	hasRouter bool,
+	netCtx topologyNetworkContext,
+	now time.Time,
+	ipv4TTL, ipv6TTL time.Duration,
+) ([]TopologySubnetGroup, []TopologyNode, []TopologyEdge) {
 	subnets := make([]TopologySubnetGroup, 0, len(subnetOrder))
+	var nodes []TopologyNode
+	var edges []TopologyEdge
 	nasPlaced := false
 
 	for _, cidr := range subnetOrder {
 		devsInSubnet := subnetBuckets[cidr]
 		subNodeID := "subnet:" + cidr
-		subLabel := cidr
-		if cidr == "lan" {
-			subLabel = "LAN"
-		} else if cidr == "ipv6-only" {
-			subLabel = "IPv6"
-		} else if cidr == "unassigned" {
-			subLabel = "Unassigned"
-		}
+		subLabel := subnetDisplayLabel(cidr)
 
 		onlineCnt := 0
 		pendingCnt := 0
@@ -468,7 +533,6 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			OnlineCount:  onlineCnt,
 			PendingCount: pendingCnt,
 		})
-
 		nodes = append(nodes, TopologyNode{
 			ID:        subNodeID,
 			Role:      "subnet",
@@ -494,46 +558,11 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 		})
 
 		// 将本机 NAS 放入主网段
-		if !nasPlaced && cidr == lanCIDRStr {
+		if !nasPlaced && cidr == netCtx.lanCIDRStr {
 			nasPlaced = true
-			nasIPs := []string{}
-			if nasIPv4 != "" {
-				nasIPs = append(nasIPs, nasIPv4)
-			}
-			if nasIPv6 != "" {
-				nasIPs = append(nasIPs, nasIPv6)
-			}
-			nasSub := nasIface
-			if nasIPv4 != "" {
-				if nasSub != "" {
-					nasSub += " · " + nasIPv4
-				} else {
-					nasSub = nasIPv4
-				}
-			}
-			nodes = append(nodes, TopologyNode{
-				ID:        "nas:local",
-				Role:      "nas",
-				Label:     "ohmynet NAS",
-				Subtitle:  nasSub,
-				Kind:      KindHost,
-				Subnet:    cidr,
-				Confirmed: true,
-				Online:    true,
-				IPs:       nasIPs,
-				MAC:       nasMAC,
-				Status:    "ok",
-				Meta: map[string]any{
-					"interface": nasIface,
-					"ipv4":      nasIPv4,
-					"ipv6":      nasIPv6,
-				},
-			})
-			edges = append(edges, TopologyEdge{
-				ID:     subNodeID + "->nas:local",
-				Source: subNodeID,
-				Target: "nas:local",
-			})
+			nasNode, nasEdge := buildLocalNASNodeAndEdge(subNodeID, cidr, netCtx)
+			nodes = append(nodes, nasNode)
+			edges = append(edges, nasEdge)
 		}
 
 		// 将网段下所有设备按确认状态与名称确定性排序
@@ -543,63 +572,121 @@ func (s *Service) BuildTopology(ctx context.Context) (*TopologyDTO, error) {
 			}
 			return devsInSubnet[i].Name < devsInSubnet[j].Name
 		})
-
 		for _, d := range devsInSubnet {
-			online := isDeviceOnline(d, now, ipv4TTL, ipv6TTL)
-			devStatus := "ok"
-			if !online {
-				devStatus = "offline"
-			} else if !d.Confirmed {
-				devStatus = "warn"
-			}
-			allIPs := collectAllDeviceIPs(d)
-			sub := d.Vendor
-			if sub == "" && len(allIPs) > 0 {
-				sub = allIPs[0]
-			}
-			devNodeID := "device:" + d.ID
-			nodes = append(nodes, TopologyNode{
-				ID:            devNodeID,
-				Role:          "device",
-				Label:         d.Name,
-				Subtitle:      sub,
-				DeviceID:      d.ID,
-				Kind:          d.Kind,
-				Subnet:        cidr,
-				Confirmed:     d.Confirmed,
-				Online:        online,
-				IPs:           allIPs,
-				MAC:           d.MAC,
-				MACRandomized: d.MACRandomized,
-				Status:        devStatus,
-				Meta: map[string]any{
-					"source":    d.Source,
-					"hostname":  d.Hostname,
-					"last_seen": d.LastSeen,
-				},
-			})
-			edgeLbl := ""
-			if !d.Confirmed {
-				edgeLbl = "pending"
-			}
-			edges = append(edges, TopologyEdge{
-				ID:     subNodeID + "->" + devNodeID,
-				Source: subNodeID,
-				Target: devNodeID,
-				Label:  edgeLbl,
-				Dashed: !d.Confirmed,
-			})
+			devNode, devEdge := buildTopologyDeviceNodeAndEdge(d, subNodeID, cidr, now, ipv4TTL, ipv6TTL)
+			nodes = append(nodes, devNode)
+			edges = append(edges, devEdge)
 		}
 	}
+	return subnets, nodes, edges
+}
 
-	return &TopologyDTO{
-		GeneratedAt: now.Format(time.RFC3339),
-		NATType:     natType,
-		Nodes:       nodes,
-		Edges:       edges,
-		Subnets:     subnets,
-		Summary:     summary,
-	}, nil
+func subnetDisplayLabel(cidr string) string {
+	switch cidr {
+	case "lan":
+		return "LAN"
+	case "ipv6-only":
+		return "IPv6"
+	case "unassigned":
+		return "Unassigned"
+	default:
+		return cidr
+	}
+}
+
+func buildLocalNASNodeAndEdge(subNodeID, cidr string, netCtx topologyNetworkContext) (TopologyNode, TopologyEdge) {
+	nasIPs := []string{}
+	if netCtx.nasIPv4 != "" {
+		nasIPs = append(nasIPs, netCtx.nasIPv4)
+	}
+	if netCtx.nasIPv6 != "" {
+		nasIPs = append(nasIPs, netCtx.nasIPv6)
+	}
+	nasSub := netCtx.nasIface
+	if netCtx.nasIPv4 != "" {
+		if nasSub != "" {
+			nasSub += " · " + netCtx.nasIPv4
+		} else {
+			nasSub = netCtx.nasIPv4
+		}
+	}
+	node := TopologyNode{
+		ID:        "nas:local",
+		Role:      "nas",
+		Label:     "ohmynet NAS",
+		Subtitle:  nasSub,
+		Kind:      KindHost,
+		Subnet:    cidr,
+		Confirmed: true,
+		Online:    true,
+		IPs:       nasIPs,
+		MAC:       netCtx.nasMAC,
+		Status:    "ok",
+		Meta: map[string]any{
+			"interface": netCtx.nasIface,
+			"ipv4":      netCtx.nasIPv4,
+			"ipv6":      netCtx.nasIPv6,
+		},
+	}
+	edge := TopologyEdge{
+		ID:     subNodeID + "->nas:local",
+		Source: subNodeID,
+		Target: "nas:local",
+	}
+	return node, edge
+}
+
+func buildTopologyDeviceNodeAndEdge(
+	d DeviceDTO,
+	subNodeID, cidr string,
+	now time.Time,
+	ipv4TTL, ipv6TTL time.Duration,
+) (TopologyNode, TopologyEdge) {
+	online := isDeviceOnline(d, now, ipv4TTL, ipv6TTL)
+	devStatus := "ok"
+	if !online {
+		devStatus = "offline"
+	} else if !d.Confirmed {
+		devStatus = "warn"
+	}
+	allIPs := collectAllDeviceIPs(d)
+	sub := d.Vendor
+	if sub == "" && len(allIPs) > 0 {
+		sub = allIPs[0]
+	}
+	devNodeID := "device:" + d.ID
+	node := TopologyNode{
+		ID:            devNodeID,
+		Role:          "device",
+		Label:         d.Name,
+		Subtitle:      sub,
+		DeviceID:      d.ID,
+		Kind:          d.Kind,
+		Subnet:        cidr,
+		Confirmed:     d.Confirmed,
+		Online:        online,
+		IPs:           allIPs,
+		MAC:           d.MAC,
+		MACRandomized: d.MACRandomized,
+		Status:        devStatus,
+		Meta: map[string]any{
+			"source":    d.Source,
+			"hostname":  d.Hostname,
+			"last_seen": d.LastSeen,
+		},
+	}
+	edgeLbl := ""
+	if !d.Confirmed {
+		edgeLbl = "pending"
+	}
+	edge := TopologyEdge{
+		ID:     subNodeID + "->" + devNodeID,
+		Source: subNodeID,
+		Target: devNodeID,
+		Label:  edgeLbl,
+		Dashed: !d.Confirmed,
+	}
+	return node, edge
 }
 
 func collectAllDeviceIPs(d DeviceDTO) []string {

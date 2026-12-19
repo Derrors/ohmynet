@@ -165,16 +165,7 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		return nil, fmt.Errorf("select physical egress: %w", err)
 	}
 
-	linkByIdx := make(map[int]LinkInfo, len(links))
-	linkByName := make(map[string]LinkInfo, len(links))
-	hasNonVirtualLink := false
-	for _, lk := range links {
-		linkByIdx[lk.Index] = lk
-		linkByName[lk.Name] = lk
-		if !IsVirtualLink(lk) {
-			hasNonVirtualLink = true
-		}
-	}
+	linkByIdx, linkByName, hasNonVirtualLink := indexLinksByKey(links)
 
 	v4Routes, err := sys.Routes(RouteTableMain, FamilyV4)
 	if err != nil {
@@ -182,70 +173,14 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 	}
 	v6Routes, _ := sys.Routes(RouteTableMain, FamilyV6)
 
-	resolveLink := func(r RouteInfo) (LinkInfo, bool) {
-		if r.LinkName != "" {
-			if lk, ok := linkByName[r.LinkName]; ok {
-				return lk, true
-			}
-		}
-		if r.LinkIndex != 0 {
-			if lk, ok := linkByIdx[r.LinkIndex]; ok {
-				return lk, true
-			}
-		}
-		return LinkInfo{}, false
-	}
-
-	pickDefault := func(routes []RouteInfo, allowContainerUplink bool) (RouteInfo, LinkInfo, bool) {
-		type candidate struct {
-			route RouteInfo
-			link  LinkInfo
-		}
-		cands := make([]candidate, 0, len(routes))
-		for _, r := range routes {
-			if !r.IsDefault {
-				continue
-			}
-			if r.Table != 0 && r.Table != RouteTableMain {
-				continue
-			}
-			lk, ok := resolveLink(r)
-			if !ok {
-				continue
-			}
-			// 优先跳过虚拟网卡（宿主机上有物理/OVS 出口时始终选物理口）；
-			// 若整个命名空间内无任何非虚拟默认路由（LXC/容器独立网络命名空间），
-			// 二轮回退允许 veth/macvlan/ipvlan 上联口，但仍严格禁止 TUN/WireGuard/网桥。
-			if IsVirtualLink(lk) {
-				if !allowContainerUplink || !isContainerUplinkLink(lk) {
-					continue
-				}
-			}
-			cands = append(cands, candidate{route: r, link: lk})
-		}
-		if len(cands) == 0 {
-			return RouteInfo{}, LinkInfo{}, false
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].route.Metric != cands[j].route.Metric {
-				return cands[i].route.Metric < cands[j].route.Metric
-			}
-			if cands[i].link.Index != cands[j].link.Index {
-				return cands[i].link.Index < cands[j].link.Index
-			}
-			return cands[i].link.Name < cands[j].link.Name
-		})
-		return cands[0].route, cands[0].link, true
-	}
-
-	v4Route, v4Link, hasV4 := pickDefault(v4Routes, false)
-	v6Route, v6Link, hasV6 := pickDefault(v6Routes, false)
+	v4Route, v4Link, hasV4 := pickDefaultRoute(v4Routes, linkByIdx, linkByName, false)
+	v6Route, v6Link, hasV6 := pickDefaultRoute(v6Routes, linkByIdx, linkByName, false)
 	fallbackUplink := false
 	// 仅当当前网络命名空间内完全不存在任何非虚拟网卡（不看 UP/DOWN）时，
 	// 才回退到持有默认路由的 veth/macvlan/ipvlan 上联口；宿主机只要存在物理口（哪怕断线）一律不回退。
 	if !hasV4 && !hasV6 && !hasNonVirtualLink {
-		v4Route, v4Link, hasV4 = pickDefault(v4Routes, true)
-		v6Route, v6Link, hasV6 = pickDefault(v6Routes, true)
+		v4Route, v4Link, hasV4 = pickDefaultRoute(v4Routes, linkByIdx, linkByName, true)
+		v6Route, v6Link, hasV6 = pickDefaultRoute(v6Routes, linkByIdx, linkByName, true)
 		fallbackUplink = hasV4 || hasV6
 	}
 
@@ -276,42 +211,128 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		info.GatewayV6 = v6Route.Gw
 	}
 	if fallbackUplink {
-		gwSeen := make(map[netip.Addr]struct{}, 2)
-		collectGateways := func(routes []RouteInfo) {
-			for _, r := range routes {
-				if !r.IsDefault || (r.Table != 0 && r.Table != RouteTableMain) || !r.Gw.IsValid() {
-					continue
-				}
-				lk, ok := resolveLink(r)
-				if !ok {
-					continue
-				}
-				if (egressLink.Name != "" && lk.Name != egressLink.Name) || (egressLink.Name == "" && lk.Index != egressLink.Index) {
-					continue
-				}
-				gw := r.Gw.Unmap().WithZone("")
-				if _, dup := gwSeen[gw]; !dup {
-					gwSeen[gw] = struct{}{}
-					info.FallbackGateways = append(info.FallbackGateways, gw)
-				}
-			}
-		}
-		collectGateways(v4Routes)
-		collectGateways(v6Routes)
-		sort.Slice(info.FallbackGateways, func(i, j int) bool {
-			return info.FallbackGateways[i].Compare(info.FallbackGateways[j]) < 0
-		})
+		info.FallbackGateways = collectFallbackGateways(egressLink, v4Routes, v6Routes, linkByIdx, linkByName)
 	}
 
 	addrs, err := sys.Addrs(egressLink.Name)
 	if err != nil {
 		return nil, fmt.Errorf("read addresses on %q: %w", egressLink.Name, err)
 	}
+	populateEgressAddresses(info, addrs, hasV4, v4Route)
+	return info, nil
+}
 
+func indexLinksByKey(links []LinkInfo) (map[int]LinkInfo, map[string]LinkInfo, bool) {
+	linkByIdx := make(map[int]LinkInfo, len(links))
+	linkByName := make(map[string]LinkInfo, len(links))
+	hasNonVirtualLink := false
+	for _, lk := range links {
+		linkByIdx[lk.Index] = lk
+		linkByName[lk.Name] = lk
+		if !IsVirtualLink(lk) {
+			hasNonVirtualLink = true
+		}
+	}
+	return linkByIdx, linkByName, hasNonVirtualLink
+}
+
+func resolveRouteLink(r RouteInfo, linkByIdx map[int]LinkInfo, linkByName map[string]LinkInfo) (LinkInfo, bool) {
+	if r.LinkName != "" {
+		if lk, ok := linkByName[r.LinkName]; ok {
+			return lk, true
+		}
+	}
+	if r.LinkIndex != 0 {
+		if lk, ok := linkByIdx[r.LinkIndex]; ok {
+			return lk, true
+		}
+	}
+	return LinkInfo{}, false
+}
+
+func pickDefaultRoute(routes []RouteInfo, linkByIdx map[int]LinkInfo, linkByName map[string]LinkInfo, allowContainerUplink bool) (RouteInfo, LinkInfo, bool) {
+	type candidate struct {
+		route RouteInfo
+		link  LinkInfo
+	}
+	cands := make([]candidate, 0, len(routes))
+	for _, r := range routes {
+		if !r.IsDefault {
+			continue
+		}
+		if r.Table != 0 && r.Table != RouteTableMain {
+			continue
+		}
+		lk, ok := resolveRouteLink(r, linkByIdx, linkByName)
+		if !ok {
+			continue
+		}
+		// 优先跳过虚拟网卡（宿主机上有物理/OVS 出口时始终选物理口）；
+		// 若整个命名空间内无任何非虚拟默认路由（LXC/容器独立网络命名空间），
+		// 二轮回退允许 veth/macvlan/ipvlan 上联口，但仍严格禁止 TUN/WireGuard/网桥。
+		if IsVirtualLink(lk) {
+			if !allowContainerUplink || !isContainerUplinkLink(lk) {
+				continue
+			}
+		}
+		cands = append(cands, candidate{route: r, link: lk})
+	}
+	if len(cands) == 0 {
+		return RouteInfo{}, LinkInfo{}, false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].route.Metric != cands[j].route.Metric {
+			return cands[i].route.Metric < cands[j].route.Metric
+		}
+		if cands[i].link.Index != cands[j].link.Index {
+			return cands[i].link.Index < cands[j].link.Index
+		}
+		return cands[i].link.Name < cands[j].link.Name
+	})
+	return cands[0].route, cands[0].link, true
+}
+
+func collectFallbackGateways(
+	egressLink LinkInfo,
+	v4Routes []RouteInfo,
+	v6Routes []RouteInfo,
+	linkByIdx map[int]LinkInfo,
+	linkByName map[string]LinkInfo,
+) []netip.Addr {
+	gwSeen := make(map[netip.Addr]struct{}, 2)
+	var gateways []netip.Addr
+	collect := func(routes []RouteInfo) {
+		for _, r := range routes {
+			if !r.IsDefault || (r.Table != 0 && r.Table != RouteTableMain) || !r.Gw.IsValid() {
+				continue
+			}
+			lk, ok := resolveRouteLink(r, linkByIdx, linkByName)
+			if !ok {
+				continue
+			}
+			if (egressLink.Name != "" && lk.Name != egressLink.Name) || (egressLink.Name == "" && lk.Index != egressLink.Index) {
+				continue
+			}
+			gw := r.Gw.Unmap().WithZone("")
+			if _, dup := gwSeen[gw]; !dup {
+				gwSeen[gw] = struct{}{}
+				gateways = append(gateways, gw)
+			}
+		}
+	}
+	collect(v4Routes)
+	collect(v6Routes)
+	sort.Slice(gateways, func(i, j int) bool {
+		return gateways[i].Compare(gateways[j]) < 0
+	})
+	return gateways
+}
+
+func populateEgressAddresses(info *EgressInfo, addrs []IPAddrInfo, hasV4 bool, v4Route RouteInfo) {
 	v4Candidates := make([]IPAddrInfo, 0, 2)
 	v6All := make([]IPAddrInfo, 0, 4)
 	for _, a := range addrs {
-		if a.LinkName != "" && a.LinkName != egressLink.Name {
+		if a.LinkName != "" && a.LinkName != info.Interface {
 			continue
 		}
 		if !a.IP.IsValid() {
@@ -359,8 +380,6 @@ func SelectPhysicalEgress(sys SysNet) (*EgressInfo, error) {
 		info.IPv6Prefix = stableV6.PrefixLen
 	}
 	info.IPv6LinkLocal = pickIPv6LinkLocal(v6All)
-
-	return info, nil
 }
 
 // SelectPhysicalEgressForInterface 返回指定物理网卡（ifaceName 为空时回退默认物理出口）的源地址与网关信息。

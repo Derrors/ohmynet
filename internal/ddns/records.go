@@ -152,63 +152,67 @@ func (s *Service) PreviewRecordPlan(ctx context.Context, actor, recordID string,
 	}
 
 	oldKey := recordLockKey(rec.GetString("provider"), rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
-
-	// 删除预览
 	if action == PlanActionDelete {
-		provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, rec.GetString("provider"))
-		if err != nil {
-			return nil, fmt.Errorf("find provider: %w", err)
-		}
-		var existing *provider.Record
-		if req.DeleteRemote {
-			p, err := s.buildProviderFromRecord(ctx, provRec)
-			if err != nil {
-				return nil, err
-			}
-			list, err := p.List(ctx, rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
-			if err != nil {
-				return nil, fmt.Errorf("list remote records: %w", err)
-			}
-			existing = matchRemoteRecord(list, rec.GetString("remote_id"))
-		}
+		return s.previewDeleteRecordPlan(ctx, actor, rec, oldKey, req.DeleteRemote)
+	}
+	return s.previewSyncOrUpdateRecordPlan(ctx, actor, rec, action, oldKey, req.Draft)
+}
 
-		plan, err := s.Plan(ctx, PlanDesired{
-			Source:         "ddns:" + rec.Id,
-			ProviderID:     provRec.Id,
-			ProviderType:   provRec.GetString("type"),
-			Zone:           rec.GetString("zone"),
-			Name:           rec.GetString("name"),
-			Type:           rec.GetString("type"),
-			KnownRemoteID:  rec.GetString("remote_id"),
-			Delete:         true,
-			DeleteRemote:   req.DeleteRemote,
-			ExistingRemote: existing,
-		})
+func (s *Service) previewDeleteRecordPlan(ctx context.Context, actor string, rec *core.Record, oldKey string, deleteRemote bool) (*PlanPreview, error) {
+	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, rec.GetString("provider"))
+	if err != nil {
+		return nil, fmt.Errorf("find provider: %w", err)
+	}
+	var existing *provider.Record
+	if deleteRemote {
+		p, err := s.buildProviderFromRecord(ctx, provRec)
 		if err != nil {
 			return nil, err
 		}
-		pending := s.plans.Put(&PendingPlan{
-			ID:                       plan.ID,
-			CreatedBy:                actor,
-			Action:                   PlanActionDelete,
-			RecordID:                 rec.Id,
-			DeleteRemote:             req.DeleteRemote,
-			ExpectedRemote:           existing,
-			ExpectedLocalUpdated:     rec.GetString("updated"),
-			ExpectedLocalFingerprint: recordLocalFingerprint(rec),
-			Plan:                     plan,
-			LockKeys:                 []string{oldKey},
-		})
-		return pendingToPreview(pending), nil
+		list, err := p.List(ctx, rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
+		if err != nil {
+			return nil, fmt.Errorf("list remote records: %w", err)
+		}
+		existing = matchRemoteRecord(list, rec.GetString("remote_id"))
 	}
 
-	// sync 或 update 预览
+	plan, err := s.Plan(ctx, PlanDesired{
+		Source:         "ddns:" + rec.Id,
+		ProviderID:     provRec.Id,
+		ProviderType:   provRec.GetString("type"),
+		Zone:           rec.GetString("zone"),
+		Name:           rec.GetString("name"),
+		Type:           rec.GetString("type"),
+		KnownRemoteID:  rec.GetString("remote_id"),
+		Delete:         true,
+		DeleteRemote:   deleteRemote,
+		ExistingRemote: existing,
+	})
+	if err != nil {
+		return nil, err
+	}
+	pending := s.plans.Put(&PendingPlan{
+		ID:                       plan.ID,
+		CreatedBy:                actor,
+		Action:                   PlanActionDelete,
+		RecordID:                 rec.Id,
+		DeleteRemote:             deleteRemote,
+		ExpectedRemote:           existing,
+		ExpectedLocalUpdated:     rec.GetString("updated"),
+		ExpectedLocalFingerprint: recordLocalFingerprint(rec),
+		Plan:                     plan,
+		LockKeys:                 []string{oldKey},
+	})
+	return pendingToPreview(pending), nil
+}
+
+func (s *Service) previewSyncOrUpdateRecordPlan(ctx context.Context, actor string, rec *core.Record, action, oldKey string, reqDraft *RecordDraft) (*PlanPreview, error) {
 	var draft RecordDraft
 	if action == PlanActionUpdate {
-		if req.Draft == nil {
+		if reqDraft == nil {
 			return nil, fmt.Errorf("%w: draft is required for update plan", ErrInvalidInput)
 		}
-		draft = *req.Draft
+		draft = *reqDraft
 	} else {
 		en := rec.GetBool("enabled")
 		draft = RecordDraft{

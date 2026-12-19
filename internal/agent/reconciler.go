@@ -14,6 +14,8 @@ import (
 	"github.com/Derrors/ohmynet/internal/core/reconcile"
 	"github.com/Derrors/ohmynet/internal/core/secret"
 	"github.com/Derrors/ohmynet/internal/core/snapshot"
+
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
 type cachedFRPSPlan struct {
@@ -113,56 +115,16 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 			ErrVersionConflict, activePlan.ExpectedVer, liveBefore.Version)
 	}
 
-	// 「推送前」的配置与 token 一律以 applied_*（当前版本基线）为准，绝不使用期望值 auth_token。
-	prevTokenPlain, prevSecID := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, liveBefore.Version)
-	snapPayload, err := json.Marshal(encryptedFRPSSnapshotPayload{
-		Configured:   liveBefore.Configured,
-		Version:      liveBefore.Version,
-		Config:       liveBefore.Config,
-		AuthToken:    prevTokenPlain,
-		AuthSecretID: prevSecID,
-		CapturedAt:   s.now().UTC().Format(time.RFC3339),
-	})
-	if err != nil {
-		return fmt.Errorf("marshal frps snapshot: %w", err)
-	}
-
-	var backupSnapID string
-	if s.snapshots != nil && liveBefore.Configured && !s.hasSnapshotForVersion(ctx, agentID, liveBefore.Version) {
-		appliedNow := s.now().UTC()
-		snap, _, snapErr := s.snapshots.Save(ctx, snapshot.SaveInput{
-			Module:    ReconcilerModuleName,
-			Target:    frpsSnapshotTarget(agentID),
-			Content:   string(snapPayload),
-			Encrypted: true,
-			CreatedBy: SystemActorAgent,
-			AppliedAt: &appliedNow,
-			Note:      fmt.Sprintf("before %s (v%s)", activePlan.Mode, liveBefore.Version),
-		})
-		if snapErr != nil {
-			return fmt.Errorf("save encrypted frps backup snapshot: %w", snapErr)
-		}
-		backupSnapID = snap.ID
-		reconcile.SetStepDetail(ctx, "backup_snapshot_id", backupSnapID)
+	if err := s.savePreApplyFRPSBackupSnapshot(ctx, agentID, cfgRec, liveBefore, activePlan.Mode); err != nil {
+		return err
 	}
 
 	// 解析本次要推送的明文 token。
-	var tokenToPush string
+	tokenToPush, err := s.resolveFRPSTokenToPush(ctx, activePlan)
+	if err != nil {
+		return err
+	}
 	appliedSecID := strings.TrimSpace(activePlan.DesiredSec)
-	if activePlan.Mode == "revert" {
-		tokenToPush = strings.TrimSpace(activePlan.RevertToken)
-	} else {
-		if appliedSecID != "" {
-			plain, rErr := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), appliedSecID)
-			if rErr != nil {
-				return fmt.Errorf("resolve frps auth token secret: %w", rErr)
-			}
-			tokenToPush = strings.TrimSpace(plain)
-		}
-	}
-	if tokenToPush == "" {
-		return fmt.Errorf("%w: frps auth_token is required", ErrInvalidInput)
-	}
 
 	activePlan.execMu.Lock()
 	activePlan.putAttempted = true
@@ -188,33 +150,9 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	// 回滚模式同步恢复 ohmynet 侧期望配置及关联的 frp 密钥库引用（绝不静默覆写其他密钥的值），
 	// 确保关联 frp_server 获得与回滚一致的端口和 token。
 	if activePlan.Mode == "revert" {
-		resolvedSecID := ""
-		candidates := []string{
-			strings.TrimSpace(activePlan.DesiredSec),
-			strings.TrimSpace(cfgRec.GetString("applied_auth_token")),
-			strings.TrimSpace(cfgRec.GetString("auth_token")),
-		}
-		for _, cand := range candidates {
-			if cand == "" {
-				continue
-			}
-			if plain, rErr := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), cand); rErr == nil && strings.TrimSpace(plain) == tokenToPush {
-				resolvedSecID = cand
-				break
-			}
-		}
-		if resolvedSecID == "" {
-			created, cErr := s.secrets.Create(ctx, SystemActorAgent, "", secret.CreateInput{
-				Name:        fmt.Sprintf("agent-%s-frps-token-%s", sanitizeSecretNamePart(rec.GetString("name")), shortRandHex(4)),
-				Kind:        secret.KindFRP,
-				Description: "Restored by agent frps snapshot revert",
-				Value:       tokenToPush,
-				SystemOwner: agentSystemOwner(agentID),
-			})
-			if cErr != nil {
-				return fmt.Errorf("restore frps auth token secret on revert: %w", cErr)
-			}
-			resolvedSecID = created.ID
+		resolvedSecID, rErr := s.ensureRevertFRPSAuthSecret(ctx, agentID, rec, cfgRec, activePlan, tokenToPush)
+		if rErr != nil {
+			return rErr
 		}
 		appliedSecID = resolvedSecID
 		cfgRec.Set("auth_token", resolvedSecID)
@@ -230,30 +168,7 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	}
 
 	// 同步保存当前已生效版本的加密快照（供后续历史回滚使用）与最新状态缓存。
-	if s.snapshots != nil {
-		appliedPayload, mErr := json.Marshal(encryptedFRPSSnapshotPayload{
-			Configured:   true,
-			Version:      putResp.Version,
-			Config:       putResp.Config,
-			AuthToken:    tokenToPush,
-			AuthSecretID: appliedSecID,
-			CapturedAt:   s.now().UTC().Format(time.RFC3339),
-		})
-		if mErr == nil {
-			appliedNow := s.now().UTC()
-			if appliedSnap, _, sErr := s.snapshots.Save(ctx, snapshot.SaveInput{
-				Module:    ReconcilerModuleName,
-				Target:    frpsSnapshotTarget(agentID),
-				Content:   string(appliedPayload),
-				Encrypted: true,
-				CreatedBy: SystemActorAgent,
-				AppliedAt: &appliedNow,
-				Note:      fmt.Sprintf("applied v%s (%s)", putResp.Version, activePlan.Mode),
-			}); sErr == nil {
-				reconcile.SetStepDetail(ctx, "applied_snapshot_id", appliedSnap.ID)
-			}
-		}
-	}
+	s.saveAppliedFRPSSnapshot(ctx, agentID, putResp, tokenToPush, appliedSecID, activePlan.Mode)
 
 	_ = s.updateAgentRuntimeCols(agentID, map[string]any{
 		"status":           StatusOnline,
@@ -268,6 +183,131 @@ func (s *Service) ApplyChange(ctx context.Context, c reconcile.Change) error {
 	// agent 配置先 Apply 成功，再通知 tunnel 热加载关联的 frp_server（失败时不触发）。
 	s.notifyFRPSConfigApplied(ctx, agentID)
 	return nil
+}
+
+func (s *Service) savePreApplyFRPSBackupSnapshot(
+	ctx context.Context,
+	agentID string,
+	cfgRec *core.Record,
+	liveBefore *agentproto.GetFRPSConfigResponse,
+	mode string,
+) error {
+	// 「推送前」的配置与 token 一律以 applied_*（当前版本基线）为准，绝不使用期望值 auth_token。
+	prevTokenPlain, prevSecID := s.loadPreviousAppliedToken(ctx, agentID, cfgRec, liveBefore.Version)
+	snapPayload, err := json.Marshal(encryptedFRPSSnapshotPayload{
+		Configured:   liveBefore.Configured,
+		Version:      liveBefore.Version,
+		Config:       liveBefore.Config,
+		AuthToken:    prevTokenPlain,
+		AuthSecretID: prevSecID,
+		CapturedAt:   s.now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal frps snapshot: %w", err)
+	}
+	if s.snapshots == nil || !liveBefore.Configured || s.hasSnapshotForVersion(ctx, agentID, liveBefore.Version) {
+		return nil
+	}
+	appliedNow := s.now().UTC()
+	snap, _, snapErr := s.snapshots.Save(ctx, snapshot.SaveInput{
+		Module:    ReconcilerModuleName,
+		Target:    frpsSnapshotTarget(agentID),
+		Content:   string(snapPayload),
+		Encrypted: true,
+		CreatedBy: SystemActorAgent,
+		AppliedAt: &appliedNow,
+		Note:      fmt.Sprintf("before %s (v%s)", mode, liveBefore.Version),
+	})
+	if snapErr != nil {
+		return fmt.Errorf("save encrypted frps backup snapshot: %w", snapErr)
+	}
+	reconcile.SetStepDetail(ctx, "backup_snapshot_id", snap.ID)
+	return nil
+}
+
+func (s *Service) resolveFRPSTokenToPush(ctx context.Context, activePlan *cachedFRPSPlan) (string, error) {
+	var tokenToPush string
+	if activePlan.Mode == "revert" {
+		tokenToPush = strings.TrimSpace(activePlan.RevertToken)
+	} else if appliedSecID := strings.TrimSpace(activePlan.DesiredSec); appliedSecID != "" {
+		plain, rErr := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), appliedSecID)
+		if rErr != nil {
+			return "", fmt.Errorf("resolve frps auth token secret: %w", rErr)
+		}
+		tokenToPush = strings.TrimSpace(plain)
+	}
+	if tokenToPush == "" {
+		return "", fmt.Errorf("%w: frps auth_token is required", ErrInvalidInput)
+	}
+	return tokenToPush, nil
+}
+
+func (s *Service) ensureRevertFRPSAuthSecret(
+	ctx context.Context,
+	agentID string,
+	rec *core.Record,
+	cfgRec *core.Record,
+	activePlan *cachedFRPSPlan,
+	tokenToPush string,
+) (string, error) {
+	candidates := []string{
+		strings.TrimSpace(activePlan.DesiredSec),
+		strings.TrimSpace(cfgRec.GetString("applied_auth_token")),
+		strings.TrimSpace(cfgRec.GetString("auth_token")),
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if plain, rErr := s.secrets.Resolve(secret.WithCaller(ctx, ReconcilerModuleName), cand); rErr == nil && strings.TrimSpace(plain) == tokenToPush {
+			return cand, nil
+		}
+	}
+	created, cErr := s.secrets.Create(ctx, SystemActorAgent, "", secret.CreateInput{
+		Name:        fmt.Sprintf("agent-%s-frps-token-%s", sanitizeSecretNamePart(rec.GetString("name")), shortRandHex(4)),
+		Kind:        secret.KindFRP,
+		Description: "Restored by agent frps snapshot revert",
+		Value:       tokenToPush,
+		SystemOwner: agentSystemOwner(agentID),
+	})
+	if cErr != nil {
+		return "", fmt.Errorf("restore frps auth token secret on revert: %w", cErr)
+	}
+	return created.ID, nil
+}
+
+func (s *Service) saveAppliedFRPSSnapshot(
+	ctx context.Context,
+	agentID string,
+	putResp *agentproto.PutFRPSConfigResponse,
+	tokenToPush, appliedSecID, mode string,
+) {
+	if s.snapshots == nil {
+		return
+	}
+	appliedPayload, mErr := json.Marshal(encryptedFRPSSnapshotPayload{
+		Configured:   true,
+		Version:      putResp.Version,
+		Config:       putResp.Config,
+		AuthToken:    tokenToPush,
+		AuthSecretID: appliedSecID,
+		CapturedAt:   s.now().UTC().Format(time.RFC3339),
+	})
+	if mErr != nil {
+		return
+	}
+	appliedNow := s.now().UTC()
+	if appliedSnap, _, sErr := s.snapshots.Save(ctx, snapshot.SaveInput{
+		Module:    ReconcilerModuleName,
+		Target:    frpsSnapshotTarget(agentID),
+		Content:   string(appliedPayload),
+		Encrypted: true,
+		CreatedBy: SystemActorAgent,
+		AppliedAt: &appliedNow,
+		Note:      fmt.Sprintf("applied v%s (%s)", putResp.Version, mode),
+	}); sErr == nil {
+		reconcile.SetStepDetail(ctx, "applied_snapshot_id", appliedSnap.ID)
+	}
 }
 
 // RevertChange 实现 reconcile.Module：

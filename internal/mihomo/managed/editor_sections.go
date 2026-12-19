@@ -62,52 +62,11 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 	}
 	lineIdx := buildASTLineIndex(root)
 
-	// 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且不存在重复顶层键。
-	existingSpans := make(map[string]keySpan)
-	seenTopKeys := make(map[string]bool, len(root.Content)/2)
-	firstTopKeyLineIdx := -1
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		kNode := root.Content[i]
-		vNode := root.Content[i+1]
-		if firstTopKeyLineIdx < 0 && kNode.Line >= 1 {
-			firstTopKeyLineIdx = kNode.Line - 1
-		}
-		keyName := kNode.Value
-		if seenTopKeys[keyName] {
-			return nil, fmt.Errorf("%w: duplicate top-level key %q is not supported", ErrUnsupportedYAML, keyName)
-		}
-		seenTopKeys[keyName] = true
-		if !proxyManagedKeySet[keyName] {
-			continue
-		}
-		if err := validateSingleLineKey(keyName, kNode, lines, lineIdx); err != nil {
-			return nil, err
-		}
-		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, lineIdx)
-		if err != nil {
-			return nil, fmt.Errorf("%w: locate span for %s: %v", ErrUnsupportedYAML, keyName, err)
-		}
-		if kNode.Line < 1 || kNode.Line-1 > endIdx || endIdx >= len(lines) {
-			return nil, fmt.Errorf("%w: invalid line span for %s", ErrUnsupportedYAML, keyName)
-		}
-		existingSpans[keyName] = keySpan{
-			key:      keyName,
-			startIdx: kNode.Line - 1,
-			endIdx:   endIdx,
-		}
+	existingSpans, firstTopKeyLineIdx, err := locateManagedTopLevelSpans(root, lines, lineIdx)
+	if err != nil {
+		return nil, err
 	}
-
-	sectionLines := make(map[string][]rawLine, len(ProxyManagedKeys))
-	for _, k := range ProxyManagedKeys {
-		if !sectionPresent[k] {
-			continue
-		}
-		text := strings.TrimRight(desiredSections[k], "\r\n")
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		sectionLines[k] = splitSectionToRawLines(text, defaultEOL)
-	}
+	sectionLines := buildDesiredSectionLines(desiredSections, sectionPresent, defaultEOL)
 
 	spanByStart := make(map[int]keySpan, len(existingSpans))
 	inReplacedSpan := make([]bool, len(lines))
@@ -130,24 +89,103 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 
 	eofBlockScalar := endsWithUnterminatedBlockScalarAny(root, lines, lineIdx)
 	prependMissing := len(missingLines) > 0 && eofBlockScalar && firstTopKeyLineIdx >= 0
-
-	// 若文件末尾存在 YAML 文档结束标记 `...`，将缺失的受管键插在 `...` 之前，避免在 `...` 后追加产生多文档错误。
 	docEndLineIdx := -1
 	if !prependMissing && len(missingLines) > 0 {
-		for i := len(lines) - 1; i >= 0; i-- {
-			if inReplacedSpan[i] {
-				continue
-			}
-			if isYAMLDocumentEndLine(lines[i].text) {
-				docEndLineIdx = i
-				break
-			}
-			if strings.TrimSpace(lines[i].text) != "" && !strings.HasPrefix(strings.TrimSpace(lines[i].text), "#") {
-				break
-			}
-		}
+		docEndLineIdx = findDocumentEndInsertIndex(lines, inReplacedSpan)
 	}
 
+	newBytes := assembleReplacedSectionBytes(lines, spanByStart, inReplacedSpan, sectionLines, missingLines, firstTopKeyLineIdx, docEndLineIdx, prependMissing, hasBOM, defaultEOL)
+	if err := verifyNonManagedSectionsInvariant(raw, newBytes, root, lines, lineIdx); err != nil {
+		return nil, err
+	}
+
+	return &ReplaceSectionsResult{
+		BeforeSHA256: SHA256Hex(raw),
+		AfterSHA256:  SHA256Hex(newBytes),
+		NewBytes:     newBytes,
+	}, nil
+}
+
+// locateManagedTopLevelSpans 计算原有 5 个受管键的精确行范围，并校验每个受管键为单行键名且无重复顶层键。
+func locateManagedTopLevelSpans(root *yaml.Node, lines []rawLine, lineIdx *astLineIndex) (map[string]keySpan, int, error) {
+	existingSpans := make(map[string]keySpan)
+	seenTopKeys := make(map[string]bool, len(root.Content)/2)
+	firstTopKeyLineIdx := -1
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		kNode := root.Content[i]
+		vNode := root.Content[i+1]
+		if firstTopKeyLineIdx < 0 && kNode.Line >= 1 {
+			firstTopKeyLineIdx = kNode.Line - 1
+		}
+		keyName := kNode.Value
+		if seenTopKeys[keyName] {
+			return nil, -1, fmt.Errorf("%w: duplicate top-level key %q is not supported", ErrUnsupportedYAML, keyName)
+		}
+		seenTopKeys[keyName] = true
+		if !proxyManagedKeySet[keyName] {
+			continue
+		}
+		if err := validateSingleLineKey(keyName, kNode, lines, lineIdx); err != nil {
+			return nil, -1, err
+		}
+		endIdx, err := nodeEndLineIndex(kNode, vNode, lines, lineIdx)
+		if err != nil {
+			return nil, -1, fmt.Errorf("%w: locate span for %s: %v", ErrUnsupportedYAML, keyName, err)
+		}
+		if kNode.Line < 1 || kNode.Line-1 > endIdx || endIdx >= len(lines) {
+			return nil, -1, fmt.Errorf("%w: invalid line span for %s", ErrUnsupportedYAML, keyName)
+		}
+		existingSpans[keyName] = keySpan{
+			key:      keyName,
+			startIdx: kNode.Line - 1,
+			endIdx:   endIdx,
+		}
+	}
+	return existingSpans, firstTopKeyLineIdx, nil
+}
+
+func buildDesiredSectionLines(desiredSections map[string]string, sectionPresent map[string]bool, defaultEOL string) map[string][]rawLine {
+	sectionLines := make(map[string][]rawLine, len(ProxyManagedKeys))
+	for _, k := range ProxyManagedKeys {
+		if !sectionPresent[k] {
+			continue
+		}
+		text := strings.TrimRight(desiredSections[k], "\r\n")
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		sectionLines[k] = splitSectionToRawLines(text, defaultEOL)
+	}
+	return sectionLines
+}
+
+// findDocumentEndInsertIndex 若文件末尾存在 YAML 文档结束标记 `...`，返回其行索引以便将缺失键插在其前。
+func findDocumentEndInsertIndex(lines []rawLine, inReplacedSpan []bool) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if inReplacedSpan[i] {
+			continue
+		}
+		if isYAMLDocumentEndLine(lines[i].text) {
+			return i
+		}
+		trimmed := strings.TrimSpace(lines[i].text)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			break
+		}
+	}
+	return -1
+}
+
+func assembleReplacedSectionBytes(
+	lines []rawLine,
+	spanByStart map[int]keySpan,
+	inReplacedSpan []bool,
+	sectionLines map[string][]rawLine,
+	missingLines []rawLine,
+	firstTopKeyLineIdx, docEndLineIdx int,
+	prependMissing, hasBOM bool,
+	defaultEOL string,
+) []byte {
 	origHasTrailingEOL := len(lines) > 0 && lines[len(lines)-1].eol != ""
 	type taggedLine struct {
 		ln       rawLine
@@ -212,17 +250,7 @@ func ReplaceTopLevelSections(raw []byte, desiredSections map[string]string, sect
 		buf.WriteString(item.ln.text)
 		buf.WriteString(item.ln.eol)
 	}
-	newBytes := buf.Bytes()
-
-	if err := verifyNonManagedSectionsInvariant(raw, newBytes, root, lines, lineIdx); err != nil {
-		return nil, err
-	}
-
-	return &ReplaceSectionsResult{
-		BeforeSHA256: SHA256Hex(raw),
-		AfterSHA256:  SHA256Hex(newBytes),
-		NewBytes:     newBytes,
-	}, nil
+	return buf.Bytes()
 }
 
 // ExtractTopLevelSections 从一份 YAML 配置文件中精确提取指定的顶层键原始文本块（供历史快照按 5 键回滚使用）。

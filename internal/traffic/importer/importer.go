@@ -523,18 +523,24 @@ func sqlValueString(v any) string {
 	}
 }
 
-func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec, backendID int64, instanceID, graceTS string, sourceASNs map[string]sourceASNInfo) (int64, error) {
-	srcCols, err := sourceTableColumns(ctx, srcDB, tbl.name)
-	if err != nil {
-		return 0, err
-	}
-	if len(srcCols) == 0 {
-		return 0, nil
-	}
-	if tbl.instanceKey && !srcCols["backend_id"] {
-		return 0, nil
-	}
+type tableCopyPlan struct {
+	commonLen       int
+	dstColCount     int
+	offset          int
+	instanceKey     bool
+	srcTSIdx        int
+	dstTSIdx        int
+	appendMissingTS bool
+	enrichGeoASN    bool
+	geoIPIdx        int
+	geoASNIdx       int
+	geoASNameIdx    int
+	selectQ         string
+	selectArgs      []any
+	insertQ         string
+}
 
+func buildTableCopyPlan(tbl tableSpec, srcCols map[string]bool, backendID int64, sourceASNs map[string]sourceASNInfo) (tableCopyPlan, bool) {
 	common := make([]string, 0, len(tbl.targetCols))
 	selectExprs := make([]string, 0, len(tbl.targetCols))
 	srcTSIdx := -1
@@ -550,7 +556,7 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 		}
 	}
 	if len(common) == 0 {
-		return 0, nil
+		return tableCopyPlan{}, false
 	}
 
 	var selectQ string
@@ -563,8 +569,10 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	}
 
 	dstCols := make([]string, 0, len(common)+4)
+	offset := 0
 	if tbl.instanceKey {
 		dstCols = append(dstCols, "instance_id")
+		offset = 1
 	}
 	dstColIndex := make(map[string]int, len(common)+4)
 	for _, col := range common {
@@ -627,64 +635,99 @@ func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec,
 	insertQ := fmt.Sprintf(`%s INTO %s (%s) VALUES (%s)`,
 		insertVerb, tbl.name, strings.Join(dstCols, ", "), strings.Join(placeholders, ", "))
 
-	stmt, err := dstTx.PrepareContext(ctx, insertQ)
+	return tableCopyPlan{
+		commonLen:       len(common),
+		dstColCount:     len(dstCols),
+		offset:          offset,
+		instanceKey:     tbl.instanceKey,
+		srcTSIdx:        srcTSIdx,
+		dstTSIdx:        dstTSIdx,
+		appendMissingTS: appendMissingTS,
+		enrichGeoASN:    enrichGeoASN,
+		geoIPIdx:        geoIPIdx,
+		geoASNIdx:       geoASNIdx,
+		geoASNameIdx:    geoASNameIdx,
+		selectQ:         selectQ,
+		selectArgs:      selectArgs,
+		insertQ:         insertQ,
+	}, true
+}
+
+func populateCopyRowArgs(plan tableCopyPlan, rawVals, execArgs []any, instanceID, graceTS string, sourceASNs map[string]sourceASNInfo) {
+	for i := range execArgs {
+		execArgs[i] = nil
+	}
+	if plan.instanceKey {
+		execArgs[0] = instanceID
+	}
+	copy(execArgs[plan.offset:plan.offset+plan.commonLen], rawVals)
+
+	// 统一规整时间列：保留已有合法时间语义；缺失、NULL 或损坏时间赋予本次导入宽限。
+	if plan.dstTSIdx >= 0 {
+		if plan.appendMissingTS || plan.srcTSIdx < 0 {
+			execArgs[plan.dstTSIdx] = graceTS
+		} else if parsed, ok := normalize.ParseAnyTimestampUTC(rawVals[plan.srcTSIdx]); ok {
+			execArgs[plan.dstTSIdx] = normalize.FormatCanonicalUTC(parsed)
+		} else {
+			execArgs[plan.dstTSIdx] = graceTS
+		}
+	}
+
+	if plan.enrichGeoASN {
+		ipStr := strings.TrimSpace(sqlValueString(execArgs[plan.geoIPIdx]))
+		if info, ok := sourceASNs[ipStr]; ok {
+			if strings.TrimSpace(sqlValueString(execArgs[plan.geoASNIdx])) == "" && info.asn != "" {
+				execArgs[plan.geoASNIdx] = info.asn
+			}
+			if strings.TrimSpace(sqlValueString(execArgs[plan.geoASNameIdx])) == "" && info.org != "" {
+				execArgs[plan.geoASNameIdx] = info.org
+			}
+		}
+	}
+}
+
+func copyTable(ctx context.Context, srcDB *sql.DB, dstTx *sql.Tx, tbl tableSpec, backendID int64, instanceID, graceTS string, sourceASNs map[string]sourceASNInfo) (int64, error) {
+	srcCols, err := sourceTableColumns(ctx, srcDB, tbl.name)
+	if err != nil {
+		return 0, err
+	}
+	if len(srcCols) == 0 {
+		return 0, nil
+	}
+	if tbl.instanceKey && !srcCols["backend_id"] {
+		return 0, nil
+	}
+
+	plan, ok := buildTableCopyPlan(tbl, srcCols, backendID, sourceASNs)
+	if !ok {
+		return 0, nil
+	}
+
+	stmt, err := dstTx.PrepareContext(ctx, plan.insertQ)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
 
-	rows, err := srcDB.QueryContext(ctx, selectQ, selectArgs...)
+	rows, err := srcDB.QueryContext(ctx, plan.selectQ, plan.selectArgs...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 
-	rawVals := make([]any, len(common))
-	scanDest := make([]any, len(common))
+	rawVals := make([]any, plan.commonLen)
+	scanDest := make([]any, plan.commonLen)
 	for i := range rawVals {
 		scanDest[i] = &rawVals[i]
 	}
 
-	execArgs := make([]any, len(dstCols))
-	offset := 0
-	if tbl.instanceKey {
-		offset = 1
-	}
+	execArgs := make([]any, plan.dstColCount)
 	var count int64
 	for rows.Next() {
 		if err := rows.Scan(scanDest...); err != nil {
 			return count, err
 		}
-		for i := range execArgs {
-			execArgs[i] = nil
-		}
-		if tbl.instanceKey {
-			execArgs[0] = instanceID
-		}
-		copy(execArgs[offset:offset+len(common)], rawVals)
-
-		// 统一规整时间列：保留已有合法时间语义；缺失、NULL 或损坏时间赋予本次导入宽限。
-		if dstTSIdx >= 0 {
-			if appendMissingTS || srcTSIdx < 0 {
-				execArgs[dstTSIdx] = graceTS
-			} else if parsed, ok := normalize.ParseAnyTimestampUTC(rawVals[srcTSIdx]); ok {
-				execArgs[dstTSIdx] = normalize.FormatCanonicalUTC(parsed)
-			} else {
-				execArgs[dstTSIdx] = graceTS
-			}
-		}
-
-		if enrichGeoASN {
-			ipStr := strings.TrimSpace(sqlValueString(execArgs[geoIPIdx]))
-			if info, ok := sourceASNs[ipStr]; ok {
-				if strings.TrimSpace(sqlValueString(execArgs[geoASNIdx])) == "" && info.asn != "" {
-					execArgs[geoASNIdx] = info.asn
-				}
-				if strings.TrimSpace(sqlValueString(execArgs[geoASNameIdx])) == "" && info.org != "" {
-					execArgs[geoASNameIdx] = info.org
-				}
-			}
-		}
+		populateCopyRowArgs(plan, rawVals, execArgs, instanceID, graceTS, sourceASNs)
 
 		res, err := stmt.ExecContext(ctx, execArgs...)
 		if err != nil {

@@ -64,49 +64,14 @@ type TunnelStatusStored struct {
 // ListTunnelStatusStored 供 MCP 只读工具查询 frp 服务器与代理的已发布（applied）配置状态、脱敏错误及待发布变更标记：
 // 不建立任何网络连接、不读取任何密钥、不导出配置文本。
 func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored, error) {
-	srvCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
+	srvRecs, proxyRecs, visitorRecs, err := s.loadTunnelStoredRecords()
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPServers, err)
-	}
-	var srvRecs []*core.Record
-	if err := s.app.RecordQuery(srvCol).OrderBy("name ASC", "id ASC").All(&srvRecs); err != nil {
-		return nil, fmt.Errorf("list frp servers: %w", err)
+		return nil, err
 	}
 
-	proxyCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
+	proxiesBySrv, proxyCountBySrv, onlineCountBySrv, err := indexAppliedProxiesByServer(proxyRecs, len(srvRecs))
 	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPProxies, err)
-	}
-	var proxyRecs []*core.Record
-	if err := s.app.RecordQuery(proxyCol).OrderBy("server ASC", "name ASC", "id ASC").All(&proxyRecs); err != nil {
-		return nil, fmt.Errorf("list frp proxies: %w", err)
-	}
-
-	visitorCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
-	if err != nil {
-		return nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPVisitors, err)
-	}
-	var visitorRecs []*core.Record
-	if err := s.app.RecordQuery(visitorCol).OrderBy("server ASC", "name ASC", "id ASC").All(&visitorRecs); err != nil {
-		return nil, fmt.Errorf("list frp visitors: %w", err)
-	}
-
-	proxiesBySrv := make(map[string][]*core.Record, len(srvRecs))
-	proxyCountBySrv := make(map[string]int, len(srvRecs))
-	onlineCountBySrv := make(map[string]int, len(srvRecs))
-	for _, r := range proxyRecs {
-		sid := r.GetString("server")
-		proxiesBySrv[sid] = append(proxiesBySrv[sid], r)
-		ap, decErr := decodeAppliedProxy(r)
-		if decErr != nil {
-			return nil, decErr
-		}
-		if ap != nil {
-			proxyCountBySrv[sid]++
-			if strings.TrimSpace(r.GetString("boot_status")) == "online" {
-				onlineCountBySrv[sid]++
-			}
-		}
+		return nil, err
 	}
 	visitorsBySrv := make(map[string][]*core.Record, len(srvRecs))
 	for _, r := range visitorRecs {
@@ -114,14 +79,7 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 		visitorsBySrv[sid] = append(visitorsBySrv[sid], r)
 	}
 
-	s.serverStateMu.RLock()
-	changedAtSnapshot := make(map[string]string, len(s.serverStateChangedAt))
-	for id, ts := range s.serverStateChangedAt {
-		if !ts.IsZero() {
-			changedAtSnapshot[id] = ts.UTC().Format("2006-01-02T15:04:05Z")
-		}
-	}
-	s.serverStateMu.RUnlock()
+	changedAtSnapshot := s.snapshotServerStateChangedAt()
 
 	totalPending := 0
 	srvNameByID := make(map[string]string, len(srvRecs))
@@ -141,49 +99,142 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			// 未发布服务器尚未生效，仅计入全局待发布计数，不作为已发布状态返回。
 			continue
 		}
-		srvPendingAct, actErr := serverPendingAction(r)
-		if actErr != nil {
-			return nil, actErr
-		}
 		srvNameByID[r.Id] = ap.Name
-		state := strings.TrimSpace(r.GetString("status"))
-		if state == "" {
-			state = string(frpengine.ServerStateStopped)
+		item, bErr := s.buildStoredServerStatus(r, ap, srvPending, changedAtSnapshot, proxyCountBySrv[r.Id], onlineCountBySrv[r.Id])
+		if bErr != nil {
+			return nil, bErr
 		}
-		boundIP := r.GetString("bound_local_ip")
-		if s.engine != nil {
-			if liveIP := s.engine.BoundLocalIP(r.Id); liveIP != "" {
-				boundIP = liveIP
-			}
-		}
-		lastErr := sanitizeTunnelError(r.GetString("last_error"))
-		changedAt := changedAtSnapshot[r.Id]
-		if changedAt == "" {
-			if upd := r.GetDateTime("updated").Time(); !upd.IsZero() {
-				changedAt = upd.UTC().Format("2006-01-02T15:04:05Z")
-			}
-		}
-		servers = append(servers, TunnelServerStatusStored{
-			ID:                  r.Id,
-			Name:                ap.Name,
-			ServerAddr:          ap.ServerAddr,
-			ServerPort:          ap.ServerPort,
-			Protocol:            ap.Transport.Protocol,
-			AgentLinked:         ap.Agent != "",
-			Enabled:             ap.Enabled,
-			State:               state,
-			BoundLocalIP:        boundIP,
-			ProxyCount:          proxyCountBySrv[r.Id],
-			OnlineProxyCount:    onlineCountBySrv[r.Id],
-			LastError:           lastErr,
-			LastStateChangeAt:   changedAt,
-			Published:           true,
-			PendingAction:       srvPendingAct,
-			HasPendingChanges:   srvPending > 0,
-			PendingChangesCount: srvPending,
-		})
+		servers = append(servers, item)
 	}
 
+	proxies, err := buildStoredProxyStatuses(proxyRecs, srvNameByID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &TunnelStatusStored{
+		Servers:             servers,
+		Proxies:             proxies,
+		HasPendingChanges:   totalPending > 0,
+		PendingChangesCount: totalPending,
+	}, nil
+}
+
+func (s *Service) loadTunnelStoredRecords() (srvs, proxies, visitors []*core.Record, err error) {
+	srvCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPServers)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPServers, err)
+	}
+	if err := s.app.RecordQuery(srvCol).OrderBy("name ASC", "id ASC").All(&srvs); err != nil {
+		return nil, nil, nil, fmt.Errorf("list frp servers: %w", err)
+	}
+
+	proxyCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPProxies)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPProxies, err)
+	}
+	if err := s.app.RecordQuery(proxyCol).OrderBy("server ASC", "name ASC", "id ASC").All(&proxies); err != nil {
+		return nil, nil, nil, fmt.Errorf("list frp proxies: %w", err)
+	}
+
+	visitorCol, err := s.app.FindCollectionByNameOrId(collections.CollectionFRPVisitors)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("find %s collection: %w", collections.CollectionFRPVisitors, err)
+	}
+	if err := s.app.RecordQuery(visitorCol).OrderBy("server ASC", "name ASC", "id ASC").All(&visitors); err != nil {
+		return nil, nil, nil, fmt.Errorf("list frp visitors: %w", err)
+	}
+	return srvs, proxies, visitors, nil
+}
+
+func indexAppliedProxiesByServer(proxyRecs []*core.Record, srvCount int) (
+	proxiesBySrv map[string][]*core.Record,
+	proxyCountBySrv map[string]int,
+	onlineCountBySrv map[string]int,
+	err error,
+) {
+	proxiesBySrv = make(map[string][]*core.Record, srvCount)
+	proxyCountBySrv = make(map[string]int, srvCount)
+	onlineCountBySrv = make(map[string]int, srvCount)
+	for _, r := range proxyRecs {
+		sid := r.GetString("server")
+		proxiesBySrv[sid] = append(proxiesBySrv[sid], r)
+		ap, decErr := decodeAppliedProxy(r)
+		if decErr != nil {
+			return nil, nil, nil, decErr
+		}
+		if ap != nil {
+			proxyCountBySrv[sid]++
+			if strings.TrimSpace(r.GetString("boot_status")) == "online" {
+				onlineCountBySrv[sid]++
+			}
+		}
+	}
+	return proxiesBySrv, proxyCountBySrv, onlineCountBySrv, nil
+}
+
+func (s *Service) snapshotServerStateChangedAt() map[string]string {
+	s.serverStateMu.RLock()
+	defer s.serverStateMu.RUnlock()
+	changedAtSnapshot := make(map[string]string, len(s.serverStateChangedAt))
+	for id, ts := range s.serverStateChangedAt {
+		if !ts.IsZero() {
+			changedAtSnapshot[id] = ts.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	return changedAtSnapshot
+}
+
+func (s *Service) buildStoredServerStatus(
+	r *core.Record,
+	ap *AppliedServerConfig,
+	srvPending int,
+	changedAtSnapshot map[string]string,
+	proxyCount, onlineCount int,
+) (TunnelServerStatusStored, error) {
+	srvPendingAct, actErr := serverPendingAction(r)
+	if actErr != nil {
+		return TunnelServerStatusStored{}, actErr
+	}
+	state := strings.TrimSpace(r.GetString("status"))
+	if state == "" {
+		state = string(frpengine.ServerStateStopped)
+	}
+	boundIP := r.GetString("bound_local_ip")
+	if s.engine != nil {
+		if liveIP := s.engine.BoundLocalIP(r.Id); liveIP != "" {
+			boundIP = liveIP
+		}
+	}
+	lastErr := sanitizeTunnelError(r.GetString("last_error"))
+	changedAt := changedAtSnapshot[r.Id]
+	if changedAt == "" {
+		if upd := r.GetDateTime("updated").Time(); !upd.IsZero() {
+			changedAt = upd.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	return TunnelServerStatusStored{
+		ID:                  r.Id,
+		Name:                ap.Name,
+		ServerAddr:          ap.ServerAddr,
+		ServerPort:          ap.ServerPort,
+		Protocol:            ap.Transport.Protocol,
+		AgentLinked:         ap.Agent != "",
+		Enabled:             ap.Enabled,
+		State:               state,
+		BoundLocalIP:        boundIP,
+		ProxyCount:          proxyCount,
+		OnlineProxyCount:    onlineCount,
+		LastError:           lastErr,
+		LastStateChangeAt:   changedAt,
+		Published:           true,
+		PendingAction:       srvPendingAct,
+		HasPendingChanges:   srvPending > 0,
+		PendingChangesCount: srvPending,
+	}, nil
+}
+
+func buildStoredProxyStatuses(proxyRecs []*core.Record, srvNameByID map[string]string) ([]TunnelProxyStatusStored, error) {
 	proxies := make([]TunnelProxyStatusStored, 0, len(proxyRecs))
 	for _, r := range proxyRecs {
 		ap, decErr := decodeAppliedProxy(r)
@@ -224,13 +275,7 @@ func (s *Service) ListTunnelStatusStored(_ context.Context) (*TunnelStatusStored
 			PendingAction: pxyAct,
 		})
 	}
-
-	return &TunnelStatusStored{
-		Servers:             servers,
-		Proxies:             proxies,
-		HasPendingChanges:   totalPending > 0,
-		PendingChangesCount: totalPending,
-	}, nil
+	return proxies, nil
 }
 
 func sanitizeTunnelError(raw string) string {

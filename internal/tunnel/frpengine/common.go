@@ -188,20 +188,27 @@ func FormatConnectServerLocalIP(ip netip.Addr) string {
 	return ip.String()
 }
 
-// BuildClientCommonConfig 是 internal/tunnel 及 internal/tunnel/frpengine 中唯一允许构造
-// v1.ClientCommonConfig 的函数（由 AST 守卫强制检查）。
-// 它统一强约束：
-//  1. ServerAddr 使用经 netx.Resolver 解析并拒绝 fake-ip 的 IP 字面量（非导出模式）；
-//  2. Transport.ConnectServerLocalIP 绑定物理出口同族源地址（IPv6 自动补方括号）；
-//  3. Transport.TLS.ServerName 在启用 TLS 时设为原始域名（或显式配置的 server_name）；
-//  4. DNSServer 固定留空、Transport.ProxyURL 固定留空并拒绝配置 proxyURL；
-//  5. 运行期强制校验协议白名单（tcp/websocket/wss）与认证白名单（token/none，拒绝 oidc）。
-func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
+type resolvedClientCommonInputs struct {
+	proto          string
+	authMethod     string
+	serverAddr     string
+	connectLocalIP string
+	tlsServerName  string
+}
+
+type resolvedClientTLSConfig struct {
+	serverName string
+	certFile   string
+	keyFile    string
+	trustedCA  string
+}
+
+func resolveClientCommonInputs(spec ServerSpec) (resolvedClientCommonInputs, error) {
 	if spec.ServerPort < 1 || spec.ServerPort > 65535 {
-		return nil, fmt.Errorf("%w: invalid server_port %d", ErrInvalidConfig, spec.ServerPort)
+		return resolvedClientCommonInputs{}, fmt.Errorf("%w: invalid server_port %d", ErrInvalidConfig, spec.ServerPort)
 	}
 	if strings.TrimSpace(spec.Transport.ProxyURL) != "" {
-		return nil, ErrProxyURLForbidden
+		return resolvedClientCommonInputs{}, ErrProxyURLForbidden
 	}
 
 	proto := strings.ToLower(strings.TrimSpace(spec.Transport.Protocol))
@@ -209,7 +216,7 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 		proto = "tcp"
 	}
 	if !spec.ForExport && !AllowedRuntimeProtocols[proto] {
-		return nil, fmt.Errorf("%w: %q (allowed: tcp, websocket, wss)", ErrUnsupportedProtocol, proto)
+		return resolvedClientCommonInputs{}, fmt.Errorf("%w: %q (allowed: tcp, websocket, wss)", ErrUnsupportedProtocol, proto)
 	}
 
 	authMethod := strings.ToLower(strings.TrimSpace(spec.Auth.Method))
@@ -217,7 +224,7 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 		authMethod = "token"
 	}
 	if !spec.ForExport && authMethod == "oidc" {
-		return nil, fmt.Errorf("%w: oidc", ErrUnsupportedAuthMethod)
+		return resolvedClientCommonInputs{}, fmt.Errorf("%w: oidc", ErrUnsupportedAuthMethod)
 	}
 
 	var serverAddr string
@@ -230,35 +237,35 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 			serverAddr = strings.TrimSpace(spec.ResolvedIP)
 		}
 		if serverAddr == "" {
-			return nil, fmt.Errorf("%w: server_addr is required", ErrInvalidConfig)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: server_addr is required", ErrInvalidConfig)
 		}
 		connectLocalIP = ""
 	} else {
 		resolvedStr := strings.TrimSpace(spec.ResolvedIP)
 		resolvedIP, err := netip.ParseAddr(resolvedStr)
 		if err != nil {
-			return nil, fmt.Errorf("%w: resolved_ip %q must be an IP literal", ErrInvalidConfig, resolvedStr)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: resolved_ip %q must be an IP literal", ErrInvalidConfig, resolvedStr)
 		}
 		resolvedIP = resolvedIP.Unmap()
 		if netx.IsFakeIP(resolvedIP) {
-			return nil, fmt.Errorf("%w: %s", ErrFakeIPRejected, resolvedIP)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: %s", ErrFakeIPRejected, resolvedIP)
 		}
 		serverAddr = resolvedIP.String()
 
 		localStr := strings.TrimSpace(spec.ConnectLocalIP)
 		if localStr == "" {
-			return nil, fmt.Errorf("%w: connect_local_ip is required for outbound binding", ErrInvalidConfig)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: connect_local_ip is required for outbound binding", ErrInvalidConfig)
 		}
 		localIP, err := netip.ParseAddr(strings.Trim(localStr, "[]"))
 		if err != nil {
-			return nil, fmt.Errorf("%w: connect_local_ip %q must be an IP literal", ErrInvalidConfig, localStr)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: connect_local_ip %q must be an IP literal", ErrInvalidConfig, localStr)
 		}
 		localIP = localIP.Unmap()
 		if netx.IsFakeIP(localIP) {
-			return nil, fmt.Errorf("%w: local bind IP %s is in fake-ip range", ErrFakeIPRejected, localIP)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: local bind IP %s is in fake-ip range", ErrFakeIPRejected, localIP)
 		}
 		if resolvedIP.Is4() != localIP.Is4() {
-			return nil, fmt.Errorf("%w: address family mismatch between resolved_ip %s and connect_local_ip %s", ErrInvalidConfig, resolvedIP, localIP)
+			return resolvedClientCommonInputs{}, fmt.Errorf("%w: address family mismatch between resolved_ip %s and connect_local_ip %s", ErrInvalidConfig, resolvedIP, localIP)
 		}
 		connectLocalIP = FormatConnectServerLocalIP(localIP)
 	}
@@ -269,46 +276,116 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 		tlsServerName = origAddr
 	}
 
+	return resolvedClientCommonInputs{
+		proto:          proto,
+		authMethod:     authMethod,
+		serverAddr:     serverAddr,
+		connectLocalIP: connectLocalIP,
+		tlsServerName:  tlsServerName,
+	}, nil
+}
+
+func buildClientAuthConfig(authMethod string, auth AuthSpec) (v1.AuthClientConfig, error) {
+	var cfg v1.AuthClientConfig
+	switch authMethod {
+	case "none":
+		return v1.AuthClientConfig{Method: v1.AuthMethodToken}, nil
+	case "token":
+		cfg.Method = v1.AuthMethodToken
+		cfg.Token = auth.Token
+		for _, s := range auth.AdditionalScopes {
+			if st := strings.TrimSpace(s); st != "" {
+				cfg.AdditionalScopes = append(cfg.AdditionalScopes, v1.AuthScope(st))
+			}
+		}
+		return cfg, nil
+	case "oidc":
+		cfg.Method = v1.AuthMethodOIDC
+		cfg.OIDC = v1.AuthOIDCClientConfig{
+			ClientID:                 auth.OIDCClientID,
+			ClientSecret:             auth.OIDCClientSecret,
+			Audience:                 auth.OIDCAudience,
+			Scope:                    auth.OIDCScope,
+			TokenEndpointURL:         auth.OIDCTokenEndpointURL,
+			TrustedCaFile:            auth.OIDCTrustedCAPEM,
+			InsecureSkipVerify:       auth.OIDCInsecureSkipVerify,
+			AdditionalEndpointParams: copyStringMap(auth.OIDCAdditionalParams),
+		}
+		for _, s := range auth.AdditionalScopes {
+			if st := strings.TrimSpace(s); st != "" {
+				cfg.AdditionalScopes = append(cfg.AdditionalScopes, v1.AuthScope(st))
+			}
+		}
+		return cfg, nil
+	default:
+		return cfg, fmt.Errorf("%w: invalid auth_method %q", ErrInvalidConfig, authMethod)
+	}
+}
+
+func resolveClientTLSConfig(spec ServerSpec, tlsEnabled bool, tlsServerName string) (resolvedClientTLSConfig, error) {
+	if !tlsEnabled {
+		// 关闭 TLS 时剥离残留材料，防止导出或运行期泄露（对齐 podux TestDisabledTLSExportDropsResidualMaterial）
+		return resolvedClientTLSConfig{}, nil
+	}
+	trustedCA := strings.TrimSpace(spec.TLSTrustedCA)
+	clientCert := strings.TrimSpace(spec.TLSClientCert)
+	if !spec.ForExport {
+		// frp 在 TrustedCaFile 为空时默认 InsecureSkipVerify=true；
+		// 必须在运行期拒绝无 CA 且未显式勾选 tls_insecure_skip_verify 的连接。
+		if trustedCA == "" && !spec.TLSInsecureSkipVerify {
+			return resolvedClientTLSConfig{}, ErrTLSCAUnverified
+		}
+		if trustedCA != "" {
+			if err := ValidatePublicCertificatePEM(trustedCA); err != nil {
+				return resolvedClientTLSConfig{}, fmt.Errorf("%w: tls_trusted_ca: %v", ErrInvalidConfig, err)
+			}
+		}
+		if clientCert != "" {
+			if err := ValidatePublicCertificatePEM(clientCert); err != nil {
+				return resolvedClientTLSConfig{}, fmt.Errorf("%w: tls_client_cert: %v", ErrInvalidConfig, err)
+			}
+		}
+	}
+	out := resolvedClientTLSConfig{
+		serverName: tlsServerName,
+	}
+	if clientCert != "" && strings.TrimSpace(spec.TLSClientKey) != "" {
+		out.certFile = clientCert
+		out.keyFile = spec.TLSClientKey
+	}
+	// 当 CA 与 tls_insecure_skip_verify 同时设置时，仍传入 TrustedCaFile，以 CA 严格校验为准。
+	if trustedCA != "" {
+		out.trustedCA = trustedCA
+	}
+	return out, nil
+}
+
+// BuildClientCommonConfig 是 internal/tunnel 及 internal/tunnel/frpengine 中唯一允许构造
+// v1.ClientCommonConfig 的函数（由 AST 守卫强制检查）。
+// 它统一强约束：
+//  1. ServerAddr 使用经 netx.Resolver 解析并拒绝 fake-ip 的 IP 字面量（非导出模式）；
+//  2. Transport.ConnectServerLocalIP 绑定物理出口同族源地址（IPv6 自动补方括号）；
+//  3. Transport.TLS.ServerName 在启用 TLS 时设为原始域名（或显式配置的 server_name）；
+//  4. DNSServer 固定留空、Transport.ProxyURL 固定留空并拒绝配置 proxyURL；
+//  5. 运行期强制校验协议白名单（tcp/websocket/wss）与认证白名单（token/none，拒绝 oidc）。
+func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
+	resolved, err := resolveClientCommonInputs(spec)
+	if err != nil {
+		return nil, err
+	}
+	authCfg, err := buildClientAuthConfig(resolved.authMethod, spec.Auth)
+	if err != nil {
+		return nil, err
+	}
+
 	loginFailExit := false
 	c := &v1.ClientCommonConfig{
-		ServerAddr:    serverAddr,
+		ServerAddr:    resolved.serverAddr,
 		ServerPort:    spec.ServerPort,
 		User:          strings.TrimSpace(spec.User),
 		DNSServer:     "", // 严禁设置 dnsServer，避免修改全局 net.DefaultResolver
 		LoginFailExit: &loginFailExit,
-	}
-
-	// Auth
-	switch authMethod {
-	case "none":
-		c.Auth = v1.AuthClientConfig{Method: v1.AuthMethodToken}
-	case "token":
-		c.Auth.Method = v1.AuthMethodToken
-		c.Auth.Token = spec.Auth.Token
-		for _, s := range spec.Auth.AdditionalScopes {
-			if st := strings.TrimSpace(s); st != "" {
-				c.Auth.AdditionalScopes = append(c.Auth.AdditionalScopes, v1.AuthScope(st))
-			}
-		}
-	case "oidc":
-		c.Auth.Method = v1.AuthMethodOIDC
-		c.Auth.OIDC = v1.AuthOIDCClientConfig{
-			ClientID:                 spec.Auth.OIDCClientID,
-			ClientSecret:             spec.Auth.OIDCClientSecret,
-			Audience:                 spec.Auth.OIDCAudience,
-			Scope:                    spec.Auth.OIDCScope,
-			TokenEndpointURL:         spec.Auth.OIDCTokenEndpointURL,
-			TrustedCaFile:            spec.Auth.OIDCTrustedCAPEM,
-			InsecureSkipVerify:       spec.Auth.OIDCInsecureSkipVerify,
-			AdditionalEndpointParams: copyStringMap(spec.Auth.OIDCAdditionalParams),
-		}
-		for _, s := range spec.Auth.AdditionalScopes {
-			if st := strings.TrimSpace(s); st != "" {
-				c.Auth.AdditionalScopes = append(c.Auth.AdditionalScopes, v1.AuthScope(st))
-			}
-		}
-	default:
-		return nil, fmt.Errorf("%w: invalid auth_method %q", ErrInvalidConfig, authMethod)
+		Auth:          authCfg,
 	}
 
 	// Log
@@ -322,8 +399,8 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 	}
 
 	// Transport
-	c.Transport.Protocol = proto
-	c.Transport.ConnectServerLocalIP = connectLocalIP
+	c.Transport.Protocol = resolved.proto
+	c.Transport.ConnectServerLocalIP = resolved.connectLocalIP
 	c.Transport.ProxyURL = "" // 严禁设置 proxyURL
 	c.Transport.TCPMux = spec.Transport.TCPMux
 	c.Transport.TCPMuxKeepaliveInterval = spec.Transport.TCPMuxKeepaliveInterval
@@ -337,43 +414,15 @@ func BuildClientCommonConfig(spec ServerSpec) (*v1.ClientCommonConfig, error) {
 	c.Transport.TLS.DisableCustomTLSFirstByte = spec.Transport.TLS.DisableCustomTLSFirstByte
 	c.Transport.TLS.Complete()
 
-	tlsEnabled := (c.Transport.TLS.Enable != nil && *c.Transport.TLS.Enable) || proto == "wss"
-	if tlsEnabled {
-		trustedCA := strings.TrimSpace(spec.TLSTrustedCA)
-		clientCert := strings.TrimSpace(spec.TLSClientCert)
-		if !spec.ForExport {
-			// frp 在 TrustedCaFile 为空时默认 InsecureSkipVerify=true；
-			// 必须在运行期拒绝无 CA 且未显式勾选 tls_insecure_skip_verify 的连接。
-			if trustedCA == "" && !spec.TLSInsecureSkipVerify {
-				return nil, ErrTLSCAUnverified
-			}
-			if trustedCA != "" {
-				if err := ValidatePublicCertificatePEM(trustedCA); err != nil {
-					return nil, fmt.Errorf("%w: tls_trusted_ca: %v", ErrInvalidConfig, err)
-				}
-			}
-			if clientCert != "" {
-				if err := ValidatePublicCertificatePEM(clientCert); err != nil {
-					return nil, fmt.Errorf("%w: tls_client_cert: %v", ErrInvalidConfig, err)
-				}
-			}
-		}
-		c.Transport.TLS.ServerName = tlsServerName
-		if clientCert != "" && strings.TrimSpace(spec.TLSClientKey) != "" {
-			c.Transport.TLS.CertFile = clientCert
-			c.Transport.TLS.KeyFile = spec.TLSClientKey
-		}
-		// 当 CA 与 tls_insecure_skip_verify 同时设置时，仍传入 TrustedCaFile，以 CA 严格校验为准。
-		if trustedCA != "" {
-			c.Transport.TLS.TrustedCaFile = trustedCA
-		}
-	} else {
-		// 关闭 TLS 时剥离残留材料，防止导出或运行期泄露（对齐 podux TestDisabledTLSExportDropsResidualMaterial）
-		c.Transport.TLS.ServerName = ""
-		c.Transport.TLS.CertFile = ""
-		c.Transport.TLS.KeyFile = ""
-		c.Transport.TLS.TrustedCaFile = ""
+	tlsEnabled := (c.Transport.TLS.Enable != nil && *c.Transport.TLS.Enable) || resolved.proto == "wss"
+	tlsResolved, err := resolveClientTLSConfig(spec, tlsEnabled, resolved.tlsServerName)
+	if err != nil {
+		return nil, err
 	}
+	c.Transport.TLS.ServerName = tlsResolved.serverName
+	c.Transport.TLS.CertFile = tlsResolved.certFile
+	c.Transport.TLS.KeyFile = tlsResolved.keyFile
+	c.Transport.TLS.TrustedCaFile = tlsResolved.trustedCA
 
 	if len(spec.Metadatas) > 0 {
 		c.Metadatas = copyStringMap(spec.Metadatas)
@@ -560,52 +609,12 @@ type ProxySpec struct {
 
 // BuildProxyConfig 将 ProxySpec 组装并校验为 frp v1.ProxyConfigurer（使用裸 Name）。
 func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
-	pType := strings.ToLower(strings.TrimSpace(spec.ProxyType))
-	if pType == "" {
-		pType = "tcp"
-	}
-	if !AllStoredProxyTypes[pType] {
-		return nil, fmt.Errorf("%w: unsupported proxy type %q", ErrInvalidConfig, pType)
-	}
-	if !spec.ForExport && !AllowedRuntimeProxyTypes[pType] {
-		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProxyType, pType)
-	}
-	name := strings.TrimSpace(spec.Name)
-	if name == "" {
-		return nil, fmt.Errorf("%w: proxy name is required", ErrInvalidConfig)
+	pType, name, err := validateProxySpecBasics(spec)
+	if err != nil {
+		return nil, err
 	}
 
-	if !spec.ForExport {
-		if err := ValidateLocalTargetHost(spec.LocalIP); err != nil {
-			return nil, fmt.Errorf("proxy %s local_ip: %w", name, err)
-		}
-	}
-
-	proxyData := map[string]any{
-		"name": name,
-		"type": pType,
-	}
-	if strings.TrimSpace(spec.LocalIP) != "" {
-		proxyData["localIP"] = strings.TrimSpace(spec.LocalIP)
-	}
-	if spec.LocalPort > 0 {
-		proxyData["localPort"] = spec.LocalPort
-	}
-	if spec.RemotePort > 0 {
-		proxyData["remotePort"] = spec.RemotePort
-	}
-	if strings.TrimSpace(spec.Subdomain) != "" {
-		proxyData["subdomain"] = strings.TrimSpace(spec.Subdomain)
-	}
-	if len(spec.CustomDomains) > 0 {
-		proxyData["customDomains"] = spec.CustomDomains
-	}
-	if spec.SecretKey != "" {
-		proxyData["secretKey"] = spec.SecretKey
-	}
-	if len(spec.AllowUsers) > 0 {
-		proxyData["allowUsers"] = spec.AllowUsers
-	}
+	proxyData := initProxyConfigData(name, pType, spec)
 
 	// 规范化 transport（不区分大小写及 snake_case -> camelCase，拒绝冲突键）
 	if len(spec.Transport) > 0 {
@@ -618,82 +627,16 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		}
 	}
 
-	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword
-	opts, err := CanonicalizeOptionsMap(spec.Options)
-	if err != nil {
-		return nil, fmt.Errorf("proxy %s options: %w", name, err)
-	}
-	if spec.HTTPPassword != "" && (pType == "http" || pType == "tcpmux") {
-		if opts == nil {
-			opts = map[string]any{}
-		}
-		opts["httpPassword"] = spec.HTTPPassword
-	}
-	for _, key := range proxyOptionKeys[pType] {
-		if v, ok := opts[key]; ok && !isEmptyOption(v) {
-			proxyData[key] = v
-		}
+	if err := applyProxyOptionsAndFilterByType(name, pType, spec, proxyData); err != nil {
+		return nil, err
 	}
 
-	// 按代理类型清理不适用字段（与 podux 一致）
-	switch pType {
-	case "http", "https":
-		delete(proxyData, "remotePort")
-		delete(proxyData, "secretKey")
-		delete(proxyData, "allowUsers")
-	case "tcpmux":
-		delete(proxyData, "remotePort")
-		delete(proxyData, "secretKey")
-		delete(proxyData, "allowUsers")
-		if proxyData["multiplexer"] == nil {
-			proxyData["multiplexer"] = string(v1.TCPMultiplexerHTTPConnect)
-		}
-	case "stcp", "sudp", "xtcp":
-		delete(proxyData, "remotePort")
-		delete(proxyData, "subdomain")
-		delete(proxyData, "customDomains")
-	default:
-		delete(proxyData, "secretKey")
-		delete(proxyData, "allowUsers")
-	}
-
-	// 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码
 	if len(spec.Plugin) > 0 {
-		plug, err := CanonicalizePluginMap(spec.Plugin)
+		plug, err := buildProxyPluginData(name, spec)
 		if err != nil {
-			return nil, fmt.Errorf("proxy %s plugin: %w", name, err)
+			return nil, err
 		}
-		plugType, _ := plug["type"].(string)
-		plugType = strings.ToLower(strings.TrimSpace(plugType))
-		if plugType != "" {
-			plug["type"] = plugType
-			if !spec.ForExport && !AllowedRuntimePlugins[plugType] {
-				return nil, fmt.Errorf("%w: plugin %q", ErrUnsupportedPlugin, plugType)
-			}
-			if !spec.ForExport {
-				if localAddr, ok := plug["localAddr"].(string); ok && strings.TrimSpace(localAddr) != "" {
-					if err := ValidateLocalAddr(localAddr); err != nil {
-						return nil, fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
-					}
-				}
-				if plugType == v1.PluginStaticFile {
-					lp, _ := plug["localPath"].(string)
-					if !filepath.IsAbs(strings.TrimSpace(lp)) {
-						return nil, fmt.Errorf("%w: static_file plugin localPath must be an absolute path", ErrInvalidConfig)
-					}
-				}
-				if crtPath, ok := plug["crtPath"].(string); ok && strings.TrimSpace(crtPath) != "" && isPEM(crtPath) {
-					if err := ValidatePublicCertificatePEM(crtPath); err != nil {
-						return nil, fmt.Errorf("proxy %s plugin.crtPath: %w: %v", name, ErrInvalidConfig, err)
-					}
-				}
-			}
-			if spec.PluginPassword != "" {
-				plug["httpPassword"] = spec.PluginPassword
-			}
-			if spec.PluginTLSKey != "" && (plugType == v1.PluginHTTPS2HTTP || plugType == v1.PluginHTTPS2HTTPS || plugType == v1.PluginTLS2Raw) {
-				plug["keyPath"] = spec.PluginTLSKey
-			}
+		if plug != nil {
 			proxyData["plugin"] = plug
 		}
 	}
@@ -731,6 +674,142 @@ func BuildProxyConfig(spec ProxySpec) (v1.ProxyConfigurer, error) {
 		return nil, fmt.Errorf("%w: proxy %s: %v", ErrInvalidConfig, name, err)
 	}
 	return cfg, nil
+}
+
+func validateProxySpecBasics(spec ProxySpec) (pType, name string, err error) {
+	pType = strings.ToLower(strings.TrimSpace(spec.ProxyType))
+	if pType == "" {
+		pType = "tcp"
+	}
+	if !AllStoredProxyTypes[pType] {
+		return "", "", fmt.Errorf("%w: unsupported proxy type %q", ErrInvalidConfig, pType)
+	}
+	if !spec.ForExport && !AllowedRuntimeProxyTypes[pType] {
+		return "", "", fmt.Errorf("%w: %q", ErrUnsupportedProxyType, pType)
+	}
+	name = strings.TrimSpace(spec.Name)
+	if name == "" {
+		return "", "", fmt.Errorf("%w: proxy name is required", ErrInvalidConfig)
+	}
+	if !spec.ForExport {
+		if err := ValidateLocalTargetHost(spec.LocalIP); err != nil {
+			return "", "", fmt.Errorf("proxy %s local_ip: %w", name, err)
+		}
+	}
+	return pType, name, nil
+}
+
+func initProxyConfigData(name, pType string, spec ProxySpec) map[string]any {
+	proxyData := map[string]any{
+		"name": name,
+		"type": pType,
+	}
+	if strings.TrimSpace(spec.LocalIP) != "" {
+		proxyData["localIP"] = strings.TrimSpace(spec.LocalIP)
+	}
+	if spec.LocalPort > 0 {
+		proxyData["localPort"] = spec.LocalPort
+	}
+	if spec.RemotePort > 0 {
+		proxyData["remotePort"] = spec.RemotePort
+	}
+	if strings.TrimSpace(spec.Subdomain) != "" {
+		proxyData["subdomain"] = strings.TrimSpace(spec.Subdomain)
+	}
+	if len(spec.CustomDomains) > 0 {
+		proxyData["customDomains"] = spec.CustomDomains
+	}
+	if spec.SecretKey != "" {
+		proxyData["secretKey"] = spec.SecretKey
+	}
+	if len(spec.AllowUsers) > 0 {
+		proxyData["allowUsers"] = spec.AllowUsers
+	}
+	return proxyData
+}
+
+func applyProxyOptionsAndFilterByType(name, pType string, spec ProxySpec, proxyData map[string]any) error {
+	// 合并 options 白名单键 + 注入密钥库解密后的 httpPassword
+	opts, err := CanonicalizeOptionsMap(spec.Options)
+	if err != nil {
+		return fmt.Errorf("proxy %s options: %w", name, err)
+	}
+	if spec.HTTPPassword != "" && (pType == "http" || pType == "tcpmux") {
+		if opts == nil {
+			opts = map[string]any{}
+		}
+		opts["httpPassword"] = spec.HTTPPassword
+	}
+	for _, key := range proxyOptionKeys[pType] {
+		if v, ok := opts[key]; ok && !isEmptyOption(v) {
+			proxyData[key] = v
+		}
+	}
+
+	// 按代理类型清理不适用字段（与 podux 一致）
+	switch pType {
+	case "http", "https":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+	case "tcpmux":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+		if proxyData["multiplexer"] == nil {
+			proxyData["multiplexer"] = string(v1.TCPMultiplexerHTTPConnect)
+		}
+	case "stcp", "sudp", "xtcp":
+		delete(proxyData, "remotePort")
+		delete(proxyData, "subdomain")
+		delete(proxyData, "customDomains")
+	default:
+		delete(proxyData, "secretKey")
+		delete(proxyData, "allowUsers")
+	}
+	return nil
+}
+
+// buildProxyPluginData 规范化 plugin 并检查白名单、localAddr、static_file 绝对路径及注入密钥库私钥/密码。
+func buildProxyPluginData(name string, spec ProxySpec) (map[string]any, error) {
+	plug, err := CanonicalizePluginMap(spec.Plugin)
+	if err != nil {
+		return nil, fmt.Errorf("proxy %s plugin: %w", name, err)
+	}
+	plugType, _ := plug["type"].(string)
+	plugType = strings.ToLower(strings.TrimSpace(plugType))
+	if plugType == "" {
+		return nil, nil
+	}
+	plug["type"] = plugType
+	if !spec.ForExport && !AllowedRuntimePlugins[plugType] {
+		return nil, fmt.Errorf("%w: plugin %q", ErrUnsupportedPlugin, plugType)
+	}
+	if !spec.ForExport {
+		if localAddr, ok := plug["localAddr"].(string); ok && strings.TrimSpace(localAddr) != "" {
+			if err := ValidateLocalAddr(localAddr); err != nil {
+				return nil, fmt.Errorf("proxy %s plugin.localAddr: %w", name, err)
+			}
+		}
+		if plugType == v1.PluginStaticFile {
+			lp, _ := plug["localPath"].(string)
+			if !filepath.IsAbs(strings.TrimSpace(lp)) {
+				return nil, fmt.Errorf("%w: static_file plugin localPath must be an absolute path", ErrInvalidConfig)
+			}
+		}
+		if crtPath, ok := plug["crtPath"].(string); ok && strings.TrimSpace(crtPath) != "" && isPEM(crtPath) {
+			if err := ValidatePublicCertificatePEM(crtPath); err != nil {
+				return nil, fmt.Errorf("proxy %s plugin.crtPath: %w: %v", name, ErrInvalidConfig, err)
+			}
+		}
+	}
+	if spec.PluginPassword != "" {
+		plug["httpPassword"] = spec.PluginPassword
+	}
+	if spec.PluginTLSKey != "" && (plugType == v1.PluginHTTPS2HTTP || plugType == v1.PluginHTTPS2HTTPS || plugType == v1.PluginTLS2Raw) {
+		plug["keyPath"] = spec.PluginTLSKey
+	}
+	return plug, nil
 }
 
 func validateBuiltProxyTargets(name string, cfg v1.ProxyConfigurer) error {

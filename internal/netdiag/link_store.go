@@ -544,18 +544,43 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 		return fmt.Errorf("load link samples for aggregation: %w", err)
 	}
 
-	type bucketKey struct {
-		target string
-		path   string
-		hour   time.Time
+	buckets, keys, minHour, maxHour := aggregateLinkSamplesIntoBuckets(samples)
+	if len(keys) > 0 {
+		if err := s.upsertLinkHourlyBuckets(hourlyCol, buckets, keys, minHour, maxHour); err != nil {
+			return err
+		}
 	}
-	type bucketAcc struct {
-		count       int
-		okCount     int
-		okLatencies []float64
+	if err := s.pruneExpiredLinkRecords(now); err != nil {
+		return err
 	}
-	buckets := make(map[bucketKey]*bucketAcc)
-	var minHour, maxHour time.Time
+
+	s.linkMu.Lock()
+	if s.linkLastAggHour.IsZero() || curHour.After(s.linkLastAggHour) {
+		s.linkLastAggHour = curHour
+	}
+	s.linkMu.Unlock()
+	return nil
+}
+
+type linkHourlyBucketKey struct {
+	target string
+	path   string
+	hour   time.Time
+}
+
+type linkHourlyBucketAcc struct {
+	count       int
+	okCount     int
+	okLatencies []float64
+}
+
+func aggregateLinkSamplesIntoBuckets(samples []*core.Record) (
+	buckets map[linkHourlyBucketKey]*linkHourlyBucketAcc,
+	keys []linkHourlyBucketKey,
+	minHour time.Time,
+	maxHour time.Time,
+) {
+	buckets = make(map[linkHourlyBucketKey]*linkHourlyBucketAcc)
 	for _, r := range samples {
 		at := r.GetDateTime("at").Time().UTC()
 		if at.IsZero() {
@@ -568,14 +593,14 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 		if maxHour.IsZero() || h.After(maxHour) {
 			maxHour = h
 		}
-		key := bucketKey{
+		key := linkHourlyBucketKey{
 			target: r.GetString("target"),
 			path:   r.GetString("path"),
 			hour:   h,
 		}
 		acc := buckets[key]
 		if acc == nil {
-			acc = &bucketAcc{}
+			acc = &linkHourlyBucketAcc{}
 			buckets[key] = acc
 		}
 		acc.count++
@@ -586,7 +611,7 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 	}
 
 	// 按固定顺序 upsert 以便测试输出确定。
-	keys := make([]bucketKey, 0, len(buckets))
+	keys = make([]linkHourlyBucketKey, 0, len(buckets))
 	for k := range buckets {
 		keys = append(keys, k)
 	}
@@ -599,60 +624,69 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 		}
 		return keys[i].hour.Before(keys[j].hour)
 	})
+	return buckets, keys, minHour, maxHour
+}
 
-	if len(keys) > 0 {
-		// 单次批量加载窗口内全部已有小时聚合记录，彻底消除逐桶 N+1 查询。
-		var existingRecs []*core.Record
-		if err := s.app.RecordQuery(hourlyCol).
-			Where(dbx.NewExp("hour >= {:minH} AND hour <= {:maxH}", dbx.Params{
-				"minH": minHour.Format(pbDateLayout),
-				"maxH": maxHour.Format(pbDateLayout),
-			})).
-			All(&existingRecs); err != nil {
-			return fmt.Errorf("batch load existing hourly buckets: %w", err)
-		}
-		existingByKey := make(map[bucketKey]*core.Record, len(existingRecs))
-		for _, r := range existingRecs {
-			h := r.GetDateTime("hour").Time().UTC().Truncate(time.Hour)
-			existingByKey[bucketKey{
-				target: r.GetString("target"),
-				path:   r.GetString("path"),
-				hour:   h,
-			}] = r
-		}
-
-		for _, k := range keys {
-			acc := buckets[k]
-			p50 := ComputePercentile(acc.okLatencies, 0.50)
-			p95 := ComputePercentile(acc.okLatencies, 0.95)
-			jitter := ComputeJitter(acc.okLatencies)
-
-			rec, exists := existingByKey[k]
-			if exists {
-				if rec.GetInt("count") == acc.count &&
-					rec.GetInt("ok_count") == acc.okCount &&
-					rec.GetFloat("p50_ms") == p50 &&
-					rec.GetFloat("p95_ms") == p95 &&
-					rec.GetFloat("jitter_ms") == jitter {
-					continue
-				}
-			} else {
-				rec = core.NewRecord(hourlyCol)
-				rec.Set("target", k.target)
-				rec.Set("path", k.path)
-				rec.Set("hour", k.hour)
-			}
-			rec.Set("count", acc.count)
-			rec.Set("ok_count", acc.okCount)
-			rec.Set("p50_ms", p50)
-			rec.Set("p95_ms", p95)
-			rec.Set("jitter_ms", jitter)
-			if err := s.app.Save(rec); err != nil {
-				return fmt.Errorf("upsert link hourly bucket: %w", err)
-			}
-		}
+func (s *Service) upsertLinkHourlyBuckets(
+	hourlyCol *core.Collection,
+	buckets map[linkHourlyBucketKey]*linkHourlyBucketAcc,
+	keys []linkHourlyBucketKey,
+	minHour, maxHour time.Time,
+) error {
+	// 单次批量加载窗口内全部已有小时聚合记录，彻底消除逐桶 N+1 查询。
+	var existingRecs []*core.Record
+	if err := s.app.RecordQuery(hourlyCol).
+		Where(dbx.NewExp("hour >= {:minH} AND hour <= {:maxH}", dbx.Params{
+			"minH": minHour.Format(pbDateLayout),
+			"maxH": maxHour.Format(pbDateLayout),
+		})).
+		All(&existingRecs); err != nil {
+		return fmt.Errorf("batch load existing hourly buckets: %w", err)
+	}
+	existingByKey := make(map[linkHourlyBucketKey]*core.Record, len(existingRecs))
+	for _, r := range existingRecs {
+		h := r.GetDateTime("hour").Time().UTC().Truncate(time.Hour)
+		existingByKey[linkHourlyBucketKey{
+			target: r.GetString("target"),
+			path:   r.GetString("path"),
+			hour:   h,
+		}] = r
 	}
 
+	for _, k := range keys {
+		acc := buckets[k]
+		p50 := ComputePercentile(acc.okLatencies, 0.50)
+		p95 := ComputePercentile(acc.okLatencies, 0.95)
+		jitter := ComputeJitter(acc.okLatencies)
+
+		rec, exists := existingByKey[k]
+		if exists {
+			if rec.GetInt("count") == acc.count &&
+				rec.GetInt("ok_count") == acc.okCount &&
+				rec.GetFloat("p50_ms") == p50 &&
+				rec.GetFloat("p95_ms") == p95 &&
+				rec.GetFloat("jitter_ms") == jitter {
+				continue
+			}
+		} else {
+			rec = core.NewRecord(hourlyCol)
+			rec.Set("target", k.target)
+			rec.Set("path", k.path)
+			rec.Set("hour", k.hour)
+		}
+		rec.Set("count", acc.count)
+		rec.Set("ok_count", acc.okCount)
+		rec.Set("p50_ms", p50)
+		rec.Set("p95_ms", p95)
+		rec.Set("jitter_ms", jitter)
+		if err := s.app.Save(rec); err != nil {
+			return fmt.Errorf("upsert link hourly bucket: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Service) pruneExpiredLinkRecords(now time.Time) error {
 	// 清理超过 7 天的原始样本
 	rawCutoff := now.Add(-LinkSampleRetention).Format(pbDateLayout)
 	if _, err := s.app.DB().NewQuery("DELETE FROM " + collections.CollectionLinkProbeSamples + " WHERE at < {:cutoff}").
@@ -666,13 +700,6 @@ func (s *Service) RunLinkRetentionAndAggregation(_ context.Context) error {
 		Bind(dbx.Params{"cutoff": hourlyCutoff}).Execute(); err != nil {
 		return fmt.Errorf("prune expired link_probe_hourly: %w", err)
 	}
-
-	s.linkMu.Lock()
-	if s.linkLastAggHour.IsZero() || curHour.After(s.linkLastAggHour) {
-		s.linkLastAggHour = curHour
-	}
-	s.linkMu.Unlock()
-
 	return nil
 }
 

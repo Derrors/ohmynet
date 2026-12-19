@@ -377,6 +377,19 @@ type cleanupDimRow struct {
 	connections int64
 }
 
+type cleanupRuleKey struct {
+	instanceID string
+	oldRule    string
+}
+
+type cleanupKeyAggRow struct {
+	key      string
+	up       int64
+	down     int64
+	conns    int64
+	lastSeen sql.NullString
+}
+
 // CleanupMisattributedRuleNames 移植自 neko-master rule-name-cleanup.ts：
 // 将历史上多跳链被错误归类为原始规则名（如 RuleSet(OpenAI)）的统计行一次性合并回顶层策略组名，
 // 通过 traffic_meta 表中的 rule_name_cleanup_v1 标记保证幂等（第二次执行为 no-op）。
@@ -390,43 +403,11 @@ func CleanupMisattributedRuleNames(ctx context.Context, db *sql.DB) (int, error)
 		return 0, fmt.Errorf("check rule cleanup flag: %w", err)
 	}
 
-	rows, err := db.QueryContext(ctx, `
-		SELECT instance_id, rule, chain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
-		FROM rule_chain_traffic WHERE chain LIKE '% > %'
-	`)
+	polluted, err := queryPollutedRuleChains(ctx, db)
 	if err != nil {
-		return 0, fmt.Errorf("query rule_chain_traffic: %w", err)
-	}
-	var polluted []cleanupChainRow
-	for rows.Next() {
-		var r cleanupChainRow
-		if err := rows.Scan(&r.instanceID, &r.rule, &r.chain, &r.upload, &r.download, &r.connections, &r.lastSeen); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		if IsMisattributedRule(r.rule, r.chain) {
-			polluted = append(polluted, r)
-		}
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-
-	// 计算每个 (instance_id, old_rule) 按总流量占主导的新规则名（用于不存储 chain 的聚合表）。
-	type ruleKey struct {
-		instanceID string
-		oldRule    string
-	}
-	dominant := make(map[ruleKey]map[string]int64)
-	for _, r := range polluted {
-		rk := ruleKey{instanceID: r.instanceID, oldRule: r.rule}
-		target := LastHop(r.chain)
-		if dominant[rk] == nil {
-			dominant[rk] = make(map[string]int64)
-		}
-		dominant[rk][target] += r.upload + r.download
-	}
+	dominant := computeDominantRuleTargets(polluted)
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -439,6 +420,110 @@ func CleanupMisattributedRuleNames(ctx context.Context, db *sql.DB) (int, error)
 		return 0, err
 	}
 
+	remapped, err := remapRuleChainTrafficTx(ctx, tx, polluted)
+	if err != nil {
+		return 0, err
+	}
+
+	for rk, bestRule := range dominant {
+		if err := remapRuleStatsTx(ctx, tx, rk, bestRule); err != nil {
+			return 0, err
+		}
+		if err := remapRuleKeyTrafficTx(ctx, tx, "rule_domain_traffic", "domain", rk, bestRule); err != nil {
+			return 0, err
+		}
+		if err := remapRuleKeyTrafficTx(ctx, tx, "rule_ip_traffic", "ip", rk, bestRule); err != nil {
+			return 0, err
+		}
+		if err := remapRuleProxyMapTx(ctx, tx, rk, bestRule, ruleProxyMapHasLastSeen); err != nil {
+			return 0, err
+		}
+	}
+
+	dimSpecs := []struct {
+		table   string
+		timeCol string
+	}{
+		{"minute_dim_stats", "minute"},
+		{"hourly_dim_stats", "hour"},
+	}
+	for _, spec := range dimSpecs {
+		n, err := remapDimStatsRulesTx(ctx, tx, spec.table, spec.timeCol)
+		if err != nil {
+			return 0, err
+		}
+		remapped += n
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO traffic_meta (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO UPDATE SET value = '1'
+	`, RuleCleanupFlagKey); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return remapped, nil
+}
+
+func queryPollutedRuleChains(ctx context.Context, db *sql.DB) ([]cleanupChainRow, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT instance_id, rule, chain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
+		FROM rule_chain_traffic WHERE chain LIKE '% > %'
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query rule_chain_traffic: %w", err)
+	}
+	var polluted []cleanupChainRow
+	for rows.Next() {
+		var r cleanupChainRow
+		if err := rows.Scan(&r.instanceID, &r.rule, &r.chain, &r.upload, &r.download, &r.connections, &r.lastSeen); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if IsMisattributedRule(r.rule, r.chain) {
+			polluted = append(polluted, r)
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return polluted, nil
+}
+
+// computeDominantRuleTargets 计算每个 (instance_id, old_rule) 按总流量占主导的新规则名（用于不存储 chain 的聚合表）。
+func computeDominantRuleTargets(polluted []cleanupChainRow) map[cleanupRuleKey]string {
+	trafficByTarget := make(map[cleanupRuleKey]map[string]int64)
+	for _, r := range polluted {
+		rk := cleanupRuleKey{instanceID: r.instanceID, oldRule: r.rule}
+		target := LastHop(r.chain)
+		if trafficByTarget[rk] == nil {
+			trafficByTarget[rk] = make(map[string]int64)
+		}
+		trafficByTarget[rk][target] += r.upload + r.download
+	}
+
+	dominant := make(map[cleanupRuleKey]string, len(trafficByTarget))
+	for rk, targets := range trafficByTarget {
+		bestRule := ""
+		var bestTraffic int64 = -1
+		for cand, traffic := range targets {
+			if traffic > bestTraffic || (traffic == bestTraffic && cand < bestRule) {
+				bestTraffic = traffic
+				bestRule = cand
+			}
+		}
+		if bestRule != "" {
+			dominant[rk] = bestRule
+		}
+	}
+	return dominant
+}
+
+func remapRuleChainTrafficTx(ctx context.Context, tx *sql.Tx, polluted []cleanupChainRow) (int, error) {
 	remapped := 0
 	for _, r := range polluted {
 		newRule := LastHop(r.chain)
@@ -467,269 +552,197 @@ func CleanupMisattributedRuleNames(ctx context.Context, db *sql.DB) (int, error)
 		}
 		remapped++
 	}
+	return remapped, nil
+}
 
-	for rk, targets := range dominant {
-		bestRule := ""
-		var bestTraffic int64 = -1
-		for cand, traffic := range targets {
-			if traffic > bestTraffic || (traffic == bestTraffic && cand < bestRule) {
-				bestTraffic = traffic
-				bestRule = cand
-			}
-		}
-		if bestRule == "" {
-			continue
-		}
-
-		// rule_stats
-		var oldFinalProxy, oldRuleTS sql.NullString
-		var oldUp, oldDown, oldConns int64
-		err := tx.QueryRowContext(ctx, `
-			SELECT final_proxy, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
-			FROM rule_stats WHERE instance_id = ? AND rule = ?
-		`, rk.instanceID, rk.oldRule).Scan(&oldFinalProxy, &oldUp, &oldDown, &oldConns, &oldRuleTS)
-		if err != nil && err != sql.ErrNoRows {
-			return 0, err
-		}
-		if err == nil {
-			var existingTS sql.NullString
-			_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_stats WHERE instance_id = ? AND rule = ?`, rk.instanceID, bestRule).Scan(&existingTS)
-			mergedTS, _ := NewerValidTimestamp(existingTS, oldRuleTS)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO rule_stats (instance_id, rule, final_proxy, total_upload, total_download, total_connections, last_seen)
-				VALUES (?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(instance_id, rule) DO UPDATE SET
-					final_proxy = COALESCE(excluded.final_proxy, final_proxy),
-					total_upload = total_upload + excluded.total_upload,
-					total_download = total_download + excluded.total_download,
-					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
-			`, rk.instanceID, bestRule, oldFinalProxy, oldUp, oldDown, oldConns, mergedTS); err != nil {
-				return 0, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM rule_stats WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
-				return 0, err
-			}
-		}
-
-		// rule_domain_traffic
-		type keyAggRow struct {
-			key      string
-			up       int64
-			down     int64
-			conns    int64
-			lastSeen sql.NullString
-		}
-		domRows, err := tx.QueryContext(ctx, `
-			SELECT domain, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
-			FROM rule_domain_traffic WHERE instance_id = ? AND rule = ?
-		`, rk.instanceID, rk.oldRule)
-		if err != nil {
-			return 0, err
-		}
-		var oldDomains []keyAggRow
-		for domRows.Next() {
-			var item keyAggRow
-			if err := domRows.Scan(&item.key, &item.up, &item.down, &item.conns, &item.lastSeen); err != nil {
-				_ = domRows.Close()
-				return 0, err
-			}
-			oldDomains = append(oldDomains, item)
-		}
-		_ = domRows.Close()
-		if err := domRows.Err(); err != nil {
-			return 0, err
-		}
-		for _, item := range oldDomains {
-			var existingTS sql.NullString
-			_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_domain_traffic WHERE instance_id = ? AND rule = ? AND domain = ?`,
-				rk.instanceID, bestRule, item.key).Scan(&existingTS)
-			mergedTS, _ := NewerValidTimestamp(existingTS, item.lastSeen)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO rule_domain_traffic (instance_id, rule, domain, total_upload, total_download, total_connections, last_seen)
-				VALUES (?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(instance_id, rule, domain) DO UPDATE SET
-					total_upload = total_upload + excluded.total_upload,
-					total_download = total_download + excluded.total_download,
-					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
-			`, rk.instanceID, bestRule, item.key, item.up, item.down, item.conns, mergedTS); err != nil {
-				return 0, err
-			}
-		}
-		if len(oldDomains) > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM rule_domain_traffic WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
-				return 0, err
-			}
-		}
-
-		// rule_ip_traffic
-		ipRows, err := tx.QueryContext(ctx, `
-			SELECT ip, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
-			FROM rule_ip_traffic WHERE instance_id = ? AND rule = ?
-		`, rk.instanceID, rk.oldRule)
-		if err != nil {
-			return 0, err
-		}
-		var oldIPs []keyAggRow
-		for ipRows.Next() {
-			var item keyAggRow
-			if err := ipRows.Scan(&item.key, &item.up, &item.down, &item.conns, &item.lastSeen); err != nil {
-				_ = ipRows.Close()
-				return 0, err
-			}
-			oldIPs = append(oldIPs, item)
-		}
-		_ = ipRows.Close()
-		if err := ipRows.Err(); err != nil {
-			return 0, err
-		}
-		for _, item := range oldIPs {
-			var existingTS sql.NullString
-			_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_ip_traffic WHERE instance_id = ? AND rule = ? AND ip = ?`,
-				rk.instanceID, bestRule, item.key).Scan(&existingTS)
-			mergedTS, _ := NewerValidTimestamp(existingTS, item.lastSeen)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO rule_ip_traffic (instance_id, rule, ip, total_upload, total_download, total_connections, last_seen)
-				VALUES (?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(instance_id, rule, ip) DO UPDATE SET
-					total_upload = total_upload + excluded.total_upload,
-					total_download = total_download + excluded.total_download,
-					total_connections = total_connections + excluded.total_connections,
-					last_seen = excluded.last_seen
-			`, rk.instanceID, bestRule, item.key, item.up, item.down, item.conns, mergedTS); err != nil {
-				return 0, err
-			}
-		}
-		if len(oldIPs) > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM rule_ip_traffic WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
-				return 0, err
-			}
-		}
-
-		// rule_proxy_map（冲突时合并保留较新的合法 last_seen）
-		if ruleProxyMapHasLastSeen {
-			type proxyMapRow struct {
-				proxy    string
-				lastSeen sql.NullString
-			}
-			pmRows, err := tx.QueryContext(ctx, `
-				SELECT proxy, CAST(last_seen AS TEXT)
-				FROM rule_proxy_map WHERE instance_id = ? AND rule = ?
-			`, rk.instanceID, rk.oldRule)
-			if err != nil {
-				return 0, err
-			}
-			var oldProxies []proxyMapRow
-			for pmRows.Next() {
-				var pm proxyMapRow
-				if err := pmRows.Scan(&pm.proxy, &pm.lastSeen); err != nil {
-					_ = pmRows.Close()
-					return 0, err
-				}
-				oldProxies = append(oldProxies, pm)
-			}
-			_ = pmRows.Close()
-			if err := pmRows.Err(); err != nil {
-				return 0, err
-			}
-			for _, pm := range oldProxies {
-				var existingTS sql.NullString
-				_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id = ? AND rule = ? AND proxy = ?`,
-					rk.instanceID, bestRule, pm.proxy).Scan(&existingTS)
-				mergedTS, _ := NewerValidTimestamp(existingTS, pm.lastSeen)
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO rule_proxy_map (instance_id, rule, proxy, last_seen)
-					VALUES (?, ?, ?, ?)
-					ON CONFLICT(instance_id, rule, proxy) DO UPDATE SET
-						last_seen = excluded.last_seen
-				`, rk.instanceID, bestRule, pm.proxy, mergedTS); err != nil {
-					return 0, err
-				}
-			}
-			if len(oldProxies) > 0 {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM rule_proxy_map WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
-					return 0, err
-				}
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO rule_proxy_map (instance_id, rule, proxy)
-				SELECT instance_id, ?, proxy FROM rule_proxy_map WHERE instance_id = ? AND rule = ?
-			`, bestRule, rk.instanceID, rk.oldRule); err != nil {
-				return 0, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM rule_proxy_map WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
-				return 0, err
-			}
-		}
+func remapRuleStatsTx(ctx context.Context, tx *sql.Tx, rk cleanupRuleKey, bestRule string) error {
+	var oldFinalProxy, oldRuleTS sql.NullString
+	var oldUp, oldDown, oldConns int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT final_proxy, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
+		FROM rule_stats WHERE instance_id = ? AND rule = ?
+	`, rk.instanceID, rk.oldRule).Scan(&oldFinalProxy, &oldUp, &oldDown, &oldConns, &oldRuleTS)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 
-	dimSpecs := []struct {
-		table   string
-		timeCol string
-	}{
-		{"minute_dim_stats", "minute"},
-		{"hourly_dim_stats", "hour"},
-	}
-	for _, spec := range dimSpecs {
-		q := fmt.Sprintf(`
-			SELECT instance_id, %s, domain, ip, source_ip, chain, rule, upload, download, connections
-			FROM %s WHERE chain LIKE '%% > %%'
-		`, spec.timeCol, spec.table)
-		dRows, err := tx.QueryContext(ctx, q)
-		if err != nil {
-			return 0, err
-		}
-		var badDims []cleanupDimRow
-		for dRows.Next() {
-			var dr cleanupDimRow
-			if err := dRows.Scan(&dr.instanceID, &dr.timeKey, &dr.domain, &dr.ip, &dr.sourceIP, &dr.chain, &dr.rule, &dr.upload, &dr.download, &dr.connections); err != nil {
-				_ = dRows.Close()
-				return 0, err
-			}
-			if IsMisattributedRule(dr.rule, dr.chain) {
-				badDims = append(badDims, dr)
-			}
-		}
-		_ = dRows.Close()
-		if err := dRows.Err(); err != nil {
-			return 0, err
-		}
-
-		upsertSQL := fmt.Sprintf(`
-			INSERT INTO %s (instance_id, %s, domain, ip, source_ip, chain, rule, upload, download, connections)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(instance_id, %s, domain, ip, source_ip, chain, rule) DO UPDATE SET
-				upload = upload + excluded.upload,
-				download = download + excluded.download,
-				connections = connections + excluded.connections
-		`, spec.table, spec.timeCol, spec.timeCol)
-		delSQL := fmt.Sprintf(`
-			DELETE FROM %s
-			WHERE instance_id = ? AND %s = ? AND domain = ? AND ip = ? AND source_ip = ? AND chain = ? AND rule = ?
-		`, spec.table, spec.timeCol)
-
-		for _, dr := range badDims {
-			if _, err := tx.ExecContext(ctx, upsertSQL, dr.instanceID, dr.timeKey, dr.domain, dr.ip, dr.sourceIP, dr.chain, LastHop(dr.chain), dr.upload, dr.download, dr.connections); err != nil {
-				return 0, err
-			}
-			if _, err := tx.ExecContext(ctx, delSQL, dr.instanceID, dr.timeKey, dr.domain, dr.ip, dr.sourceIP, dr.chain, dr.rule); err != nil {
-				return 0, err
-			}
-			remapped++
-		}
-	}
-
+	var existingTS sql.NullString
+	_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_stats WHERE instance_id = ? AND rule = ?`, rk.instanceID, bestRule).Scan(&existingTS)
+	mergedTS, _ := NewerValidTimestamp(existingTS, oldRuleTS)
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO traffic_meta (key, value) VALUES (?, '1')
-		ON CONFLICT(key) DO UPDATE SET value = '1'
-	`, RuleCleanupFlagKey); err != nil {
+		INSERT INTO rule_stats (instance_id, rule, final_proxy, total_upload, total_download, total_connections, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(instance_id, rule) DO UPDATE SET
+			final_proxy = COALESCE(excluded.final_proxy, final_proxy),
+			total_upload = total_upload + excluded.total_upload,
+			total_download = total_download + excluded.total_download,
+			total_connections = total_connections + excluded.total_connections,
+			last_seen = excluded.last_seen
+	`, rk.instanceID, bestRule, oldFinalProxy, oldUp, oldDown, oldConns, mergedTS); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM rule_stats WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule)
+	return err
+}
+
+func remapRuleKeyTrafficTx(ctx context.Context, tx *sql.Tx, table, keyCol string, rk cleanupRuleKey, bestRule string) error {
+	selectSQL := fmt.Sprintf(`
+		SELECT %s, total_upload, total_download, total_connections, CAST(last_seen AS TEXT)
+		FROM %s WHERE instance_id = ? AND rule = ?
+	`, keyCol, table)
+	rows, err := tx.QueryContext(ctx, selectSQL, rk.instanceID, rk.oldRule)
+	if err != nil {
+		return err
+	}
+	var oldItems []cleanupKeyAggRow
+	for rows.Next() {
+		var item cleanupKeyAggRow
+		if err := rows.Scan(&item.key, &item.up, &item.down, &item.conns, &item.lastSeen); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		oldItems = append(oldItems, item)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(oldItems) == 0 {
+		return nil
+	}
+
+	existingSQL := fmt.Sprintf(`SELECT CAST(last_seen AS TEXT) FROM %s WHERE instance_id = ? AND rule = ? AND %s = ?`, table, keyCol)
+	upsertSQL := fmt.Sprintf(`
+		INSERT INTO %s (instance_id, rule, %s, total_upload, total_download, total_connections, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(instance_id, rule, %s) DO UPDATE SET
+			total_upload = total_upload + excluded.total_upload,
+			total_download = total_download + excluded.total_download,
+			total_connections = total_connections + excluded.total_connections,
+			last_seen = excluded.last_seen
+	`, table, keyCol, keyCol)
+	for _, item := range oldItems {
+		var existingTS sql.NullString
+		_ = tx.QueryRowContext(ctx, existingSQL, rk.instanceID, bestRule, item.key).Scan(&existingTS)
+		mergedTS, _ := NewerValidTimestamp(existingTS, item.lastSeen)
+		if _, err := tx.ExecContext(ctx, upsertSQL, rk.instanceID, bestRule, item.key, item.up, item.down, item.conns, mergedTS); err != nil {
+			return err
+		}
+	}
+	delSQL := fmt.Sprintf(`DELETE FROM %s WHERE instance_id = ? AND rule = ?`, table)
+	_, err = tx.ExecContext(ctx, delSQL, rk.instanceID, rk.oldRule)
+	return err
+}
+
+// remapRuleProxyMapTx 迁移 rule_proxy_map（冲突时合并保留较新的合法 last_seen）。
+func remapRuleProxyMapTx(ctx context.Context, tx *sql.Tx, rk cleanupRuleKey, bestRule string, hasLastSeen bool) error {
+	if !hasLastSeen {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO rule_proxy_map (instance_id, rule, proxy)
+			SELECT instance_id, ?, proxy FROM rule_proxy_map WHERE instance_id = ? AND rule = ?
+		`, bestRule, rk.instanceID, rk.oldRule); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM rule_proxy_map WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule)
+		return err
+	}
+
+	type proxyMapRow struct {
+		proxy    string
+		lastSeen sql.NullString
+	}
+	pmRows, err := tx.QueryContext(ctx, `
+		SELECT proxy, CAST(last_seen AS TEXT)
+		FROM rule_proxy_map WHERE instance_id = ? AND rule = ?
+	`, rk.instanceID, rk.oldRule)
+	if err != nil {
+		return err
+	}
+	var oldProxies []proxyMapRow
+	for pmRows.Next() {
+		var pm proxyMapRow
+		if err := pmRows.Scan(&pm.proxy, &pm.lastSeen); err != nil {
+			_ = pmRows.Close()
+			return err
+		}
+		oldProxies = append(oldProxies, pm)
+	}
+	_ = pmRows.Close()
+	if err := pmRows.Err(); err != nil {
+		return err
+	}
+	for _, pm := range oldProxies {
+		var existingTS sql.NullString
+		_ = tx.QueryRowContext(ctx, `SELECT CAST(last_seen AS TEXT) FROM rule_proxy_map WHERE instance_id = ? AND rule = ? AND proxy = ?`,
+			rk.instanceID, bestRule, pm.proxy).Scan(&existingTS)
+		mergedTS, _ := NewerValidTimestamp(existingTS, pm.lastSeen)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO rule_proxy_map (instance_id, rule, proxy, last_seen)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(instance_id, rule, proxy) DO UPDATE SET
+				last_seen = excluded.last_seen
+		`, rk.instanceID, bestRule, pm.proxy, mergedTS); err != nil {
+			return err
+		}
+	}
+	if len(oldProxies) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rule_proxy_map WHERE instance_id = ? AND rule = ?`, rk.instanceID, rk.oldRule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func remapDimStatsRulesTx(ctx context.Context, tx *sql.Tx, table, timeCol string) (int, error) {
+	q := fmt.Sprintf(`
+		SELECT instance_id, %s, domain, ip, source_ip, chain, rule, upload, download, connections
+		FROM %s WHERE chain LIKE '%% > %%'
+	`, timeCol, table)
+	dRows, err := tx.QueryContext(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	var badDims []cleanupDimRow
+	for dRows.Next() {
+		var dr cleanupDimRow
+		if err := dRows.Scan(&dr.instanceID, &dr.timeKey, &dr.domain, &dr.ip, &dr.sourceIP, &dr.chain, &dr.rule, &dr.upload, &dr.download, &dr.connections); err != nil {
+			_ = dRows.Close()
+			return 0, err
+		}
+		if IsMisattributedRule(dr.rule, dr.chain) {
+			badDims = append(badDims, dr)
+		}
+	}
+	_ = dRows.Close()
+	if err := dRows.Err(); err != nil {
 		return 0, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, err
+	upsertSQL := fmt.Sprintf(`
+		INSERT INTO %s (instance_id, %s, domain, ip, source_ip, chain, rule, upload, download, connections)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(instance_id, %s, domain, ip, source_ip, chain, rule) DO UPDATE SET
+			upload = upload + excluded.upload,
+			download = download + excluded.download,
+			connections = connections + excluded.connections
+	`, table, timeCol, timeCol)
+	delSQL := fmt.Sprintf(`
+		DELETE FROM %s
+		WHERE instance_id = ? AND %s = ? AND domain = ? AND ip = ? AND source_ip = ? AND chain = ? AND rule = ?
+	`, table, timeCol)
+
+	remapped := 0
+	for _, dr := range badDims {
+		if _, err := tx.ExecContext(ctx, upsertSQL, dr.instanceID, dr.timeKey, dr.domain, dr.ip, dr.sourceIP, dr.chain, LastHop(dr.chain), dr.upload, dr.download, dr.connections); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, delSQL, dr.instanceID, dr.timeKey, dr.domain, dr.ip, dr.sourceIP, dr.chain, dr.rule); err != nil {
+			return 0, err
+		}
+		remapped++
 	}
 	return remapped, nil
 }

@@ -19,23 +19,8 @@ import (
 
 // PairAgent 执行一次性配对：先以 SPKI 固定连接验证 agent 身份再发送配对码，将换取的长期 token 存入密钥库 kind=agent。
 func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput) (*AgentDTO, error) {
-	name := strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 128 {
-		return nil, fmt.Errorf("%w: agent name is required (max 128 chars)", ErrInvalidInput)
-	}
-	normURL, _, err := ValidateAgentURL(in.URL)
+	name, normURL, normSPKI, pairCode, err := s.validatePairAgentInput(in)
 	if err != nil {
-		return nil, err
-	}
-	normSPKI, err := agentproto.NormalizeSPKISHA256(in.SPKISHA256)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
-	pairCode := strings.TrimSpace(in.PairCode)
-	if pairCode == "" {
-		return nil, fmt.Errorf("%w: pair_code is required", ErrInvalidInput)
-	}
-	if err := s.ensureUniqueAgentName(name, ""); err != nil {
 		return nil, err
 	}
 
@@ -87,75 +72,8 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 		enabled = *in.Enabled
 	}
 
-	// 拉取当前 frps 配置与状态（若失败不阻塞配对，稍后由巡检补齐）。
-	initialFRPSCfg := agentproto.DefaultFRPSConfig()
-	initialAppliedVer := "0"
-	initialConfigured := false
-	if curCfg, cfgErr := s.client.GetFRPSConfig(ctx, normURL, normSPKI, pairResp.Token); cfgErr == nil && curCfg != nil {
-		initialAppliedVer = curCfg.Version
-		if curCfg.Configured {
-			initialFRPSCfg = curCfg.Config
-			initialConfigured = true
-		}
-	}
-	var initialFRPSStatus *agentproto.FRPSStatusResponse
-	if st, stErr := s.client.GetFRPSStatus(ctx, normURL, normSPKI, pairResp.Token); stErr == nil {
-		initialFRPSStatus = st
-	}
-
-	var agentRec *core.Record
-	err = s.app.RunInTransaction(func(txApp core.App) error {
-		agCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgents)
-		if cErr != nil {
-			return cErr
-		}
-		rec := core.NewRecord(agCol)
-		rec.Set("name", name)
-		rec.Set("url", normURL)
-		rec.Set("spki_sha256", normSPKI)
-		rec.Set("token", secMeta.ID)
-		rec.Set("pending_token", "")
-		rec.Set("enabled", enabled)
-		rec.Set("status", StatusOnline)
-		rec.Set("last_error", "")
-		rec.Set("last_seen", s.now().UTC().Format(time.RFC3339))
-		rec.Set("version", pairResp.AgentInfo.Version)
-		rec.Set("frp_version", pairResp.AgentInfo.FRPVersion)
-		rec.Set("capabilities", mustJSON(pairResp.AgentInfo.Capabilities))
-		rec.Set("public_ips", mustJSON(pairResp.AgentInfo.PublicIPs))
-		rec.Set("resolved_ips", "[]")
-		rec.Set("resolved_at", "")
-		rec.Set("allow_private_probe_targets", pairResp.AgentInfo.AllowPrivateProbeTargets)
-		rec.Set("self_addr_configured", pairResp.AgentInfo.SelfAddrConfigured)
-		rec.Set("in_container", pairResp.AgentInfo.InContainer)
-		rec.Set("frps_ca_cert_pem", frpsCA)
-		rec.Set("frps_ca_changed_at", "")
-		if initialFRPSStatus != nil {
-			rec.Set("last_frps_status", mustJSON(initialFRPSStatus))
-		}
-		if err := txApp.Save(rec); err != nil {
-			return mapSaveError(err, "agent name already exists")
-		}
-
-		cfgCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
-		if cErr != nil {
-			return cErr
-		}
-		cfgRec := core.NewRecord(cfgCol)
-		cfgRec.Set("agent", rec.Id)
-		cfgRec.Set("config", mustJSON(initialFRPSCfg))
-		cfgRec.Set("auth_token", "")
-		if initialConfigured {
-			cfgRec.Set("applied_config", mustJSON(initialFRPSCfg))
-		}
-		cfgRec.Set("applied_version", initialAppliedVer)
-		cfgRec.Set("last_applied_at", "")
-		if err := txApp.Save(cfgRec); err != nil {
-			return err
-		}
-		agentRec = rec
-		return nil
-	})
+	initialState := s.fetchInitialFRPSState(ctx, normURL, normSPKI, pairResp.Token)
+	agentRec, err := s.persistPairedAgentTx(name, normURL, normSPKI, secMeta.ID, frpsCA, enabled, pairResp, initialState)
 	if err != nil {
 		_ = s.client.RevokeToken(ctx, normURL, normSPKI, pairResp.Token)
 		_ = s.secrets.Delete(ctx, actor, ip, secMeta.ID)
@@ -188,6 +106,117 @@ func (s *Service) PairAgent(ctx context.Context, actor, ip string, in PairInput)
 
 	dto := s.recordToAgentDTO(agentRec)
 	return &dto, nil
+}
+
+type initialAgentFRPSState struct {
+	cfg        agentproto.FRPSConfig
+	appliedVer string
+	configured bool
+	status     *agentproto.FRPSStatusResponse
+}
+
+func (s *Service) validatePairAgentInput(in PairInput) (name, normURL, normSPKI, pairCode string, err error) {
+	name = strings.TrimSpace(in.Name)
+	if name == "" || len(name) > 128 {
+		return "", "", "", "", fmt.Errorf("%w: agent name is required (max 128 chars)", ErrInvalidInput)
+	}
+	normURL, _, err = ValidateAgentURL(in.URL)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	normSPKI, err = agentproto.NormalizeSPKISHA256(in.SPKISHA256)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	pairCode = strings.TrimSpace(in.PairCode)
+	if pairCode == "" {
+		return "", "", "", "", fmt.Errorf("%w: pair_code is required", ErrInvalidInput)
+	}
+	if err := s.ensureUniqueAgentName(name, ""); err != nil {
+		return "", "", "", "", err
+	}
+	return name, normURL, normSPKI, pairCode, nil
+}
+
+func (s *Service) fetchInitialFRPSState(ctx context.Context, normURL, normSPKI, token string) initialAgentFRPSState {
+	// 拉取当前 frps 配置与状态（若失败不阻塞配对，稍后由巡检补齐）。
+	state := initialAgentFRPSState{
+		cfg:        agentproto.DefaultFRPSConfig(),
+		appliedVer: "0",
+	}
+	if curCfg, cfgErr := s.client.GetFRPSConfig(ctx, normURL, normSPKI, token); cfgErr == nil && curCfg != nil {
+		state.appliedVer = curCfg.Version
+		if curCfg.Configured {
+			state.cfg = curCfg.Config
+			state.configured = true
+		}
+	}
+	if st, stErr := s.client.GetFRPSStatus(ctx, normURL, normSPKI, token); stErr == nil {
+		state.status = st
+	}
+	return state
+}
+
+func (s *Service) persistPairedAgentTx(
+	name, normURL, normSPKI, secretID, frpsCA string,
+	enabled bool,
+	pairResp *agentproto.PairResponse,
+	initial initialAgentFRPSState,
+) (*core.Record, error) {
+	var agentRec *core.Record
+	err := s.app.RunInTransaction(func(txApp core.App) error {
+		agCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgents)
+		if cErr != nil {
+			return cErr
+		}
+		rec := core.NewRecord(agCol)
+		rec.Set("name", name)
+		rec.Set("url", normURL)
+		rec.Set("spki_sha256", normSPKI)
+		rec.Set("token", secretID)
+		rec.Set("pending_token", "")
+		rec.Set("enabled", enabled)
+		rec.Set("status", StatusOnline)
+		rec.Set("last_error", "")
+		rec.Set("last_seen", s.now().UTC().Format(time.RFC3339))
+		rec.Set("version", pairResp.AgentInfo.Version)
+		rec.Set("frp_version", pairResp.AgentInfo.FRPVersion)
+		rec.Set("capabilities", mustJSON(pairResp.AgentInfo.Capabilities))
+		rec.Set("public_ips", mustJSON(pairResp.AgentInfo.PublicIPs))
+		rec.Set("resolved_ips", "[]")
+		rec.Set("resolved_at", "")
+		rec.Set("allow_private_probe_targets", pairResp.AgentInfo.AllowPrivateProbeTargets)
+		rec.Set("self_addr_configured", pairResp.AgentInfo.SelfAddrConfigured)
+		rec.Set("in_container", pairResp.AgentInfo.InContainer)
+		rec.Set("frps_ca_cert_pem", frpsCA)
+		rec.Set("frps_ca_changed_at", "")
+		if initial.status != nil {
+			rec.Set("last_frps_status", mustJSON(initial.status))
+		}
+		if err := txApp.Save(rec); err != nil {
+			return mapSaveError(err, "agent name already exists")
+		}
+
+		cfgCol, cErr := txApp.FindCollectionByNameOrId(collections.CollectionAgentFRPSConfigs)
+		if cErr != nil {
+			return cErr
+		}
+		cfgRec := core.NewRecord(cfgCol)
+		cfgRec.Set("agent", rec.Id)
+		cfgRec.Set("config", mustJSON(initial.cfg))
+		cfgRec.Set("auth_token", "")
+		if initial.configured {
+			cfgRec.Set("applied_config", mustJSON(initial.cfg))
+		}
+		cfgRec.Set("applied_version", initial.appliedVer)
+		cfgRec.Set("last_applied_at", "")
+		if err := txApp.Save(cfgRec); err != nil {
+			return err
+		}
+		agentRec = rec
+		return nil
+	})
+	return agentRec, err
 }
 
 // ListAgents 列出所有已配对 VPS agent（不含凭据明文）。

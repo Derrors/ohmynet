@@ -171,176 +171,212 @@ func (s *Service) GetTopStored(ctx context.Context, instanceRef, dimension strin
 		Items:        []StoredTopItem{},
 	}
 
+	var loadErr error
 	switch dim {
 	case "domain":
-		page, qErr := s.GetDomainsPaginated(ctx, inst.ID, tr, realtime.PageOptions{
-			Offset:    0,
-			Limit:     limit,
-			SortBy:    "totalDownload",
-			SortOrder: "desc",
-		})
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = page.Total
-		for _, d := range page.Data {
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              d.Domain,
-				TotalUpload:      d.TotalUpload,
-				TotalDownload:    d.TotalDownload,
-				TotalBytes:       d.TotalUpload + d.TotalDownload,
-				TotalConnections: d.TotalConnections,
-				LastSeen:         d.LastSeen,
-				Extra: map[string]any{
-					"own_service": d.OwnService,
-					"rules":       d.Rules,
-					"chains":      d.Chains,
-				},
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopDomainsStored(ctx, inst.ID, tr, limit)
 	case "ip":
-		page, qErr := s.GetIPsPaginated(ctx, inst.ID, tr, realtime.PageOptions{
-			Offset:    0,
-			Limit:     limit,
-			SortBy:    "totalDownload",
-			SortOrder: "desc",
-		})
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = page.Total
-		for _, item := range page.Data {
-			extra := map[string]any{}
-			if item.ASN != "" {
-				extra["asn"] = item.ASN
-			}
-			if item.GeoIP != nil {
-				extra["country_code"] = item.GeoIP.CountryCode
-				extra["country_name"] = item.GeoIP.CountryName
-				if item.GeoIP.City != "" {
-					extra["city"] = item.GeoIP.City
-				}
-			}
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              item.IP,
-				TotalUpload:      item.TotalUpload,
-				TotalDownload:    item.TotalDownload,
-				TotalBytes:       item.TotalUpload + item.TotalDownload,
-				TotalConnections: item.TotalConnections,
-				LastSeen:         item.LastSeen,
-				Extra:            extra,
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopIPsStored(ctx, inst.ID, tr, limit)
 	case "device":
-		rows, qErr := s.GetDeviceStats(ctx, inst.ID, tr, limit)
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = len(rows)
-		for _, item := range rows {
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              item.SourceIP,
-				TotalUpload:      item.TotalUpload,
-				TotalDownload:    item.TotalDownload,
-				TotalBytes:       item.TotalUpload + item.TotalDownload,
-				TotalConnections: item.TotalConnections,
-				LastSeen:         item.LastSeen,
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopDevicesStored(ctx, inst.ID, tr, limit)
 	case "proxy":
-		rows, qErr := s.GetProxyStats(ctx, inst.ID, tr)
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = len(rows)
-		if len(rows) > limit {
-			rows = rows[:limit]
-		}
-		for _, item := range rows {
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              item.Chain,
-				TotalUpload:      item.TotalUpload,
-				TotalDownload:    item.TotalDownload,
-				TotalBytes:       item.TotalUpload + item.TotalDownload,
-				TotalConnections: item.TotalConnections,
-				LastSeen:         item.LastSeen,
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopProxiesStored(ctx, inst.ID, tr, limit)
 	case "rule":
-		rows, qErr := s.GetRuleStats(ctx, inst.ID, tr)
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = len(rows)
-		if len(rows) > limit {
-			rows = rows[:limit]
-		}
-		for _, item := range rows {
-			extra := map[string]any{}
-			if item.FinalProxy != "" {
-				extra["final_proxy"] = item.FinalProxy
-			}
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              item.Rule,
-				TotalUpload:      item.TotalUpload,
-				TotalDownload:    item.TotalDownload,
-				TotalBytes:       item.TotalUpload + item.TotalDownload,
-				TotalConnections: item.TotalConnections,
-				LastSeen:         item.LastSeen,
-				Extra:            extra,
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopRulesStored(ctx, inst.ID, tr, limit)
 	case "country":
-		rows, qErr := s.GetCountryStats(ctx, inst.ID, tr, limit)
-		if qErr != nil {
-			return nil, qErr
-		}
-		res.Total = len(rows)
-		for _, item := range rows {
-			res.Items = append(res.Items, StoredTopItem{
-				Key:              item.Country,
-				Label:            item.CountryName,
-				TotalUpload:      item.TotalUpload,
-				TotalDownload:    item.TotalDownload,
-				TotalBytes:       item.TotalUpload + item.TotalDownload,
-				TotalConnections: item.TotalConnections,
-				LastSeen:         item.LastSeen,
-				Extra: map[string]any{
-					"continent": item.Continent,
-				},
-			})
-		}
-
+		res.Total, res.Items, loadErr = s.loadTopCountriesStored(ctx, inst.ID, tr, limit)
 	default:
 		return nil, fmt.Errorf("unsupported traffic top dimension %q", dimension)
 	}
-
-	if dim == "device" && len(res.Items) > 0 {
-		byIP, dErr := deviceIdxFn(ctx)
-		if dErr != nil {
-			s.logger.Warn("enrich top device traffic with stored device names failed", "error", dErr)
-		} else if len(byIP) > 0 {
-			for i := range res.Items {
-				normIP := canonicalTrafficIP(res.Items[i].Key)
-				if d, ok := byIP[normIP]; ok {
-					res.Items[i].Label = d.Name
-					if res.Items[i].Extra == nil {
-						res.Items[i].Extra = map[string]any{}
-					}
-					res.Items[i].Extra["device_id"] = d.ID
-					res.Items[i].Extra["device_name"] = d.Name
-					res.Items[i].Extra["device_kind"] = d.Kind
-				}
-			}
-		}
+	if loadErr != nil {
+		return nil, loadErr
 	}
 
+	if dim == "device" && len(res.Items) > 0 {
+		s.enrichTopDeviceItems(ctx, deviceIdxFn, res.Items)
+	}
 	return res, nil
+}
+
+func (s *Service) loadTopDomainsStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	page, err := s.GetDomainsPaginated(ctx, instanceID, tr, realtime.PageOptions{
+		Offset:    0,
+		Limit:     limit,
+		SortBy:    "totalDownload",
+		SortOrder: "desc",
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	items := make([]StoredTopItem, 0, len(page.Data))
+	for _, d := range page.Data {
+		items = append(items, StoredTopItem{
+			Key:              d.Domain,
+			TotalUpload:      d.TotalUpload,
+			TotalDownload:    d.TotalDownload,
+			TotalBytes:       d.TotalUpload + d.TotalDownload,
+			TotalConnections: d.TotalConnections,
+			LastSeen:         d.LastSeen,
+			Extra: map[string]any{
+				"own_service": d.OwnService,
+				"rules":       d.Rules,
+				"chains":      d.Chains,
+			},
+		})
+	}
+	return page.Total, items, nil
+}
+
+func (s *Service) loadTopIPsStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	page, err := s.GetIPsPaginated(ctx, instanceID, tr, realtime.PageOptions{
+		Offset:    0,
+		Limit:     limit,
+		SortBy:    "totalDownload",
+		SortOrder: "desc",
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	items := make([]StoredTopItem, 0, len(page.Data))
+	for _, item := range page.Data {
+		extra := map[string]any{}
+		if item.ASN != "" {
+			extra["asn"] = item.ASN
+		}
+		if item.GeoIP != nil {
+			extra["country_code"] = item.GeoIP.CountryCode
+			extra["country_name"] = item.GeoIP.CountryName
+			if item.GeoIP.City != "" {
+				extra["city"] = item.GeoIP.City
+			}
+		}
+		items = append(items, StoredTopItem{
+			Key:              item.IP,
+			TotalUpload:      item.TotalUpload,
+			TotalDownload:    item.TotalDownload,
+			TotalBytes:       item.TotalUpload + item.TotalDownload,
+			TotalConnections: item.TotalConnections,
+			LastSeen:         item.LastSeen,
+			Extra:            extra,
+		})
+	}
+	return page.Total, items, nil
+}
+
+func (s *Service) loadTopDevicesStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	rows, err := s.GetDeviceStats(ctx, instanceID, tr, limit)
+	if err != nil {
+		return 0, nil, err
+	}
+	items := make([]StoredTopItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, StoredTopItem{
+			Key:              item.SourceIP,
+			TotalUpload:      item.TotalUpload,
+			TotalDownload:    item.TotalDownload,
+			TotalBytes:       item.TotalUpload + item.TotalDownload,
+			TotalConnections: item.TotalConnections,
+			LastSeen:         item.LastSeen,
+		})
+	}
+	return len(rows), items, nil
+}
+
+func (s *Service) loadTopProxiesStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	rows, err := s.GetProxyStats(ctx, instanceID, tr)
+	if err != nil {
+		return 0, nil, err
+	}
+	total := len(rows)
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	items := make([]StoredTopItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, StoredTopItem{
+			Key:              item.Chain,
+			TotalUpload:      item.TotalUpload,
+			TotalDownload:    item.TotalDownload,
+			TotalBytes:       item.TotalUpload + item.TotalDownload,
+			TotalConnections: item.TotalConnections,
+			LastSeen:         item.LastSeen,
+		})
+	}
+	return total, items, nil
+}
+
+func (s *Service) loadTopRulesStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	rows, err := s.GetRuleStats(ctx, instanceID, tr)
+	if err != nil {
+		return 0, nil, err
+	}
+	total := len(rows)
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	items := make([]StoredTopItem, 0, len(rows))
+	for _, item := range rows {
+		extra := map[string]any{}
+		if item.FinalProxy != "" {
+			extra["final_proxy"] = item.FinalProxy
+		}
+		items = append(items, StoredTopItem{
+			Key:              item.Rule,
+			TotalUpload:      item.TotalUpload,
+			TotalDownload:    item.TotalDownload,
+			TotalBytes:       item.TotalUpload + item.TotalDownload,
+			TotalConnections: item.TotalConnections,
+			LastSeen:         item.LastSeen,
+			Extra:            extra,
+		})
+	}
+	return total, items, nil
+}
+
+func (s *Service) loadTopCountriesStored(ctx context.Context, instanceID string, tr query.TimeRange, limit int) (int, []StoredTopItem, error) {
+	rows, err := s.GetCountryStats(ctx, instanceID, tr, limit)
+	if err != nil {
+		return 0, nil, err
+	}
+	items := make([]StoredTopItem, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, StoredTopItem{
+			Key:              item.Country,
+			Label:            item.CountryName,
+			TotalUpload:      item.TotalUpload,
+			TotalDownload:    item.TotalDownload,
+			TotalBytes:       item.TotalUpload + item.TotalDownload,
+			TotalConnections: item.TotalConnections,
+			LastSeen:         item.LastSeen,
+			Extra: map[string]any{
+				"continent": item.Continent,
+			},
+		})
+	}
+	return len(rows), items, nil
+}
+
+func (s *Service) enrichTopDeviceItems(ctx context.Context, deviceIdxFn DeviceIPIndexReader, items []StoredTopItem) {
+	byIP, err := deviceIdxFn(ctx)
+	if err != nil {
+		s.logger.Warn("enrich top device traffic with stored device names failed", "error", err)
+		return
+	}
+	if len(byIP) == 0 {
+		return
+	}
+	for i := range items {
+		normIP := canonicalTrafficIP(items[i].Key)
+		if d, ok := byIP[normIP]; ok {
+			items[i].Label = d.Name
+			if items[i].Extra == nil {
+				items[i].Extra = map[string]any{}
+			}
+			items[i].Extra["device_id"] = d.ID
+			items[i].Extra["device_name"] = d.Name
+			items[i].Extra["device_kind"] = d.Kind
+		}
+	}
 }
 
 func canonicalTrafficIP(raw string) string {

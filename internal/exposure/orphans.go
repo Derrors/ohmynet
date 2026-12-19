@@ -193,166 +193,24 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 		return true
 	}
 
-	// 逆序清理：ddns → port_mapping → tunnel → ingress → acme
-	if s.ddns != nil {
-		records, err := s.ddns.ListAllOwnedByPrefix(OwnerPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan dns records: %w", err)
-		}
-		for _, r := range records {
-			if !matches(r.OwnedBy) {
-				continue
-			}
-			st := s.dnsDTOToChangeState(r, r.OwnedBy)
-			plan.Changes = append(plan.Changes, reconcile.Change{
-				Module:     ddns.ModuleName,
-				Target:     fmt.Sprintf("dns:%s:%s/%s", st.ProviderType, st.Name, st.Type),
-				Op:         reconcile.OpDelete,
-				Before:     st,
-				After:      nil,
-				Reversible: true,
-			})
-			items = append(items, OrphanItem{
-				Module:  ddns.ModuleName,
-				Owner:   r.OwnedBy,
-				ID:      r.ID,
-				Summary: fmt.Sprintf("%s %s (%s -> %s)", r.Type, r.Name, r.Zone, r.LastIP),
-			})
-		}
+	// 逆序清理：ddns → port_mapping → tunnel → ingress → acme，随后登记待清空的 mihomo 所有者
+	if err := s.appendOrphanDDNSChanges(plan, &items, matches); err != nil {
+		return nil, err
 	}
-
-	if s.portMappings != nil {
-		validIDs := make(map[string]bool, len(validOwners))
-		for owner := range validOwners {
-			validIDs[strings.TrimPrefix(owner, OwnerPrefix)] = true
-		}
-		pmOrphans, err := s.portMappings.ListOrphanPortMappings(ctx, validIDs)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan port mappings: %w", err)
-		}
-		for _, o := range pmOrphans {
-			if !matches(o.Owner) {
-				continue
-			}
-			plan.Changes = append(plan.Changes, s.portMappings.PlanDeleteOrphanPortMapping(o))
-			id := o.RecordID
-			if id == "" {
-				id = fmt.Sprintf("%s:%d/%s", o.IGDLocationHost, o.ExternalPort, o.Protocol)
-			}
-			items = append(items, OrphanItem{
-				Module:  device.ModuleNamePortMapping,
-				Owner:   o.Owner,
-				ID:      id,
-				Summary: fmt.Sprintf("%d/%s -> %s:%d (%s, %s)", o.ExternalPort, o.Protocol, o.InternalClient, o.InternalPort, o.Description, o.Source),
-			})
-		}
+	if err := s.appendOrphanPortMappingChanges(ctx, plan, &items, validOwners, matches); err != nil {
+		return nil, err
 	}
-
-	if s.tunnel != nil {
-		proxies, err := s.tunnel.ListAllOwnedByPrefix(ctx, OwnerPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan frp proxies: %w", err)
-		}
-		for _, p := range proxies {
-			if !matches(p.OwnedBy) {
-				continue
-			}
-			st := proxyDTOToChangeState(p, p.OwnedBy)
-			plan.Changes = append(plan.Changes, reconcile.Change{
-				Module:     tunnel.ModuleName,
-				Target:     fmt.Sprintf("tunnel:%s:%s", p.ServerID, p.Name),
-				Op:         reconcile.OpDelete,
-				Before:     st,
-				After:      nil,
-				Reversible: true,
-			})
-			items = append(items, OrphanItem{
-				Module:  tunnel.ModuleName,
-				Owner:   p.OwnedBy,
-				ID:      p.ID,
-				Summary: fmt.Sprintf("%s (%s on server %s)", p.Name, p.ProxyType, p.ServerID),
-			})
-		}
+	if err := s.appendOrphanTunnelChanges(ctx, plan, &items, matches); err != nil {
+		return nil, err
 	}
-
-	if s.ingress != nil {
-		routes, err := s.ingress.ListAllOwnedByPrefix(ctx, OwnerPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan ingress routes: %w", err)
-		}
-		for _, rt := range routes {
-			if !matches(rt.OwnedBy) {
-				continue
-			}
-			st := routeDTOToChangeState(rt, rt.OwnedBy)
-			plan.Changes = append(plan.Changes, reconcile.Change{
-				Module:     ingress.ModuleName,
-				Target:     fmt.Sprintf("ingress:%s", rt.Hostname),
-				Op:         reconcile.OpDelete,
-				Before:     st,
-				After:      nil,
-				Reversible: true,
-			})
-			items = append(items, OrphanItem{
-				Module:  ingress.ModuleName,
-				Owner:   rt.OwnedBy,
-				ID:      rt.ID,
-				Summary: fmt.Sprintf("%s -> %s", rt.Hostname, rt.Upstream),
-			})
-		}
+	if err := s.appendOrphanIngressChanges(ctx, plan, &items, matches); err != nil {
+		return nil, err
 	}
-
-	if s.acme != nil {
-		certs, err := s.acme.ListAllOwnedByPrefix(ctx, OwnerPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan certs: %w", err)
-		}
-		for _, c := range certs {
-			if !matches(c.OwnedBy) {
-				continue
-			}
-			st := &acme.OwnedCertChangeState{
-				Owner:         c.OwnedBy,
-				CertID:        c.ID,
-				Domains:       append([]string(nil), c.Domains...),
-				AccountID:     c.AccountID,
-				DNSProviderID: c.DNSProviderID,
-				KeyType:       c.KeyType,
-			}
-			plan.Changes = append(plan.Changes, reconcile.Change{
-				Module:     acme.ModuleName,
-				Target:     fmt.Sprintf("acme:%s", strings.Join(c.Domains, ",")),
-				Op:         reconcile.OpDelete,
-				Before:     st,
-				After:      nil,
-				Reversible: false,
-			})
-			items = append(items, OrphanItem{
-				Module:  acme.ModuleName,
-				Owner:   c.OwnedBy,
-				ID:      c.ID,
-				Summary: fmt.Sprintf("cert %s (%s)", strings.Join(c.Domains, ","), c.Status),
-			})
-		}
+	if err := s.appendOrphanACMEChanges(ctx, plan, &items, matches); err != nil {
+		return nil, err
 	}
-
-	if s.mihomoManaged != nil {
-		owners, err := s.mihomoManaged.ListOwnersByPrefix(ctx, OwnerPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("list orphan mihomo owners: %w", err)
-		}
-		for _, owner := range owners {
-			if !matches(owner) {
-				continue
-			}
-			mihomoOwners[owner] = struct{}{}
-			items = append(items, OrphanItem{
-				Module:  "mihomo",
-				Owner:   owner,
-				ID:      owner,
-				Summary: fmt.Sprintf("mihomo DIRECT/fake-ip-filter entries for %s", owner),
-			})
-		}
+	if err := s.collectOrphanMihomoItems(ctx, &items, mihomoOwners, matches); err != nil {
+		return nil, err
 	}
 
 	if items == nil {
@@ -385,6 +243,202 @@ func (s *Service) PreviewOrphanCleanupPlan(ctx context.Context, actor, ownerFilt
 		Plan:      plan,
 		Warnings:  warnings,
 	}, nil
+}
+
+func (s *Service) appendOrphanDDNSChanges(plan *reconcile.Plan, items *[]OrphanItem, matches func(string) bool) error {
+	if s.ddns == nil {
+		return nil
+	}
+	records, err := s.ddns.ListAllOwnedByPrefix(OwnerPrefix)
+	if err != nil {
+		return fmt.Errorf("list orphan dns records: %w", err)
+	}
+	for _, r := range records {
+		if !matches(r.OwnedBy) {
+			continue
+		}
+		st := s.dnsDTOToChangeState(r, r.OwnedBy)
+		plan.Changes = append(plan.Changes, reconcile.Change{
+			Module:     ddns.ModuleName,
+			Target:     fmt.Sprintf("dns:%s:%s/%s", st.ProviderType, st.Name, st.Type),
+			Op:         reconcile.OpDelete,
+			Before:     st,
+			After:      nil,
+			Reversible: true,
+		})
+		*items = append(*items, OrphanItem{
+			Module:  ddns.ModuleName,
+			Owner:   r.OwnedBy,
+			ID:      r.ID,
+			Summary: fmt.Sprintf("%s %s (%s -> %s)", r.Type, r.Name, r.Zone, r.LastIP),
+		})
+	}
+	return nil
+}
+
+func (s *Service) appendOrphanPortMappingChanges(
+	ctx context.Context,
+	plan *reconcile.Plan,
+	items *[]OrphanItem,
+	validOwners map[string]struct{},
+	matches func(string) bool,
+) error {
+	if s.portMappings == nil {
+		return nil
+	}
+	validIDs := make(map[string]bool, len(validOwners))
+	for owner := range validOwners {
+		validIDs[strings.TrimPrefix(owner, OwnerPrefix)] = true
+	}
+	pmOrphans, err := s.portMappings.ListOrphanPortMappings(ctx, validIDs)
+	if err != nil {
+		return fmt.Errorf("list orphan port mappings: %w", err)
+	}
+	for _, o := range pmOrphans {
+		if !matches(o.Owner) {
+			continue
+		}
+		plan.Changes = append(plan.Changes, s.portMappings.PlanDeleteOrphanPortMapping(o))
+		id := o.RecordID
+		if id == "" {
+			id = fmt.Sprintf("%s:%d/%s", o.IGDLocationHost, o.ExternalPort, o.Protocol)
+		}
+		*items = append(*items, OrphanItem{
+			Module:  device.ModuleNamePortMapping,
+			Owner:   o.Owner,
+			ID:      id,
+			Summary: fmt.Sprintf("%d/%s -> %s:%d (%s, %s)", o.ExternalPort, o.Protocol, o.InternalClient, o.InternalPort, o.Description, o.Source),
+		})
+	}
+	return nil
+}
+
+func (s *Service) appendOrphanTunnelChanges(ctx context.Context, plan *reconcile.Plan, items *[]OrphanItem, matches func(string) bool) error {
+	if s.tunnel == nil {
+		return nil
+	}
+	proxies, err := s.tunnel.ListAllOwnedByPrefix(ctx, OwnerPrefix)
+	if err != nil {
+		return fmt.Errorf("list orphan frp proxies: %w", err)
+	}
+	for _, p := range proxies {
+		if !matches(p.OwnedBy) {
+			continue
+		}
+		st := proxyDTOToChangeState(p, p.OwnedBy)
+		plan.Changes = append(plan.Changes, reconcile.Change{
+			Module:     tunnel.ModuleName,
+			Target:     fmt.Sprintf("tunnel:%s:%s", p.ServerID, p.Name),
+			Op:         reconcile.OpDelete,
+			Before:     st,
+			After:      nil,
+			Reversible: true,
+		})
+		*items = append(*items, OrphanItem{
+			Module:  tunnel.ModuleName,
+			Owner:   p.OwnedBy,
+			ID:      p.ID,
+			Summary: fmt.Sprintf("%s (%s on server %s)", p.Name, p.ProxyType, p.ServerID),
+		})
+	}
+	return nil
+}
+
+func (s *Service) appendOrphanIngressChanges(ctx context.Context, plan *reconcile.Plan, items *[]OrphanItem, matches func(string) bool) error {
+	if s.ingress == nil {
+		return nil
+	}
+	routes, err := s.ingress.ListAllOwnedByPrefix(ctx, OwnerPrefix)
+	if err != nil {
+		return fmt.Errorf("list orphan ingress routes: %w", err)
+	}
+	for _, rt := range routes {
+		if !matches(rt.OwnedBy) {
+			continue
+		}
+		st := routeDTOToChangeState(rt, rt.OwnedBy)
+		plan.Changes = append(plan.Changes, reconcile.Change{
+			Module:     ingress.ModuleName,
+			Target:     fmt.Sprintf("ingress:%s", rt.Hostname),
+			Op:         reconcile.OpDelete,
+			Before:     st,
+			After:      nil,
+			Reversible: true,
+		})
+		*items = append(*items, OrphanItem{
+			Module:  ingress.ModuleName,
+			Owner:   rt.OwnedBy,
+			ID:      rt.ID,
+			Summary: fmt.Sprintf("%s -> %s", rt.Hostname, rt.Upstream),
+		})
+	}
+	return nil
+}
+
+func (s *Service) appendOrphanACMEChanges(ctx context.Context, plan *reconcile.Plan, items *[]OrphanItem, matches func(string) bool) error {
+	if s.acme == nil {
+		return nil
+	}
+	certs, err := s.acme.ListAllOwnedByPrefix(ctx, OwnerPrefix)
+	if err != nil {
+		return fmt.Errorf("list orphan certs: %w", err)
+	}
+	for _, c := range certs {
+		if !matches(c.OwnedBy) {
+			continue
+		}
+		st := &acme.OwnedCertChangeState{
+			Owner:         c.OwnedBy,
+			CertID:        c.ID,
+			Domains:       append([]string(nil), c.Domains...),
+			AccountID:     c.AccountID,
+			DNSProviderID: c.DNSProviderID,
+			KeyType:       c.KeyType,
+		}
+		plan.Changes = append(plan.Changes, reconcile.Change{
+			Module:     acme.ModuleName,
+			Target:     fmt.Sprintf("acme:%s", strings.Join(c.Domains, ",")),
+			Op:         reconcile.OpDelete,
+			Before:     st,
+			After:      nil,
+			Reversible: false,
+		})
+		*items = append(*items, OrphanItem{
+			Module:  acme.ModuleName,
+			Owner:   c.OwnedBy,
+			ID:      c.ID,
+			Summary: fmt.Sprintf("cert %s (%s)", strings.Join(c.Domains, ","), c.Status),
+		})
+	}
+	return nil
+}
+
+func (s *Service) collectOrphanMihomoItems(
+	ctx context.Context,
+	items *[]OrphanItem,
+	mihomoOwners map[string]struct{},
+	matches func(string) bool,
+) error {
+	if s.mihomoManaged == nil {
+		return nil
+	}
+	owners, err := s.mihomoManaged.ListOwnersByPrefix(ctx, OwnerPrefix)
+	if err != nil {
+		return fmt.Errorf("list orphan mihomo owners: %w", err)
+	}
+	for _, owner := range owners {
+		if !matches(owner) {
+			continue
+		}
+		mihomoOwners[owner] = struct{}{}
+		*items = append(*items, OrphanItem{
+			Module:  "mihomo",
+			Owner:   owner,
+			ID:      owner,
+			Summary: fmt.Sprintf("mihomo DIRECT/fake-ip-filter entries for %s", owner),
+		})
+	}
+	return nil
 }
 
 // ApplyOrphanCleanupPlan 在管理员确认后执行孤儿清理 Plan。

@@ -195,15 +195,66 @@ func (s *Service) syncOwnerForInstance(
 		}
 	}
 
+	if err := s.reconcileOwnerEntriesTx(col, inst.Id, owner, desired, out); err != nil {
+		return nil, err
+	}
+
+	if out.Added > 0 || out.Removed > 0 {
+		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+			Actor:  actor,
+			Action: "mihomo.managed.owner_sync",
+			Target: targetForInstance(inst.GetString("name")),
+			Result: audit.ResultOK,
+			Detail: map[string]any{
+				"instance_id":      inst.Id,
+				"owner":            owner,
+				"added":            out.Added,
+				"removed":          out.Removed,
+				"skipped_conflict": out.SkippedConflict,
+				"desired_count":    len(desired),
+			},
+			IP: "127.0.0.1",
+		})
+	}
+
+	// 只生成 Plan，不自动 Apply（除非实例显式开启 auto_apply_owned=true）
+	preview, planErr := s.PreviewApply(ctx, inst.Id)
+	if planErr != nil {
+		out.PlanError = planErr.Error()
+		return out, nil
+	}
+	out.PlanID = preview.PlanID
+	out.HasChanges = !preview.Noop
+	out.Warnings = preview.Warnings
+
+	managedAutoApplied, managedSkipped, applyStepWarns := s.maybeAutoApplyManagedOwnerSync(
+		ctx, actor, inst, owner, preview, autoApplyEligibleBefore, out,
+	)
+
+	if err := s.syncFullModeDirectRulesAfterOwnerSync(
+		ctx, actor, inst, owner, managedAutoApplied, managedSkipped, applyStepWarns, out,
+	); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// reconcileOwnerEntriesTx 在单次写事务内对指定 owner 持有的托管条目执行删除过期项与新增/更新期望项。
+func (s *Service) reconcileOwnerEntriesTx(
+	col *core.Collection,
+	instanceID, owner string,
+	desired []normalizedOwnerEntry,
+	out *OwnerSyncInstanceResult,
+) error {
 	desiredMap := make(map[entryKey]normalizedOwnerEntry, len(desired))
 	for _, d := range desired {
 		desiredMap[entryKey{kind: d.kind, value: d.value}] = d
 	}
 
-	if err := s.app.RunInTransaction(func(txApp core.App) error {
+	return s.app.RunInTransaction(func(txApp core.App) error {
 		var existingAll []*core.Record
 		if err := txApp.RecordQuery(col).
-			Where(dbx.HashExp{"instance": inst.Id}).
+			Where(dbx.HashExp{"instance": instanceID}).
 			OrderBy("created ASC", "id ASC").
 			All(&existingAll); err != nil {
 			return err
@@ -249,7 +300,7 @@ func (s *Service) syncOwnerForInstance(
 			}
 
 			rec := core.NewRecord(col)
-			rec.Set("instance", inst.Id)
+			rec.Set("instance", instanceID)
 			rec.Set("kind", d.kind)
 			rec.Set("value", d.value)
 			rec.Set("owned_by", owner)
@@ -262,78 +313,70 @@ func (s *Service) syncOwnerForInstance(
 			out.Added++
 		}
 		return nil
-	}); err != nil {
-		return nil, err
-	}
+	})
+}
 
-	if out.Added > 0 || out.Removed > 0 {
-		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
-			Actor:  actor,
-			Action: "mihomo.managed.owner_sync",
-			Target: targetForInstance(inst.GetString("name")),
-			Result: audit.ResultOK,
-			Detail: map[string]any{
-				"instance_id":      inst.Id,
-				"owner":            owner,
-				"added":            out.Added,
-				"removed":          out.Removed,
-				"skipped_conflict": out.SkippedConflict,
-				"desired_count":    len(desired),
-			},
-			IP: "127.0.0.1",
-		})
+// maybeAutoApplyManagedOwnerSync 在开启 auto_apply_owned 且仅包含当前 owner 变更时自动执行托管块 Apply。
+func (s *Service) maybeAutoApplyManagedOwnerSync(
+	ctx context.Context,
+	actor string,
+	inst *core.Record,
+	owner string,
+	preview *PlanPreviewResponse,
+	autoApplyEligibleBefore bool,
+	out *OwnerSyncInstanceResult,
+) (autoApplied bool, skipped bool, stepWarns []reconcile.StepWarning) {
+	if !inst.GetBool("auto_apply_owned") || !out.HasChanges {
+		return false, false, nil
 	}
-
-	// 只生成 Plan，不自动 Apply（除非实例显式开启 auto_apply_owned=true）
-	preview, planErr := s.PreviewApply(ctx, inst.Id)
-	if planErr != nil {
-		out.PlanError = planErr.Error()
-		return out, nil
-	}
-	out.PlanID = preview.PlanID
-	out.HasChanges = !preview.Noop
-	out.Warnings = preview.Warnings
-
-	m3aAutoApplied := false
-	m3aSkipped := false
-	var applyStepWarns []reconcile.StepWarning
-	if inst.GetBool("auto_apply_owned") && out.HasChanges {
-		allOwnedBySelf := len(preview.Changes) > 0
-		for _, ch := range preview.Changes {
-			if strings.TrimSpace(ch.OwnedBy) != owner {
-				allOwnedBySelf = false
-				break
-			}
-		}
-		if !autoApplyEligibleBefore || !allOwnedBySelf {
-			m3aSkipped = true
-			out.AutoApplySkipped = true
-			out.AutoApplySkipReason = "pending_unconfirmed_changes"
-		} else if applyRes, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID); applyErr != nil {
-			out.ApplyError = applyErr.Error()
-		} else {
-			m3aAutoApplied = true
-			out.AutoApplied = true
-			out.HasChanges = false
-			if sw := collectReconcileStepWarnings(applyRes); len(sw) > 0 {
-				applyStepWarns = append(applyStepWarns, sw...)
-				for _, w := range sw {
-					out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
-				}
-			}
+	allOwnedBySelf := len(preview.Changes) > 0
+	for _, ch := range preview.Changes {
+		if strings.TrimSpace(ch.OwnedBy) != owner {
+			allOwnedBySelf = false
+			break
 		}
 	}
+	if !autoApplyEligibleBefore || !allOwnedBySelf {
+		out.AutoApplySkipped = true
+		out.AutoApplySkipReason = "pending_unconfirmed_changes"
+		return false, true, nil
+	}
+	applyRes, applyErr := s.ApplyPlan(ctx, actor, "127.0.0.1", inst.Id, preview.PlanID)
+	if applyErr != nil {
+		out.ApplyError = applyErr.Error()
+		return false, false, nil
+	}
+	out.AutoApplied = true
+	out.HasChanges = false
+	if sw := collectReconcileStepWarnings(applyRes); len(sw) > 0 {
+		stepWarns = append(stepWarns, sw...)
+		for _, w := range sw {
+			out.Warnings = append(out.Warnings, WarningItem{Code: w.Code, Params: w.Params})
+		}
+	}
+	return true, false, stepWarns
+}
 
+// syncFullModeDirectRulesAfterOwnerSync 在 proxy_mode=full 时通过桥接协同 rule_direct 变更并合并两段状态与告警。
+func (s *Service) syncFullModeDirectRulesAfterOwnerSync(
+	ctx context.Context,
+	actor string,
+	inst *core.Record,
+	owner string,
+	managedAutoApplied, managedSkipped bool,
+	applyStepWarns []reconcile.StepWarning,
+	out *OwnerSyncInstanceResult,
+) error {
 	// proxy_mode=full 时，rule_direct 由 proxy 编译器负责；
 	// 上方托管块 Apply（如 fake-ip-filter / tun）已同步推进已部署哈希，
 	// 此处再经由 proxy 接口核对接管模式并通知桥接完成 rule_direct 协同，保证合并后的标志绝不自相矛盾。
 	ps, err := s.requireProxyStateBridge()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	proxyState, err := ps.GetProxyState(ctx, inst.Id)
 	if err != nil {
-		return nil, fmt.Errorf("read proxy mode for owner sync: %w", err)
+		return fmt.Errorf("read proxy mode for owner sync: %w", err)
 	}
 	proxyAutoApplied := false
 	if strings.EqualFold(strings.TrimSpace(proxyState.ProxyMode), "full") {
@@ -372,9 +415,9 @@ func (s *Service) syncOwnerForInstance(
 					}
 				}
 				// 标志不得自相矛盾——只有两段都没有跳过、没有报错且无残余待应用变更，并至少有一段自动应用时，AutoApplied 才为 true。
-				if m3aSkipped || proxySkipped || out.HasChanges || out.PlanError != "" || out.ApplyError != "" {
+				if managedSkipped || proxySkipped || out.HasChanges || out.PlanError != "" || out.ApplyError != "" {
 					out.AutoApplied = false
-				} else if m3aAutoApplied || pRes.AutoApplied {
+				} else if managedAutoApplied || pRes.AutoApplied {
 					out.AutoApplied = true
 					out.AutoApplySkipped = false
 					out.AutoApplySkipReason = ""
@@ -384,7 +427,7 @@ func (s *Service) syncOwnerForInstance(
 	}
 	// 当托管块与代理全量两段均执行了自动应用且存在步骤告警时，将合并后的结构化告警统一写入实例状态
 	//（0 告警时两段已在各自持锁执行内清过告警，不再在锁外做冗余清空），并附带路径及 full 模式基线防止覆盖并发复位或模式切换。
-	if m3aAutoApplied && proxyAutoApplied && len(applyStepWarns) > 0 {
+	if managedAutoApplied && proxyAutoApplied && len(applyStepWarns) > 0 {
 		if recErr := ps.RecordApplyWarnings(ctx, inst.Id, applyStepWarns, ApplyWarningsBaseline{
 			CheckPaths:      true,
 			ConfigPath:      strings.TrimSpace(inst.GetString("config_path")),
@@ -394,7 +437,7 @@ func (s *Service) syncOwnerForInstance(
 			s.logger.Warn("failed to persist merged auto-apply warnings to proxy instance settings", "instance_id", inst.Id, "error", recErr)
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // ManagedStatusSummary 汇总全部 mihomo 实例的托管状态与待应用变更（只读，不修改配置文件也不产生额外 pendingPlan）。

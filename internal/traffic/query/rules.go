@@ -472,6 +472,30 @@ func (r *Repository) GetRuleChainFlow(ctx context.Context, instanceID, rule, sta
 	return realtime.RuleChainFlow{Nodes: nodes, Links: links, MaxLayer: maxLayer}, nil
 }
 
+type ruleChainFlowNodeAgg struct {
+	name             string
+	layer            int
+	nodeType         string
+	totalUpload      int64
+	totalDownload    int64
+	totalConnections int64
+	rules            map[string]struct{}
+}
+
+type ruleChainFlowEdgeKey struct {
+	src string
+	dst string
+}
+
+type ruleChainFlowGraph struct {
+	nodeMap       map[string]*ruleChainFlowNodeAgg
+	linkRules     map[ruleChainFlowEdgeKey]map[string]struct{}
+	rulePathNodes map[string]map[string]struct{}
+	rulePathLinks map[string]map[ruleChainFlowEdgeKey]struct{}
+	outgoing      map[string]map[string]struct{}
+	incoming      map[string]map[string]struct{}
+}
+
 // GetAllRuleChainFlows 构建全部规则合并后的统一策略链流向 DAG（含节点分层、类型标注与规则路径索引）。
 func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start, end string, realtimeRows []realtime.RuleChainRow) (realtime.RuleChainFlowAll, error) {
 	empty := realtime.RuleChainFlowAll{
@@ -480,6 +504,17 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		RulePaths: map[string]realtime.RulePathIndices{},
 	}
 
+	rows, err := r.loadAllRuleChainRows(ctx, instanceID, start, end)
+	if err != nil {
+		return empty, err
+	}
+	rows = mergeRealtimeRuleChains(rows, realtimeRows, "")
+
+	graph := collectRuleChainFlowGraph(rows)
+	return finalizeRuleChainFlowAll(graph), nil
+}
+
+func (r *Repository) loadAllRuleChainRows(ctx context.Context, instanceID, start, end string) ([]realtime.RuleChainRow, error) {
 	var rows []realtime.RuleChainRow
 	if _, _, st, et, ok := ParseMinuteRange(start, end); ok {
 		spec := r.router.ResolveFactTable(st, et)
@@ -493,13 +528,13 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		`, spec.Table, spec.TimeCol, spec.TimeCol)
 		dbRows, err := r.readDB().QueryContext(ctx, q, instanceID, spec.StartKey, spec.EndKey, defaultRuleChainFlowMaxRows)
 		if err != nil {
-			return empty, err
+			return nil, err
 		}
 		for dbRows.Next() {
 			var rc realtime.RuleChainRow
 			if err := dbRows.Scan(&rc.Rule, &rc.Chain, &rc.TotalUpload, &rc.TotalDownload, &rc.TotalConnections); err != nil {
 				dbRows.Close()
-				return empty, err
+				return nil, err
 			}
 			rows = append(rows, rc)
 		}
@@ -507,65 +542,57 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 
 		baseline, err := r.loadRuleChainBaseline(ctx, instanceID, "")
 		if err != nil {
-			return empty, err
+			return nil, err
 		}
-		rows = remapRangeRowsToFullChains(rows, baseline)
-	} else {
-		dbRows, err := r.readDB().QueryContext(ctx, `
-			SELECT rule, chain, total_upload, total_download, total_connections
-			FROM rule_chain_traffic
-			WHERE instance_id = ?
-			ORDER BY (total_upload + total_download) DESC
-			LIMIT ?
-		`, instanceID, defaultRuleChainFlowMaxRows)
-		if err != nil {
-			return empty, err
-		}
-		for dbRows.Next() {
-			var rc realtime.RuleChainRow
-			if err := dbRows.Scan(&rc.Rule, &rc.Chain, &rc.TotalUpload, &rc.TotalDownload, &rc.TotalConnections); err != nil {
-				dbRows.Close()
-				return empty, err
-			}
-			rows = append(rows, rc)
-		}
-		dbRows.Close()
+		return remapRangeRowsToFullChains(rows, baseline), nil
 	}
 
-	rows = mergeRealtimeRuleChains(rows, realtimeRows, "")
-
-	type nodeAgg struct {
-		name             string
-		layer            int
-		nodeType         string
-		totalUpload      int64
-		totalDownload    int64
-		totalConnections int64
-		rules            map[string]struct{}
+	dbRows, err := r.readDB().QueryContext(ctx, `
+		SELECT rule, chain, total_upload, total_download, total_connections
+		FROM rule_chain_traffic
+		WHERE instance_id = ?
+		ORDER BY (total_upload + total_download) DESC
+		LIMIT ?
+	`, instanceID, defaultRuleChainFlowMaxRows)
+	if err != nil {
+		return nil, err
 	}
-	type edgeKey struct{ src, dst string }
+	for dbRows.Next() {
+		var rc realtime.RuleChainRow
+		if err := dbRows.Scan(&rc.Rule, &rc.Chain, &rc.TotalUpload, &rc.TotalDownload, &rc.TotalConnections); err != nil {
+			dbRows.Close()
+			return nil, err
+		}
+		rows = append(rows, rc)
+	}
+	dbRows.Close()
+	return rows, nil
+}
 
-	nodeMap := make(map[string]*nodeAgg)
-	linkRules := make(map[edgeKey]map[string]struct{})
-	rulePathNodes := make(map[string]map[string]struct{})
-	rulePathLinks := make(map[string]map[edgeKey]struct{})
-	outgoing := make(map[string]map[string]struct{})
-	incoming := make(map[string]map[string]struct{})
+func collectRuleChainFlowGraph(rows []realtime.RuleChainRow) *ruleChainFlowGraph {
+	g := &ruleChainFlowGraph{
+		nodeMap:       make(map[string]*ruleChainFlowNodeAgg),
+		linkRules:     make(map[ruleChainFlowEdgeKey]map[string]struct{}),
+		rulePathNodes: make(map[string]map[string]struct{}),
+		rulePathLinks: make(map[string]map[ruleChainFlowEdgeKey]struct{}),
+		outgoing:      make(map[string]map[string]struct{}),
+		incoming:      make(map[string]map[string]struct{}),
+	}
 
 	for _, row := range rows {
-		if _, ok := rulePathNodes[row.Rule]; !ok {
-			rulePathNodes[row.Rule] = make(map[string]struct{})
-			rulePathLinks[row.Rule] = make(map[edgeKey]struct{})
+		if _, ok := g.rulePathNodes[row.Rule]; !ok {
+			g.rulePathNodes[row.Rule] = make(map[string]struct{})
+			g.rulePathLinks[row.Rule] = make(map[ruleChainFlowEdgeKey]struct{})
 		}
 		flowPath := buildRuleFlowPath(row.Rule, row.Chain)
 		if len(flowPath) < 2 {
 			continue
 		}
 		for i, name := range flowPath {
-			n, exists := nodeMap[name]
+			n, exists := g.nodeMap[name]
 			if !exists {
-				n = &nodeAgg{name: name, layer: i, rules: make(map[string]struct{})}
-				nodeMap[name] = n
+				n = &ruleChainFlowNodeAgg{name: name, layer: i, rules: make(map[string]struct{})}
+				g.nodeMap[name] = n
 			}
 			n.totalUpload += row.TotalUpload
 			n.totalDownload += row.TotalDownload
@@ -574,41 +601,55 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 			if i > n.layer {
 				n.layer = i
 			}
-			rulePathNodes[row.Rule][name] = struct{}{}
+			g.rulePathNodes[row.Rule][name] = struct{}{}
 		}
 		for i := 0; i < len(flowPath)-1; i++ {
 			src, dst := flowPath[i], flowPath[i+1]
-			ek := edgeKey{src: src, dst: dst}
-			if _, ok := linkRules[ek]; !ok {
-				linkRules[ek] = make(map[string]struct{})
+			ek := ruleChainFlowEdgeKey{src: src, dst: dst}
+			if _, ok := g.linkRules[ek]; !ok {
+				g.linkRules[ek] = make(map[string]struct{})
 			}
-			linkRules[ek][row.Rule] = struct{}{}
-			rulePathLinks[row.Rule][ek] = struct{}{}
-			if _, ok := outgoing[src]; !ok {
-				outgoing[src] = make(map[string]struct{})
+			g.linkRules[ek][row.Rule] = struct{}{}
+			g.rulePathLinks[row.Rule][ek] = struct{}{}
+			if _, ok := g.outgoing[src]; !ok {
+				g.outgoing[src] = make(map[string]struct{})
 			}
-			outgoing[src][dst] = struct{}{}
-			if _, ok := incoming[dst]; !ok {
-				incoming[dst] = make(map[string]struct{})
+			g.outgoing[src][dst] = struct{}{}
+			if _, ok := g.incoming[dst]; !ok {
+				g.incoming[dst] = make(map[string]struct{})
 			}
-			incoming[dst][src] = struct{}{}
+			g.incoming[dst][src] = struct{}{}
 		}
 	}
+	return g
+}
 
-	isBuiltInPolicy := func(name string) bool {
-		return name == "DIRECT" || name == "REJECT" || name == "REJECT-TINY"
+func isBuiltInPolicyNode(name string) bool {
+	return name == "DIRECT" || name == "REJECT" || name == "REJECT-TINY"
+}
+
+func ruleFlowNodeTypeOrder(t string) int {
+	switch t {
+	case "rule":
+		return 0
+	case "group":
+		return 1
+	default:
+		return 2
 	}
+}
 
+func finalizeRuleChainFlowAll(g *ruleChainFlowGraph) realtime.RuleChainFlowAll {
 	computedMaxLayer := 0
-	allNodes := make([]*nodeAgg, 0, len(nodeMap))
-	for name, n := range nodeMap {
-		hasOut := len(outgoing[name]) > 0
-		hasIn := len(incoming[name]) > 0
+	allNodes := make([]*ruleChainFlowNodeAgg, 0, len(g.nodeMap))
+	for name, n := range g.nodeMap {
+		hasOut := len(g.outgoing[name]) > 0
+		hasIn := len(g.incoming[name]) > 0
 		switch {
 		case !hasIn:
 			n.nodeType = "rule"
 			n.layer = 0
-		case !hasOut && !isBuiltInPolicy(name):
+		case !hasOut && !isBuiltInPolicyNode(name):
 			n.nodeType = "proxy"
 		default:
 			n.nodeType = "group"
@@ -624,21 +665,11 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		}
 	}
 
-	typeOrder := func(t string) int {
-		switch t {
-		case "rule":
-			return 0
-		case "group":
-			return 1
-		default:
-			return 2
-		}
-	}
 	sort.Slice(allNodes, func(i, j int) bool {
 		if allNodes[i].layer != allNodes[j].layer {
 			return allNodes[i].layer < allNodes[j].layer
 		}
-		ti, tj := typeOrder(allNodes[i].nodeType), typeOrder(allNodes[j].nodeType)
+		ti, tj := ruleFlowNodeTypeOrder(allNodes[i].nodeType), ruleFlowNodeTypeOrder(allNodes[j].nodeType)
 		if ti != tj {
 			return ti < tj
 		}
@@ -664,8 +695,8 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		})
 	}
 
-	edgeKeys := make([]edgeKey, 0, len(linkRules))
-	for ek := range linkRules {
+	edgeKeys := make([]ruleChainFlowEdgeKey, 0, len(g.linkRules))
+	for ek := range g.linkRules {
 		edgeKeys = append(edgeKeys, ek)
 	}
 	sort.Slice(edgeKeys, func(i, j int) bool {
@@ -676,7 +707,7 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 	})
 
 	links := make([]realtime.RuleChainFlowLink, 0, len(edgeKeys))
-	linkIdx := make(map[edgeKey]int, len(edgeKeys))
+	linkIdx := make(map[ruleChainFlowEdgeKey]int, len(edgeKeys))
 	for _, ek := range edgeKeys {
 		si, sok := nodeIdx[ek.src]
 		ti, tok := nodeIdx[ek.dst]
@@ -687,12 +718,12 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		links = append(links, realtime.RuleChainFlowLink{
 			Source: si,
 			Target: ti,
-			Rules:  mapKeysSorted(linkRules[ek]),
+			Rules:  mapKeysSorted(g.linkRules[ek]),
 		})
 	}
 
-	rulePaths := make(map[string]realtime.RulePathIndices, len(rulePathNodes))
-	for rule, nSet := range rulePathNodes {
+	rulePaths := make(map[string]realtime.RulePathIndices, len(g.rulePathNodes))
+	for rule, nSet := range g.rulePathNodes {
 		nIndices := make([]int, 0, len(nSet))
 		for n := range nSet {
 			if idx, ok := nodeIdx[n]; ok {
@@ -700,8 +731,8 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 			}
 		}
 		sort.Ints(nIndices)
-		lIndices := make([]int, 0, len(rulePathLinks[rule]))
-		for ek := range rulePathLinks[rule] {
+		lIndices := make([]int, 0, len(g.rulePathLinks[rule]))
+		for ek := range g.rulePathLinks[rule] {
 			if idx, ok := linkIdx[ek]; ok {
 				lIndices = append(lIndices, idx)
 			}
@@ -718,7 +749,7 @@ func (r *Repository) GetAllRuleChainFlows(ctx context.Context, instanceID, start
 		Links:     links,
 		RulePaths: rulePaths,
 		MaxLayer:  maxLayer,
-	}, nil
+	}
 }
 
 func (r *Repository) loadRuleChainBaseline(ctx context.Context, instanceID, rule string) ([]realtime.RuleChainRow, error) {

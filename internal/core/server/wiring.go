@@ -53,6 +53,45 @@ type ServiceOptions struct {
 	NetTracer     *netx.Tracer
 }
 
+type serviceWiringBuilder struct {
+	app         core.App
+	masterKey   *secret.MasterKey
+	logger      *slog.Logger
+	opts        ServiceOptions
+	dataRootDir string
+	redactKey   []byte
+	cleanups    []func()
+
+	auditSvc            *audit.Service
+	notifier            notify.Notifier
+	authSvc             *auth.Service
+	secretSvc           *secret.Service
+	snapshotSvc         *snapshot.Service
+	reconciler          *reconcile.Executor
+	netMgr              *netx.Manager
+	netdiagSvc          *netdiag.Service
+	ddnsReg             *provider.Registry
+	ddnsSvc             *ddns.Service
+	deviceSvc           *device.Service
+	mihomoSvc           *mihomo.Service
+	mihomoManagedSvc    *managed.Service
+	ingressSvc          *ingress.Service
+	acmeSvc             *acme.Service
+	tunnelSvc           *tunnel.Service
+	agentSvc            *agent.Service
+	trafficSvc          *traffic.Service
+	exposureSvc         *exposure.Service
+	mihomoRuntimeClient *mihomoruntime.Client
+	mihomoLogHub        *mihomoruntime.LogHub
+	proxySvc            *proxy.Service
+	mcpSvc              *mcp.Service
+	ingressProtoToken   string
+}
+
+func (b *serviceWiringBuilder) addCleanup(fn func()) {
+	b.cleanups = append(b.cleanups, fn)
+}
+
 // NewServicesWithOptions 初始化并装配全部核心与业务服务（带失败时 LIFO 自动回滚清理栈）。
 func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {
@@ -63,180 +102,215 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		dataRootDir = filepath.Dir(app.DataDir())
 	}
 
-	var cleanups []func()
+	var masterKeyBytes []byte
+	if masterKey != nil {
+		masterKeyBytes = masterKey.Bytes
+	}
+	b := &serviceWiringBuilder{
+		app:         app,
+		masterKey:   masterKey,
+		logger:      logger,
+		opts:        opts,
+		dataRootDir: dataRootDir,
+		redactKey:   redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview),
+	}
+
 	ok := false
 	defer func() {
 		if ok {
 			return
 		}
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
+		for i := len(b.cleanups) - 1; i >= 0; i-- {
+			b.cleanups[i]()
 		}
 	}()
-	addCleanup := func(fn func()) {
-		cleanups = append(cleanups, fn)
+
+	if err := b.initCoreAndNetworkServices(); err != nil {
+		return nil, err
+	}
+	if err := b.initRoutingAndControlServices(); err != nil {
+		return nil, err
+	}
+	if err := b.initObservabilityAndProxyServices(); err != nil {
+		return nil, err
+	}
+	if err := b.wireCrossModuleReferenceCheckers(); err != nil {
+		return nil, err
+	}
+	if err := b.initMCPAndStreamTokens(); err != nil {
+		return nil, err
 	}
 
-	var masterKeyBytes []byte
-	if masterKey != nil {
-		masterKeyBytes = masterKey.Bytes
-	}
-	redactKey := redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview)
+	ok = true
+	return b.buildServices(), nil
+}
 
-	auditSvc := audit.NewService(app, logger)
-	auditSvc.SetRedactKey(redactKey)
-	notifier := notify.NewAuditLogNotifier(auditSvc, logger)
-	authSvc := auth.NewService(app, auditSvc, nil)
-	authSvc.SetLogger(logger)
-	secretSvc, err := secret.NewService(app, masterKey, auditSvc)
+func (b *serviceWiringBuilder) initCoreAndNetworkServices() error {
+	b.auditSvc = audit.NewService(b.app, b.logger)
+	b.auditSvc.SetRedactKey(b.redactKey)
+	b.notifier = notify.NewAuditLogNotifier(b.auditSvc, b.logger)
+	b.authSvc = auth.NewService(b.app, b.auditSvc, nil)
+	b.authSvc.SetLogger(b.logger)
+	secretSvc, err := secret.NewService(b.app, b.masterKey, b.auditSvc)
 	if err != nil {
-		return nil, fmt.Errorf("init secret service: %w", err)
+		return fmt.Errorf("init secret service: %w", err)
 	}
-	secretSvc.SetLogger(logger)
-	snapshotSvc := snapshot.NewServiceWithKey(app, masterKey)
-	reconciler := reconcile.NewExecutor(auditSvc, reconcile.WithLogger(logger))
+	secretSvc.SetLogger(b.logger)
+	b.secretSvc = secretSvc
+	b.snapshotSvc = snapshot.NewServiceWithKey(b.app, b.masterKey)
+	b.reconciler = reconcile.NewExecutor(b.auditSvc, reconcile.WithLogger(b.logger))
 
-	tracer := opts.NetTracer
+	tracer := b.opts.NetTracer
 	if tracer == nil {
-		tracer = netx.NewTracer(netx.TraceEnabledFromEnv(), logger, nil)
+		tracer = netx.NewTracer(netx.TraceEnabledFromEnv(), b.logger, nil)
 	}
-	netMgr := netx.NewManager(netx.Config{
-		Sys:    opts.SysNet,
+	b.netMgr = netx.NewManager(netx.Config{
+		Sys:    b.opts.SysNet,
 		Tracer: tracer,
 	})
-	addCleanup(netMgr.CloseIdleConnections)
+	b.addCleanup(b.netMgr.CloseIdleConnections)
 
-	netdiagSvc := netdiag.NewService(netdiag.ServiceConfig{
-		App:      app,
-		NetMgr:   netMgr,
-		Audit:    auditSvc,
-		Notifier: notifier,
-		Logger:   logger,
+	b.netdiagSvc = netdiag.NewService(netdiag.ServiceConfig{
+		App:      b.app,
+		NetMgr:   b.netMgr,
+		Audit:    b.auditSvc,
+		Notifier: b.notifier,
+		Logger:   b.logger,
 	})
-	addCleanup(netdiagSvc.Stop)
+	b.addCleanup(b.netdiagSvc.Stop)
 
-	ddnsReg := provider.NewRegistry(provider.RegistryConfig{
-		NetMgr:              netMgr,
-		EnableFake:          opts.EnableFakeDNS,
+	b.ddnsReg = provider.NewRegistry(provider.RegistryConfig{
+		NetMgr:              b.netMgr,
+		EnableFake:          b.opts.EnableFakeDNS,
 		FakeChalltestsrvURL: strings.TrimSpace(os.Getenv(EnvFakeChalltestsrvURL)),
 	})
-	ipRes := ipsource.NewResolver(netMgr, netdiagSvc.UPnPClient(), netdiagSvc)
+	ipRes := ipsource.NewResolver(b.netMgr, b.netdiagSvc.UPnPClient(), b.netdiagSvc)
 	ddnsSvc, err := ddns.NewService(ddns.ServiceConfig{
-		App:        app,
-		NetMgr:     netMgr,
-		Secrets:    secretSvc,
-		Audit:      auditSvc,
-		Reconciler: reconciler,
-		Registry:   ddnsReg,
+		App:        b.app,
+		NetMgr:     b.netMgr,
+		Secrets:    b.secretSvc,
+		Audit:      b.auditSvc,
+		Reconciler: b.reconciler,
+		Registry:   b.ddnsReg,
 		IPResolver: ipRes,
-		Logger:     logger,
+		Logger:     b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init ddns service: %w", err)
+		return fmt.Errorf("init ddns service: %w", err)
 	}
-	addCleanup(ddnsSvc.Stop)
+	b.ddnsSvc = ddnsSvc
+	b.addCleanup(b.ddnsSvc.Stop)
 
 	deviceSvc, err := device.NewService(device.ServiceConfig{
-		App:        app,
-		Audit:      auditSvc,
-		Secrets:    secretSvc,
-		Notifier:   notifier,
-		NetMgr:     netMgr,
-		Reconciler: reconciler,
+		App:        b.app,
+		Audit:      b.auditSvc,
+		Secrets:    b.secretSvc,
+		Notifier:   b.notifier,
+		NetMgr:     b.netMgr,
+		Reconciler: b.reconciler,
 		OUILookup:  oui.Lookup,
-		Netdiag:    &deviceNetdiagAdapter{svc: netdiagSvc},
-		Logger:     logger,
+		Netdiag:    &deviceNetdiagAdapter{svc: b.netdiagSvc},
+		Logger:     b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init device service: %w", err)
+		return fmt.Errorf("init device service: %w", err)
 	}
-	addCleanup(deviceSvc.Stop)
+	b.deviceSvc = deviceSvc
+	b.addCleanup(b.deviceSvc.Stop)
+	return nil
+}
 
+func (b *serviceWiringBuilder) initRoutingAndControlServices() error {
 	mihomoSvc, err := mihomo.NewService(mihomo.ServiceConfig{
-		App:       app,
-		NetMgr:    netMgr,
-		Secrets:   secretSvc,
-		Audit:     auditSvc,
-		Logger:    logger,
-		RedactKey: redactKey,
+		App:       b.app,
+		NetMgr:    b.netMgr,
+		Secrets:   b.secretSvc,
+		Audit:     b.auditSvc,
+		Logger:    b.logger,
+		RedactKey: b.redactKey,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init mihomo service: %w", err)
+		return fmt.Errorf("init mihomo service: %w", err)
 	}
-	addCleanup(mihomoSvc.Stop)
+	b.mihomoSvc = mihomoSvc
+	b.addCleanup(b.mihomoSvc.Stop)
 
 	mihomoManagedSvc, err := managed.NewService(managed.ServiceConfig{
-		App:        app,
-		NetMgr:     netMgr,
-		Secrets:    secretSvc,
-		Snapshots:  snapshotSvc,
-		Audit:      auditSvc,
-		Reconciler: reconciler,
-		Logger:     logger,
-		RedactKey:  redactKey,
+		App:        b.app,
+		NetMgr:     b.netMgr,
+		Secrets:    b.secretSvc,
+		Snapshots:  b.snapshotSvc,
+		Audit:      b.auditSvc,
+		Reconciler: b.reconciler,
+		Logger:     b.logger,
+		RedactKey:  b.redactKey,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init mihomo managed service: %w", err)
+		return fmt.Errorf("init mihomo managed service: %w", err)
 	}
+	b.mihomoManagedSvc = mihomoManagedSvc
 
 	ingressSvc, err := ingress.NewService(ingress.ServiceConfig{
-		App:           app,
-		NetMgr:        netMgr,
-		Secrets:       secretSvc,
-		Audit:         auditSvc,
-		Reconciler:    reconciler,
-		AdminHTTPAddr: opts.AdminHTTPAddr,
-		Logger:        logger,
+		App:           b.app,
+		NetMgr:        b.netMgr,
+		Secrets:       b.secretSvc,
+		Audit:         b.auditSvc,
+		Reconciler:    b.reconciler,
+		AdminHTTPAddr: b.opts.AdminHTTPAddr,
+		Logger:        b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init ingress service: %w", err)
+		return fmt.Errorf("init ingress service: %w", err)
 	}
-	addCleanup(ingressSvc.Stop)
+	b.ingressSvc = ingressSvc
+	b.addCleanup(b.ingressSvc.Stop)
 
 	// 全生产代码唯一一处构造 IGDLocator（复用中立 upnp 只读客户端的 SSDP 发现与默认网关校验）。
 	var upnpLocator upnpigd.IGDLocator
-	if roUPnP, ok := netdiagSvc.UPnPClient().(*upnp.ReadOnlyUPnPClient); ok && roUPnP != nil {
+	if roUPnP, ok := b.netdiagSvc.UPnPClient().(*upnp.ReadOnlyUPnPClient); ok && roUPnP != nil {
 		upnpLocator = upnpigd.NewUPnPIGDLocator(roUPnP)
 	}
 	upnpPortMapper := upnpigd.NewClient(upnpigd.ClientConfig{
-		NetMgr:       netMgr,
+		NetMgr:       b.netMgr,
 		Locator:      upnpLocator,
-		EnabledCheck: deviceSvc.IsPortMappingEnabled,
-		AdminPort:    ingressSvc.AdminHTTPPort,
-		Logger:       logger,
+		EnabledCheck: b.deviceSvc.IsPortMappingEnabled,
+		AdminPort:    b.ingressSvc.AdminHTTPPort,
+		Logger:       b.logger,
 	})
-	deviceSvc.SetPortMapper(upnpPortMapper)
-	deviceSvc.SetAdminPortFunc(ingressSvc.AdminHTTPPort)
+	b.deviceSvc.SetPortMapper(upnpPortMapper)
+	b.deviceSvc.SetAdminPortFunc(b.ingressSvc.AdminHTTPPort)
 
 	acmeSvc, err := acme.NewService(acme.ServiceConfig{
-		App:                      app,
-		NetMgr:                   netMgr,
-		Secrets:                  secretSvc,
-		Audit:                    auditSvc,
-		Reconciler:               reconciler,
-		Registry:                 ddnsReg,
-		DNSProviders:             &acmeDNSProviderAdapter{svc: ddnsSvc},
-		IngressHostnames:         &acmeIngressHostnameAdapter{svc: ingressSvc},
-		Logger:                   logger,
+		App:                      b.app,
+		NetMgr:                   b.netMgr,
+		Secrets:                  b.secretSvc,
+		Audit:                    b.auditSvc,
+		Reconciler:               b.reconciler,
+		Registry:                 b.ddnsReg,
+		DNSProviders:             &acmeDNSProviderAdapter{svc: b.ddnsSvc},
+		IngressHostnames:         &acmeIngressHostnameAdapter{svc: b.ingressSvc},
+		Logger:                   b.logger,
 		AuthoritativeDNSOverride: strings.TrimSpace(os.Getenv(EnvACMEAuthDNS)),
-		OnCertUpdated:            ingressSvc.ReloadCertificates,
+		OnCertUpdated:            b.ingressSvc.ReloadCertificates,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init acme service: %w", err)
+		return fmt.Errorf("init acme service: %w", err)
 	}
-	addCleanup(acmeSvc.Stop)
+	b.acmeSvc = acmeSvc
+	b.addCleanup(b.acmeSvc.Stop)
 	// 经组合根将 acme 可部署证书查询接口注入 ingress，避免 ingress 直接查询 certificates 表。
-	ingressSvc.SetCertificateProvider(&ingressCertProviderAdapter{svc: acmeSvc})
+	b.ingressSvc.SetCertificateProvider(&ingressCertProviderAdapter{svc: b.acmeSvc})
 
+	authSvc := b.authSvc
 	tunnelSvc, err := tunnel.NewService(tunnel.ServiceConfig{
-		App:           app,
-		DataRootDir:   dataRootDir,
-		NetMgr:        netMgr,
-		Secrets:       secretSvc,
-		Snapshots:     snapshotSvc,
-		MihomoManaged: mihomoManagedSvc,
-		Reconciler:    reconciler,
-		Audit:         auditSvc,
+		App:           b.app,
+		DataRootDir:   b.dataRootDir,
+		NetMgr:        b.netMgr,
+		Secrets:       b.secretSvc,
+		Snapshots:     b.snapshotSvc,
+		MihomoManaged: b.mihomoManagedSvc,
+		Reconciler:    b.reconciler,
+		Audit:         b.auditSvc,
 		UserLookup:    authSvc.LookupUserTokenKey,
 		ActorDisplayLookup: func(userID string) (string, string, bool, error) {
 			info, found, err := authSvc.LookupUserInfo(userID)
@@ -249,125 +323,136 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			}
 			return label, info.Role, true, nil
 		},
-		Logger: logger,
+		Logger: b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init tunnel service: %w", err)
+		return fmt.Errorf("init tunnel service: %w", err)
 	}
-	addCleanup(tunnelSvc.Stop)
+	b.tunnelSvc = tunnelSvc
+	b.addCleanup(b.tunnelSvc.Stop)
 
 	agentSvc, err := agent.NewService(agent.ServiceConfig{
-		App:           app,
-		NetMgr:        netMgr,
-		Secrets:       secretSvc,
-		Snapshots:     snapshotSvc,
-		Executor:      reconciler,
-		MihomoManaged: mihomoManagedSvc,
-		Audit:         auditSvc,
-		Logger:        logger,
+		App:           b.app,
+		NetMgr:        b.netMgr,
+		Secrets:       b.secretSvc,
+		Snapshots:     b.snapshotSvc,
+		Executor:      b.reconciler,
+		MihomoManaged: b.mihomoManagedSvc,
+		Audit:         b.auditSvc,
+		Logger:        b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init agent service: %w", err)
+		return fmt.Errorf("init agent service: %w", err)
 	}
-	addCleanup(agentSvc.Stop)
+	b.agentSvc = agentSvc
+	b.addCleanup(b.agentSvc.Stop)
 
-	if err := reconciler.Register(agentSvc); err != nil {
-		return nil, fmt.Errorf("register agent_frps reconciler module: %w", err)
+	if err := b.reconciler.Register(b.agentSvc); err != nil {
+		return fmt.Errorf("register agent_frps reconciler module: %w", err)
 	}
-	tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: agentSvc})
-	agentSvc.SetFRPServerRefChecker(tunnelSvc.CheckAgentReferences)
-	agentSvc.SetOnFRPSConfigApplied(tunnelSvc.OnAgentFRPSConfigApplied)
-	tunnelAdapter := &netdiagTunnelAdapter{svc: tunnelSvc}
-	netdiagSvc.SetInboundDeps(
-		&netdiagAgentAdapter{svc: agentSvc},
-		&netdiagIngressAdapter{svc: ingressSvc},
+	b.tunnelSvc.SetAgentProvider(&tunnelAgentAdapter{svc: b.agentSvc})
+	b.agentSvc.SetFRPServerRefChecker(b.tunnelSvc.CheckAgentReferences)
+	b.agentSvc.SetOnFRPSConfigApplied(b.tunnelSvc.OnAgentFRPSConfigApplied)
+	tunnelAdapter := &netdiagTunnelAdapter{svc: b.tunnelSvc}
+	b.netdiagSvc.SetInboundDeps(
+		&netdiagAgentAdapter{svc: b.agentSvc},
+		&netdiagIngressAdapter{svc: b.ingressSvc},
 		tunnelAdapter,
 	)
-	netdiagSvc.SetFrpStatusReader(tunnelAdapter)
+	b.netdiagSvc.SetFrpStatusReader(tunnelAdapter)
+	return nil
+}
 
+func (b *serviceWiringBuilder) initObservabilityAndProxyServices() error {
 	trafficSvc, err := traffic.NewService(traffic.ServiceConfig{
-		App:         app,
-		DataRootDir: dataRootDir,
-		Mihomo:      mihomoSvc,
-		NetMgr:      netMgr,
-		Secrets:     secretSvc,
-		Audit:       auditSvc,
-		UserLookup:  authSvc.LookupUserTokenKey,
-		Logger:      logger,
+		App:         b.app,
+		DataRootDir: b.dataRootDir,
+		Mihomo:      b.mihomoSvc,
+		NetMgr:      b.netMgr,
+		Secrets:     b.secretSvc,
+		Audit:       b.auditSvc,
+		UserLookup:  b.authSvc.LookupUserTokenKey,
+		Logger:      b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init traffic service: %w", err)
+		return fmt.Errorf("init traffic service: %w", err)
 	}
-	addCleanup(trafficSvc.Stop)
+	b.trafficSvc = trafficSvc
+	b.addCleanup(b.trafficSvc.Stop)
 
 	exposureSvc, err := exposure.NewService(exposure.ServiceConfig{
-		App:           app,
-		Reconciler:    reconciler,
-		Audit:         auditSvc,
-		Logger:        logger,
-		Secrets:       secretSvc,
-		Devices:       deviceSvc,
-		PortMappings:  deviceSvc,
-		DDNS:          ddnsSvc,
-		ACME:          acmeSvc,
-		Ingress:       ingressSvc,
-		Tunnel:        tunnelSvc,
-		Agent:         agentSvc,
-		Netdiag:       netdiagSvc,
-		MihomoManaged: mihomoManagedSvc,
+		App:           b.app,
+		Reconciler:    b.reconciler,
+		Audit:         b.auditSvc,
+		Logger:        b.logger,
+		Secrets:       b.secretSvc,
+		Devices:       b.deviceSvc,
+		PortMappings:  b.deviceSvc,
+		DDNS:          b.ddnsSvc,
+		ACME:          b.acmeSvc,
+		Ingress:       b.ingressSvc,
+		Tunnel:        b.tunnelSvc,
+		Agent:         b.agentSvc,
+		Netdiag:       b.netdiagSvc,
+		MihomoManaged: b.mihomoManagedSvc,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init exposure service: %w", err)
+		return fmt.Errorf("init exposure service: %w", err)
 	}
-	addCleanup(exposureSvc.Stop)
+	b.exposureSvc = exposureSvc
+	b.addCleanup(b.exposureSvc.Stop)
 
 	// 将 Exposure 已启用域名集合接入 traffic 自有服务标注缓存，并在 Exposure 变更时失效缓存。
-	trafficSvc.SetOwnDomainSource(exposureSvc)
-	exposureSvc.SetOnOwnDomainsChanged(trafficSvc.InvalidateOwnDomains)
+	b.trafficSvc.SetOwnDomainSource(b.exposureSvc)
+	b.exposureSvc.SetOnOwnDomainsChanged(b.trafficSvc.InvalidateOwnDomains)
 
 	// 接入 ingress 与 frpc 原子入站计数交换源及纯本地展示标签解析器（遵守 docs/design.md §9 模块边界）。
-	trafficSvc.SetInboundSources(
-		&trafficIngressInboundAdapter{svc: ingressSvc},
-		&trafficTunnelInboundAdapter{svc: tunnelSvc},
+	b.trafficSvc.SetInboundSources(
+		&trafficIngressInboundAdapter{svc: b.ingressSvc},
+		&trafficTunnelInboundAdapter{svc: b.tunnelSvc},
 	)
-	trafficSvc.SetInboundLabelResolver(newTrafficInboundLabelResolver(ingressSvc, exposureSvc, tunnelSvc, logger))
-	trafficSvc.SetDeviceIPIndexReader(newTrafficDeviceIPIndexReader(deviceSvc))
+	b.trafficSvc.SetInboundLabelResolver(newTrafficInboundLabelResolver(b.ingressSvc, b.exposureSvc, b.tunnelSvc, b.logger))
+	b.trafficSvc.SetDeviceIPIndexReader(newTrafficDeviceIPIndexReader(b.deviceSvc))
 
 	// 接入设备发现全部来源（邻居表、mDNS、SSDP、traffic 只读源 IP 接口）。
-	deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(netMgr, trafficSvc))
+	b.deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(b.netMgr, b.trafficSvc))
 
 	// 初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
-	mihomoRuntimeClient := mihomoruntime.NewClient(netMgr)
-	mihomoRuntimeClient.SetRedactKey(redactKey)
+	redactKey := b.redactKey
+	b.mihomoRuntimeClient = mihomoruntime.NewClient(b.netMgr)
+	b.mihomoRuntimeClient.SetRedactKey(redactKey)
 	mihomoLogHub := mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
-		Client:   mihomoRuntimeClient,
-		Resolver: mihomoSvc,
-		Logger:   logger,
+		Client:   b.mihomoRuntimeClient,
+		Resolver: b.mihomoSvc,
+		Logger:   b.logger,
 		RedactPayload: func(line string) string {
 			return redact.StringURLsWithKey(redactKey, line)
 		},
 	})
-	addCleanup(mihomoLogHub.Close)
+	b.mihomoLogHub = mihomoLogHub
+	b.addCleanup(mihomoLogHub.Close)
 
 	// 初始化代理配置接管与实时控制台服务，经由桥接与共享 Notifier 装配。
+	mihomoManagedSvc := b.mihomoManagedSvc
 	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
-		App:             app,
-		MasterKey:       masterKey,
-		NetMgr:          netMgr,
-		Secrets:         secretSvc,
-		Audit:           auditSvc,
-		Notifier:        notifier,
-		MihomoInstances: mihomoSvc,
+		App:             b.app,
+		MasterKey:       b.masterKey,
+		NetMgr:          b.netMgr,
+		Secrets:         b.secretSvc,
+		Audit:           b.auditSvc,
+		Notifier:        b.notifier,
+		MihomoInstances: b.mihomoSvc,
 		MihomoConfig:    proxybridge.NewMihomoConfigBridge(mihomoManagedSvc),
-		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(mihomoSvc, mihomoRuntimeClient, mihomoLogHub, logger),
-		UserLookup:      authSvc.LookupUserTokenKey,
-		DeviceLookup:    deviceSvc.LookupName,
-		Logger:          logger,
+		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(b.mihomoSvc, b.mihomoRuntimeClient, mihomoLogHub, b.logger),
+		UserLookup:      b.authSvc.LookupUserTokenKey,
+		DeviceLookup:    b.deviceSvc.LookupName,
+		Logger:          b.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init proxy service: %w", err)
+		return fmt.Errorf("init proxy service: %w", err)
 	}
-	addCleanup(proxySvc.Stop)
+	b.proxySvc = proxySvc
+	b.addCleanup(proxySvc.Stop)
 	mihomoManagedSvc.SetProxyStateBridge(proxybridge.NewManagedProxyStateBridge(proxySvc))
 	mihomoManagedSvc.SetFullModeProxyBridge(proxybridge.NewManagedFullModeProxyBridge(proxySvc))
 
@@ -375,7 +460,9 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	//   - 事务内钩子：关闭 manage_config 或修改路径时在同事务内复位 proxy_instance_settings 与导入记录有效性；
 	//   - 提交后钩子：刷新日志 Hub、下游托管条目与 proxy 内存缓存失效；
 	//   - 删除钩子：先登记可逆准备，删库成功后级联清理托管条目、快照、日志流与代理数据。
-	mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
+	tunnelSvc := b.tunnelSvc
+	agentSvc := b.agentSvc
+	b.mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
 		OnInstanceUpdatedInTx: proxySvc.OnMihomoInstanceUpdatedInTx,
 		OnInstanceUpdated:     proxySvc.OnMihomoInstanceUpdated,
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
@@ -394,8 +481,12 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 			return errors.Join(err1, err2)
 		},
 	})
+	return nil
+}
 
+func (b *serviceWiringBuilder) wireCrossModuleReferenceCheckers() error {
 	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 docs/design.md §9 模块边界）。
+	acmeSvc := b.acmeSvc
 	ddnsProviderRefRegistrations := []struct {
 		module  string
 		checker ddns.ProviderRefChecker
@@ -419,88 +510,95 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 				return out, nil
 			},
 		},
-		{module: refModExposure, checker: exposureSvc.CheckDNSProviderReferences},
+		{module: refModExposure, checker: b.exposureSvc.CheckDNSProviderReferences},
 	}
 	for _, reg := range ddnsProviderRefRegistrations {
-		if err := ddnsSvc.RegisterNamedProviderRefChecker(reg.module, reg.checker); err != nil {
-			return nil, fmt.Errorf("register ddns provider ref checker %q: %w", reg.module, err)
+		if err := b.ddnsSvc.RegisterNamedProviderRefChecker(reg.module, reg.checker); err != nil {
+			return fmt.Errorf("register ddns provider ref checker %q: %w", reg.module, err)
 		}
 	}
-	ddnsSvc.RegisterIPSourceRefChecker(exposureSvc.CheckIPSourceReferences)
-	acmeSvc.RegisterAccountRefChecker(exposureSvc.CheckACMEAccountReferences)
-	tunnelSvc.RegisterServerRefChecker(exposureSvc.CheckFRPServerReferences)
+	b.ddnsSvc.RegisterIPSourceRefChecker(b.exposureSvc.CheckIPSourceReferences)
+	b.acmeSvc.RegisterAccountRefChecker(b.exposureSvc.CheckACMEAccountReferences)
+	b.tunnelSvc.RegisterServerRefChecker(b.exposureSvc.CheckFRPServerReferences)
 
 	// 删除密钥前具名注册全部 10 个业务模块的引用检查器（含 traffic GeoIP MaxMind 密钥），有引用时返回 409。
 	secretRefRegistrations := []struct {
 		module  string
 		checker secret.RefChecker
 	}{
-		{module: refModMihomo, checker: mihomoSvc.FindSecretReferences},
-		{module: refModDDNS, checker: ddnsSvc.FindSecretReferences},
-		{module: refModACME, checker: acmeSvc.FindSecretReferences},
-		{module: refModIngress, checker: ingressSvc.FindSecretReferences},
-		{module: refModTunnel, checker: tunnelSvc.FindSecretReferences},
-		{module: refModAgent, checker: agentSvc.CheckSecretReferences},
-		{module: refModExposure, checker: exposureSvc.FindSecretReferences},
-		{module: refModProxy, checker: proxySvc.FindSecretReferences},
-		{module: refModDevice, checker: deviceSvc.CheckSecretReferences},
-		{module: refModTraffic, checker: trafficSvc.FindSecretReferences},
+		{module: refModMihomo, checker: b.mihomoSvc.FindSecretReferences},
+		{module: refModDDNS, checker: b.ddnsSvc.FindSecretReferences},
+		{module: refModACME, checker: b.acmeSvc.FindSecretReferences},
+		{module: refModIngress, checker: b.ingressSvc.FindSecretReferences},
+		{module: refModTunnel, checker: b.tunnelSvc.FindSecretReferences},
+		{module: refModAgent, checker: b.agentSvc.CheckSecretReferences},
+		{module: refModExposure, checker: b.exposureSvc.FindSecretReferences},
+		{module: refModProxy, checker: b.proxySvc.FindSecretReferences},
+		{module: refModDevice, checker: b.deviceSvc.CheckSecretReferences},
+		{module: refModTraffic, checker: b.trafficSvc.FindSecretReferences},
 	}
 	for _, reg := range secretRefRegistrations {
-		if err := secretSvc.RegisterNamedRefChecker(reg.module, reg.checker); err != nil {
-			return nil, fmt.Errorf("register secret ref checker %q: %w", reg.module, err)
+		if err := b.secretSvc.RegisterNamedRefChecker(reg.module, reg.checker); err != nil {
+			return fmt.Errorf("register secret ref checker %q: %w", reg.module, err)
 		}
 	}
+	return nil
+}
 
+func (b *serviceWiringBuilder) initMCPAndStreamTokens() error {
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
-		App:       app,
-		Audit:     auditSvc,
-		Logger:    logger,
-		RedactKey: redactKey,
-		Readers:   buildMCPReaders(netdiagSvc, trafficSvc, deviceSvc, exposureSvc, tunnelSvc, auditSvc),
+		App:       b.app,
+		Audit:     b.auditSvc,
+		Logger:    b.logger,
+		RedactKey: b.redactKey,
+		Readers:   buildMCPReaders(b.netdiagSvc, b.trafficSvc, b.deviceSvc, b.exposureSvc, b.tunnelSvc, b.auditSvc),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init mcp service: %w", err)
+		return fmt.Errorf("init mcp service: %w", err)
 	}
+	b.mcpSvc = mcpSvc
 
 	ingressProtoToken, err := streamguard.NewIngressProtoToken()
 	if err != nil {
-		return nil, fmt.Errorf("generate ingress proto token: %w", err)
+		return fmt.Errorf("generate ingress proto token: %w", err)
 	}
-	ingressSvc.SetIngressProtoToken(ingressProtoToken)
-	trafficSvc.WS().SetIngressToken(ingressProtoToken)
-	proxySvc.SetConsoleIngressToken(ingressProtoToken)
-	tunnelSvc.SetStreamIngressToken(ingressProtoToken)
+	b.ingressProtoToken = ingressProtoToken
+	b.ingressSvc.SetIngressProtoToken(ingressProtoToken)
+	b.trafficSvc.WS().SetIngressToken(ingressProtoToken)
+	b.proxySvc.SetConsoleIngressToken(ingressProtoToken)
+	b.tunnelSvc.SetStreamIngressToken(ingressProtoToken)
+	return nil
+}
 
-	ok = true
+func (b *serviceWiringBuilder) buildServices() *Services {
 	return &Services{
-		App:               app,
-		DataRootDir:       dataRootDir,
-		Notify:            notifier,
-		Audit:             auditSvc,
-		Auth:              authSvc,
-		Secret:            secretSvc,
-		Snapshot:          snapshotSvc,
-		Reconciler:        reconciler,
-		Netx:              netMgr,
-		Netdiag:           netdiagSvc,
-		DDNS:              ddnsSvc,
-		Device:            deviceSvc,
-		Mihomo:            mihomoSvc,
-		MihomoManaged:     mihomoManagedSvc,
-		MihomoRuntime:     mihomoRuntimeClient,
-		MihomoLogHub:      mihomoLogHub,
-		Proxy:             proxySvc,
-		ACME:              acmeSvc,
-		Ingress:           ingressSvc,
-		Tunnel:            tunnelSvc,
-		Agent:             agentSvc,
-		Exposure:          exposureSvc,
-		Traffic:           trafficSvc,
-		MCP:               mcpSvc,
-		IngressProtoToken: ingressProtoToken,
-		logger:            logger,
-	}, nil
+		App:               b.app,
+		DataRootDir:       b.dataRootDir,
+		Notify:            b.notifier,
+		Audit:             b.auditSvc,
+		Auth:              b.authSvc,
+		Secret:            b.secretSvc,
+		Snapshot:          b.snapshotSvc,
+		Reconciler:        b.reconciler,
+		Netx:              b.netMgr,
+		Netdiag:           b.netdiagSvc,
+		DDNS:              b.ddnsSvc,
+		Device:            b.deviceSvc,
+		Mihomo:            b.mihomoSvc,
+		MihomoManaged:     b.mihomoManagedSvc,
+		MihomoRuntime:     b.mihomoRuntimeClient,
+		MihomoLogHub:      b.mihomoLogHub,
+		Proxy:             b.proxySvc,
+		ACME:              b.acmeSvc,
+		Ingress:           b.ingressSvc,
+		Tunnel:            b.tunnelSvc,
+		Agent:             b.agentSvc,
+		Exposure:          b.exposureSvc,
+		Traffic:           b.trafficSvc,
+		MCP:               b.mcpSvc,
+		IngressProtoToken: b.ingressProtoToken,
+		logger:            b.logger,
+	}
 }
 
 // -----------------------------------------------------------------------------
