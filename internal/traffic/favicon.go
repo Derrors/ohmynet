@@ -58,6 +58,8 @@ var (
 	ErrFaviconInvalidDomain = errors.New("invalid domain for favicon lookup")
 	// ErrFaviconRateLimited 表示超过每分钟上游抓取速率限制。
 	ErrFaviconRateLimited = errors.New("favicon proxy rate limit exceeded")
+	// ErrFaviconProviderMismatch 表示客户端显式携带的缓存分区 provider 参数与服务端当前生效服务商不一致。
+	ErrFaviconProviderMismatch = errors.New("favicon provider mismatch")
 	// ErrFaviconUpstream 表示上游服务商返回失败、非图片或超限响应。
 	ErrFaviconUpstream = errors.New("favicon upstream fetch failed")
 )
@@ -69,6 +71,14 @@ type FaviconRateLimitError struct {
 
 func (e *FaviconRateLimitError) Error() string { return ErrFaviconRateLimited.Error() }
 func (e *FaviconRateLimitError) Unwrap() error { return ErrFaviconRateLimited }
+
+// FaviconProviderMismatchError 携带服务端当前实际生效的服务商标识，用于告知旧页面放弃归属并重新校验配置。
+type FaviconProviderMismatchError struct {
+	EffectiveProvider string
+}
+
+func (e *FaviconProviderMismatchError) Error() string { return ErrFaviconProviderMismatch.Error() }
+func (e *FaviconProviderMismatchError) Unwrap() error { return ErrFaviconProviderMismatch }
 
 // allowedFaviconContentTypes 仅允许常见位图与 ico 图标类型，显式拒绝 SVG 等脚本化图片格式。
 var allowedFaviconContentTypes = map[string]bool{
@@ -1168,7 +1178,16 @@ func (p *faviconProxy) completePendingClearLocked() (outcome physicalClearOutcom
 }
 
 func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*FaviconResult, error) {
-	// 0. 在进入缓存读与单飞登记之前，先在 p.mu 下原子绑定生效配置与 clearGen 代次。
+	return p.fetch(ctx, provider, "", rawDomain)
+}
+
+func (p *faviconProxy) FetchMatching(ctx context.Context, expectedProvider, rawDomain string) (*FaviconResult, error) {
+	return p.fetch(ctx, "", expectedProvider, rawDomain)
+}
+
+func (p *faviconProxy) fetch(ctx context.Context, provider, expectedProvider, rawDomain string) (*FaviconResult, error) {
+	// 0. 在进入缓存读与单飞登记之前，先在 p.mu 下原子绑定生效配置与 clearGen 代次；
+	//    若客户端显式附带了缓存分区 provider 参数且与服务端实际生效服务商不符，直接拒绝而不触发磁盘读或上游请求。
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1183,6 +1202,9 @@ func (p *faviconProxy) Fetch(ctx context.Context, provider, rawDomain string) (*
 
 	if prov != FaviconProviderFaviconIM && prov != FaviconProviderGoogle {
 		return nil, ErrFaviconDisabled
+	}
+	if exp := strings.ToLower(strings.TrimSpace(expectedProvider)); exp != "" && exp != prov {
+		return nil, &FaviconProviderMismatchError{EffectiveProvider: prov}
 	}
 
 	domain, err := normalizeFaviconDomain(rawDomain)

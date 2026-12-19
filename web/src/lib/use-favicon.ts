@@ -345,22 +345,37 @@ export async function fetchFaviconDataURL(
         ? { headers, cache: "reload" }
         : { headers };
       // 按有效 provider 分区请求 URL，确保新挂载/刷新页即使未经历会话内代次切换也绝不会命中其他服务商的 24h 浏览器缓存；
-      // 后端始终按服务端实际生效服务商提供响应，且当可选 provider 与实际生效值不符时返回 Cache-Control: no-store。
+      // 后端始终按服务端实际生效服务商代理：不匹配时返回 409（no-store），成功时附带 X-Favicon-Provider。
       const res = await fetch(
         `/api/traffic/favicon?domain=${encodeURIComponent(domain)}&provider=${encodeURIComponent(provider)}`,
         init,
       );
       if (!res.ok) {
-        // 429 与 5xx 属于临时故障，绝不缓存，等待后续重试；
+        // 409（服务商失配）、429 与 5xx 绝不记入稳定负缓存，避免切回匹配服务商后无法合法重新拉取；
         // 403（暂停/停用态拒绝）标记为 retryOnResume=true，仅在观测到 pending→恢复时清除；
         // 其余 4xx（如 404/400）保留至完整 60s TTL；跨代请求绝不回写新代负缓存。
         if (
+          res.status !== 409 &&
           res.status !== 429 &&
           res.status < 500 &&
           faviconConfigEpoch === startEpoch
         ) {
           setFailedFavicon(cacheKey, res.status === 403);
         }
+        return null;
+      }
+      const respProvider = (res.headers.get("X-Favicon-Provider") || "")
+        .trim()
+        .toLowerCase();
+      const cacheControl = (
+        res.headers.get("Cache-Control") || ""
+      ).toLowerCase();
+      if (
+        (respProvider !== "" && respProvider !== provider) ||
+        cacheControl.includes("no-store")
+      ) {
+        // 纵深防御：即使遇到返回 200 但响应头声明其他服务商或 Cache-Control: no-store 的失配响应，
+        // 亦直接丢弃，既不写入当前 provider 的 JS LRU 正缓存也不写入负缓存。
         return null;
       }
       const ct = (res.headers.get("Content-Type") || "").toLowerCase();

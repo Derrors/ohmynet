@@ -127,4 +127,76 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     expect(recovered).toMatch(/^data:image\/png;base64,/);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("discards mismatched provider responses (409, X-Favicon-Provider mismatch, or 200 no-store) without positive or negative cache pollution", async () => {
+    const aBytes = "provider-a-png";
+    const bBytes = "provider-b-png";
+    const expectedADataUrl = `data:image/png;base64,${btoa(aBytes)}`;
+
+    for (const mode of ["409_conflict", "header_mismatch", "200_no_store"] as const) {
+      clearFaviconMemoryCache();
+      let call = 0;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          if (mode === "409_conflict") {
+            return new Response(
+              JSON.stringify({
+                error: "favicon provider mismatch",
+                code: "favicon_provider_mismatch",
+                provider: "google",
+              }),
+              {
+                status: 409,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-store",
+                },
+              },
+            );
+          }
+          if (mode === "header_mismatch") {
+            return new Response(bBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "image/png",
+                "X-Favicon-Provider": "google",
+                "Cache-Control": "private, max-age=86400",
+              },
+            });
+          }
+          return new Response(bBytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "image/png",
+              "Cache-Control": "no-store",
+            },
+          });
+        }
+        return new Response(aBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "X-Favicon-Provider": "faviconim",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+      const domain = `mismatch-${mode}.example.com`;
+      // 第 1 次：客户端请求 A 但服务端处于 B（409 / 响应头不符 / 200 no-store），必须丢弃且既不写正缓存也不写负缓存。
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBeNull();
+      expect(getFaviconCacheStats().entries).toBe(0);
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // 第 2 次：服务端切回 A 后同域名再次调用，必须真正发起第 2 次 GET 并缓存展示 A 的图片。
+      expect(await fetchFaviconDataURL("faviconim", domain)).toBe(expectedADataUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(getFaviconCacheStats().entries).toBe(1);
+      expect(getFaviconCacheStats().failureEntries).toBe(0);
+
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -558,12 +558,26 @@ func (s *Service) handleGetFaviconConfig(e *core.RequestEvent) error {
 }
 
 func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
-	domain := e.Request.URL.Query().Get("domain")
-	res, err := s.FetchFavicon(e.Request.Context(), domain)
+	q := e.Request.URL.Query()
+	domain := q.Get("domain")
+	expectedProvider := q.Get("provider")
+	res, err := s.fetchFavicon(e.Request.Context(), domain, expectedProvider)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrFaviconDisabled):
 			return e.JSON(http.StatusForbidden, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrFaviconProviderMismatch):
+			effective := ""
+			var mismatchErr *FaviconProviderMismatchError
+			if errors.As(err, &mismatchErr) {
+				effective = mismatchErr.EffectiveProvider
+			}
+			e.Response.Header().Set("Cache-Control", "no-store")
+			return e.JSON(http.StatusConflict, map[string]string{
+				"error":    err.Error(),
+				"code":     "favicon_provider_mismatch",
+				"provider": effective,
+			})
 		case errors.Is(err, ErrFaviconInvalidDomain):
 			return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrFaviconRateLimited):
@@ -578,13 +592,10 @@ func (s *Service) handleGetFavicon(e *core.RequestEvent) error {
 			return e.JSON(http.StatusBadGateway, map[string]string{"error": "failed to fetch favicon"})
 		}
 	}
-	cacheControl := "private, max-age=86400"
-	// 可选的 provider 查询参数仅供前端按有效服务商分区浏览器 HTTP 缓存，后端始终按服务端生效配置代理；
-	// 若过期标签页携带了与实际生效服务商不一致的 provider 参数，返回 no-store 避免污染旧服务商的 24h 浏览器缓存键。
-	if reqProvider := strings.ToLower(strings.TrimSpace(e.Request.URL.Query().Get("provider"))); reqProvider != "" && res.Provider != "" && reqProvider != res.Provider {
-		cacheControl = "no-store"
+	if res.Provider != "" {
+		e.Response.Header().Set("X-Favicon-Provider", res.Provider)
 	}
-	e.Response.Header().Set("Cache-Control", cacheControl)
+	e.Response.Header().Set("Cache-Control", "private, max-age=86400")
 	e.Response.Header().Set("Content-Disposition", "inline")
 	e.Response.Header().Set("X-Content-Type-Options", "nosniff")
 	e.Response.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
