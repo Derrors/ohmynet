@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type MutableRefObject,
   type SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -55,6 +56,12 @@ export interface ConsoleLogsPrefs {
   keyword: string;
 }
 
+export interface ConsoleLogsHistorySnapshot {
+  instanceId: string;
+  level: ConsoleLogLevel;
+  entries: ConsoleLogEntry[];
+}
+
 const DEFAULT_CONSOLE_LOGS_PREFS: ConsoleLogsPrefs = {
   level: "info",
   paused: false,
@@ -66,6 +73,8 @@ interface ProxyConsoleLogsPanelProps {
   locale: string;
   prefs?: ConsoleLogsPrefs;
   onPrefsChange?: Dispatch<SetStateAction<ConsoleLogsPrefs>>;
+  /** 父页持有的当前实例+级别有界快照 ref，仅用于在同实例 Tab 往返时恢复已提交历史，不触发父页重渲染 */
+  historyRef?: MutableRefObject<ConsoleLogsHistorySnapshot | null>;
 }
 
 /**
@@ -79,6 +88,7 @@ export function ProxyConsoleLogsPanel({
   locale,
   prefs: controlledPrefs,
   onPrefsChange: onControlledPrefsChange,
+  historyRef,
 }: ProxyConsoleLogsPanelProps) {
   const { t } = useTranslation();
 
@@ -103,7 +113,21 @@ export function ProxyConsoleLogsPanel({
     [setPrefs],
   );
 
-  const [logEntries, setLogEntries] = useState<ConsoleLogEntry[]>([]);
+  const [logEntries, setLogEntries] = useState<ConsoleLogEntry[]>(() => {
+    const saved = historyRef?.current;
+    if (
+      saved &&
+      saved.instanceId === instanceId &&
+      saved.level === logLevel
+    ) {
+      return saved.entries;
+    }
+    return [];
+  });
+  const committedEntriesRef = useRef<ConsoleLogEntry[]>(logEntries);
+  const scopeRef = useRef({ instanceId, level: logLevel });
+  scopeRef.current = { instanceId, level: logLevel };
+
   const [logStatus, setLogStatus] = useState<
     "disconnected" | "connecting" | "connected" | "error"
   >("disconnected");
@@ -129,28 +153,49 @@ export function ProxyConsoleLogsPanel({
     pendingQueueRef.current = [];
   }, []);
 
-  const flushBatch = useCallback((expectedGeneration: number) => {
-    flushTimerRef.current = null;
-    if (expectedGeneration !== generationRef.current) {
+  const commitEntries = useCallback(
+    (next: ConsoleLogEntry[]) => {
+      const bounded =
+        next.length > MAX_LOG_LINES
+          ? next.slice(next.length - MAX_LOG_LINES)
+          : next;
+      committedEntriesRef.current = bounded;
+      if (historyRef) {
+        historyRef.current =
+          bounded.length > 0
+            ? {
+                instanceId: scopeRef.current.instanceId,
+                level: scopeRef.current.level,
+                entries: bounded,
+              }
+            : null;
+      }
+      setLogEntries(bounded);
+    },
+    [historyRef],
+  );
+
+  const flushBatch = useCallback(
+    (expectedGeneration: number) => {
+      flushTimerRef.current = null;
+      if (expectedGeneration !== generationRef.current) {
+        pendingSnapshotRef.current = null;
+        pendingQueueRef.current = [];
+        return;
+      }
+      const snapshot = pendingSnapshotRef.current;
+      const queued = pendingQueueRef.current;
       pendingSnapshotRef.current = null;
       pendingQueueRef.current = [];
-      return;
-    }
-    const snapshot = pendingSnapshotRef.current;
-    const queued = pendingQueueRef.current;
-    pendingSnapshotRef.current = null;
-    pendingQueueRef.current = [];
 
-    if (snapshot === null && queued.length === 0) return;
+      if (snapshot === null && queued.length === 0) return;
 
-    setLogEntries((prev) => {
-      const base = snapshot !== null ? snapshot : prev;
+      const base = snapshot !== null ? snapshot : committedEntriesRef.current;
       const combined = queued.length > 0 ? [...base, ...queued] : base;
-      return combined.length > MAX_LOG_LINES
-        ? combined.slice(combined.length - MAX_LOG_LINES)
-        : combined;
-    });
-  }, []);
+      commitEntries(combined);
+    },
+    [commitEntries],
+  );
 
   const scheduleFlush = useCallback(
     (expectedGeneration: number) => {
@@ -166,7 +211,21 @@ export function ProxyConsoleLogsPanel({
   useEffect(() => {
     const generation = ++generationRef.current;
     clearPendingBatch();
-    setLogEntries([]);
+    const saved = historyRef?.current;
+    if (
+      saved &&
+      saved.instanceId === instanceId &&
+      saved.level === logLevel
+    ) {
+      committedEntriesRef.current = saved.entries;
+      setLogEntries(saved.entries);
+    } else {
+      if (historyRef) {
+        historyRef.current = null;
+      }
+      committedEntriesRef.current = [];
+      setLogEntries([]);
+    }
     setLogErrorState(null);
 
     if (!instanceId) {
@@ -269,7 +328,14 @@ export function ProxyConsoleLogsPanel({
         ws.close();
       }
     };
-  }, [instanceId, logLevel, logReconnectKey, clearPendingBatch, scheduleFlush]);
+  }, [
+    instanceId,
+    logLevel,
+    logReconnectKey,
+    historyRef,
+    clearPendingBatch,
+    scheduleFlush,
+  ]);
 
   const handleTogglePause = useCallback(() => {
     const next = !logPausedRef.current;
@@ -288,8 +354,8 @@ export function ProxyConsoleLogsPanel({
 
   const handleClear = useCallback(() => {
     clearPendingBatch();
-    setLogEntries([]);
-  }, [clearPendingBatch]);
+    commitEntries([]);
+  }, [clearPendingBatch, commitEntries]);
 
   const filteredLogs = useMemo(() => {
     const kw = logKeyword.trim().toLowerCase();

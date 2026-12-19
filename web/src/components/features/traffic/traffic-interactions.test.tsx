@@ -582,7 +582,7 @@ describe("Traffic interactive tables, chain flow, drilldowns, and trend contract
   });
 
   it("passes exact bucketMinutes and tzOffsetMinutes across 24h, local 30m, and 7d trend windows", async () => {
-    const expectedTzOffset = -new Date().getTimezoneOffset();
+    const expectedTzOffset = -new Date().getTimezoneOffset() || 0;
     const trendSpy = vi
       .spyOn(trafficApi, "getTrafficTrendAggregated")
       .mockResolvedValue([

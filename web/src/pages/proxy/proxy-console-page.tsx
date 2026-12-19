@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
@@ -25,6 +25,7 @@ import {
 } from "./proxy-console-connections-panel";
 import {
   ProxyConsoleLogsPanel,
+  type ConsoleLogsHistorySnapshot,
   type ConsoleLogsPrefs,
 } from "./proxy-console-logs-panel";
 import { Badge } from "@/components/ui/badge";
@@ -64,9 +65,18 @@ function ProxyConsolePage() {
     paused: false,
     keyword: "",
   });
+  // 用 ref 保存当前实例+当前级别的有界已提交日志快照：
+  // 同实例切 Tab 往返可保留已冻结历史，同时日志批量提交不触发父页重渲染。
+  const logsHistoryRef = useRef<ConsoleLogsHistorySnapshot | null>(null);
 
   useEffect(() => {
     setSpeedtestUrlDraft(null);
+    if (
+      logsHistoryRef.current &&
+      logsHistoryRef.current.instanceId !== instanceId
+    ) {
+      logsHistoryRef.current = null;
+    }
     setConnPrefs((prev) =>
       prev.currentPage === 1 ? prev : { ...prev, currentPage: 1 },
     );
@@ -268,6 +278,7 @@ function ProxyConsolePage() {
             locale={locale}
             prefs={logPrefs}
             onPrefsChange={setLogPrefs}
+            historyRef={logsHistoryRef}
           />
         </TabsContent>
       </Tabs>

@@ -167,7 +167,7 @@ export default function TrafficOverviewPage() {
   }, [canUseTrendSelector, timePreset, trendTimeOptions, trendTimeRange]);
 
   const trendQuerySpec = useMemo(() => {
-    const tzOffsetMinutes = -new Date().getTimezoneOffset();
+    const tzOffsetMinutes = -new Date().getTimezoneOffset() || 0;
     const isMultiDay = parsedRange.durationMs > ONE_DAY_MS + 60_000;
     const granularity: TrendGranularity =
       isMultiDay && !forceMinuteGranularity ? "day" : "minute";

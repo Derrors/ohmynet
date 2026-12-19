@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import i18n from "@/i18n";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/api/traffic-api";
@@ -18,6 +18,8 @@ import type { MihomoInstanceDTO } from "@/lib/api/traffic-types";
 import ProxyLayout from "./proxy-layout";
 import ProxyConsolePage from "./proxy-console-page";
 import { ProxyConsoleLogsPanel } from "./proxy-console-logs-panel";
+import * as proxyContextModule from "./proxy-context";
+import type { ProxyOutletContext } from "./proxy-context";
 
 const LOG_BATCH_FLUSH_MS = 100;
 
@@ -554,7 +556,8 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
       ).value,
     ).toBe("needle-tail");
 
-    // 2. 切到实时日志：点暂停后切回策略组再切回日志，仍保持暂停状态，且离开期间旧 WS 已关闭
+    // 2. 切到实时日志：接收快照行并点暂停后，切回策略组再切回日志，
+    // 仍保持暂停状态、离开期间旧 WS 已关闭、新帧被忽略，且暂停前冻结的快照行完整保留
     const logsTab = screen.getByRole("tab", { name: "实时日志" });
     fireEvent.mouseDown(logsTab);
     fireEvent.click(logsTab);
@@ -564,10 +567,22 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
     const firstLogSock = FakeLogWebSocket.instances[0];
     act(() => {
       firstLogSock.emitOpen();
+      firstLogSock.emitMessage({
+        type: "snapshot",
+        entries: [
+          {
+            seq: 1,
+            time: "2026-12-19T08:00:00Z",
+            type: "info",
+            payload: "frozen-snapshot-line",
+          },
+        ],
+      });
     });
 
     fireEvent.click(screen.getByRole("button", { name: "暂停" }));
     expect(screen.getByRole("button", { name: "继续" })).toBeInTheDocument();
+    expect(screen.getByText("frozen-snapshot-line")).toBeInTheDocument();
 
     fireEvent.mouseDown(groupsTab);
     fireEvent.click(groupsTab);
@@ -578,6 +593,169 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
     expect(
       await screen.findByRole("button", { name: "继续" }),
     ).toBeInTheDocument();
+    expect(screen.getByText("frozen-snapshot-line")).toBeInTheDocument();
+
+    // 返回后仍为暂停态：新 WS 连接到达的新帧必须继续被忽略，冻结行保持可见
+    await waitFor(() => {
+      expect(FakeLogWebSocket.instances).toHaveLength(2);
+    });
+    const secondLogSock = FakeLogWebSocket.instances[1];
+    act(() => {
+      secondLogSock.emitOpen();
+      secondLogSock.emitMessage({
+        type: "snapshot",
+        entries: [
+          {
+            seq: 2,
+            time: "2026-12-19T08:01:00Z",
+            type: "info",
+            payload: "ignored-snapshot-after-return",
+          },
+        ],
+      });
+    });
+    expect(screen.getByText("frozen-snapshot-line")).toBeInTheDocument();
+    expect(
+      screen.queryByText("ignored-snapshot-after-return"),
+    ).not.toBeInTheDocument();
+
+    // 显式清空后再次往返切换 Tab：已清空的历史不得复活
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(screen.queryByText("frozen-snapshot-line")).not.toBeInTheDocument();
+    fireEvent.mouseDown(groupsTab);
+    fireEvent.click(groupsTab);
+    fireEvent.mouseDown(logsTab);
+    fireEvent.click(logsTab);
+    expect(
+      await screen.findByRole("button", { name: "继续" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("frozen-snapshot-line")).not.toBeInTheDocument();
+  });
+
+  it("clears frozen log history on instance or level switch and avoids parent page re-renders during live log commits", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(proxyConsoleApi, "issueConsoleLogTicket").mockResolvedValue({
+      ticket: "switch-inst-tkt",
+      expires_in: 30,
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ctxSpy = vi.spyOn(proxyContextModule, "useProxyContext");
+    const makeCtx = (instanceId: string): ProxyOutletContext => ({
+      instances: INSTANCES,
+      instanceId,
+      selectedInstance:
+        INSTANCES.find((inst) => inst.id === instanceId) ?? null,
+      status: null,
+      statusLoading: false,
+      refetchStatus: vi.fn(),
+      isAdmin: true,
+    });
+    function Harness({ instanceId }: { instanceId: string }) {
+      const ctx = makeCtx(instanceId);
+      return (
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/proxy/console"]}>
+            <Routes>
+              <Route path="/proxy" element={<Outlet context={ctx} />}>
+                <Route path="console" element={<ProxyConsolePage />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+    }
+
+    const { rerender } = render(<Harness instanceId="inst-1" />);
+
+    const logsTab = await screen.findByRole("tab", { name: "实时日志" });
+    fireEvent.mouseDown(logsTab);
+    fireEvent.click(logsTab);
+    await waitFor(() => {
+      expect(FakeLogWebSocket.instances).toHaveLength(1);
+    });
+    act(() => {
+      FakeLogWebSocket.instances[0].emitOpen();
+    });
+
+    // 实时日志持续批量提交时，父页 ProxyConsolePage 自身不得发生任何重渲染
+    const parentRendersBeforeLogs = ctxSpy.mock.calls.length;
+    act(() => {
+      FakeLogWebSocket.instances[0].emitMessage({
+        type: "snapshot",
+        entries: [
+          {
+            seq: 1,
+            time: "2026-12-19T08:00:00Z",
+            type: "info",
+            payload: "inst1-frozen-only",
+          },
+        ],
+      });
+      for (let i = 2; i <= 25; i++) {
+        FakeLogWebSocket.instances[0].emitMessage({
+          type: "log",
+          entry: {
+            seq: i,
+            time: "2026-12-19T08:00:01Z",
+            type: "info",
+            payload: `inst1-burst-${i}`,
+          },
+        });
+      }
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(LOG_BATCH_FLUSH_MS);
+    });
+    expect(screen.getByText("inst1-frozen-only")).toBeInTheDocument();
+    expect(screen.getByText("inst1-burst-25")).toBeInTheDocument();
+    expect(ctxSpy.mock.calls.length).toBe(parentRendersBeforeLogs);
+
+    // 暂停后切换日志级别（info -> debug）：冻结的旧级别快照必须清空且不串行
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    const levelTrigger = screen.getByRole("combobox");
+    fireEvent.click(levelTrigger);
+    const debugOption = await screen.findByRole("option", { name: "debug" });
+    fireEvent.click(debugOption);
+    await waitFor(() => {
+      expect(screen.queryByText("inst1-frozen-only")).not.toBeInTheDocument();
+    });
+
+    // 恢复并在 debug 级别写入新快照再暂停，随后切到策略组并切换实例 inst-1 -> inst-2，
+    // 切回实时日志不得串出 inst-1 的冻结历史
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    const latestSock = FakeLogWebSocket.instances.at(-1)!;
+    act(() => {
+      latestSock.emitOpen();
+      latestSock.emitMessage({
+        type: "snapshot",
+        entries: [
+          {
+            seq: 100,
+            time: "2026-12-19T08:02:00Z",
+            type: "debug",
+            payload: "inst1-debug-frozen",
+          },
+        ],
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(screen.getByText("inst1-debug-frozen")).toBeInTheDocument();
+
+    const groupsTab = screen.getByRole("tab", { name: "策略组" });
+    fireEvent.mouseDown(groupsTab);
+    fireEvent.click(groupsTab);
+
+    rerender(<Harness instanceId="inst-2" />);
+
+    fireEvent.mouseDown(logsTab);
+    fireEvent.click(logsTab);
+    expect(
+      await screen.findByRole("button", { name: "继续" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("inst1-debug-frozen")).not.toBeInTheDocument();
   });
 
   it("flushes already-received snapshot when paused within batch window instead of discarding it", async () => {

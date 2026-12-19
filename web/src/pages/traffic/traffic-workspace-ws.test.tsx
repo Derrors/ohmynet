@@ -1686,4 +1686,217 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
       vi.useRealTimers();
     }
   });
+
+  it("triggers one HTTP fallback for rule chain flow on normal WS 1006 disconnect and keeps WS precedence over late fallback", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:15.000Z"));
+    try {
+      const summaryWithRule: StatsSummary = {
+        ...BASE_SUMMARY,
+        ruleStats: [
+          {
+            rule: "RULE-A",
+            finalProxy: "PROXY-A",
+            totalUpload: 100,
+            totalDownload: 500,
+            totalConnections: 4,
+            lastSeen: "2026-12-19T09:59:00Z",
+          },
+        ],
+      };
+      vi.spyOn(trafficApi, "getSummary").mockResolvedValue(summaryWithRule);
+      vi.spyOn(trafficApi, "getGatewayProviders").mockResolvedValue({
+        providers: {},
+      });
+      vi.spyOn(trafficApi, "getGatewayProxies").mockResolvedValue({
+        proxies: {},
+      });
+      vi.spyOn(trafficApi, "getGatewayRules").mockResolvedValue({
+        rules: [],
+      });
+
+      const makeFlow = (proxyName: string) => ({
+        nodes: [
+          {
+            name: "RULE-A",
+            layer: 0,
+            nodeType: "rule" as const,
+            totalUpload: 10,
+            totalDownload: 20,
+            totalConnections: 1,
+            rules: ["RULE-A"],
+          },
+          {
+            name: proxyName,
+            layer: 1,
+            nodeType: "proxy" as const,
+            totalUpload: 10,
+            totalDownload: 20,
+            totalConnections: 1,
+            rules: ["RULE-A"],
+          },
+        ],
+        links: [{ source: 0, target: 1, rules: ["RULE-A"] }],
+        rulePaths: {
+          "RULE-A": { nodeIndices: [0, 1], linkIndices: [0] },
+        },
+        maxLayer: 1,
+      });
+
+      let resolveFallbackHttp: ((val: ReturnType<typeof makeFlow>) => void) | null =
+        null;
+      const chainFlowSpy = vi
+        .spyOn(trafficApi, "getAllRuleChainFlows")
+        .mockResolvedValueOnce(makeFlow("PROXY-INIT"))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFallbackHttp = resolve;
+            }),
+        );
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <ThemeProvider>
+          <QueryClientProvider client={qc}>
+            <MemoryRouter initialEntries={["/traffic/rules"]}>
+              <Routes>
+                <Route path="/traffic" element={<TrafficLayout />}>
+                  <Route path="rules" element={<TrafficRulesPage />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+        expect(chainFlowSpy).toHaveBeenCalledTimes(1);
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
+
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({ includeRuleChainFlow: true });
+      });
+      const sub = sock.lastSent()!;
+      const expectedRange = {
+        start: String(sub.start),
+        end: String(sub.end),
+      };
+
+      // WS 正常接管该作用域的规则流向
+      act(() => {
+        sock.emitStats(
+          {
+            ...summaryWithRule,
+            ruleChainFlowAll: makeFlow("PROXY-WS-1"),
+          },
+          {
+            instance: "inst-1",
+            start: expectedRange.start,
+            end: expectedRange.end,
+          },
+        );
+      });
+      expect(await screen.findByTestId("mock-react-flow")).toBeInTheDocument();
+
+      chainFlowSpy.mockClear();
+
+      // 模拟普通 1006 断线：必须以原实例和原窗口精确触发一次 HTTP 回退
+      act(() => {
+        sock.triggerClose(1006, "abnormal closure");
+      });
+
+      await waitFor(() => {
+        expect(chainFlowSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(chainFlowSpy).toHaveBeenCalledWith("inst-1", expectedRange);
+
+      // 结束挂起的回退请求，确认不会二次轮询触发额外请求
+      await act(async () => {
+        resolveFallbackHttp?.(makeFlow("PROXY-FALLBACK"));
+        await Promise.resolve();
+      });
+      expect(chainFlowSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("normalizes UTC timezone offset to +0 and preserves non-zero timezone offsets for trend requests", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:15.000Z"));
+    try {
+      for (const { offsetFromGetTimezoneOffset, expectedTzOffset } of [
+        { offsetFromGetTimezoneOffset: 0, expectedTzOffset: 0 },
+        { offsetFromGetTimezoneOffset: -60, expectedTzOffset: 60 },
+      ]) {
+        const tzSpy = vi
+          .spyOn(Date.prototype, "getTimezoneOffset")
+          .mockReturnValue(offsetFromGetTimezoneOffset);
+        const trendSpy = vi
+          .spyOn(trafficApi, "getTrafficTrendAggregated")
+          .mockResolvedValue([
+            { time: "2026-12-19T09:50:00Z", upload: 10, download: 20 },
+          ]);
+
+        HarnessWebSocket.instances = [];
+        const qc = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const { unmount } = render(
+          <QueryClientProvider client={qc}>
+            <MemoryRouter initialEntries={["/traffic"]}>
+              <Routes>
+                <Route path="/traffic" element={<TrafficLayout />}>
+                  <Route index element={<TrafficOverviewPage />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+
+        await waitFor(() => {
+          expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+        });
+        const sock = HarnessWebSocket.liveSockets()[0];
+        act(() => {
+          sock.open();
+        });
+        await waitFor(() => {
+          expect(sock.lastSent()).toMatchObject({
+            includeTrend: true,
+            tzOffsetMinutes: expectedTzOffset,
+          });
+        });
+
+        const btn30m = await screen.findByRole("button", {
+          name: /30 min|30分钟/i,
+        });
+        fireEvent.click(btn30m);
+
+        await waitFor(() => {
+          expect(trendSpy).toHaveBeenCalled();
+        });
+        const call = trendSpy.mock.calls.find(
+          (args) => args[0] === "inst-1" && args[1] === 30 && args[2] === 1,
+        );
+        expect(call).toBeDefined();
+        expect(Object.is(call?.[4], expectedTzOffset)).toBe(true);
+
+        unmount();
+        tzSpy.mockRestore();
+        trendSpy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

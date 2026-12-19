@@ -185,7 +185,7 @@ function UnifiedRuleChainFlowInner({
     },
     [activeInstanceId, stableRange, commitChainFlowData],
   );
-  useSharedTrafficWsSubscription(
+  const wsStatus = useSharedTrafficWsSubscription(
     "ruleChainFlow",
     wsEnabled,
     {
@@ -197,6 +197,21 @@ function UnifiedRuleChainFlowInner({
       expectedRange: stableRange,
     },
   );
+  const isWsLive = wsEnabled && wsStatus === "connected";
+  const wasWsLiveRef = useRef(isWsLive);
+  const [fallbackNonce, setFallbackNonce] = useState(0);
+  const lastFallbackNonceRef = useRef(0);
+
+  useEffect(() => {
+    const wasLive = wasWsLiveRef.current;
+    wasWsLiveRef.current = isWsLive;
+    if (wasLive && !isWsLive) {
+      // 实时 WS 由已连接退回非连接态（如普通 1006 断线或关闭自动刷新）：
+      // 清除当前作用域的同步标记并触发一次 HTTP 兜底，不引入常驻轮询也不中断首帧前的在途 HTTP。
+      wsSyncedScopeRef.current = null;
+      setFallbackNonce((n) => n + 1);
+    }
+  }, [isWsLive]);
 
   const toggleFullscreen = useCallback(async () => {
     if (typeof document === "undefined") return;
@@ -260,16 +275,22 @@ function UnifiedRuleChainFlowInner({
     };
   }, []);
 
-  // 首载及范围/实例切换时通过 HTTP 获取流向图，直到当前完整作用域收到匹配 WS 帧前不停止也不忽略在途请求；
-  // 若匹配 WS 帧先到达，则通过版本号保底由 WS 优先，不被迟到的 HTTP 覆盖。
+  // 首载、范围/实例切换、手动重试或 WS 正常断线回退时通过 HTTP 获取流向图；
+  // 收到当前完整作用域的匹配 WS 帧前不停止也不忽略在途请求，匹配帧到达后由版本号保证 WS 优先。
   useEffect(() => {
     const isManualRetry = retryNonce !== lastRetryNonceRef.current;
     lastRetryNonceRef.current = retryNonce;
+    const isDisconnectFallback = fallbackNonce !== lastFallbackNonceRef.current;
+    lastFallbackNonceRef.current = fallbackNonce;
 
     if (!activeInstanceId) {
       return;
     }
-    if (!isManualRetry && wsSyncedScopeRef.current === flowScopeKey) {
+    if (
+      !isManualRetry &&
+      !isDisconnectFallback &&
+      wsSyncedScopeRef.current === flowScopeKey
+    ) {
       return;
     }
 
@@ -334,6 +355,7 @@ function UnifiedRuleChainFlowInner({
     flowScopeKey,
     commitChainFlowData,
     retryNonce,
+    fallbackNonce,
   ]);
 
   // Read-only gateway queries (only when instance is enabled)
