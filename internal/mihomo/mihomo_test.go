@@ -273,6 +273,22 @@ func TestConnectionUnmarshalPreservesNumericStartPrecision(t *testing.T) {
 	}
 }
 
+// BenchmarkConnectionUnmarshalNumericStart 测量单条带裸数值 Start 连接的 JSON 反序列化分配开销。
+func BenchmarkConnectionUnmarshalNumericStart(b *testing.B) {
+	payload := []byte(`{"id":"42","upload":123,"download":456,"start":1760000001.25,"chains":["ProxyA"],"rule":"MATCH","metadata":{"host":"bench.example.com","destinationIP":"192.0.2.1"}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var c mihomo.Connection
+		if err := json.Unmarshal(payload, &c); err != nil {
+			b.Fatal(err)
+		}
+		if c.Start == "" {
+			b.Fatal("empty start")
+		}
+	}
+}
+
 type staticConfigResolver struct {
 	mu   sync.RWMutex
 	cfgs map[string]*mihomo.ConnectionConfig

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4190,7 +4191,7 @@ func TestConnectionStartNumericBoundaryAndActiveContinuity(t *testing.T) {
 			{name: "overflow_1e308_float", val: 1e308},
 			{name: "overflow_2pow63_float", val: math.Ldexp(1, 63)},
 			{name: "overflow_2pow63_string", val: "9223372036854775808"},
-			{name: "overflow_maxint64_float_rounded", val: "9223372036854775807.0"},
+			{name: "overflow_maxint64_half_round_string", val: "9223372036854775807.5"},
 		}
 		startedAt := time.Date(2026, 10, 9, 8, 0, 0, 0, time.UTC).UnixMilli()
 		for _, tc := range invalidCases {
@@ -4366,6 +4367,79 @@ func TestConnectionStartNumericBoundaryAndActiveContinuity(t *testing.T) {
 			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-ms","start":1760000009999,"upload":40,"download":0,"metadata":{"host":"ms.example.com","destinationIP":"192.0.2.12"}}]}`))
 			if su, sd, sc := rtStore.SummaryDelta(instID); su != 200 || sd != 0 || sc != 2 {
 				t.Fatalf("wire genuinely different ms Start SummaryDelta = %d/%d/%d, want 200/0/2", su, sd, sc)
+			}
+		})
+
+		t.Run("subms_numeric_seconds_matches_rfc3339_utc_and_non_utc_offsets", func(t *testing.T) {
+			instID := "inst-wire-subms-eq"
+			rtStore := realtime.NewStore(60, quietLogger())
+			col := collector.New(collector.Options{
+				InstanceID: instID,
+				Writer:     &hookCommitWriter{},
+				Realtime:   rtStore,
+				Logger:     quietLogger(),
+				Clock:      func() time.Time { return baseNow },
+			})
+			defer col.Stop(ctx)
+
+			// 1760000001.0006 == 2025-10-09T08:53:21.0006Z == 2025-10-09T16:53:21.0006+08:00 == 1.7600000010006e9（同舍入毫秒 1760000001001）。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-eq","start":1760000001.0006,"upload":100,"download":0,"metadata":{"host":"eq.example.com","destinationIP":"192.0.2.13"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-eq","start":"2025-10-09T08:53:21.0006Z","upload":140,"download":0,"metadata":{"host":"eq.example.com","destinationIP":"192.0.2.13"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-eq","start":"2025-10-09T16:53:21.0006+08:00","upload":150,"download":0,"metadata":{"host":"eq.example.com","destinationIP":"192.0.2.13"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-eq","start":"1.7600000010006e9","upload":160,"download":0,"metadata":{"host":"eq.example.com","destinationIP":"192.0.2.13"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 0 || sc != 1 {
+				t.Fatalf("equivalent sub-ms numeric/RFC3339/offset/scientific SummaryDelta = %d/%d/%d, want 160/0/1", su, sd, sc)
+			}
+
+			// 真正相差 1ms 的另一时刻（.0004Z 舍入到 1760000001000 != 1760000001001）-> 识别为新连接 +25 -> 185/0/2。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-eq","start":"2025-10-09T08:53:21.0004Z","upload":25,"download":0,"metadata":{"host":"eq.example.com","destinationIP":"192.0.2.13"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 185 || sd != 0 || sc != 2 {
+				t.Fatalf("distinct 1ms RFC3339 Start SummaryDelta = %d/%d/%d, want 185/0/2", su, sd, sc)
+			}
+		})
+
+		t.Run("large_int64_ms_matches_equivalent_decimal_and_scientific_spellings", func(t *testing.T) {
+			instID := "inst-wire-large-int-eq"
+			rtStore := realtime.NewStore(60, quietLogger())
+			col := collector.New(collector.Options{
+				InstanceID: instID,
+				Writer:     &hookCommitWriter{},
+				Realtime:   rtStore,
+				Logger:     quietLogger(),
+				Clock:      func() time.Time { return baseNow },
+			})
+			defer col.Stop(ctx)
+
+			// 2^53 + 1 = 9007199254740993，在裸整数、.0 小数、科学计数法下必须归一化为同一精确毫秒。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-big","start":9007199254740993,"upload":100,"download":0,"metadata":{"host":"big.example.com","destinationIP":"192.0.2.14"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-big","start":9007199254740993.0,"upload":140,"download":0,"metadata":{"host":"big.example.com","destinationIP":"192.0.2.14"}}]}`))
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-big","start":"9.007199254740993e15","upload":160,"download":0,"metadata":{"host":"big.example.com","destinationIP":"192.0.2.14"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 160 || sd != 0 || sc != 1 {
+				t.Fatalf("equivalent large int64 / .0 / scientific SummaryDelta = %d/%d/%d, want 160/0/1", su, sd, sc)
+			}
+
+			// 真正不同的大整数 9007199254740994 -> 新连接 +30 -> 190/0/2。
+			col.ProcessSnapshot(unmarshalFrame(t, `{"connections":[{"id":"conn-big","start":9007199254740994,"upload":30,"download":0,"metadata":{"host":"big.example.com","destinationIP":"192.0.2.14"}}]}`))
+			if su, sd, sc := rtStore.SummaryDelta(instID); su != 190 || sd != 0 || sc != 2 {
+				t.Fatalf("distinct large int64 Start SummaryDelta = %d/%d/%d, want 190/0/2", su, sd, sc)
+			}
+		})
+
+		t.Run("unified_rfc3339_and_decimal_rounding_and_overflow_bounds", func(t *testing.T) {
+			if got, ok := collector.ParseConnectionStartMS("1970-01-01T00:00:00.000499999Z"); ok || got != 0 {
+				t.Fatalf("RFC3339 <0.5ms = (%d, %v), want (0, false)", got, ok)
+			}
+			if got, ok := collector.ParseConnectionStartMS("1970-01-01T00:00:00.0005Z"); !ok || got != 1 {
+				t.Fatalf("RFC3339 0.5ms = (%d, %v), want (1, true)", got, ok)
+			}
+			if got, ok := collector.ParseConnectionStartMS("9223372036854775807.0"); !ok || got != math.MaxInt64 {
+				t.Fatalf("MaxInt64.0 = (%d, %v), want (%d, true)", got, ok, int64(math.MaxInt64))
+			}
+			if got, ok := collector.ParseConnectionStartMS("9223372036854775807.5"); ok || got != 0 {
+				t.Fatalf("MaxInt64.5 overflow = (%d, %v), want (0, false)", got, ok)
+			}
+			if got, ok := collector.ParseConnectionStartMS(strings.Repeat("9", 200)); ok || got != 0 {
+				t.Fatalf("overlong numeric string = (%d, %v), want (0, false)", got, ok)
 			}
 		})
 	})

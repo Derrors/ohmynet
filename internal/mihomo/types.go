@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -228,28 +227,96 @@ func parseFlexibleID(raw json.RawMessage) string {
 	return ""
 }
 
+const maxFlexibleStartNumberLen = 128
+
 func parseFlexibleStart(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
+	b := trimJSONSpace(raw)
+	if len(b) == 0 || (len(b) == 4 && string(b) == "null") {
 		return ""
 	}
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		return str
-	}
-	var num json.Number
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	if err := dec.Decode(&num); err == nil {
-		if _, extraErr := dec.Token(); extraErr == io.EOF {
-			// 仅保留单一合法正有限 JSON 数字的原始十进制文本（保留小数秒与大整数精度），
-			// 与字符串形式统一交由下游 ParseConnectionStartMS 执行同口径有界归一化。
-			if f, fErr := num.Float64(); fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
-				return num.String()
-			}
+	if b[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err == nil {
+			return str
 		}
+		return ""
+	}
+	// 外层 json.Unmarshal 已校验 RawMessage 边界；直接按 RFC 8259 数字语法做零额外分配扫描，
+	// 保留正 JSON 裸数字的原始十进制文本（含小数秒与超过 2^53 的大整数），
+	// 与字符串表示统一交由下游 ParseConnectionStartMS 执行同口径有界归一化。
+	if isPositiveJSONNumberBytes(b) {
+		return string(b)
 	}
 	return ""
+}
+
+func trimJSONSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) && isJSONSpace(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isJSONSpace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// isPositiveJSONNumberBytes 按 RFC 8259 严格校验字节切片是否为单个正有限语法的 JSON 数字（零分配、长度有界）。
+func isPositiveJSONNumberBytes(b []byte) bool {
+	n := len(b)
+	if n == 0 || n > maxFlexibleStartNumberLen {
+		return false
+	}
+	i := 0
+	hasNonZero := false
+
+	switch {
+	case b[i] == '0':
+		i++
+	case b[i] >= '1' && b[i] <= '9':
+		hasNonZero = true
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	default:
+		return false
+	}
+
+	if i < n && b[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			if b[i] != '0' {
+				hasNonZero = true
+			}
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+
+	return i == n && hasNonZero
 }
 
 func parseFlexibleCounter(raw json.RawMessage) int64 {
