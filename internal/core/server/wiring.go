@@ -60,7 +60,7 @@ type serviceWiringBuilder struct {
 	opts        ServiceOptions
 	dataRootDir string
 	redactKey   []byte
-	addCleanup  func(func())
+	cleanups    []func()
 
 	auditSvc            *audit.Service
 	notifier            notify.Notifier
@@ -88,6 +88,10 @@ type serviceWiringBuilder struct {
 	ingressProtoToken   string
 }
 
+func (b *serviceWiringBuilder) addCleanup(fn func()) {
+	b.cleanups = append(b.cleanups, fn)
+}
+
 // NewServicesWithOptions 初始化并装配全部核心与业务服务（带失败时 LIFO 自动回滚清理栈）。
 func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *slog.Logger, opts ServiceOptions) (*Services, error) {
 	if logger == nil {
@@ -97,17 +101,6 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 	if dataRootDir == "" && app != nil && app.DataDir() != "" {
 		dataRootDir = filepath.Dir(app.DataDir())
 	}
-
-	var cleanups []func()
-	ok := false
-	defer func() {
-		if ok {
-			return
-		}
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
-		}
-	}()
 
 	var masterKeyBytes []byte
 	if masterKey != nil {
@@ -120,10 +113,17 @@ func NewServicesWithOptions(app core.App, masterKey *secret.MasterKey, logger *s
 		opts:        opts,
 		dataRootDir: dataRootDir,
 		redactKey:   redact.DeriveHMACKey(masterKeyBytes, redact.DomainProxyPreview),
-		addCleanup: func(fn func()) {
-			cleanups = append(cleanups, fn)
-		},
 	}
+
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
+		for i := len(b.cleanups) - 1; i >= 0; i-- {
+			b.cleanups[i]()
+		}
+	}()
 
 	if err := b.initCoreAndNetworkServices(); err != nil {
 		return nil, err
@@ -301,6 +301,7 @@ func (b *serviceWiringBuilder) initRoutingAndControlServices() error {
 	// 经组合根将 acme 可部署证书查询接口注入 ingress，避免 ingress 直接查询 certificates 表。
 	b.ingressSvc.SetCertificateProvider(&ingressCertProviderAdapter{svc: b.acmeSvc})
 
+	authSvc := b.authSvc
 	tunnelSvc, err := tunnel.NewService(tunnel.ServiceConfig{
 		App:           b.app,
 		DataRootDir:   b.dataRootDir,
@@ -310,9 +311,9 @@ func (b *serviceWiringBuilder) initRoutingAndControlServices() error {
 		MihomoManaged: b.mihomoManagedSvc,
 		Reconciler:    b.reconciler,
 		Audit:         b.auditSvc,
-		UserLookup:    b.authSvc.LookupUserTokenKey,
+		UserLookup:    authSvc.LookupUserTokenKey,
 		ActorDisplayLookup: func(userID string) (string, string, bool, error) {
-			info, found, err := b.authSvc.LookupUserInfo(userID)
+			info, found, err := authSvc.LookupUserInfo(userID)
 			if err != nil || !found {
 				return "", "", found, err
 			}
@@ -417,19 +418,22 @@ func (b *serviceWiringBuilder) initObservabilityAndProxyServices() error {
 	b.deviceSvc.SetDiscoveryDeps(discovery.NewRunnerDeps(b.netMgr, b.trafficSvc))
 
 	// 初始化受端点白名单保护的 mihomo 运行时客户端与实时日志共享 Hub（共用安装级 core/redact HMAC 密钥）。
+	redactKey := b.redactKey
 	b.mihomoRuntimeClient = mihomoruntime.NewClient(b.netMgr)
-	b.mihomoRuntimeClient.SetRedactKey(b.redactKey)
-	b.mihomoLogHub = mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
+	b.mihomoRuntimeClient.SetRedactKey(redactKey)
+	mihomoLogHub := mihomoruntime.NewLogHub(mihomoruntime.LogHubOptions{
 		Client:   b.mihomoRuntimeClient,
 		Resolver: b.mihomoSvc,
 		Logger:   b.logger,
 		RedactPayload: func(line string) string {
-			return redact.StringURLsWithKey(b.redactKey, line)
+			return redact.StringURLsWithKey(redactKey, line)
 		},
 	})
-	b.addCleanup(b.mihomoLogHub.Close)
+	b.mihomoLogHub = mihomoLogHub
+	b.addCleanup(mihomoLogHub.Close)
 
 	// 初始化代理配置接管与实时控制台服务，经由桥接与共享 Notifier 装配。
+	mihomoManagedSvc := b.mihomoManagedSvc
 	proxySvc, err := proxy.NewService(proxy.ServiceConfig{
 		App:             b.app,
 		MasterKey:       b.masterKey,
@@ -438,8 +442,8 @@ func (b *serviceWiringBuilder) initObservabilityAndProxyServices() error {
 		Audit:           b.auditSvc,
 		Notifier:        b.notifier,
 		MihomoInstances: b.mihomoSvc,
-		MihomoConfig:    proxybridge.NewMihomoConfigBridge(b.mihomoManagedSvc),
-		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(b.mihomoSvc, b.mihomoRuntimeClient, b.mihomoLogHub, b.logger),
+		MihomoConfig:    proxybridge.NewMihomoConfigBridge(mihomoManagedSvc),
+		RuntimeConsole:  proxybridge.NewRuntimeConsoleBridge(b.mihomoSvc, b.mihomoRuntimeClient, mihomoLogHub, b.logger),
 		UserLookup:      b.authSvc.LookupUserTokenKey,
 		DeviceLookup:    b.deviceSvc.LookupName,
 		Logger:          b.logger,
@@ -448,30 +452,32 @@ func (b *serviceWiringBuilder) initObservabilityAndProxyServices() error {
 		return fmt.Errorf("init proxy service: %w", err)
 	}
 	b.proxySvc = proxySvc
-	b.addCleanup(b.proxySvc.Stop)
-	b.mihomoManagedSvc.SetProxyStateBridge(proxybridge.NewManagedProxyStateBridge(b.proxySvc))
-	b.mihomoManagedSvc.SetFullModeProxyBridge(proxybridge.NewManagedFullModeProxyBridge(b.proxySvc))
+	b.addCleanup(proxySvc.Stop)
+	mihomoManagedSvc.SetProxyStateBridge(proxybridge.NewManagedProxyStateBridge(proxySvc))
+	mihomoManagedSvc.SetFullModeProxyBridge(proxybridge.NewManagedFullModeProxyBridge(proxySvc))
 
 	// 注册 mihomo 实例生命周期钩子：
 	//   - 事务内钩子：关闭 manage_config 或修改路径时在同事务内复位 proxy_instance_settings 与导入记录有效性；
 	//   - 提交后钩子：刷新日志 Hub、下游托管条目与 proxy 内存缓存失效；
 	//   - 删除钩子：先登记可逆准备，删库成功后级联清理托管条目、快照、日志流与代理数据。
+	tunnelSvc := b.tunnelSvc
+	agentSvc := b.agentSvc
 	b.mihomoSvc.RegisterHooks(mihomo.InstanceHooks{
-		OnInstanceUpdatedInTx: b.proxySvc.OnMihomoInstanceUpdatedInTx,
-		OnInstanceUpdated:     b.proxySvc.OnMihomoInstanceUpdated,
+		OnInstanceUpdatedInTx: proxySvc.OnMihomoInstanceUpdatedInTx,
+		OnInstanceUpdated:     proxySvc.OnMihomoInstanceUpdated,
 		OnInstanceChanged: func(dto mihomo.InstanceDTO) {
-			b.mihomoLogHub.NotifyInstanceChanged(dto.ID)
-			b.proxySvc.OnMihomoInstanceChanged(dto)
-			b.tunnelSvc.OnMihomoInstanceChanged(dto)
-			b.agentSvc.OnMihomoInstanceChanged(context.Background())
-			b.exposureSvc.OnMihomoInstanceChanged(dto)
+			mihomoLogHub.NotifyInstanceChanged(dto.ID)
+			proxySvc.OnMihomoInstanceChanged(dto)
+			tunnelSvc.OnMihomoInstanceChanged(dto)
+			agentSvc.OnMihomoInstanceChanged(context.Background())
+			exposureSvc.OnMihomoInstanceChanged(dto)
 		},
-		OnBeforeDelete:  b.proxySvc.OnBeforeDeleteInstance,
-		OnDeleteAborted: b.proxySvc.OnDeleteAbortedInstance,
+		OnBeforeDelete:  proxySvc.OnBeforeDeleteInstance,
+		OnDeleteAborted: proxySvc.OnDeleteAbortedInstance,
 		OnAfterDelete: func(ctx context.Context, instanceID string, managed bool) error {
-			b.mihomoLogHub.DisconnectInstance(instanceID)
-			err1 := b.mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
-			err2 := b.proxySvc.OnAfterDeleteInstance(ctx, instanceID, managed)
+			mihomoLogHub.DisconnectInstance(instanceID)
+			err1 := mihomoManagedSvc.OnAfterDeleteInstance(ctx, instanceID, managed)
+			err2 := proxySvc.OnAfterDeleteInstance(ctx, instanceID, managed)
 			return errors.Join(err1, err2)
 		},
 	})
@@ -480,6 +486,7 @@ func (b *serviceWiringBuilder) initObservabilityAndProxyServices() error {
 
 func (b *serviceWiringBuilder) wireCrossModuleReferenceCheckers() error {
 	// 删除 DNS 服务商、IP 来源、ACME 账户、frp_server 前通过注入接口检查跨模块引用（遵守 docs/design.md §9 模块边界）。
+	acmeSvc := b.acmeSvc
 	ddnsProviderRefRegistrations := []struct {
 		module  string
 		checker ddns.ProviderRefChecker
@@ -487,7 +494,7 @@ func (b *serviceWiringBuilder) wireCrossModuleReferenceCheckers() error {
 		{
 			module: refModACME,
 			checker: func(ctx context.Context, providerID string) ([]ddns.RefRecord, error) {
-				acmeRefs, err := b.acmeSvc.FindDNSProviderReferences(ctx, providerID)
+				acmeRefs, err := acmeSvc.FindDNSProviderReferences(ctx, providerID)
 				if err != nil {
 					return nil, err
 				}
