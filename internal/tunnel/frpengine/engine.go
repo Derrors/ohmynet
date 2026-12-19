@@ -387,7 +387,7 @@ func (e *Engine) MarkServerDeleted(serverID string) {
 }
 
 // defaultSafeConnectorCreator 在拨号前再次确保 Transport.ProxyURL 和 DNSServer 为空，
-// 彻底阻断 frp v0.72.0 ClientCommonConfig.Complete() 读取 os.Getenv("http_proxy") 回退到代理的风险。
+// 彻底阻断 frp v0.72.1 ClientCommonConfig.Complete() 读取 os.Getenv("http_proxy") 回退到代理的风险。
 func defaultSafeConnectorCreator(ctx context.Context, cfg *v1.ClientCommonConfig) client.Connector {
 	sanitized := *cfg
 	sanitized.Transport.ProxyURL = ""

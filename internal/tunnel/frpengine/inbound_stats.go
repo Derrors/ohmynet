@@ -14,7 +14,7 @@ import (
 
 const (
 	// InboundServerIDAnnotation 为注入运行期 frpc 代理配置的不透明记录 ID 注解键。
-	// frp v0.72.0 会在 msg.NewProxy 中将 Annotations 发送给 frps，因此该值严格只允许存不透明 PocketBase 记录 ID，
+	// frp v0.72.1 会在 msg.NewProxy 中将 Annotations 发送给 frps，因此该值严格只允许存不透明 PocketBase 记录 ID，
 	// 严禁包含服务器名称、域名或 IP 地址，且仅在 frpengine 运行期内存副本上注入，不写入数据库或 frpc.toml 导出。
 	InboundServerIDAnnotation = "ohmynet.server_id"
 
