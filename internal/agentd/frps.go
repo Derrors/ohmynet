@@ -165,7 +165,7 @@ func (o *observedProxy) Close() {
 }
 
 func ensureFRPSRuntimeHooks(logger *slog.Logger) {
-	// aggregate.EnableMem 在 frp v0.72.0 中无去重，必须以 sync.Once 仅调用一次。
+	// aggregate.EnableMem 在 frp v0.72.1 中无去重，必须以 sync.Once 仅调用一次。
 	enableMemOnce.Do(func() {
 		modelmetrics.EnableMem()
 	})
@@ -296,7 +296,7 @@ func (w *scrubbingFRPSLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// FRPSManager 管理内嵌 frps v0.72.0 生命周期、配置应用、启动失败自动回滚与统计读取。
+// FRPSManager 管理内嵌 frps v0.72.1 生命周期、配置应用、启动失败自动回滚与统计读取。
 type FRPSManager struct {
 	store    *StateStore
 	bindAddr string

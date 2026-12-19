@@ -301,7 +301,7 @@ func parseImportedServerSection(cfg *tomlFrpClientConfig, zipCerts map[string]st
 		srv.metadatas = map[string]string{}
 	}
 
-	// TLS 默认 enable=true（与 frp v0.72.0 及 podux 一致）
+	// TLS 默认 enable=true（与 frp v0.72.1 及 podux 一致）
 	tlsEnable := true
 	if cfg.Transport.TLS.Enable != nil {
 		tlsEnable = *cfg.Transport.TLS.Enable
