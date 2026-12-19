@@ -5,12 +5,15 @@ import { trafficApi } from "./traffic-api";
 import type { FaviconConfigView } from "./traffic-types";
 import {
   clearFaviconMemoryCache,
+  FAVICON_CONFIG_QUERY_KEY,
   FAVICON_FAILURE_TTL_MS,
   fetchFaviconDataURL,
   getFaviconCacheStats,
+  syncFaviconConfigFromSettings,
   useDomainFavicon,
   useFaviconConfig,
 } from "./use-favicon";
+import type { TrafficSettingsResponse } from "./traffic-types";
 
 function ReadonlyViewerFaviconProbe({ domain }: { domain: string }) {
   const cfg = useFaviconConfig(true);
@@ -598,5 +601,253 @@ describe("useFaviconConfig automatic revalidation while cache_clear_pending is t
       await fetchFaviconDataURL("faviconim", "epoch-clear-state.example.com"),
     ).toBe(secondUrl);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("never lets real trafficApi.getFaviconConfig URL dedup inherit a pre-publish GET on off or provider switch", async () => {
+    vi.useRealTimers();
+
+    const makeSettings = (
+      provider: "off" | "faviconim" | "google",
+    ): TrafficSettingsResponse => ({
+      retention_minute_days: 7,
+      retention_hourly_days: 30,
+      retention_cumulative_days: 90,
+      auto_cleanup: true,
+      geoip_mode: "local",
+      geoip_mmdb_dir: "/data/geoip",
+      geoip_online_api_url: "",
+      geoip_auto_download: false,
+      geoip_download_source: "maxmind",
+      geoip_maxmind_account_id: "",
+      geoip_maxmind_license_secret: "",
+      geoip_custom_city_url: "",
+      geoip_custom_asn_url: "",
+      geoip_custom_country_url: "",
+      favicon_provider: provider,
+      favicon_cache_clear_pending: false,
+      geoip_status: {
+        configured_mode: "local",
+        effective_mode: "local",
+        mmdb_dir: "/data/geoip",
+        local_mmdb_ready: true,
+        missing_mmdb_files: [],
+        online_api_url: "",
+        auto_download: false,
+      },
+    });
+
+    for (const target of ["off", "google"] as const) {
+      clearFaviconMemoryCache();
+      const configResolvers: Array<(res: Response) => void> = [];
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation((input) => {
+          const url = String(input);
+          if (url.includes("/api/traffic/favicon/config")) {
+            return new Promise<Response>((resolve) => {
+              configResolvers.push(resolve);
+            });
+          }
+          return Promise.resolve(
+            new Response("icon-bytes", {
+              status: 200,
+              headers: { "Content-Type": "image/png" },
+            }),
+          );
+        });
+
+      const { qc, unmount } = renderViewerProbe(`real-dedup-${target}.example.com`);
+
+      // 1. 真实 trafficApi.getFaviconConfig 发出第 1 次旧配置 GET 并保持挂起（未走任何 getFaviconConfig 手工 mock）。
+      await vi.waitFor(() => {
+        expect(configResolvers.length).toBe(1);
+      });
+
+      // 2. 在旧 HTTP GET 尚未返回前，同步发布新配置（off 或 google）并触发真实 QueryClient invalidation。
+      act(() => {
+        syncFaviconConfigFromSettings(
+          qc,
+          makeSettings("faviconim"),
+          makeSettings(target),
+        );
+      });
+      const invalidatePromise = qc.invalidateQueries({
+        queryKey: FAVICON_CONFIG_QUERY_KEY,
+      });
+
+      // 3. 重新验证必须发起独立的新 HTTP 请求（configResolvers.length === 2），绝不得复用旧 GET 的 URL 去重 promise。
+      await vi.waitFor(() => {
+        expect(configResolvers.length).toBe(2);
+      });
+
+      // 4. 先放行保存前启动的旧 GET（携带陈旧 faviconim）：绝不得覆写已发布的 off/google 配置。
+      configResolvers[0](
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            provider: "faviconim",
+            cache_clear_pending: false,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      expect(
+        qc.getQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY),
+      ).toEqual({
+        enabled: target !== "off",
+        provider: target,
+        cache_clear_pending: false,
+      });
+
+      // 5. 再放行合法的新 GET（返回服务端最新状态）：重新验证正常完成且缓存保持正确生效配置。
+      configResolvers[1](
+        new Response(
+          JSON.stringify({
+            enabled: target !== "off",
+            provider: target,
+            cache_clear_pending: false,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await invalidatePromise;
+      expect(
+        qc.getQueryData<FaviconConfigView>(FAVICON_CONFIG_QUERY_KEY),
+      ).toEqual({
+        enabled: target !== "off",
+        provider: target,
+        cache_clear_pending: false,
+      });
+
+      unmount();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("isolates browser HTTP cache by provider for fresh mounts and clears positive JS cache across observed pending->same-provider recovery while preserving normal 404 TTL", async () => {
+    vi.useRealTimers();
+
+    // 模拟浏览器 24h 私有 HTTP 缓存（按完整 URL 分区；无 cache: "reload" 时直接命中陈旧字节）。
+    const browserHttpCache = new Map<string, string>();
+    let backendVersion = "faviconim-v1";
+    let serverConfig: FaviconConfigView = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+
+    vi.spyOn(trafficApi, "getFaviconConfig").mockImplementation(async () => ({
+      ...serverConfig,
+    }));
+
+    const seenIconUrls: string[] = [];
+    const seenCacheModes: Array<RequestCache | undefined> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes("stable-404.example.com")) {
+          return new Response("not found", { status: 404 });
+        }
+        seenIconUrls.push(url);
+        seenCacheModes.push(init?.cache);
+        if (init?.cache !== "reload" && browserHttpCache.has(url)) {
+          return new Response(browserHttpCache.get(url)!, {
+            status: 200,
+            headers: {
+              "Content-Type": "image/png",
+              "Cache-Control": "private, max-age=86400",
+            },
+          });
+        }
+        browserHttpCache.set(url, backendVersion);
+        return new Response(backendVersion, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "Cache-Control": "private, max-age=86400",
+          },
+        });
+      });
+
+    const v1DataUrl = `data:image/png;base64,${btoa("faviconim-v1")}`;
+    const v2DataUrl = `data:image/png;base64,${btoa("faviconim-v2-post-clear")}`;
+    const googleDataUrl = `data:image/png;base64,${btoa("google-fresh")}`;
+
+    // 1. 预先写入一条正常 404 负缓存，并挂载 viewer 预热同一服务商正内存缓存与浏览器 24h HTTP 缓存。
+    expect(
+      await fetchFaviconDataURL("faviconim", "stable-404.example.com"),
+    ).toBeNull();
+    const { qc, unmount } = renderViewerProbe("pending-same-provider.example.com");
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toBe(v1DataUrl);
+    });
+    expect(seenIconUrls.length).toBe(1);
+
+    // 2. viewer 观测到 cache_clear_pending=true（期间管理员完成 off 物理清空并重新启用同一服务商 faviconim）。
+    serverConfig = {
+      enabled: false,
+      provider: "off",
+      cache_clear_pending: true,
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: FAVICON_CONFIG_QUERY_KEY });
+    });
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("cfg-pending").textContent).toBe("true");
+      expect(screen.getByTestId("domain-url").textContent).toBe("none");
+    });
+
+    // 3. 恢复为同一 provider "faviconim" 且后端已有新字节：不得被旧正内存缓存短路，必须重新拉取并绕过 24h 旧 HTTP 缓存。
+    backendVersion = "faviconim-v2-post-clear";
+    serverConfig = {
+      enabled: true,
+      provider: "faviconim",
+      cache_clear_pending: false,
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: FAVICON_CONFIG_QUERY_KEY });
+    });
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toBe(v2DataUrl);
+    });
+    expect(seenIconUrls.length).toBe(2);
+    expect(seenCacheModes[1]).toBe("reload");
+
+    // 恢复前已存在的正常 404 负缓存必须仍保留（调用不新增 fetch）。
+    const callsBefore404 = fetchSpy.mock.calls.length;
+    expect(
+      await fetchFaviconDataURL("faviconim", "stable-404.example.com"),
+    ).toBeNull();
+    expect(fetchSpy.mock.calls.length).toBe(callsBefore404);
+    unmount();
+
+    // 4. 模拟新标签页/刷新后首次挂载且一开始就获知新服务商 google：
+    //    即使未在当前会话经历过 epoch 切换，按有效 provider 分区的请求 URL 也绝不得命中 faviconim 的 24h 浏览器缓存。
+    const faviconImUrl = seenIconUrls[0];
+    backendVersion = "google-fresh";
+    serverConfig = {
+      enabled: true,
+      provider: "google",
+      cache_clear_pending: false,
+    };
+    // 模拟未触发 cache: "reload" 的浏览器冷命中路径：直接校验 google 的请求 URL 独立于 faviconim 且拿到 google 字节。
+    const freshRender = renderViewerProbe("pending-same-provider.example.com");
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("domain-url").textContent).toBe(googleDataUrl);
+    });
+    const googleUrl = seenIconUrls[seenIconUrls.length - 1];
+    expect(googleUrl).not.toBe(faviconImUrl);
+    expect(googleUrl).toContain("provider=google");
+    expect(browserHttpCache.get(faviconImUrl)).toBe("faviconim-v2-post-clear");
+    expect(browserHttpCache.get(googleUrl)).toBe("google-fresh");
+    freshRender.unmount();
   });
 });

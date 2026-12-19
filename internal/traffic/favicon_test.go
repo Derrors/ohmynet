@@ -339,6 +339,19 @@ func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
 	if rG.Code != http.StatusOK || googleHits.Load() != 1 {
 		t.Fatalf("expected google provider hit=1, got status=%d hits=%d", rG.Code, googleHits.Load())
 	}
+	if cc := rG.Header().Get("Cache-Control"); cc != "private, max-age=86400" {
+		t.Fatalf("expected default private cache header without provider param, got %q", cc)
+	}
+	rGMatch := doReq(http.MethodGet, "/api/traffic/favicon?domain=google-test.example.com&provider=google", viewerTok, "")
+	if rGMatch.Code != http.StatusOK || rGMatch.Header().Get("Cache-Control") != "private, max-age=86400" {
+		t.Fatalf("expected private 24h cache for matching provider param, status=%d cc=%q", rGMatch.Code, rGMatch.Header().Get("Cache-Control"))
+	}
+	fimBeforeMismatch := fimHits.Load()
+	rGMismatch := doReq(http.MethodGet, "/api/traffic/favicon?domain=google-test.example.com&provider=faviconim", viewerTok, "")
+	if rGMismatch.Code != http.StatusOK || rGMismatch.Header().Get("Cache-Control") != "no-store" || fimHits.Load() != fimBeforeMismatch {
+		t.Fatalf("expected no-store without hitting old provider on mismatched provider param, status=%d cc=%q fimDelta=%d",
+			rGMismatch.Code, rGMismatch.Header().Get("Cache-Control"), fimHits.Load()-fimBeforeMismatch)
+	}
 
 	// 9. 关闭 favicon（切回 off）时清空磁盘缓存目录，防止残留历史访问域名痕迹
 	rDisable := doReq(http.MethodPut, "/api/traffic/settings", adminTok, `{"favicon_provider":"off"}`)

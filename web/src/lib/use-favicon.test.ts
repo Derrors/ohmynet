@@ -62,11 +62,13 @@ describe("use-favicon bounded LRU cache & failure TTL", () => {
     await fetchFaviconDataURL("faviconim", "d0.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 1);
 
-    // d1 was evicted (triggers a new fetch, reusing normal browser HTTP cache without redundant reload)
+    // d1 已被 LRU 淘汰，再次拉取会发起新请求并恢复正常浏览器 HTTP 缓存（同代不重复强制 reload）
     await fetchFaviconDataURL("faviconim", "d1.example.com");
     expect(fetchSpy).toHaveBeenCalledTimes(FAVICON_MEMORY_MAX_ENTRIES + 2);
     expect(
-      cacheModesByUrl.get("/api/traffic/favicon?domain=d1.example.com"),
+      cacheModesByUrl.get(
+        "/api/traffic/favicon?domain=d1.example.com&provider=faviconim",
+      ),
     ).toEqual(["reload", undefined]);
   });
 

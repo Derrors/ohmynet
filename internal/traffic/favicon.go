@@ -94,10 +94,11 @@ type FaviconConfigView struct {
 	CacheClearPending bool   `json:"cache_clear_pending"`
 }
 
-// FaviconResult 为后端代理返回的图片字节与规范化 Content-Type。
+// FaviconResult 为后端代理返回的图片字节、规范化 Content-Type 与实际生效的服务商标识。
 type FaviconResult struct {
 	Data        []byte
 	ContentType string
+	Provider    string
 	FromCache   bool
 }
 
@@ -1411,6 +1412,7 @@ func (p *faviconProxy) fetchFromUpstream(ctx context.Context, provider, domain s
 	return &FaviconResult{
 		Data:        body,
 		ContentType: strings.ToLower(mediaType),
+		Provider:    provider,
 		FromCache:   false,
 	}, nil
 }
@@ -1438,7 +1440,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 			p.diskMu.RUnlock()
 			return nil, false
 		}
-		res, expired, ok := p.readDiskFilesLocked(binPath, metaPath)
+		res, expired, ok := p.readDiskFilesLocked(provider, binPath, metaPath)
 		validGen := p.canAccessDiskGenLocked(expectedGen)
 		p.diskMu.RUnlock()
 		if !validGen {
@@ -1450,7 +1452,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 		if !expired {
 			return nil, false
 		}
-		return p.handleExpiredReadDiskCache(stem, binPath, metaPath, expectedGen)
+		return p.handleExpiredReadDiskCache(provider, stem, binPath, metaPath, expectedGen)
 	}
 	if p.inClearRetryBackoffLocked() {
 		p.diskMu.RUnlock()
@@ -1501,7 +1503,7 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 		p.diskMu.RUnlock()
 		return nil, false
 	}
-	res, expired, ok := p.readDiskFilesLocked(binPath, metaPath)
+	res, expired, ok := p.readDiskFilesLocked(provider, binPath, metaPath)
 	validGen := p.canAccessDiskGenLocked(expectedGen)
 	p.diskMu.RUnlock()
 	if !validGen {
@@ -1513,10 +1515,10 @@ func (p *faviconProxy) readDiskCache(provider, domain string, expectedGen uint64
 	if !expired {
 		return nil, false
 	}
-	return p.handleExpiredReadDiskCache(stem, binPath, metaPath, expectedGen)
+	return p.handleExpiredReadDiskCache(provider, stem, binPath, metaPath, expectedGen)
 }
 
-func (p *faviconProxy) handleExpiredReadDiskCache(stem, binPath, metaPath string, expectedGen uint64) (*FaviconResult, bool) {
+func (p *faviconProxy) handleExpiredReadDiskCache(provider, stem, binPath, metaPath string, expectedGen uint64) (*FaviconResult, bool) {
 	if hook := p.beforeExpireDeleteHook; hook != nil {
 		hook()
 	}
@@ -1528,7 +1530,7 @@ func (p *faviconProxy) handleExpiredReadDiskCache(stem, binPath, metaPath string
 	if !p.canAccessDiskGenLocked(expectedGen) {
 		return nil, false
 	}
-	freshRes, stillExpired, freshOK := p.readDiskFilesLocked(binPath, metaPath)
+	freshRes, stillExpired, freshOK := p.readDiskFilesLocked(provider, binPath, metaPath)
 	if !p.canAccessDiskGenLocked(expectedGen) {
 		return nil, false
 	}
@@ -1548,7 +1550,7 @@ func (p *faviconProxy) handleExpiredReadDiskCache(stem, binPath, metaPath string
 	return nil, false
 }
 
-func (p *faviconProxy) readDiskFilesLocked(binPath, metaPath string) (res *FaviconResult, expired bool, ok bool) {
+func (p *faviconProxy) readDiskFilesLocked(provider, binPath, metaPath string) (res *FaviconResult, expired bool, ok bool) {
 	rawMeta, err := p.readFileFn(metaPath)
 	if err != nil {
 		return nil, false, false
@@ -1571,6 +1573,7 @@ func (p *faviconProxy) readDiskFilesLocked(binPath, metaPath string) (res *Favic
 	return &FaviconResult{
 		Data:        data,
 		ContentType: meta.ContentType,
+		Provider:    provider,
 		FromCache:   true,
 	}, false, true
 }

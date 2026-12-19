@@ -150,6 +150,12 @@ export function syncFaviconConfigFromSettings(
 
   const nextEpoch = faviconConfigEpoch + 1;
   markBrowserReloadForEpoch(nextEpoch);
+  // 先取消尚未完成的旧配置 GET，再写入权威生效配置并推进代次，
+  // 配合 getFaviconConfig 不参与 URL 去重，确保后续重验证一定发出独立新请求且旧 GET 无法倒灌。
+  void queryClient.cancelQueries(
+    { queryKey: FAVICON_CONFIG_QUERY_KEY },
+    { revert: false, silent: true },
+  );
   queryClient.setQueryData(FAVICON_CONFIG_QUERY_KEY, nextConfig);
   advanceFaviconConfigEpoch(true);
   return true;
@@ -338,8 +344,10 @@ export async function fetchFaviconDataURL(
       const init: RequestInit = needsBrowserReload
         ? { headers, cache: "reload" }
         : { headers };
+      // 按有效 provider 分区请求 URL，确保新挂载/刷新页即使未经历会话内代次切换也绝不会命中其他服务商的 24h 浏览器缓存；
+      // 后端始终按服务端实际生效服务商提供响应，且当可选 provider 与实际生效值不符时返回 Cache-Control: no-store。
       const res = await fetch(
-        `/api/traffic/favicon?domain=${encodeURIComponent(domain)}`,
+        `/api/traffic/favicon?domain=${encodeURIComponent(domain)}&provider=${encodeURIComponent(provider)}`,
         init,
       );
       if (!res.ok) {
@@ -413,9 +421,9 @@ const DEFAULT_FAVICON_CONFIG: FaviconConfigView = {
 export function useFaviconConfig(enabled = true) {
   const query = useQuery({
     queryKey: FAVICON_CONFIG_QUERY_KEY,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const reqPublishVersion = faviconConfigPublishVersion;
-      const next = await trafficApi.getFaviconConfig();
+      const next = await trafficApi.getFaviconConfig(signal);
       if (faviconConfigPublishVersion !== reqPublishVersion) {
         // 本次 GET 在途期间本地设置保存已同步发布了更新的权威生效配置，不倒灌回旧值。
         return latestPublishedConfig ?? next;
@@ -424,6 +432,9 @@ export function useFaviconConfig(enabled = true) {
       lastObservedConfig = next;
       if (next.cache_clear_pending) {
         observedClearPending = true;
+        // 观测到待清理/暂挂态时立即清除正内存缓存，防止期间已发生物理清理后恢复同 provider 时由旧正缓存短路。
+        faviconDataCache.clear();
+        faviconCacheBytes = 0;
         if (prevObserved?.enabled) {
           faviconInflight.clear();
           const nextEpoch = advanceFaviconConfigEpoch(false);
@@ -432,10 +443,11 @@ export function useFaviconConfig(enabled = true) {
       } else if (observedClearPending) {
         observedClearPending = false;
         faviconInflight.clear();
+        // 无论收敛为正式关闭还是恢复启用（含同一 provider），均必须清空正内存缓存，避免已物理清理的旧图短路新拉取。
+        faviconDataCache.clear();
+        faviconCacheBytes = 0;
         if (!next.enabled || next.provider === "off") {
-          // 正式关闭收敛：全量清空内存图标与失败缓存，不留存已停用期间的旧数据。
-          faviconDataCache.clear();
-          faviconCacheBytes = 0;
+          // 正式关闭收敛：同时清空失败缓存，不留存已停用期间的旧数据。
           faviconFailureCache.clear();
         } else {
           // 从已观测暂停态恢复启用：仅清除暂停期留下的 403 与临时传输异常负缓存，保留恢复前已存在的正常 404/400 至其 60s TTL。
@@ -448,11 +460,11 @@ export function useFaviconConfig(enabled = true) {
         (prevObserved.provider !== next.provider ||
           prevObserved.enabled !== next.enabled)
       ) {
-        // 其他标签页或外部切换了服务商/关闭代理：同步作废在途请求并要求新代首拉绕过浏览器 24h 旧缓存。
+        // 其他标签页或外部切换了服务商/关闭代理：清空正内存缓存与在途请求，并要求新代首拉绕过浏览器 24h 旧缓存。
+        faviconDataCache.clear();
+        faviconCacheBytes = 0;
         faviconInflight.clear();
         if (!next.enabled || next.provider === "off") {
-          faviconDataCache.clear();
-          faviconCacheBytes = 0;
           faviconFailureCache.clear();
         }
         const nextEpoch = advanceFaviconConfigEpoch(false);
