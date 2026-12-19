@@ -424,32 +424,9 @@ func (s *Server) pruneExpiredLocked() {
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/desc.xml" {
-		s.mu.Lock()
-		st, mfr, model, friendly := s.serviceType, s.manufacturer, s.modelName, s.friendlyName
-		s.mu.Unlock()
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		_, _ = fmt.Fprintf(w, `<?xml version="1.0"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
-  <device>
-    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
-    <friendlyName>%s</friendlyName>
-    <manufacturer>%s</manufacturer>
-    <modelName>%s</modelName>
-    <deviceList><device>
-      <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
-      <deviceList><device>
-        <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
-        <serviceList><service>
-          <serviceType>%s</serviceType>
-          <controlURL>/ctl/wan</controlURL>
-        </service></serviceList>
-      </device></deviceList>
-    </device></deviceList>
-  </device>
-</root>`, friendly, mfr, model, st)
+		s.serveDeviceDescXML(w)
 		return
 	}
-
 	if r.URL.Path != "/ctl/wan" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -514,126 +491,163 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case upnpigd.ActionGetExternalIPAddress:
 		writeSOAPResponse(w, svcType, action, fmt.Sprintf(`<NewExternalIPAddress>%s</NewExternalIPAddress>`, s.wanIPv4))
-
 	case upnpigd.ActionGetSpecificPortMappingEntry:
-		proto := rec.Protocol
-		if proto == "" {
-			proto = upnpigd.ProtocolTCP
-		}
-		m, ok := s.mappings[mappingKey{extPort: rec.ExternalPort, proto: proto}]
-		if !ok {
-			writeFault(w, 714, "NoSuchEntryInArray")
-			return
-		}
-		enabledVal := 0
-		if m.entry.Enabled {
-			enabledVal = 1
-		}
-		remLease := m.entry.LeaseDuration
-		if !m.expiresAt.IsZero() {
-			rem := int(time.Until(m.expiresAt).Seconds())
-			if s.now != nil {
-				rem = int(m.expiresAt.Sub(s.now().UTC()).Seconds())
-			}
-			if rem < 0 {
-				rem = 0
-			}
-			remLease = rem
-		}
-		writeSOAPResponse(w, svcType, action, fmt.Sprintf(
-			`<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>%d</NewEnabled><NewPortMappingDescription>%s</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>`,
-			m.entry.InternalPort, xmlEscape(m.entry.InternalClient), enabledVal, xmlEscape(m.entry.Description), remLease,
-		))
-
+		s.handleGetSpecificPortMappingLocked(w, svcType, action, rec)
 	case upnpigd.ActionGetGenericPortMappingEntry:
-		idx, err := strconv.Atoi(extractTag(rawBody, "NewPortMappingIndex"))
-		if err != nil || idx < 0 {
-			writeFault(w, 713, "SpecifiedArrayIndexInvalid")
-			return
-		}
-		all := make([]storedMapping, 0, len(s.mappings))
-		for _, m := range s.mappings {
-			all = append(all, m)
-		}
-		sort.Slice(all, func(i, j int) bool {
-			if all[i].entry.ExternalPort != all[j].entry.ExternalPort {
-				return all[i].entry.ExternalPort < all[j].entry.ExternalPort
-			}
-			return all[i].entry.Protocol < all[j].entry.Protocol
-		})
-		if idx >= len(all) {
-			writeFault(w, 713, "SpecifiedArrayIndexInvalid")
-			return
-		}
-		m := all[idx]
-		enabledVal := 0
-		if m.entry.Enabled {
-			enabledVal = 1
-		}
-		writeSOAPResponse(w, svcType, action, fmt.Sprintf(
-			`<NewRemoteHost>%s</NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>%s</NewProtocol><NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>%d</NewEnabled><NewPortMappingDescription>%s</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>`,
-			xmlEscape(m.entry.RemoteHost), m.entry.ExternalPort, xmlEscape(m.entry.Protocol),
-			m.entry.InternalPort, xmlEscape(m.entry.InternalClient), enabledVal,
-			xmlEscape(m.entry.Description), m.entry.LeaseDuration,
-		))
-
+		s.handleGetGenericPortMappingLocked(w, svcType, action, rawBody)
 	case upnpigd.ActionAddPortMapping:
-		if s.samePortRequired && rec.ExternalPort != rec.InternalPort {
-			writeFault(w, 724, "SamePortValuesRequired")
-			return
-		}
-		if s.onlyPermanentLeases && rec.LeaseDuration > 0 {
-			writeFault(w, 725, "OnlyPermanentLeasesSupported")
-			return
-		}
-		proto := rec.Protocol
-		if proto == "" {
-			proto = upnpigd.ProtocolTCP
-		}
-		key := mappingKey{extPort: rec.ExternalPort, proto: proto}
-		if existing, exists := s.mappings[key]; exists {
-			if existing.entry.InternalClient != rec.InternalClient || existing.entry.Description != rec.Description {
-				writeFault(w, 718, "ConflictInMappingEntry")
-				return
-			}
-		}
-		now := s.now().UTC()
-		var exp time.Time
-		if rec.LeaseDuration > 0 {
-			exp = now.Add(time.Duration(rec.LeaseDuration) * time.Second)
-		}
-		s.mappings[key] = storedMapping{
-			entry: adapter.PortMappingEntry{
-				RemoteHost:     "",
-				ExternalPort:   rec.ExternalPort,
-				Protocol:       proto,
-				InternalPort:   rec.InternalPort,
-				InternalClient: rec.InternalClient,
-				Enabled:        true,
-				Description:    rec.Description,
-				LeaseDuration:  rec.LeaseDuration,
-			},
-			createdAt: now,
-			expiresAt: exp,
-		}
-		writeSOAPResponse(w, svcType, action, "")
-
+		s.handleAddPortMappingLocked(w, svcType, action, rec)
 	case upnpigd.ActionDeletePortMapping:
-		proto := rec.Protocol
-		if proto == "" {
-			proto = upnpigd.ProtocolTCP
-		}
-		key := mappingKey{extPort: rec.ExternalPort, proto: proto}
-		if _, exists := s.mappings[key]; !exists {
-			writeFault(w, 714, "NoSuchEntryInArray")
-			return
-		}
-		delete(s.mappings, key)
-		writeSOAPResponse(w, svcType, action, "")
-
+		s.handleDeletePortMappingLocked(w, svcType, action, rec)
 	default:
 		writeFault(w, 401, "Invalid Action")
 	}
+}
+
+func (s *Server) serveDeviceDescXML(w http.ResponseWriter) {
+	s.mu.Lock()
+	st, mfr, model, friendly := s.serviceType, s.manufacturer, s.modelName, s.friendlyName
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+    <friendlyName>%s</friendlyName>
+    <manufacturer>%s</manufacturer>
+    <modelName>%s</modelName>
+    <deviceList><device>
+      <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+      <deviceList><device>
+        <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>
+        <serviceList><service>
+          <serviceType>%s</serviceType>
+          <controlURL>/ctl/wan</controlURL>
+        </service></serviceList>
+      </device></deviceList>
+    </device></deviceList>
+  </device>
+</root>`, friendly, mfr, model, st)
+}
+
+func (s *Server) handleGetSpecificPortMappingLocked(w http.ResponseWriter, svcType, action string, rec RecordedRequest) {
+	proto := rec.Protocol
+	if proto == "" {
+		proto = upnpigd.ProtocolTCP
+	}
+	m, ok := s.mappings[mappingKey{extPort: rec.ExternalPort, proto: proto}]
+	if !ok {
+		writeFault(w, 714, "NoSuchEntryInArray")
+		return
+	}
+	enabledVal := 0
+	if m.entry.Enabled {
+		enabledVal = 1
+	}
+	remLease := m.entry.LeaseDuration
+	if !m.expiresAt.IsZero() {
+		rem := int(time.Until(m.expiresAt).Seconds())
+		if s.now != nil {
+			rem = int(m.expiresAt.Sub(s.now().UTC()).Seconds())
+		}
+		if rem < 0 {
+			rem = 0
+		}
+		remLease = rem
+	}
+	writeSOAPResponse(w, svcType, action, fmt.Sprintf(
+		`<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>%d</NewEnabled><NewPortMappingDescription>%s</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>`,
+		m.entry.InternalPort, xmlEscape(m.entry.InternalClient), enabledVal, xmlEscape(m.entry.Description), remLease,
+	))
+}
+
+func (s *Server) handleGetGenericPortMappingLocked(w http.ResponseWriter, svcType, action string, rawBody []byte) {
+	idx, err := strconv.Atoi(extractTag(rawBody, "NewPortMappingIndex"))
+	if err != nil || idx < 0 {
+		writeFault(w, 713, "SpecifiedArrayIndexInvalid")
+		return
+	}
+	all := make([]storedMapping, 0, len(s.mappings))
+	for _, m := range s.mappings {
+		all = append(all, m)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].entry.ExternalPort != all[j].entry.ExternalPort {
+			return all[i].entry.ExternalPort < all[j].entry.ExternalPort
+		}
+		return all[i].entry.Protocol < all[j].entry.Protocol
+	})
+	if idx >= len(all) {
+		writeFault(w, 713, "SpecifiedArrayIndexInvalid")
+		return
+	}
+	m := all[idx]
+	enabledVal := 0
+	if m.entry.Enabled {
+		enabledVal = 1
+	}
+	writeSOAPResponse(w, svcType, action, fmt.Sprintf(
+		`<NewRemoteHost>%s</NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>%s</NewProtocol><NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>%d</NewEnabled><NewPortMappingDescription>%s</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>`,
+		xmlEscape(m.entry.RemoteHost), m.entry.ExternalPort, xmlEscape(m.entry.Protocol),
+		m.entry.InternalPort, xmlEscape(m.entry.InternalClient), enabledVal,
+		xmlEscape(m.entry.Description), m.entry.LeaseDuration,
+	))
+}
+
+func (s *Server) handleAddPortMappingLocked(w http.ResponseWriter, svcType, action string, rec RecordedRequest) {
+	if s.samePortRequired && rec.ExternalPort != rec.InternalPort {
+		writeFault(w, 724, "SamePortValuesRequired")
+		return
+	}
+	if s.onlyPermanentLeases && rec.LeaseDuration > 0 {
+		writeFault(w, 725, "OnlyPermanentLeasesSupported")
+		return
+	}
+	proto := rec.Protocol
+	if proto == "" {
+		proto = upnpigd.ProtocolTCP
+	}
+	key := mappingKey{extPort: rec.ExternalPort, proto: proto}
+	if existing, exists := s.mappings[key]; exists {
+		if existing.entry.InternalClient != rec.InternalClient || existing.entry.Description != rec.Description {
+			writeFault(w, 718, "ConflictInMappingEntry")
+			return
+		}
+	}
+	now := s.now().UTC()
+	var exp time.Time
+	if rec.LeaseDuration > 0 {
+		exp = now.Add(time.Duration(rec.LeaseDuration) * time.Second)
+	}
+	s.mappings[key] = storedMapping{
+		entry: adapter.PortMappingEntry{
+			RemoteHost:     "",
+			ExternalPort:   rec.ExternalPort,
+			Protocol:       proto,
+			InternalPort:   rec.InternalPort,
+			InternalClient: rec.InternalClient,
+			Enabled:        true,
+			Description:    rec.Description,
+			LeaseDuration:  rec.LeaseDuration,
+		},
+		createdAt: now,
+		expiresAt: exp,
+	}
+	writeSOAPResponse(w, svcType, action, "")
+}
+
+func (s *Server) handleDeletePortMappingLocked(w http.ResponseWriter, svcType, action string, rec RecordedRequest) {
+	proto := rec.Protocol
+	if proto == "" {
+		proto = upnpigd.ProtocolTCP
+	}
+	key := mappingKey{extPort: rec.ExternalPort, proto: proto}
+	if _, exists := s.mappings[key]; !exists {
+		writeFault(w, 714, "NoSuchEntryInArray")
+		return
+	}
+	delete(s.mappings, key)
+	writeSOAPResponse(w, svcType, action, "")
 }
 
 func writeSOAPResponse(w http.ResponseWriter, svcType, action, innerXML string) {

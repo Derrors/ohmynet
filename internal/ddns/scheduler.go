@@ -141,57 +141,20 @@ func (s *Service) RunScheduledSync(ctx context.Context) error {
 }
 
 func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record, actor, ip string, forceCheckRemote bool, resolveCache *scheduledResolveCache) (*SyncResponse, error) {
-	// 加锁后必须重新加载记录并核对锁键：若记录在加锁前被改名/改区/改类型/换服务商，
-	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁。
-	cur := initialRec
-	var (
-		unlock  func()
-		heldKey string
-	)
-	for attempt := 0; attempt < maxSyncRelockAttempts; attempt++ {
-		lockKey := recordLockKey(cur.GetString("provider"), cur.GetString("zone"), cur.GetString("name"), cur.GetString("type"))
-		if s.beforeSyncLockHook != nil {
-			s.beforeSyncLockHook(cur.Id, lockKey)
-		}
-		u := s.lockKeys([]string{lockKey})
-
-		fresh, err := s.app.FindRecordById(collections.CollectionDNSRecords, cur.Id)
-		if err != nil {
-			u()
-			return nil, ErrNotFound
-		}
-		freshKey := recordLockKey(fresh.GetString("provider"), fresh.GetString("zone"), fresh.GetString("name"), fresh.GetString("type"))
-		if freshKey == lockKey {
-			cur = fresh
-			heldKey = lockKey
-			unlock = u
-			break
-		}
-		u()
-		cur = fresh
-	}
-	if unlock == nil {
-		return nil, fmt.Errorf("%w: record lock key kept changing during sync", ErrConflict)
+	rec, heldKey, unlock, err := s.lockRecordForSync(initialRec)
+	if err != nil {
+		return nil, err
 	}
 	defer unlock()
 
-	rec := cur
 	if s.onSyncLockedHook != nil {
 		s.onSyncLockedHook(heldKey, rec.GetString("name"))
 	}
 
 	// 定时同步在持稳锁后重新检查 enabled 与退避时间 next_retry_at，避免刚停用或刚进入退避的记录仍被同步。
-	if !forceCheckRemote {
-		if !rec.GetBool("enabled") {
-			dto := s.enrichRecordDTO(rec)
-			return &SyncResponse{Changed: false, Record: &dto}, nil
-		}
-		if nextStr := strings.TrimSpace(rec.GetString("next_retry_at")); nextStr != "" {
-			if nextTime, err := time.Parse(time.RFC3339, nextStr); err == nil && s.now().UTC().Before(nextTime) {
-				dto := s.enrichRecordDTO(rec)
-				return &SyncResponse{Changed: false, Record: &dto}, nil
-			}
-		}
+	if !forceCheckRemote && s.shouldSkipScheduledSync(rec) {
+		dto := s.enrichRecordDTO(rec)
+		return &SyncResponse{Changed: false, Record: &dto}, nil
 	}
 
 	provRec, err := s.app.FindRecordById(collections.CollectionDNSProviders, rec.GetString("provider"))
@@ -253,26 +216,8 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		return nil, err
 	}
 
-	isNoop := len(plan.Changes) == 0 || (len(plan.Changes) == 1 && plan.Changes[0].Op == reconcile.OpNoop)
-	if isNoop {
-		remoteID := rec.GetString("remote_id")
-		if len(plan.Changes) == 1 {
-			if st, decErr := decodeChangeState(plan.Changes[0].Before); decErr == nil && st.RemoteID != "" {
-				remoteID = st.RemoteID
-			}
-		}
-		nowStr := s.now().UTC().Format(time.RFC3339)
-		rec.Set("last_ip", resolvedIP.String())
-		rec.Set("last_sync", nowStr)
-		rec.Set("last_error", "")
-		rec.Set("fail_count", 0)
-		rec.Set("next_retry_at", "")
-		if remoteID != "" {
-			rec.Set("remote_id", remoteID)
-		}
-		_ = s.app.Save(rec)
-		dto := s.enrichRecordDTO(rec)
-		return &SyncResponse{Changed: false, Record: &dto}, nil
+	if len(plan.Changes) == 0 || (len(plan.Changes) == 1 && plan.Changes[0].Op == reconcile.OpNoop) {
+		return s.applyNoopSyncResult(rec, plan, resolvedIP.String()), nil
 	}
 
 	res, execErr := s.reconciler.Execute(ctx, actor, plan)
@@ -283,14 +228,81 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		s.markSyncFailure(ctx, rec, actor, ip, execErr)
 		return nil, execErr
 	}
+	return s.finalizeExecutedSync(ctx, rec, provRec.Id, actor, ip, resolvedIP.String(), res)
+}
 
-	remoteID := s.takeAppliedRemoteID(provRec.Id, rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
+func (s *Service) lockRecordForSync(initialRec *core.Record) (*core.Record, string, func(), error) {
+	// 加锁后必须重新加载记录并核对锁键：若记录在加锁前被改名/改区/改类型/换服务商，
+	// 释放旧锁并以最新键重试，确保写入远端时严格持有最新键的互斥锁。
+	cur := initialRec
+	for attempt := 0; attempt < maxSyncRelockAttempts; attempt++ {
+		lockKey := recordLockKey(cur.GetString("provider"), cur.GetString("zone"), cur.GetString("name"), cur.GetString("type"))
+		if s.beforeSyncLockHook != nil {
+			s.beforeSyncLockHook(cur.Id, lockKey)
+		}
+		u := s.lockKeys([]string{lockKey})
+
+		fresh, err := s.app.FindRecordById(collections.CollectionDNSRecords, cur.Id)
+		if err != nil {
+			u()
+			return nil, "", nil, ErrNotFound
+		}
+		freshKey := recordLockKey(fresh.GetString("provider"), fresh.GetString("zone"), fresh.GetString("name"), fresh.GetString("type"))
+		if freshKey == lockKey {
+			return fresh, lockKey, u, nil
+		}
+		u()
+		cur = fresh
+	}
+	return nil, "", nil, fmt.Errorf("%w: record lock key kept changing during sync", ErrConflict)
+}
+
+func (s *Service) shouldSkipScheduledSync(rec *core.Record) bool {
+	if !rec.GetBool("enabled") {
+		return true
+	}
+	if nextStr := strings.TrimSpace(rec.GetString("next_retry_at")); nextStr != "" {
+		if nextTime, err := time.Parse(time.RFC3339, nextStr); err == nil && s.now().UTC().Before(nextTime) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) applyNoopSyncResult(rec *core.Record, plan *reconcile.Plan, resolvedIP string) *SyncResponse {
+	remoteID := rec.GetString("remote_id")
+	if len(plan.Changes) == 1 {
+		if st, decErr := decodeChangeState(plan.Changes[0].Before); decErr == nil && st.RemoteID != "" {
+			remoteID = st.RemoteID
+		}
+	}
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	rec.Set("last_ip", resolvedIP)
+	rec.Set("last_sync", nowStr)
+	rec.Set("last_error", "")
+	rec.Set("fail_count", 0)
+	rec.Set("next_retry_at", "")
+	if remoteID != "" {
+		rec.Set("remote_id", remoteID)
+	}
+	_ = s.app.Save(rec)
+	dto := s.enrichRecordDTO(rec)
+	return &SyncResponse{Changed: false, Record: &dto}
+}
+
+func (s *Service) finalizeExecutedSync(
+	ctx context.Context,
+	rec *core.Record,
+	providerID, actor, ip, resolvedIP string,
+	res *reconcile.Result,
+) (*SyncResponse, error) {
+	remoteID := s.takeAppliedRemoteID(providerID, rec.GetString("zone"), rec.GetString("name"), rec.GetString("type"))
 	if remoteID == "" {
 		remoteID = rec.GetString("remote_id")
 	}
 
 	nowStr := s.now().UTC().Format(time.RFC3339)
-	rec.Set("last_ip", resolvedIP.String())
+	rec.Set("last_ip", resolvedIP)
 	rec.Set("last_sync", nowStr)
 	rec.Set("last_error", "")
 	rec.Set("fail_count", 0)
@@ -309,7 +321,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		Result:  res,
 	}
 	if dto.VerifyNS {
-		ok, warn := s.VerifyAuthoritativeNS(ctx, dto.Zone, dto.Name, dto.Type, resolvedIP.String())
+		ok, warn := s.VerifyAuthoritativeNS(ctx, dto.Zone, dto.Name, dto.Type, resolvedIP)
 		resp.NSVerified = &ok
 		if warn != "" {
 			resp.Warnings = append(resp.Warnings, warn)
@@ -324,7 +336,7 @@ func (s *Service) syncSingleRecord(ctx context.Context, initialRec *core.Record,
 		Detail: map[string]any{
 			"name":        dto.Name,
 			"type":        dto.Type,
-			"ip":          resolvedIP.String(),
+			"ip":          resolvedIP,
 			"warnings":    resp.Warnings,
 			"ns_verified": resp.NSVerified,
 		},
