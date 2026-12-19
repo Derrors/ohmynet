@@ -62,85 +62,26 @@ func run(args []string) error {
 	return BuildRelease(opts)
 }
 
+type releaseBuildContext struct {
+	opts         releaseOptions
+	repoRoot     string
+	outDir       string
+	stageDir     string
+	privKey      ed25519.PrivateKey
+	pubKeys      []ed25519.PublicKey
+	pubKeysCSV   string
+	ldflags      string
+	buildTime    time.Time
+	buildTimeStr string
+}
+
 // BuildRelease 执行完整的双平台发布物构建、许可证收集、Ed25519 签名、install.sh 生成与 SHA256SUMS 汇总。
 func BuildRelease(opts releaseOptions) error {
-	opts.version = strings.TrimSpace(opts.version)
-	if !update.IsValidReleaseVersion(opts.version) {
-		return fmt.Errorf("--version %q must be a valid v-prefixed semver (e.g. v0.1.0)", opts.version)
-	}
-	if strings.TrimSpace(opts.keyFile) == "" {
-		return fmt.Errorf("--key is required")
-	}
-	if strings.TrimSpace(opts.outDir) == "" {
-		return fmt.Errorf("--out is required")
-	}
-	if opts.minSupportedFrom != "" && !update.IsValidReleaseVersion(opts.minSupportedFrom) {
-		return fmt.Errorf("--min-supported-from %q must be valid v-prefixed semver", opts.minSupportedFrom)
-	}
-
-	repoRoot, err := filepath.Abs(opts.repoRoot)
-	if err != nil {
-		return fmt.Errorf("resolve repo root: %w", err)
-	}
-	outDir, err := filepath.Abs(opts.outDir)
-	if err != nil {
-		return fmt.Errorf("resolve out dir: %w", err)
-	}
-
-	privKey, err := update.ParsePrivateKeyFile(opts.keyFile)
+	rc, targets, err := prepareReleaseBuildContext(opts)
 	if err != nil {
 		return err
 	}
-	derivedPub := privKey.Public().(ed25519.PublicKey)
-
-	pubKeys, pubKeysCSV, err := combinePublicKeys(derivedPub, opts.extraPubKeysCSV)
-	if err != nil {
-		return err
-	}
-
-	targets, err := parseTargets(opts.targetsCSV)
-	if err != nil {
-		return err
-	}
-
-	commit := strings.TrimSpace(opts.commit)
-	if commit == "" {
-		commit, err = gitShortCommit(repoRoot)
-		if err != nil {
-			return err
-		}
-	}
-	buildTime, err := resolveBuildTime(repoRoot, opts.buildTime)
-	if err != nil {
-		return err
-	}
-	buildTimeStr := buildTime.UTC().Format(time.RFC3339)
-
-	// 1. 构建并同步前端产物到 internal/webui/dist（除非显式跳过）
-	if !opts.skipWebBuild {
-		if err := buildAndSyncWebUI(repoRoot); err != nil {
-			return err
-		}
-	}
-
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return fmt.Errorf("create output directory: %w", err)
-	}
-
-	stageDir, err := os.MkdirTemp("", "ohmynet-release-stage-*")
-	if err != nil {
-		return fmt.Errorf("create temp staging dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(stageDir) }()
-
-	ldflags := fmt.Sprintf(
-		"-s -w -X %s.Version=%s -X %s.Commit=%s -X %s.BuildTime=%s -X %s.UpdatePublisher=%s -X %s.UpdatePublicKeys=%s",
-		"github.com/Derrors/ohmynet/internal/core/version", opts.version,
-		"github.com/Derrors/ohmynet/internal/core/version", commit,
-		"github.com/Derrors/ohmynet/internal/core/version", buildTimeStr,
-		"github.com/Derrors/ohmynet/internal/core/version", opts.publisher,
-		"github.com/Derrors/ohmynet/internal/core/version", pubKeysCSV,
-	)
+	defer func() { _ = os.RemoveAll(rc.stageDir) }()
 
 	var (
 		thirdPartyLicenses []byte
@@ -152,163 +93,277 @@ func BuildRelease(opts releaseOptions) error {
 		parts := strings.SplitN(target, "_", 2)
 		goos, goarch := parts[0], parts[1]
 
-		binPath := filepath.Join(stageDir, "ohmynet-"+target)
-		if err := buildGoBinary(repoRoot, "./cmd/ohmynet", binPath, goos, goarch, ldflags); err != nil {
-			return fmt.Errorf("build ohmynet for %s: %w", target, err)
-		}
-
-		// 基于真实编译后的二进制生成第三方许可证清单（仅需收集一次；各 Linux 架构 Go 模块一致）。
-		if len(thirdPartyLicenses) == 0 {
-			thirdPartyLicenses, err = GenerateThirdPartyLicenses(repoRoot, binPath)
-			if err != nil {
-				return fmt.Errorf("generate THIRD_PARTY_LICENSES: %w", err)
-			}
-		}
-
-		assetName := update.AssetFilename(opts.version, target)
-		archivePath := filepath.Join(outDir, assetName)
-		entries := []ArchiveEntry{
-			{Name: "ohmynet", SourcePath: binPath, Mode: 0o755},
-			{Name: "LICENSE", SourcePath: filepath.Join(repoRoot, "LICENSE"), Mode: 0o644},
-			{Name: "NOTICE", SourcePath: filepath.Join(repoRoot, "NOTICE"), Mode: 0o644},
-			{Name: "THIRD_PARTY_LICENSES", Content: thirdPartyLicenses, Mode: 0o644},
-		}
-		size, err := WriteDeterministicTarGz(archivePath, entries, buildTime)
+		mainFiles, err := buildMainReleaseTarget(rc, target, goos, goarch, &thirdPartyLicenses)
 		if err != nil {
-			return fmt.Errorf("package %s: %w", assetName, err)
+			return err
 		}
-		if size > update.MaxArchiveSizeBytes {
-			return fmt.Errorf("archive %s size %d exceeds limit %d", assetName, size, update.MaxArchiveSizeBytes)
-		}
-		shaHex, err := update.SHA256File(archivePath)
-		if err != nil {
-			return fmt.Errorf("sha256 %s: %w", assetName, err)
-		}
+		checksumTargets = append(checksumTargets, mainFiles...)
 
-		manifest := update.Manifest{
-			Schema:           update.ManifestSchemaVersion,
-			Publisher:        opts.publisher,
-			Version:          opts.version,
-			Target:           target,
-			Asset:            assetName,
-			Size:             size,
-			SHA256:           shaHex,
-			CreatedAt:        buildTimeStr,
-			TrafficDBSchema:  update.CurrentTrafficDBSchema,
-			PBMigration:      update.CurrentPBMigration,
-			MinSupportedFrom: opts.minSupportedFrom,
-		}
-		rawManifest, err := json.MarshalIndent(manifest, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshal manifest: %w", err)
-		}
-		rawManifest = append(rawManifest, '\n')
-
-		sig := update.SignManifestRaw(privKey, rawManifest)
-		// 签发后立即用目标公钥自验，杜绝任何不一致
-		if _, err := update.VerifyManifestRaw(rawManifest, sig, pubKeys, opts.publisher, target, opts.version); err != nil {
-			return fmt.Errorf("self-verify manifest for %s: %w", target, err)
-		}
-
-		manName := update.ManifestFilename(target)
-		sigName := update.ManifestSigFilename(target)
-		if err := os.WriteFile(filepath.Join(outDir, manName), rawManifest, 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", manName, err)
-		}
-		if err := os.WriteFile(filepath.Join(outDir, sigName), sig, 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", sigName, err)
-		}
-
-		checksumTargets = append(checksumTargets, assetName, manName, sigName)
-
-		if opts.withAgent {
-			agentBin := filepath.Join(stageDir, "ohmynet-agent-"+target)
-			if err := buildGoBinary(repoRoot, "./cmd/ohmynet-agent", agentBin, goos, goarch, ldflags); err != nil {
-				return fmt.Errorf("build ohmynet-agent for %s: %w", target, err)
-			}
-			agentAsset := update.AgentAssetFilename(opts.version, target)
-			agentArchive := filepath.Join(outDir, agentAsset)
-			agentSize, err := WriteDeterministicTarGz(agentArchive, []ArchiveEntry{
-				{Name: "ohmynet-agent", SourcePath: agentBin, Mode: 0o755},
-				{Name: "LICENSE", SourcePath: filepath.Join(repoRoot, "LICENSE"), Mode: 0o644},
-				{Name: "NOTICE", SourcePath: filepath.Join(repoRoot, "NOTICE"), Mode: 0o644},
-			}, buildTime)
+		if rc.opts.withAgent {
+			agentFiles, err := buildAgentReleaseTarget(rc, target, goos, goarch)
 			if err != nil {
-				return fmt.Errorf("package %s: %w", agentAsset, err)
+				return err
 			}
-			agentSHA, err := update.SHA256File(agentArchive)
-			if err != nil {
-				return fmt.Errorf("sha256 %s: %w", agentAsset, err)
-			}
-			agentManifest := update.Manifest{
-				Schema:    update.ManifestSchemaVersion,
-				Publisher: opts.publisher,
-				Version:   opts.version,
-				Target:    target,
-				Asset:     agentAsset,
-				Size:      agentSize,
-				SHA256:    agentSHA,
-				CreatedAt: buildTimeStr,
-			}
-			rawAgentManifest, err := json.MarshalIndent(agentManifest, "", "  ")
-			if err != nil {
-				return fmt.Errorf("marshal agent manifest: %w", err)
-			}
-			rawAgentManifest = append(rawAgentManifest, '\n')
-			agentSig := update.SignManifestRaw(privKey, rawAgentManifest)
-			if _, err := update.VerifyAgentManifestRaw(rawAgentManifest, agentSig, pubKeys, opts.publisher, target, opts.version); err != nil {
-				return fmt.Errorf("self-verify agent manifest for %s: %w", target, err)
-			}
-			agentManName := update.AgentManifestFilename(target)
-			agentSigName := update.AgentManifestSigFilename(target)
-			if err := os.WriteFile(filepath.Join(outDir, agentManName), rawAgentManifest, 0o644); err != nil {
-				return fmt.Errorf("write %s: %w", agentManName, err)
-			}
-			if err := os.WriteFile(filepath.Join(outDir, agentSigName), agentSig, 0o644); err != nil {
-				return fmt.Errorf("write %s: %w", agentSigName, err)
-			}
-			checksumTargets = append(checksumTargets, agentAsset, agentManName, agentSigName)
+			checksumTargets = append(checksumTargets, agentFiles...)
 		}
 	}
 
-	// 3. 生成绑定发布者、公钥与 systemd 单元的独立 install.sh
-	svcUnit, updSvcUnit, updTmrUnit, err := LoadSystemdUnits(repoRoot)
+	// 3-4. 生成绑定发布者、公钥与 systemd 单元的独立 install.sh，并汇总 SHA256SUMS
+	if err := writeInstallerAndChecksums(rc, checksumTargets); err != nil {
+		return err
+	}
+
+	fmt.Printf("Built signed release %s (%s) in %s\n", rc.opts.version, strings.Join(targets, ", "), rc.outDir)
+	fmt.Printf("Pinned public key(s): %s\n", rc.pubKeysCSV)
+	return nil
+}
+
+func prepareReleaseBuildContext(opts releaseOptions) (*releaseBuildContext, []string, error) {
+	opts.version = strings.TrimSpace(opts.version)
+	if !update.IsValidReleaseVersion(opts.version) {
+		return nil, nil, fmt.Errorf("--version %q must be a valid v-prefixed semver (e.g. v0.1.0)", opts.version)
+	}
+	if strings.TrimSpace(opts.keyFile) == "" {
+		return nil, nil, fmt.Errorf("--key is required")
+	}
+	if strings.TrimSpace(opts.outDir) == "" {
+		return nil, nil, fmt.Errorf("--out is required")
+	}
+	if opts.minSupportedFrom != "" && !update.IsValidReleaseVersion(opts.minSupportedFrom) {
+		return nil, nil, fmt.Errorf("--min-supported-from %q must be valid v-prefixed semver", opts.minSupportedFrom)
+	}
+
+	repoRoot, err := filepath.Abs(opts.repoRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve repo root: %w", err)
+	}
+	outDir, err := filepath.Abs(opts.outDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve out dir: %w", err)
+	}
+
+	privKey, err := update.ParsePrivateKeyFile(opts.keyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	derivedPub := privKey.Public().(ed25519.PublicKey)
+
+	pubKeys, pubKeysCSV, err := combinePublicKeys(derivedPub, opts.extraPubKeysCSV)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	targets, err := parseTargets(opts.targetsCSV)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	commit := strings.TrimSpace(opts.commit)
+	if commit == "" {
+		commit, err = gitShortCommit(repoRoot)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	buildTime, err := resolveBuildTime(repoRoot, opts.buildTime)
+	if err != nil {
+		return nil, nil, err
+	}
+	buildTimeStr := buildTime.UTC().Format(time.RFC3339)
+
+	// 1. 构建并同步前端产物到 internal/webui/dist（除非显式跳过）
+	if !opts.skipWebBuild {
+		if err := buildAndSyncWebUI(repoRoot); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create output directory: %w", err)
+	}
+
+	stageDir, err := os.MkdirTemp("", "ohmynet-release-stage-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create temp staging dir: %w", err)
+	}
+
+	ldflags := fmt.Sprintf(
+		"-s -w -X %s.Version=%s -X %s.Commit=%s -X %s.BuildTime=%s -X %s.UpdatePublisher=%s -X %s.UpdatePublicKeys=%s",
+		"github.com/Derrors/ohmynet/internal/core/version", opts.version,
+		"github.com/Derrors/ohmynet/internal/core/version", commit,
+		"github.com/Derrors/ohmynet/internal/core/version", buildTimeStr,
+		"github.com/Derrors/ohmynet/internal/core/version", opts.publisher,
+		"github.com/Derrors/ohmynet/internal/core/version", pubKeysCSV,
+	)
+
+	return &releaseBuildContext{
+		opts:         opts,
+		repoRoot:     repoRoot,
+		outDir:       outDir,
+		stageDir:     stageDir,
+		privKey:      privKey,
+		pubKeys:      pubKeys,
+		pubKeysCSV:   pubKeysCSV,
+		ldflags:      ldflags,
+		buildTime:    buildTime,
+		buildTimeStr: buildTimeStr,
+	}, targets, nil
+}
+
+func buildMainReleaseTarget(rc *releaseBuildContext, target, goos, goarch string, thirdPartyLicenses *[]byte) ([]string, error) {
+	binPath := filepath.Join(rc.stageDir, "ohmynet-"+target)
+	if err := buildGoBinary(rc.repoRoot, "./cmd/ohmynet", binPath, goos, goarch, rc.ldflags); err != nil {
+		return nil, fmt.Errorf("build ohmynet for %s: %w", target, err)
+	}
+
+	// 基于真实编译后的二进制生成第三方许可证清单（仅需收集一次；各 Linux 架构 Go 模块一致）。
+	if len(*thirdPartyLicenses) == 0 {
+		licenses, err := GenerateThirdPartyLicenses(rc.repoRoot, binPath)
+		if err != nil {
+			return nil, fmt.Errorf("generate THIRD_PARTY_LICENSES: %w", err)
+		}
+		*thirdPartyLicenses = licenses
+	}
+
+	assetName := update.AssetFilename(rc.opts.version, target)
+	archivePath := filepath.Join(rc.outDir, assetName)
+	entries := []ArchiveEntry{
+		{Name: "ohmynet", SourcePath: binPath, Mode: 0o755},
+		{Name: "LICENSE", SourcePath: filepath.Join(rc.repoRoot, "LICENSE"), Mode: 0o644},
+		{Name: "NOTICE", SourcePath: filepath.Join(rc.repoRoot, "NOTICE"), Mode: 0o644},
+		{Name: "THIRD_PARTY_LICENSES", Content: *thirdPartyLicenses, Mode: 0o644},
+	}
+	size, err := WriteDeterministicTarGz(archivePath, entries, rc.buildTime)
+	if err != nil {
+		return nil, fmt.Errorf("package %s: %w", assetName, err)
+	}
+	if size > update.MaxArchiveSizeBytes {
+		return nil, fmt.Errorf("archive %s size %d exceeds limit %d", assetName, size, update.MaxArchiveSizeBytes)
+	}
+	shaHex, err := update.SHA256File(archivePath)
+	if err != nil {
+		return nil, fmt.Errorf("sha256 %s: %w", assetName, err)
+	}
+
+	manifest := update.Manifest{
+		Schema:           update.ManifestSchemaVersion,
+		Publisher:        rc.opts.publisher,
+		Version:          rc.opts.version,
+		Target:           target,
+		Asset:            assetName,
+		Size:             size,
+		SHA256:           shaHex,
+		CreatedAt:        rc.buildTimeStr,
+		TrafficDBSchema:  update.CurrentTrafficDBSchema,
+		PBMigration:      update.CurrentPBMigration,
+		MinSupportedFrom: rc.opts.minSupportedFrom,
+	}
+	rawManifest, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal manifest: %w", err)
+	}
+	rawManifest = append(rawManifest, '\n')
+
+	sig := update.SignManifestRaw(rc.privKey, rawManifest)
+	// 签发后立即用目标公钥自验，杜绝任何不一致
+	if _, err := update.VerifyManifestRaw(rawManifest, sig, rc.pubKeys, rc.opts.publisher, target, rc.opts.version); err != nil {
+		return nil, fmt.Errorf("self-verify manifest for %s: %w", target, err)
+	}
+
+	manName := update.ManifestFilename(target)
+	sigName := update.ManifestSigFilename(target)
+	if err := os.WriteFile(filepath.Join(rc.outDir, manName), rawManifest, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", manName, err)
+	}
+	if err := os.WriteFile(filepath.Join(rc.outDir, sigName), sig, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", sigName, err)
+	}
+	return []string{assetName, manName, sigName}, nil
+}
+
+func buildAgentReleaseTarget(rc *releaseBuildContext, target, goos, goarch string) ([]string, error) {
+	agentBin := filepath.Join(rc.stageDir, "ohmynet-agent-"+target)
+	if err := buildGoBinary(rc.repoRoot, "./cmd/ohmynet-agent", agentBin, goos, goarch, rc.ldflags); err != nil {
+		return nil, fmt.Errorf("build ohmynet-agent for %s: %w", target, err)
+	}
+	agentAsset := update.AgentAssetFilename(rc.opts.version, target)
+	agentArchive := filepath.Join(rc.outDir, agentAsset)
+	agentSize, err := WriteDeterministicTarGz(agentArchive, []ArchiveEntry{
+		{Name: "ohmynet-agent", SourcePath: agentBin, Mode: 0o755},
+		{Name: "LICENSE", SourcePath: filepath.Join(rc.repoRoot, "LICENSE"), Mode: 0o644},
+		{Name: "NOTICE", SourcePath: filepath.Join(rc.repoRoot, "NOTICE"), Mode: 0o644},
+	}, rc.buildTime)
+	if err != nil {
+		return nil, fmt.Errorf("package %s: %w", agentAsset, err)
+	}
+	agentSHA, err := update.SHA256File(agentArchive)
+	if err != nil {
+		return nil, fmt.Errorf("sha256 %s: %w", agentAsset, err)
+	}
+	agentManifest := update.Manifest{
+		Schema:    update.ManifestSchemaVersion,
+		Publisher: rc.opts.publisher,
+		Version:   rc.opts.version,
+		Target:    target,
+		Asset:     agentAsset,
+		Size:      agentSize,
+		SHA256:    agentSHA,
+		CreatedAt: rc.buildTimeStr,
+	}
+	rawAgentManifest, err := json.MarshalIndent(agentManifest, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal agent manifest: %w", err)
+	}
+	rawAgentManifest = append(rawAgentManifest, '\n')
+	agentSig := update.SignManifestRaw(rc.privKey, rawAgentManifest)
+	if _, err := update.VerifyAgentManifestRaw(rawAgentManifest, agentSig, rc.pubKeys, rc.opts.publisher, target, rc.opts.version); err != nil {
+		return nil, fmt.Errorf("self-verify agent manifest for %s: %w", target, err)
+	}
+	agentManName := update.AgentManifestFilename(target)
+	agentSigName := update.AgentManifestSigFilename(target)
+	if err := os.WriteFile(filepath.Join(rc.outDir, agentManName), rawAgentManifest, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", agentManName, err)
+	}
+	if err := os.WriteFile(filepath.Join(rc.outDir, agentSigName), agentSig, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", agentSigName, err)
+	}
+	return []string{agentAsset, agentManName, agentSigName}, nil
+}
+
+func writeInstallerAndChecksums(rc *releaseBuildContext, checksumTargets []string) error {
+	svcUnit, updSvcUnit, updTmrUnit, err := LoadSystemdUnits(rc.repoRoot)
 	if err != nil {
 		return err
 	}
 	installerSrc, err := RenderInstallerScript(InstallerTemplateConfig{
-		Publisher:      opts.publisher,
-		PublicKeys:     pubKeys,
+		Publisher:      rc.opts.publisher,
+		PublicKeys:     rc.pubKeys,
 		ServiceUnit:    svcUnit,
 		UpdateSvcUnit:  updSvcUnit,
 		UpdateTmrUnit:  updTmrUnit,
-		DefaultVersion: opts.version,
+		DefaultVersion: rc.opts.version,
 	})
 	if err != nil {
 		return fmt.Errorf("render install.sh: %w", err)
 	}
-	installerPath := filepath.Join(outDir, "install.sh")
+	installerPath := filepath.Join(rc.outDir, "install.sh")
 	if err := os.WriteFile(installerPath, []byte(installerSrc), 0o755); err != nil {
 		return fmt.Errorf("write install.sh: %w", err)
 	}
 	checksumTargets = append(checksumTargets, "install.sh")
 
-	// 4. 生成 SHA256SUMS
 	sort.Strings(checksumTargets)
 	var sums strings.Builder
 	for _, name := range checksumTargets {
-		h, err := update.SHA256File(filepath.Join(outDir, name))
+		h, err := update.SHA256File(filepath.Join(rc.outDir, name))
 		if err != nil {
 			return fmt.Errorf("checksum %s: %w", name, err)
 		}
 		fmt.Fprintf(&sums, "%s  %s\n", h, name)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "SHA256SUMS"), []byte(sums.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(rc.outDir, "SHA256SUMS"), []byte(sums.String()), 0o644); err != nil {
 		return fmt.Errorf("write SHA256SUMS: %w", err)
 	}
-
-	fmt.Printf("Built signed release %s (%s) in %s\n", opts.version, strings.Join(targets, ", "), outDir)
-	fmt.Printf("Pinned public key(s): %s\n", pubKeysCSV)
 	return nil
 }
 
