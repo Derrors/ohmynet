@@ -169,129 +169,20 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 	cleanID := strings.TrimSpace(id)
 	recMu := s.recordLockForCert(cleanID)
 	recMu.Lock()
-
-	rec, err := s.findCertRecord(cleanID)
-	if err != nil {
-		recMu.Unlock()
-		return nil, err
-	}
-	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
-		recMu.Unlock()
-		return nil, fmt.Errorf("%w: certificate is owned by %q and is read-only", ErrConflict, owner)
-	}
-
-	prevDomains := decodeDomains(rec.GetString("domains"))
-	prevAccount := rec.GetString("account")
-	prevKeyType := rec.GetString("key_type")
-	prevDeploy := rec.GetBool("deploy_ingress")
-
-	domainsChanged := false
-	reissueConfigChanged := false
-	if len(in.Domains) > 0 {
-		domains, err := NormalizeDomains(in.Domains)
-		if err != nil {
-			recMu.Unlock()
-			return nil, err
-		}
-		if !slices.Equal(prevDomains, domains) {
-			domainsChanged = true
-		}
-		b, _ := json.Marshal(domains)
-		rec.Set("domains", string(b))
-	}
-	if strings.TrimSpace(in.AccountID) != "" {
-		accID := strings.TrimSpace(in.AccountID)
-		if _, err := s.findAccountRecord(accID); err != nil {
-			recMu.Unlock()
-			return nil, fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, err)
-		}
-		if accID != prevAccount {
-			reissueConfigChanged = true
-		}
-		rec.Set("account", accID)
-	}
-	if strings.TrimSpace(in.DNSProviderID) != "" {
-		if _, err := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); err != nil {
-			recMu.Unlock()
-			return nil, err
-		}
-		rec.Set("dns_provider", strings.TrimSpace(in.DNSProviderID))
-	}
-	if strings.TrimSpace(in.KeyType) != "" {
-		kt, _, err := NormalizeKeyType(in.KeyType)
-		if err != nil {
-			recMu.Unlock()
-			return nil, err
-		}
-		if kt != prevKeyType {
-			reissueConfigChanged = true
-		}
-		rec.Set("key_type", kt)
-	}
-	if in.DeployIngress != nil {
-		rec.Set("deploy_ingress", *in.DeployIngress)
-	}
-	exportDirChanged := false
-	newExportDir := strings.TrimSpace(rec.GetString("export_dir"))
-	if in.ExportDir != nil {
-		exportDir, err := s.validateExportDirInput(*in.ExportDir)
-		if err != nil {
-			recMu.Unlock()
-			return nil, err
-		}
-		newExportDir = exportDir
-		exportDirChanged = true
-		rec.Set("export_dir", exportDir)
-	}
-
-	if domainsChanged {
-		rec.Set("status", StatusPending)
-		rec.Set("last_error", "")
-		rec.Set("fail_count", 0)
-		rec.Set("next_attempt_at", "")
-	}
-
-	provInfo, err := s.loadDNSProviderInfoMap(ctx)
-	if err != nil {
-		recMu.Unlock()
-		return nil, err
-	}
-	ingressHostnames, err := s.loadIngressHostnames(ctx)
-	if err != nil {
-		recMu.Unlock()
-		return nil, err
-	}
-
-	if exportDirChanged && newExportDir != "" {
-		s.exportDirConfigMu.Lock()
-		if dupErr := s.checkExportDirUniqueLocked(newExportDir, rec.Id); dupErr != nil {
-			s.exportDirConfigMu.Unlock()
-			recMu.Unlock()
-			return nil, dupErr
-		}
-		err = s.app.Save(rec)
-		s.exportDirConfigMu.Unlock()
-	} else {
-		err = s.app.Save(rec)
-	}
-	if err != nil {
-		recMu.Unlock()
-		return nil, fmt.Errorf("update certificate: %w", err)
-	}
-	newDeploy := rec.GetBool("deploy_ingress")
-	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
-	if domainsChanged || reissueConfigChanged {
-		dto.EffectiveOnNextIssue = true
-	}
+	res, err := s.updateCertificateLocked(ctx, cleanID, in)
 	recMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 
+	dto := res.dto
 	var reloadErr error
-	if prevDeploy != newDeploy {
+	if res.prevDeploy != res.newDeploy {
 		if err := s.notifyCertUpdated(ctx); err != nil {
 			reloadErr = err
 			s.logger.Warn("reload ingress certificates after certificate update failed",
 				"cert_id", dto.ID,
-				"deploy_ingress", newDeploy,
+				"deploy_ingress", res.newDeploy,
 				"error", err,
 			)
 			dto.Warnings = append(dto.Warnings, WarningItem{
@@ -305,8 +196,8 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		"domains":                 dto.Domains,
 		"deploy_ingress":          dto.DeployIngress,
 		"export_dir":              dto.ExportDir,
-		"domains_changed":         domainsChanged,
-		"reissue_config_changed":  reissueConfigChanged,
+		"domains_changed":         res.domainsChanged,
+		"reissue_config_changed":  res.reissueConfigChanged,
 		"effective_on_next_issue": dto.EffectiveOnNextIssue,
 		"status":                  dto.Status,
 	}
@@ -323,6 +214,141 @@ func (s *Service) UpdateCertificate(ctx context.Context, actor, ip, id string, i
 		IP:     ip,
 	})
 	return &dto, nil
+}
+
+type certificateUpdateResult struct {
+	dto                  CertificateDTO
+	prevDeploy           bool
+	newDeploy            bool
+	domainsChanged       bool
+	reissueConfigChanged bool
+}
+
+func (s *Service) updateCertificateLocked(ctx context.Context, cleanID string, in CertificateInput) (*certificateUpdateResult, error) {
+	rec, err := s.findCertRecord(cleanID)
+	if err != nil {
+		return nil, err
+	}
+	if owner := strings.TrimSpace(rec.GetString("owned_by")); owner != "" {
+		return nil, fmt.Errorf("%w: certificate is owned by %q and is read-only", ErrConflict, owner)
+	}
+
+	prevDeploy := rec.GetBool("deploy_ingress")
+	domainsChanged, reissueConfigChanged, exportDirChanged, newExportDir, err := s.applyCertificateUpdateFields(ctx, rec, in)
+	if err != nil {
+		return nil, err
+	}
+
+	provInfo, err := s.loadDNSProviderInfoMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ingressHostnames, err := s.loadIngressHostnames(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.saveCertificateRecordLocked(rec, exportDirChanged, newExportDir); err != nil {
+		return nil, err
+	}
+	dto := s.recordToCertificateDTO(rec, s.loadAccountCAMap(), provInfo, ingressHostnames)
+	if domainsChanged || reissueConfigChanged {
+		dto.EffectiveOnNextIssue = true
+	}
+	return &certificateUpdateResult{
+		dto:                  dto,
+		prevDeploy:           prevDeploy,
+		newDeploy:            rec.GetBool("deploy_ingress"),
+		domainsChanged:       domainsChanged,
+		reissueConfigChanged: reissueConfigChanged,
+	}, nil
+}
+
+func (s *Service) applyCertificateUpdateFields(
+	ctx context.Context,
+	rec *core.Record,
+	in CertificateInput,
+) (domainsChanged, reissueConfigChanged, exportDirChanged bool, newExportDir string, err error) {
+	prevDomains := decodeDomains(rec.GetString("domains"))
+	prevAccount := rec.GetString("account")
+	prevKeyType := rec.GetString("key_type")
+
+	if len(in.Domains) > 0 {
+		domains, dErr := NormalizeDomains(in.Domains)
+		if dErr != nil {
+			return false, false, false, "", dErr
+		}
+		if !slices.Equal(prevDomains, domains) {
+			domainsChanged = true
+		}
+		b, _ := json.Marshal(domains)
+		rec.Set("domains", string(b))
+	}
+	if strings.TrimSpace(in.AccountID) != "" {
+		accID := strings.TrimSpace(in.AccountID)
+		if _, aErr := s.findAccountRecord(accID); aErr != nil {
+			return false, false, false, "", fmt.Errorf("%w: invalid account: %v", ErrInvalidInput, aErr)
+		}
+		if accID != prevAccount {
+			reissueConfigChanged = true
+		}
+		rec.Set("account", accID)
+	}
+	if strings.TrimSpace(in.DNSProviderID) != "" {
+		if _, pErr := s.findAndCheckDNSProvider(ctx, in.DNSProviderID); pErr != nil {
+			return false, false, false, "", pErr
+		}
+		rec.Set("dns_provider", strings.TrimSpace(in.DNSProviderID))
+	}
+	if strings.TrimSpace(in.KeyType) != "" {
+		kt, _, kErr := NormalizeKeyType(in.KeyType)
+		if kErr != nil {
+			return false, false, false, "", kErr
+		}
+		if kt != prevKeyType {
+			reissueConfigChanged = true
+		}
+		rec.Set("key_type", kt)
+	}
+	if in.DeployIngress != nil {
+		rec.Set("deploy_ingress", *in.DeployIngress)
+	}
+	newExportDir = strings.TrimSpace(rec.GetString("export_dir"))
+	if in.ExportDir != nil {
+		exportDir, eErr := s.validateExportDirInput(*in.ExportDir)
+		if eErr != nil {
+			return false, false, false, "", eErr
+		}
+		newExportDir = exportDir
+		exportDirChanged = true
+		rec.Set("export_dir", exportDir)
+	}
+	if domainsChanged {
+		rec.Set("status", StatusPending)
+		rec.Set("last_error", "")
+		rec.Set("fail_count", 0)
+		rec.Set("next_attempt_at", "")
+	}
+	return domainsChanged, reissueConfigChanged, exportDirChanged, newExportDir, nil
+}
+
+func (s *Service) saveCertificateRecordLocked(rec *core.Record, exportDirChanged bool, newExportDir string) error {
+	var err error
+	if exportDirChanged && newExportDir != "" {
+		s.exportDirConfigMu.Lock()
+		if dupErr := s.checkExportDirUniqueLocked(newExportDir, rec.Id); dupErr != nil {
+			s.exportDirConfigMu.Unlock()
+			return dupErr
+		}
+		err = s.app.Save(rec)
+		s.exportDirConfigMu.Unlock()
+	} else {
+		err = s.app.Save(rec)
+	}
+	if err != nil {
+		return fmt.Errorf("update certificate: %w", err)
+	}
+	return nil
 }
 
 // DeleteCertificate 删除证书及其私钥，并通知 ingress 卸载该证书；返回原匹配该证书的 ingress 路由列表与附加告警（持记录锁）。

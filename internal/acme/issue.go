@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/audit"
@@ -53,6 +54,26 @@ type IssueRequest struct {
 	TXTProvider   provider.TXTProvider
 }
 
+type certIssueAttempt struct {
+	accountID    string
+	accountKeyID string
+	dirURL       string
+	email        string
+	regURI       string
+	caBundle     string
+	dnsProvInfo  *DNSProviderInfo
+	domains      []string
+	normKeyType  string
+	legoKeyType  certcrypto.KeyType
+}
+
+type persistedCertOutcome struct {
+	certID                   string
+	deployIngress            bool
+	exportDir                string
+	configChangedDuringIssue bool
+}
+
 func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr error) {
 	issueMu := s.issueLockForCert(certID)
 	if !issueMu.TryLock() {
@@ -78,76 +99,20 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 	today := now.Format("2006-01-02")
 
 	// Phase 1（持记录锁）：重读最新记录，校验调度资格与当日次数上限，仅更新尝试计数与状态
-	recMu.Lock()
-	rec, err := s.findCertRecord(certID)
+	attempt, err := s.prepareCertIssueAttempt(ctx, recMu, certID, now, today)
 	if err != nil {
-		recMu.Unlock()
 		return err
 	}
-	if isSchedulerOrigin(ctx) {
-		due, _ := s.evaluateRenewalEligibility(rec, now, today)
-		if !due {
-			recMu.Unlock()
-			reconcile.SetStepDetail(ctx, "skipped_reason", "no_longer_due")
-			return reconcile.ErrStepSkipped
-		}
-	}
-	accountID := rec.GetString("account")
-	acc, err := s.findAccountRecord(accountID)
-	if err != nil {
-		recMu.Unlock()
-		return err
-	}
-	dnsProvInfo, err := s.findAndCheckDNSProvider(ctx, rec.GetString("dns_provider"))
-	if err != nil {
-		recMu.Unlock()
-		return err
-	}
-
-	attempts := rec.GetInt("daily_attempts")
-	if rec.GetString("daily_attempts_date") != today {
-		attempts = 0
-	}
-	if attempts >= MaxDailyAttempts {
-		recMu.Unlock()
-		return fmt.Errorf("%w: certificate %s already attempted %d times on %s", ErrDailyLimitReached, certID, attempts, today)
-	}
-
-	domains := decodeDomains(rec.GetString("domains"))
-	normKeyType, legoKeyType, err := NormalizeKeyType(rec.GetString("key_type"))
-	if err != nil {
-		recMu.Unlock()
-		s.recordIssueFailureByID(certID, now, err)
-		return err
-	}
-
-	accountKeyID := acc.GetString("key")
-	dirURL := acc.GetString("directory_url")
-	email := acc.GetString("email")
-	regURI := acc.GetString("registration_uri")
-	caBundle := acc.GetString("ca_bundle")
-
-	// 记录当日尝试次数
-	rec.Set("daily_attempts", attempts+1)
-	rec.Set("daily_attempts_date", today)
-	if !hasCurrentlyValidCert(rec, now) {
-		rec.Set("status", StatusRenewing)
-	}
-	if err := s.app.Save(rec); err != nil {
-		recMu.Unlock()
-		return fmt.Errorf("update certificate attempt state: %w", err)
-	}
-	recMu.Unlock()
 
 	// Phase 2（不持记录锁，允许签发期间并发编辑/删除证书而不死锁）：解密凭据并向 CA 签发
 	acmeCtx := secret.WithCaller(ctx, ModuleName)
-	accountKeyPEM, err := s.secrets.Resolve(acmeCtx, accountKeyID)
+	accountKeyPEM, err := s.secrets.Resolve(acmeCtx, attempt.accountKeyID)
 	if err != nil {
 		s.recordIssueFailureByID(certID, now, fmt.Errorf("resolve ACME account key: %w", err))
 		return err
 	}
 
-	txtProv, err := s.buildTXTProvider(acmeCtx, dnsProvInfo)
+	txtProv, err := s.buildTXTProvider(acmeCtx, attempt.dnsProvInfo)
 	if err != nil {
 		s.recordIssueFailureByID(certID, now, err)
 		return err
@@ -162,15 +127,15 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 
 	req := IssueRequest{
 		CertID:        certID,
-		Domains:       domains,
-		KeyType:       legoKeyType,
-		DirectoryURL:  dirURL,
-		Email:         email,
-		RegURI:        regURI,
+		Domains:       attempt.domains,
+		KeyType:       attempt.legoKeyType,
+		DirectoryURL:  attempt.dirURL,
+		Email:         attempt.email,
+		RegURI:        attempt.regURI,
 		AccountKeyPEM: accountKeyPEM,
-		CABundle:      caBundle,
-		ProviderID:    dnsProvInfo.ID,
-		ProviderType:  dnsProvInfo.Type,
+		CABundle:      attempt.caBundle,
+		ProviderID:    attempt.dnsProvInfo.ID,
+		ProviderType:  attempt.dnsProvInfo.Type,
 		TXTProvider:   txtProv,
 	}
 
@@ -195,18 +160,114 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 		return err
 	}
 
-	// Phase 3（持记录锁重读最新记录）：防止覆盖签发期间对 export_dir/deploy_ingress 的修改，并在证书已被删除时避免写入孤儿私钥。
+	// Phase 3（持记录锁重读最新记录）：保存新证书与私钥，避免覆盖并发编辑或写入孤儿私钥。
+	outcome, err := s.persistIssuedCertificate(ctx, recMu, certID, attempt, res, notBefore, notAfter, now)
+	if err != nil {
+		return err
+	}
+
+	// Phase 4：热更新 ingress 证书表、按需文件导出并记录 reconcile 步骤详情。
+	s.deployAndExportIssuedCertificate(ctx, outcome, attempt, res, notBefore, notAfter)
+	return nil
+}
+
+func (s *Service) prepareCertIssueAttempt(
+	ctx context.Context,
+	recMu *sync.Mutex,
+	certID string,
+	now time.Time,
+	today string,
+) (*certIssueAttempt, error) {
+	recMu.Lock()
+	rec, err := s.findCertRecord(certID)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	if isSchedulerOrigin(ctx) {
+		due, _ := s.evaluateRenewalEligibility(rec, now, today)
+		if !due {
+			recMu.Unlock()
+			reconcile.SetStepDetail(ctx, "skipped_reason", "no_longer_due")
+			return nil, reconcile.ErrStepSkipped
+		}
+	}
+	accountID := rec.GetString("account")
+	acc, err := s.findAccountRecord(accountID)
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+	dnsProvInfo, err := s.findAndCheckDNSProvider(ctx, rec.GetString("dns_provider"))
+	if err != nil {
+		recMu.Unlock()
+		return nil, err
+	}
+
+	attempts := rec.GetInt("daily_attempts")
+	if rec.GetString("daily_attempts_date") != today {
+		attempts = 0
+	}
+	if attempts >= MaxDailyAttempts {
+		recMu.Unlock()
+		return nil, fmt.Errorf("%w: certificate %s already attempted %d times on %s", ErrDailyLimitReached, certID, attempts, today)
+	}
+
+	domains := decodeDomains(rec.GetString("domains"))
+	normKeyType, legoKeyType, err := NormalizeKeyType(rec.GetString("key_type"))
+	if err != nil {
+		recMu.Unlock()
+		s.recordIssueFailureByID(certID, now, err)
+		return nil, err
+	}
+
+	attempt := &certIssueAttempt{
+		accountID:    accountID,
+		accountKeyID: acc.GetString("key"),
+		dirURL:       acc.GetString("directory_url"),
+		email:        acc.GetString("email"),
+		regURI:       acc.GetString("registration_uri"),
+		caBundle:     acc.GetString("ca_bundle"),
+		dnsProvInfo:  dnsProvInfo,
+		domains:      domains,
+		normKeyType:  normKeyType,
+		legoKeyType:  legoKeyType,
+	}
+
+	// 记录当日尝试次数
+	rec.Set("daily_attempts", attempts+1)
+	rec.Set("daily_attempts_date", today)
+	if !hasCurrentlyValidCert(rec, now) {
+		rec.Set("status", StatusRenewing)
+	}
+	if err := s.app.Save(rec); err != nil {
+		recMu.Unlock()
+		return nil, fmt.Errorf("update certificate attempt state: %w", err)
+	}
+	recMu.Unlock()
+	return attempt, nil
+}
+
+func (s *Service) persistIssuedCertificate(
+	ctx context.Context,
+	recMu *sync.Mutex,
+	certID string,
+	attempt *certIssueAttempt,
+	res *IssueResult,
+	notBefore, notAfter, now time.Time,
+) (*persistedCertOutcome, error) {
+	// 持记录锁重读最新记录：防止覆盖签发期间对 export_dir/deploy_ingress 的修改，并在证书已被删除时避免写入孤儿私钥。
 	// 比较 domains、key_type、account 三个字段，签发期间任一字段被改过时不把状态写成 valid，而是保持 pending。
 	recMu.Lock()
 	freshRec, err := s.findCertRecord(certID)
 	if err != nil {
 		recMu.Unlock()
-		return err
+		return nil, err
 	}
 	freshKeyType, _, _ := NormalizeKeyType(freshRec.GetString("key_type"))
-	configChangedDuringIssue := !slices.Equal(decodeDomains(freshRec.GetString("domains")), domains) ||
-		freshRec.GetString("account") != accountID ||
-		freshKeyType != normKeyType
+	configChangedDuringIssue := !slices.Equal(decodeDomains(freshRec.GetString("domains")), attempt.domains) ||
+		freshRec.GetString("account") != attempt.accountID ||
+		freshKeyType != attempt.normKeyType
 
 	oldKeyID := freshRec.GetString("key")
 	newKeyName := fmt.Sprintf("acme-tls-key-%s-%s", freshRec.Id, core.GenerateDefaultRandomId())
@@ -214,12 +275,12 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 		Name:        newKeyName,
 		Kind:        secret.KindTLSKey,
 		Value:       string(res.KeyPEM),
-		Description: fmt.Sprintf("TLS private key for certificate %s (%s)", freshRec.Id, domains[0]),
+		Description: fmt.Sprintf("TLS private key for certificate %s (%s)", freshRec.Id, attempt.domains[0]),
 	})
 	if err != nil {
 		recMu.Unlock()
 		s.recordIssueFailureByID(certID, now, fmt.Errorf("store TLS private key: %w", err))
-		return err
+		return nil, err
 	}
 
 	if configChangedDuringIssue {
@@ -239,22 +300,35 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 		_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", newKeyMeta.ID)
 		recMu.Unlock()
 		s.recordIssueFailureByID(certID, now, fmt.Errorf("persist issued certificate: %w", err))
-		return fmt.Errorf("persist issued certificate: %w", err)
+		return nil, fmt.Errorf("persist issued certificate: %w", err)
 	}
-	deployIngress := freshRec.GetBool("deploy_ingress")
-	exportDir := strings.TrimSpace(freshRec.GetString("export_dir"))
+	outcome := &persistedCertOutcome{
+		certID:                   freshRec.Id,
+		deployIngress:            freshRec.GetBool("deploy_ingress"),
+		exportDir:                strings.TrimSpace(freshRec.GetString("export_dir")),
+		configChangedDuringIssue: configChangedDuringIssue,
+	}
 	recMu.Unlock()
 
 	// 写库成功后清理旧私钥（freshRec 已指向 newKeyMeta.ID，不会触发密钥引用拦截）
 	if oldKeyID != "" && oldKeyID != newKeyMeta.ID {
 		_ = s.secrets.Delete(ctx, audit.SystemActor(ModuleName), "", oldKeyID)
 	}
+	return outcome, nil
+}
 
-	// 2. 热更新 ingress 内存证书表
-	if deployIngress {
+func (s *Service) deployAndExportIssuedCertificate(
+	ctx context.Context,
+	outcome *persistedCertOutcome,
+	attempt *certIssueAttempt,
+	res *IssueResult,
+	notBefore, notAfter time.Time,
+) {
+	// 热更新 ingress 内存证书表
+	if outcome.deployIngress {
 		if hookErr := s.notifyCertUpdated(ctx); hookErr != nil {
 			s.logger.Warn("reload ingress certificates after issuance failed",
-				"cert_id", freshRec.Id,
+				"cert_id", outcome.certID,
 				"error", hookErr,
 			)
 			reconcile.AddStepWarningCode(ctx, WarnIngressReloadFailed, map[string]any{
@@ -263,19 +337,19 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 		}
 	}
 
-	// 3. 文件导出（如配置了 export_dir，使用最新记录里的 export_dir）
+	// 文件导出（如配置了 export_dir，使用最新记录里的 export_dir）
 	exportedPath := ""
-	if exportDir != "" {
+	if outcome.exportDir != "" {
 		if s.exportRoot == "" {
 			reconcile.AddStepWarningCode(ctx, WarnExportRootNotSet, map[string]any{
-				"export_dir": exportDir,
+				"export_dir": outcome.exportDir,
 				"env_var":    EnvCertExportRoot,
 			})
 		} else {
-			outDir, expErr := s.exportCertificateChecked(freshRec.Id, exportDir, res.CertPEM, res.KeyPEM)
+			outDir, expErr := s.exportCertificateChecked(outcome.certID, outcome.exportDir, res.CertPEM, res.KeyPEM)
 			if expErr != nil {
 				reconcile.AddStepWarningCode(ctx, WarnExportFailed, map[string]any{
-					"export_dir": exportDir,
+					"export_dir": outcome.exportDir,
 					"error":      expErr.Error(),
 				})
 			} else {
@@ -284,17 +358,16 @@ func (s *Service) issueCertByID(ctx context.Context, certID string) (issueErr er
 		}
 	}
 
-	reconcile.SetStepDetail(ctx, "certificate_id", freshRec.Id)
-	reconcile.SetStepDetail(ctx, "domains", domains)
+	reconcile.SetStepDetail(ctx, "certificate_id", outcome.certID)
+	reconcile.SetStepDetail(ctx, "domains", attempt.domains)
 	reconcile.SetStepDetail(ctx, "not_before", notBefore.Format(time.RFC3339))
 	reconcile.SetStepDetail(ctx, "not_after", notAfter.Format(time.RFC3339))
-	if configChangedDuringIssue {
+	if outcome.configChangedDuringIssue {
 		reconcile.SetStepDetail(ctx, "config_changed_during_issue", true)
 	}
 	if exportedPath != "" {
 		reconcile.SetStepDetail(ctx, "exported_dir", exportedPath)
 	}
-	return nil
 }
 
 func (s *Service) issueWithLego(ctx context.Context, req IssueRequest) (*IssueResult, error) {

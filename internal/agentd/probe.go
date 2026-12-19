@@ -328,179 +328,223 @@ func (p *Prober) probeOne(ctx context.Context, target agentproto.ProbeTarget, ow
 
 	switch mode {
 	case agentproto.ProbeModeFRPSPort:
-		if res.IP != "" {
-			res.Status = agentproto.ProbeStatusRejected
-			res.Error = "frps_port mode must not specify target ip"
-			return res
-		}
-		if p.frps == nil {
-			res.Status = agentproto.ProbeStatusRejected
-			res.Error = "embedded frps is unavailable"
-			return res
-		}
-		allowed := p.frps.AllowedFRPSPorts()
-		found := false
-		for _, ap := range allowed {
-			if ap == target.Port {
-				found = true
-				break
-			}
-		}
-		if !found {
-			res.Status = agentproto.ProbeStatusRejected
-			res.Error = "port is not currently listened on by embedded frps"
-			return res
-		}
-		// --frps-bind-addr 为具体地址时直接拨实际监听地址；仅未指定地址（0.0.0.0 / ::）回退到回环。
-		dialHost := "127.0.0.1"
-		dialNet := "tcp4"
-		if bindIP, err := netip.ParseAddr(strings.Trim(p.frps.BindAddr(), "[]")); err == nil {
-			cleanBind := bindIP.Unmap().WithZone("")
-			if cleanBind.Is6() {
-				dialNet = "tcp6"
-				if cleanBind.IsUnspecified() {
-					dialHost = "::1"
-				} else {
-					dialHost = cleanBind.String()
-				}
-			} else if !cleanBind.IsUnspecified() {
-				dialHost = cleanBind.String()
-			}
-		}
-		dialAddr := net.JoinHostPort(dialHost, strconv.Itoa(target.Port))
-		conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
-		if err != nil {
-			if isParentAborted() {
-				res.Status = agentproto.ProbeStatusSkipped
-				res.Error = "probe skipped: request deadline exceeded"
-				return res
-			}
-			res.Status = classifyDialError(err, dialNet == "tcp6", true)
-			res.Error = err.Error()
-			return res
-		}
-		_ = conn.Close()
-		res.Status = agentproto.ProbeStatusOpen
-		return res
-
+		return p.probeFRPSPort(targetCtx, target, timeout, isParentAborted, res)
 	case agentproto.ProbeModeTCP, agentproto.ProbeModeTLS, agentproto.ProbeModeNonce:
-		ip, err := p.ValidateTargetIP(target.IP, ownIPs)
-		if err != nil {
-			res.Status = agentproto.ProbeStatusRejected
-			res.Error = err.Error()
-			return res
-		}
-		res.IP = ip.String()
-		isV6 := ip.Is6()
-		if !ip.IsLoopback() && !p.hasFamilyFn(isV6) {
-			res.Status = agentproto.ProbeStatusNoRouteFamily
-			res.Error = "agent has no outbound route for target address family"
-			return res
-		}
-
-		dialNet := "tcp4"
-		if isV6 {
-			dialNet = "tcp6"
-		}
-		dialAddr := net.JoinHostPort(ip.String(), strconv.Itoa(target.Port))
-		conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
-		if err != nil {
-			if isParentAborted() {
-				res.Status = agentproto.ProbeStatusSkipped
-				res.Error = "probe skipped: request deadline exceeded"
-				return res
-			}
-			hasFam := ip.IsLoopback() || p.hasFamilyFn(isV6)
-			res.Status = classifyDialError(err, isV6, hasFam)
-			res.Error = err.Error()
-			return res
-		}
-		defer func() { _ = conn.Close() }()
-
-		switch mode {
-		case agentproto.ProbeModeTCP:
-			res.Status = agentproto.ProbeStatusOpen
-			return res
-
-		case agentproto.ProbeModeTLS:
-			tlsConn := tls.Client(conn, &tls.Config{
-				ServerName:         strings.TrimSpace(target.SNI),
-				InsecureSkipVerify: true, //nolint:gosec // probe inspects peer cert fingerprint explicitly
-				MinVersion:         tls.VersionTLS12,
-			})
-			if err := tlsConn.HandshakeContext(targetCtx); err != nil {
-				if isParentAborted() {
-					res.Status = agentproto.ProbeStatusSkipped
-					res.Error = "probe skipped: request deadline exceeded"
-					return res
-				}
-				res.Status = classifyDialError(err, isV6, true)
-				res.Error = fmt.Sprintf("tls handshake failed: %v", err)
-				return res
-			}
-			cs := tlsConn.ConnectionState()
-			if len(cs.PeerCertificates) > 0 {
-				res.CertSHA256 = agentproto.CertSHA256(cs.PeerCertificates[0])
-			}
-			res.TLSVersion = tls.VersionName(cs.Version)
-			neg := tls.CipherSuiteName(cs.CipherSuite)
-			if cs.NegotiatedProtocol != "" {
-				neg = cs.NegotiatedProtocol + "/" + neg
-			}
-			res.TLSNegotiated = neg
-			res.Status = agentproto.ProbeStatusOpen
-			return res
-
-		case agentproto.ProbeModeNonce:
-			// 只读不写（不发送任何应用层字节）；同时感知父 context 截止时间。
-			readDL := targetDeadline
-			if parentCutShort {
-				readDL = parentDL
-			}
-			_ = conn.SetReadDeadline(readDL)
-			stopWatch := context.AfterFunc(targetCtx, func() {
-				_ = conn.SetReadDeadline(time.Now())
-			})
-			limited := io.LimitReader(conn, 128)
-			reader := bufio.NewReader(limited)
-			line, readErr := reader.ReadString('\n')
-			stopWatch()
-			if readErr != nil && !errors.Is(readErr, io.EOF) && len(line) == 0 {
-				if isParentAborted() {
-					res.Status = agentproto.ProbeStatusSkipped
-					res.Error = "probe skipped: request deadline exceeded"
-					return res
-				}
-				res.Status = classifyDialError(readErr, isV6, true)
-				res.Error = fmt.Sprintf("read nonce failed: %v", readErr)
-				return res
-			}
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, agentproto.NonceLinePrefix) {
-				val := strings.TrimSpace(strings.TrimPrefix(line, agentproto.NonceLinePrefix))
-				if val != "" {
-					matched := true
-					res.Nonce = val
-					res.NonceMatched = &matched
-				} else {
-					matched := false
-					res.NonceMatched = &matched
-				}
-			} else {
-				// 非协议前缀的任意 banner 绝不回传，仅标记 open + nonce_matched=false。
-				matched := false
-				res.Nonce = ""
-				res.NonceMatched = &matched
-			}
-			res.Status = agentproto.ProbeStatusOpen
-			return res
-		}
-
+		return p.probeRemoteTarget(targetCtx, target, ownIPs, mode, timeout, targetDeadline, parentDL, parentCutShort, isParentAborted, res)
 	default:
 		res.Status = agentproto.ProbeStatusRejected
 		res.Error = "unsupported probe mode"
 		return res
 	}
+}
+
+func (p *Prober) probeFRPSPort(
+	targetCtx context.Context,
+	target agentproto.ProbeTarget,
+	timeout time.Duration,
+	isParentAborted func() bool,
+	res agentproto.ProbeResult,
+) agentproto.ProbeResult {
+	if res.IP != "" {
+		res.Status = agentproto.ProbeStatusRejected
+		res.Error = "frps_port mode must not specify target ip"
+		return res
+	}
+	if p.frps == nil {
+		res.Status = agentproto.ProbeStatusRejected
+		res.Error = "embedded frps is unavailable"
+		return res
+	}
+	allowed := p.frps.AllowedFRPSPorts()
+	found := false
+	for _, ap := range allowed {
+		if ap == target.Port {
+			found = true
+			break
+		}
+	}
+	if !found {
+		res.Status = agentproto.ProbeStatusRejected
+		res.Error = "port is not currently listened on by embedded frps"
+		return res
+	}
+	// --frps-bind-addr 为具体地址时直接拨实际监听地址；仅未指定地址（0.0.0.0 / ::）回退到回环。
+	dialHost := "127.0.0.1"
+	dialNet := "tcp4"
+	if bindIP, err := netip.ParseAddr(strings.Trim(p.frps.BindAddr(), "[]")); err == nil {
+		cleanBind := bindIP.Unmap().WithZone("")
+		if cleanBind.Is6() {
+			dialNet = "tcp6"
+			if cleanBind.IsUnspecified() {
+				dialHost = "::1"
+			} else {
+				dialHost = cleanBind.String()
+			}
+		} else if !cleanBind.IsUnspecified() {
+			dialHost = cleanBind.String()
+		}
+	}
+	dialAddr := net.JoinHostPort(dialHost, strconv.Itoa(target.Port))
+	conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
+	if err != nil {
+		if isParentAborted() {
+			res.Status = agentproto.ProbeStatusSkipped
+			res.Error = "probe skipped: request deadline exceeded"
+			return res
+		}
+		res.Status = classifyDialError(err, dialNet == "tcp6", true)
+		res.Error = err.Error()
+		return res
+	}
+	_ = conn.Close()
+	res.Status = agentproto.ProbeStatusOpen
+	return res
+}
+
+func (p *Prober) probeRemoteTarget(
+	targetCtx context.Context,
+	target agentproto.ProbeTarget,
+	ownIPs []netip.Addr,
+	mode string,
+	timeout time.Duration,
+	targetDeadline, parentDL time.Time,
+	parentCutShort bool,
+	isParentAborted func() bool,
+	res agentproto.ProbeResult,
+) agentproto.ProbeResult {
+	ip, err := p.ValidateTargetIP(target.IP, ownIPs)
+	if err != nil {
+		res.Status = agentproto.ProbeStatusRejected
+		res.Error = err.Error()
+		return res
+	}
+	res.IP = ip.String()
+	isV6 := ip.Is6()
+	if !ip.IsLoopback() && !p.hasFamilyFn(isV6) {
+		res.Status = agentproto.ProbeStatusNoRouteFamily
+		res.Error = "agent has no outbound route for target address family"
+		return res
+	}
+
+	dialNet := "tcp4"
+	if isV6 {
+		dialNet = "tcp6"
+	}
+	dialAddr := net.JoinHostPort(ip.String(), strconv.Itoa(target.Port))
+	conn, err := p.dial(targetCtx, timeout, dialNet, dialAddr)
+	if err != nil {
+		if isParentAborted() {
+			res.Status = agentproto.ProbeStatusSkipped
+			res.Error = "probe skipped: request deadline exceeded"
+			return res
+		}
+		hasFam := ip.IsLoopback() || p.hasFamilyFn(isV6)
+		res.Status = classifyDialError(err, isV6, hasFam)
+		res.Error = err.Error()
+		return res
+	}
+	defer func() { _ = conn.Close() }()
+
+	switch mode {
+	case agentproto.ProbeModeTCP:
+		res.Status = agentproto.ProbeStatusOpen
+		return res
+	case agentproto.ProbeModeTLS:
+		return probeTLSConn(targetCtx, conn, target.SNI, isV6, isParentAborted, res)
+	case agentproto.ProbeModeNonce:
+		return probeNonceConn(targetCtx, conn, isV6, targetDeadline, parentDL, parentCutShort, isParentAborted, res)
+	default:
+		return res
+	}
+}
+
+func probeTLSConn(
+	targetCtx context.Context,
+	conn net.Conn,
+	sni string,
+	isV6 bool,
+	isParentAborted func() bool,
+	res agentproto.ProbeResult,
+) agentproto.ProbeResult {
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         strings.TrimSpace(sni),
+		InsecureSkipVerify: true, //nolint:gosec // probe inspects peer cert fingerprint explicitly
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(targetCtx); err != nil {
+		if isParentAborted() {
+			res.Status = agentproto.ProbeStatusSkipped
+			res.Error = "probe skipped: request deadline exceeded"
+			return res
+		}
+		res.Status = classifyDialError(err, isV6, true)
+		res.Error = fmt.Sprintf("tls handshake failed: %v", err)
+		return res
+	}
+	cs := tlsConn.ConnectionState()
+	if len(cs.PeerCertificates) > 0 {
+		res.CertSHA256 = agentproto.CertSHA256(cs.PeerCertificates[0])
+	}
+	res.TLSVersion = tls.VersionName(cs.Version)
+	neg := tls.CipherSuiteName(cs.CipherSuite)
+	if cs.NegotiatedProtocol != "" {
+		neg = cs.NegotiatedProtocol + "/" + neg
+	}
+	res.TLSNegotiated = neg
+	res.Status = agentproto.ProbeStatusOpen
+	return res
+}
+
+func probeNonceConn(
+	targetCtx context.Context,
+	conn net.Conn,
+	isV6 bool,
+	targetDeadline, parentDL time.Time,
+	parentCutShort bool,
+	isParentAborted func() bool,
+	res agentproto.ProbeResult,
+) agentproto.ProbeResult {
+	// 只读不写（不发送任何应用层字节）；同时感知父 context 截止时间。
+	readDL := targetDeadline
+	if parentCutShort {
+		readDL = parentDL
+	}
+	_ = conn.SetReadDeadline(readDL)
+	stopWatch := context.AfterFunc(targetCtx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	limited := io.LimitReader(conn, 128)
+	reader := bufio.NewReader(limited)
+	line, readErr := reader.ReadString('\n')
+	stopWatch()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && len(line) == 0 {
+		if isParentAborted() {
+			res.Status = agentproto.ProbeStatusSkipped
+			res.Error = "probe skipped: request deadline exceeded"
+			return res
+		}
+		res.Status = classifyDialError(readErr, isV6, true)
+		res.Error = fmt.Sprintf("read nonce failed: %v", readErr)
+		return res
+	}
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, agentproto.NonceLinePrefix) {
+		val := strings.TrimSpace(strings.TrimPrefix(line, agentproto.NonceLinePrefix))
+		if val != "" {
+			matched := true
+			res.Nonce = val
+			res.NonceMatched = &matched
+		} else {
+			matched := false
+			res.NonceMatched = &matched
+		}
+	} else {
+		// 非协议前缀的任意 banner 绝不回传，仅标记 open + nonce_matched=false。
+		matched := false
+		res.Nonce = ""
+		res.NonceMatched = &matched
+	}
+	res.Status = agentproto.ProbeStatusOpen
 	return res
 }
 
