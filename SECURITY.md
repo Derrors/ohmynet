@@ -6,7 +6,7 @@ Please report security vulnerabilities privately through GitHub: **[Report a vul
 
 Please include affected version, deployment mode (systemd / Docker / `ohmynet-agent`), reproduction steps, and any relevant redacted logs. You can expect an acknowledgement within a week.
 
-> **Version scope:** This document describes the current `main` branch. For differences in published releases such as `v0.1.2` (for example, pre-unreleased WebSocket authentication behavior), see [CHANGELOG.md](CHANGELOG.md) (`[Unreleased]`) or view this file at the matching release tag.
+> **Version scope:** This document describes the current `main` branch (aligned with `v0.1.3`). For differences in earlier releases (such as `v0.1.2` and earlier), see [CHANGELOG.md](CHANGELOG.md) or view this file at the matching release tag.
 
 ## Security model and sensitive assets
 

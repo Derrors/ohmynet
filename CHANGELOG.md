@@ -6,10 +6,14 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-20
+
+Control-plane hardening, architecture boundary enforcement, traffic/frontend performance improvements, dependency updates, and documentation alignment:
+
 ### Security, RBAC & Reliability
 - **Device discovery & ONT hardening:** Added an independent default-off PTR lookup toggle (`ptr_enabled`) with address/host exclusions, preserved manual device kinds and tightened SSDP `serviceType` validation, and hardened ONT session-expiry confirmation, rate-limit backoff, and config/polling serialization.
-- **Stream authentication & redaction:** Enforced `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` exclusively on traffic and console log WebSockets (scrubbing and rejecting URL `?ticket=` / `?token=`), while retaining scrubbed one-time tickets for browser SSE tunnel log streams; hardened log/audit secret redaction across Unicode control characters and custom marshalers.
-- **ACME, LAN isolation, ONT, `frp` & self-updates:** Enforced symlink-aware uniqueness and crash-leftover recovery for ACME certificate file exports; tightened `/sub` and ingress `lan_only` direct-LAN peer checks (including container fallback-uplink gateway blocking and UI warnings); hardened `frpc` failover/supervision and systemd self-update rollback and signal handling.
+- **Stream authentication & redaction:** Enforced `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` exclusively on traffic and console log WebSockets (scrubbing disallowed URL `?ticket=` / `?token=` from request URIs before logging without consuming tickets on cross-origin or URL-credential rejections), while retaining scrubbed one-time tickets for browser SSE tunnel log streams; hardened log/audit secret redaction across Unicode control characters and custom marshalers.
+- **ACME, LAN isolation, `frp` & self-updates:** Enforced symlink-aware uniqueness and crash-leftover recovery for ACME certificate file exports; tightened `/sub` and ingress `lan_only` direct-LAN peer checks (including container fallback-uplink gateway blocking and UI warnings); hardened `frpc` failover/supervision and systemd self-update rollback and signal handling.
 
 ### Reachability, Proxy & Module Boundaries
 - **Declarative manual `frp` publishing:** Moved manual `frp` server, proxy, and visitor edits to a declarative `Reconciler` workflow (preview/apply, draft discard, and encrypted snapshot rollback) isolated from Exposure-owned proxies and VPS Agent sync, protecting secrets referenced by applied configs.
@@ -24,9 +28,12 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 - **Console, dialog & formatting UX:** Preserved proxy console tab selections and pre-pause logs, kept dialog drafts and device merge targets intact across background refreshes, restored sub-KB rate precision, unified auth/tunnel API error handling, and fixed UTC timezone offset normalization.
 - **Modularization & quality guards:** Split monolithic frontend API clients and heavy pages, decoupled shared D3 utilities from Recharts with static bundle-graph isolation checks, pruned unused exports and orphaned i18n keys, and added an offline TypeScript reachability guard.
 
+### Dependencies
+- **Go dependencies:** Upgraded `github.com/fatedier/frp` (`0.72.0 → 0.72.1`, after re-auditing embedded `frps` metrics and proxy hook contracts), `golang.org/x/crypto` (`0.60.0 → 0.61.0`), `golang.org/x/mod` (`0.43.0 → 0.44.0`), and transitive modules (`go-jose/v4` `4.1.6 → 4.1.9`, `go-oidc/v3` `3.21.0 → 3.22.0`, `yamux` `0.3.0 → 0.3.1`, `golang.org/x/net` `0.63.0 → 0.65.0`).
+
 ### Engineering, Testing & Documentation
 - **Offline test & lint tooling:** Retired one-off evaluation tools from the main tree (keeping read-only history references), hardened the Linux network-namespace test runner (`tools/ns-run.sh`), bounded `tools/check-fixtures` streaming scans, and isolated Go lint tools in `tools/lint/go.mod`.
-- **Documentation & attribution alignment:** Aligned design, deployment, agent, exposure, API, development, README, security, and `NOTICE` attribution documentation with `v0.1.2` and current implementation, backed by offline documentation consistency tests.
+- **Documentation & attribution alignment:** Aligned design, deployment, agent, exposure, API, development, README, security, and `NOTICE` attribution documentation with current implementation, backed by offline documentation consistency tests.
 
 ## [0.1.2] - 2026-12-13
 
