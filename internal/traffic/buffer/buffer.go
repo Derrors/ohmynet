@@ -566,9 +566,29 @@ func (b *BatchBuffer) Flush(ctx context.Context, w TrafficWriter, instanceID str
 
 // FlushWithHooks 执行刷盘，并在每个提交成功路径上原子回调 FlushHooks 以同步清理并重放实时增量。
 func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, instanceID string, hooks FlushHooks) FlushOutcome {
-	// 原子摘取当前待刷盘快照，避免阻塞采集循环写入新数据。
-	// 空映射时不保留底层引用，避免解锁后新写入与 taken* 共享同一 map 引发数据竞争与重复刷盘。
+	takenEntries, takenGeo := b.takeFlushSnapshot()
+
+	out := FlushOutcome{
+		TrafficOK: true,
+		CountryOK: true,
+	}
+
+	if len(takenEntries) > 0 {
+		b.flushTakenTraffic(ctx, w, instanceID, hooks, takenEntries, &out)
+	}
+	if len(takenGeo) > 0 {
+		b.flushTakenCountry(ctx, w, instanceID, hooks, takenGeo, &out)
+	}
+
+	return out
+}
+
+// takeFlushSnapshot 原子摘取当前待刷盘快照，避免阻塞采集循环写入新数据。
+// 空映射时不保留底层引用，避免解锁后新写入与 taken* 共享同一 map 引发数据竞争与重复刷盘。
+func (b *BatchBuffer) takeFlushSnapshot() (map[string]bufferedEntry, map[string]GeoResult) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	var takenEntries map[string]bufferedEntry
 	if len(b.entries) > 0 {
 		takenEntries = b.entries
@@ -580,161 +600,170 @@ func (b *BatchBuffer) FlushWithHooks(ctx context.Context, w TrafficWriter, insta
 		takenGeo = b.geoQueue
 		b.geoQueue = make(map[string]GeoResult)
 	}
-	b.mu.Unlock()
+	return takenEntries, takenGeo
+}
 
-	out := FlushOutcome{
-		TrafficOK: true,
-		CountryOK: true,
+func (b *BatchBuffer) flushTakenTraffic(
+	ctx context.Context,
+	w TrafficWriter,
+	instanceID string,
+	hooks FlushHooks,
+	takenEntries map[string]bufferedEntry,
+	out *FlushOutcome,
+) {
+	updates := make([]writer.TrafficUpdate, 0, len(takenEntries))
+	domains := make(map[string]struct{})
+	rules := make(map[string]struct{})
+	for _, ent := range takenEntries {
+		upd := ent.upd
+		updates = append(updates, upd)
+		if upd.Domain != "" {
+			domains[upd.Domain] = struct{}{}
+		}
+		rn := normalize.BuildRuleName(normalize.RuleNameInput{
+			Rule:        upd.Rule,
+			RulePayload: upd.RulePayload,
+			Chains:      upd.Chains,
+		})
+		if rn == "" {
+			rn = "DIRECT"
+		}
+		rules[rn] = struct{}{}
 	}
+	out.HasTrafficUpdates = true
+	out.TrafficCount = len(updates)
+	out.UniqueDomains = len(domains)
+	out.UniqueRules = len(rules)
 
-	if len(takenEntries) > 0 {
-		updates := make([]writer.TrafficUpdate, 0, len(takenEntries))
-		domains := make(map[string]struct{})
-		rules := make(map[string]struct{})
-		for _, ent := range takenEntries {
-			upd := ent.upd
-			updates = append(updates, upd)
-			if upd.Domain != "" {
-				domains[upd.Domain] = struct{}{}
-			}
-			rn := normalize.BuildRuleName(normalize.RuleNameInput{
-				Rule:        upd.Rule,
-				RulePayload: upd.RulePayload,
-				Chains:      upd.Chains,
-			})
-			if rn == "" {
-				rn = "DIRECT"
-			}
-			rules[rn] = struct{}{}
-		}
-		out.HasTrafficUpdates = true
-		out.TrafficCount = len(updates)
-		out.UniqueDomains = len(domains)
-		out.UniqueRules = len(rules)
-
-		var err error
-		hookRan := false
-		hasCommitHook := hooks.OnTrafficCommitted != nil
-		if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hasCommitHook) {
-			err = cw.WriteTrafficBatchWithCommit(ctx, instanceID, updates, func(commit func() error) error {
-				if hooks.CommitLock != nil {
-					unlock := hooks.CommitLock()
-					defer unlock()
-				}
-				if cErr := commit(); cErr != nil {
-					return cErr
-				}
-				if hasCommitHook {
-					b.fireTrafficCommitted(hooks)
-				}
-				hookRan = true
-				return nil
-			})
-		} else {
-			err = w.WriteTrafficBatch(ctx, instanceID, updates)
-		}
-
-		if err != nil {
-			out.TrafficOK = false
-			out.TrafficErr = err
-			// 写失败：先全量无损合并回缓冲，再统一执行一次按分钟索引的超限裁剪与实时同步扣减。
-			b.mu.Lock()
-			for k, ent := range takenEntries {
-				b.mergeBufferedEntryLocked(k, "", ent)
-			}
-			evicted := b.evictOldestMinutesLocked()
-			b.notifyTrafficEvictedLocked(evicted)
-			b.mu.Unlock()
-		} else if !hookRan && hasCommitHook {
+	var err error
+	hookRan := false
+	hasCommitHook := hooks.OnTrafficCommitted != nil
+	if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hasCommitHook) {
+		err = cw.WriteTrafficBatchWithCommit(ctx, instanceID, updates, func(commit func() error) error {
 			if hooks.CommitLock != nil {
 				unlock := hooks.CommitLock()
-				b.fireTrafficCommitted(hooks)
-				unlock()
-			} else {
+				defer unlock()
+			}
+			if cErr := commit(); cErr != nil {
+				return cErr
+			}
+			if hasCommitHook {
 				b.fireTrafficCommitted(hooks)
 			}
-		}
+			hookRan = true
+			return nil
+		})
+	} else {
+		err = w.WriteTrafficBatch(ctx, instanceID, updates)
 	}
 
-	if len(takenGeo) > 0 {
-		countryUpdates := make([]writer.CountryUpdate, 0, len(takenGeo))
+	if err != nil {
+		out.TrafficOK = false
+		out.TrafficErr = err
+		// 写失败：先全量无损合并回缓冲，再统一执行一次按分钟索引的超限裁剪与实时同步扣减。
+		b.mu.Lock()
+		for k, ent := range takenEntries {
+			b.mergeBufferedEntryLocked(k, "", ent)
+		}
+		evicted := b.evictOldestMinutesLocked()
+		b.notifyTrafficEvictedLocked(evicted)
+		b.mu.Unlock()
+	} else if !hookRan && hasCommitHook {
+		if hooks.CommitLock != nil {
+			unlock := hooks.CommitLock()
+			b.fireTrafficCommitted(hooks)
+			unlock()
+		} else {
+			b.fireTrafficCommitted(hooks)
+		}
+	}
+}
+
+func (b *BatchBuffer) flushTakenCountry(
+	ctx context.Context,
+	w TrafficWriter,
+	instanceID string,
+	hooks FlushHooks,
+	takenGeo map[string]GeoResult,
+	out *FlushOutcome,
+) {
+	countryUpdates := make([]writer.CountryUpdate, 0, len(takenGeo))
+	for _, g := range takenGeo {
+		if g.Geo == nil {
+			continue
+		}
+		country := g.Geo.Country
+		if country == "" {
+			country = "Unknown"
+		}
+		countryName := g.Geo.CountryName
+		if countryName == "" {
+			countryName = country
+		}
+		continent := g.Geo.Continent
+		if continent == "" {
+			continent = "Unknown"
+		}
+		c := g.Connections
+		if c < 0 {
+			c = 0
+		}
+		countryUpdates = append(countryUpdates, writer.CountryUpdate{
+			Country:     country,
+			CountryName: countryName,
+			Continent:   continent,
+			Upload:      g.Upload,
+			Download:    g.Download,
+			Connections: writer.Int64Ptr(c),
+			TimestampMS: g.TimestampMS,
+		})
+	}
+
+	if len(countryUpdates) == 0 {
+		return
+	}
+
+	out.HasCountryUpdates = true
+	out.CountryCount = len(countryUpdates)
+	var err error
+	hookRan := false
+	if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hooks.OnCountryCommitted != nil) {
+		err = cw.WriteCountryBatchWithCommit(ctx, instanceID, countryUpdates, func(commit func() error) error {
+			if hooks.CommitLock != nil {
+				unlock := hooks.CommitLock()
+				defer unlock()
+			}
+			if cErr := commit(); cErr != nil {
+				return cErr
+			}
+			if hooks.OnCountryCommitted != nil {
+				b.fireCountryCommitted(hooks.OnCountryCommitted)
+			}
+			hookRan = true
+			return nil
+		})
+	} else {
+		err = w.WriteCountryBatch(ctx, instanceID, countryUpdates)
+	}
+
+	if err != nil {
+		out.CountryOK = false
+		out.CountryErr = err
+		// 国家落库失败：按同一硬上限合并回缓冲等待下次重试。
+		b.mu.Lock()
 		for _, g := range takenGeo {
-			if g.Geo == nil {
-				continue
-			}
-			country := g.Geo.Country
-			if country == "" {
-				country = "Unknown"
-			}
-			countryName := g.Geo.CountryName
-			if countryName == "" {
-				countryName = country
-			}
-			continent := g.Geo.Continent
-			if continent == "" {
-				continent = "Unknown"
-			}
-			c := g.Connections
-			if c < 0 {
-				c = 0
-			}
-			countryUpdates = append(countryUpdates, writer.CountryUpdate{
-				Country:     country,
-				CountryName: countryName,
-				Continent:   continent,
-				Upload:      g.Upload,
-				Download:    g.Download,
-				Connections: writer.Int64Ptr(c),
-				TimestampMS: g.TimestampMS,
-			})
+			b.mergeGeoLocked(g)
 		}
-
-		if len(countryUpdates) > 0 {
-			out.HasCountryUpdates = true
-			out.CountryCount = len(countryUpdates)
-			var err error
-			hookRan := false
-			if cw, ok := w.(CommitAwareWriter); ok && (hooks.CommitLock != nil || hooks.OnCountryCommitted != nil) {
-				err = cw.WriteCountryBatchWithCommit(ctx, instanceID, countryUpdates, func(commit func() error) error {
-					if hooks.CommitLock != nil {
-						unlock := hooks.CommitLock()
-						defer unlock()
-					}
-					if cErr := commit(); cErr != nil {
-						return cErr
-					}
-					if hooks.OnCountryCommitted != nil {
-						b.fireCountryCommitted(hooks.OnCountryCommitted)
-					}
-					hookRan = true
-					return nil
-				})
-			} else {
-				err = w.WriteCountryBatch(ctx, instanceID, countryUpdates)
-			}
-
-			if err != nil {
-				out.CountryOK = false
-				out.CountryErr = err
-				// 国家落库失败：按同一硬上限合并回缓冲等待下次重试。
-				b.mu.Lock()
-				for _, g := range takenGeo {
-					b.mergeGeoLocked(g)
-				}
-				b.mu.Unlock()
-			} else if !hookRan && hooks.OnCountryCommitted != nil {
-				if hooks.CommitLock != nil {
-					unlock := hooks.CommitLock()
-					b.fireCountryCommitted(hooks.OnCountryCommitted)
-					unlock()
-				} else {
-					b.fireCountryCommitted(hooks.OnCountryCommitted)
-				}
-			}
+		b.mu.Unlock()
+	} else if !hookRan && hooks.OnCountryCommitted != nil {
+		if hooks.CommitLock != nil {
+			unlock := hooks.CommitLock()
+			b.fireCountryCommitted(hooks.OnCountryCommitted)
+			unlock()
+		} else {
+			b.fireCountryCommitted(hooks.OnCountryCommitted)
 		}
 	}
-
-	return out
 }
 
 func makeEntryKey(parts ...string) string {

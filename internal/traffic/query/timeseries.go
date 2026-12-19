@@ -283,78 +283,7 @@ func (r *Repository) GetTrafficTrendAggregatedAt(
 			EndKey:   normalize.ToHourKey(et),
 			Hourly:   true,
 		}
-
-		if effectiveBucket >= 1440 {
-			if tzOffsetMinutes != 0 {
-				offsetStr := fmt.Sprintf("%d minutes", tzOffsetMinutes)
-				revOffsetStr := fmt.Sprintf("%d minutes", -tzOffsetMinutes)
-				const q = `
-					SELECT
-						strftime('%Y-%m-%dT%H:%M:00', hour, ?, 'start of day', ?) AS time,
-						SUM(upload) AS upload,
-						SUM(download) AS download
-					FROM hourly_stats
-					WHERE instance_id = ? AND hour >= ? AND hour <= ?
-					GROUP BY strftime('%Y-%m-%dT%H:%M:00', hour, ?, 'start of day', ?)
-					ORDER BY time ASC
-				`
-				rows, err := r.readDB().QueryContext(ctx, q, offsetStr, revOffsetStr, instanceID, win.StartKey, win.EndKey, offsetStr, revOffsetStr)
-				if err != nil {
-					return nil, effectiveBucket, win, err
-				}
-				defer rows.Close()
-				pts, err := scanTrendPoints(rows)
-				return pts, effectiveBucket, win, err
-			}
-
-			rows, err := r.readDB().QueryContext(ctx, `
-				SELECT
-					substr(hour, 1, 10) || 'T00:00:00' AS time,
-					SUM(upload) AS upload,
-					SUM(download) AS download
-				FROM hourly_stats
-				WHERE instance_id = ? AND hour >= ? AND hour <= ?
-				GROUP BY substr(hour, 1, 10)
-				ORDER BY time ASC
-			`, instanceID, win.StartKey, win.EndKey)
-			if err != nil {
-				return nil, effectiveBucket, win, err
-			}
-			defer rows.Close()
-			pts, err := scanTrendPoints(rows)
-			return pts, effectiveBucket, win, err
-		}
-
-		if effectiveBucket == 60 {
-			rows, err := r.readDB().QueryContext(ctx, `
-				SELECT hour AS time, upload, download
-				FROM hourly_stats
-				WHERE instance_id = ? AND hour >= ? AND hour <= ?
-				ORDER BY time ASC
-			`, instanceID, win.StartKey, win.EndKey)
-			if err != nil {
-				return nil, effectiveBucket, win, err
-			}
-			defer rows.Close()
-			pts, err := scanTrendPoints(rows)
-			return pts, effectiveBucket, win, err
-		}
-
-		bucketSec := effectiveBucket * 60
-		bucketExpr := fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%M:00', datetime((strftime('%%s', datetime(hour)) / %d) * %d, 'unixepoch'))", bucketSec, bucketSec)
-		q := fmt.Sprintf(`
-			SELECT %s AS time, SUM(upload) AS upload, SUM(download) AS download
-			FROM hourly_stats
-			WHERE instance_id = ? AND hour >= ? AND hour <= ?
-			GROUP BY %s
-			ORDER BY time ASC
-		`, bucketExpr, bucketExpr)
-		rows, err := r.readDB().QueryContext(ctx, q, instanceID, win.StartKey, win.EndKey)
-		if err != nil {
-			return nil, effectiveBucket, win, err
-		}
-		defer rows.Close()
-		pts, err := scanTrendPoints(rows)
+		pts, err := r.queryHourlyTrendPoints(ctx, instanceID, win, effectiveBucket, tzOffsetMinutes)
 		return pts, effectiveBucket, win, err
 	}
 
@@ -364,19 +293,79 @@ func (r *Repository) GetTrafficTrendAggregatedAt(
 		EndKey:   endMin,
 		Hourly:   false,
 	}
+	pts, err := r.queryMinuteTrendPoints(ctx, instanceID, win, effectiveBucket)
+	return pts, effectiveBucket, win, err
+}
+
+func (r *Repository) queryHourlyTrendPoints(
+	ctx context.Context,
+	instanceID string,
+	win TrafficWindow,
+	effectiveBucket int,
+	tzOffsetMinutes int,
+) ([]realtime.TrafficTrendPoint, error) {
+	if effectiveBucket >= 1440 {
+		if tzOffsetMinutes != 0 {
+			offsetStr := fmt.Sprintf("%d minutes", tzOffsetMinutes)
+			revOffsetStr := fmt.Sprintf("%d minutes", -tzOffsetMinutes)
+			const q = `
+				SELECT
+					strftime('%Y-%m-%dT%H:%M:00', hour, ?, 'start of day', ?) AS time,
+					SUM(upload) AS upload,
+					SUM(download) AS download
+				FROM hourly_stats
+				WHERE instance_id = ? AND hour >= ? AND hour <= ?
+				GROUP BY strftime('%Y-%m-%dT%H:%M:00', hour, ?, 'start of day', ?)
+				ORDER BY time ASC
+			`
+			return r.queryTrendPoints(ctx, q, offsetStr, revOffsetStr, instanceID, win.StartKey, win.EndKey, offsetStr, revOffsetStr)
+		}
+		return r.queryTrendPoints(ctx, `
+			SELECT
+				substr(hour, 1, 10) || 'T00:00:00' AS time,
+				SUM(upload) AS upload,
+				SUM(download) AS download
+			FROM hourly_stats
+			WHERE instance_id = ? AND hour >= ? AND hour <= ?
+			GROUP BY substr(hour, 1, 10)
+			ORDER BY time ASC
+		`, instanceID, win.StartKey, win.EndKey)
+	}
+
+	if effectiveBucket == 60 {
+		return r.queryTrendPoints(ctx, `
+			SELECT hour AS time, upload, download
+			FROM hourly_stats
+			WHERE instance_id = ? AND hour >= ? AND hour <= ?
+			ORDER BY time ASC
+		`, instanceID, win.StartKey, win.EndKey)
+	}
+
+	bucketSec := effectiveBucket * 60
+	bucketExpr := fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%M:00', datetime((strftime('%%s', datetime(hour)) / %d) * %d, 'unixepoch'))", bucketSec, bucketSec)
+	q := fmt.Sprintf(`
+		SELECT %s AS time, SUM(upload) AS upload, SUM(download) AS download
+		FROM hourly_stats
+		WHERE instance_id = ? AND hour >= ? AND hour <= ?
+		GROUP BY %s
+		ORDER BY time ASC
+	`, bucketExpr, bucketExpr)
+	return r.queryTrendPoints(ctx, q, instanceID, win.StartKey, win.EndKey)
+}
+
+func (r *Repository) queryMinuteTrendPoints(
+	ctx context.Context,
+	instanceID string,
+	win TrafficWindow,
+	effectiveBucket int,
+) ([]realtime.TrafficTrendPoint, error) {
 	if effectiveBucket <= 1 {
-		rows, err := r.readDB().QueryContext(ctx, `
+		return r.queryTrendPoints(ctx, `
 			SELECT minute AS time, upload, download
 			FROM minute_stats
 			WHERE instance_id = ? AND minute >= ? AND minute <= ?
 			ORDER BY minute ASC
 		`, instanceID, win.StartKey, win.EndKey)
-		if err != nil {
-			return nil, effectiveBucket, win, err
-		}
-		defer rows.Close()
-		pts, err := scanTrendPoints(rows)
-		return pts, effectiveBucket, win, err
 	}
 
 	bucketSec := effectiveBucket * 60
@@ -388,13 +377,16 @@ func (r *Repository) GetTrafficTrendAggregatedAt(
 		GROUP BY %s
 		ORDER BY time ASC
 	`, bucketExpr, bucketExpr)
-	rows, err := r.readDB().QueryContext(ctx, q, instanceID, win.StartKey, win.EndKey)
+	return r.queryTrendPoints(ctx, q, instanceID, win.StartKey, win.EndKey)
+}
+
+func (r *Repository) queryTrendPoints(ctx context.Context, query string, args ...any) ([]realtime.TrafficTrendPoint, error) {
+	rows, err := r.readDB().QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, effectiveBucket, win, err
+		return nil, err
 	}
 	defer rows.Close()
-	pts, err := scanTrendPoints(rows)
-	return pts, effectiveBucket, win, err
+	return scanTrendPoints(rows)
 }
 
 func scanTrendPoints(rows interface {
