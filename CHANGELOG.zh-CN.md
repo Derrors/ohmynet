@@ -8,7 +8,7 @@
 
 ### 安全、权限与可靠性
 - **设备发现与光猫适配加固**：为反向 DNS（PTR）反查新增默认关闭的独立开关（`ptr_enabled`）与排除规则，修正设备类型推断并收紧 SSDP `serviceType` 校验；加固光猫会话失效确认、限频暂停与配置/轮询并发串行化。
-- **实时流鉴权与脱敏加固**：流量与控制台日志 WebSocket 严格仅接受 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>`（通过同源校验后，URL `?ticket=` / `?token=` 先擦除防落日志再返回 `401`），隧道日志 SSE 继续保留先行擦除的一次性票据；加固日志与审计脱敏对异常 Unicode 控制字符与自定义序列化器的处理。
+- **实时流鉴权与脱敏加固**：流量与控制台日志 WebSocket 严格仅接受 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>`（禁用的 URL `?ticket=` / `?token=` 会先从请求 URI 擦除防落日志并拒绝，且因跨源或 URL 传票拒绝时均不消费票据），隧道日志 SSE 继续保留先行擦除的一次性票据；加固日志与审计脱敏对异常 Unicode 控制字符与自定义序列化器的处理。
 - **ACME、局域网直连、`frp` 与自更新加固**：完善 ACME 文件导出的符号链接唯一性复核与中断残留恢复；收紧 `/sub` 与 ingress `lan_only` 局域网直连判定（拦截容器回退上联口默认网关并展示状态提示）；加固 `frpc` 故障转移与 systemd 自更新回滚及信号处理。
 
 ### 可达性、代理与模块边界

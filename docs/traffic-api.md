@@ -17,7 +17,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | **汇总响应实例字段** | `backend: { id, name, isActive, listening }` | `instance: { id, name, enabled, collect_traffic }` | 对应 `mihomo_instances` 集合结构 |
 | **全局汇总计数键** | `backendCount` | `instanceCount` | 统计受管 mihomo 实例总数 |
 | **鉴权与 RBAC** | 单一口令 / Cookie / Showcase 模式 | PocketBase `users` JWT；读接口需登录（`admin`/`viewer`），管理接口仅 `admin` | 不支持无鉴权模式与 Showcase 模式 |
-| **WebSocket 认证与防滥用** | URL `?token=` 或 Cookie | `POST /api/traffic/ws-ticket`（30 秒一次性、绑定 `userID` + `tokenKey`，单用户待用上限 10 张且超限淘汰最旧、每分钟最多签发 30 次）+ 仅 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>`（不支持 URL `?ticket=` / `?token=`）+ 同源 `Origin` 校验 + 每用户最多 8 条并发 WS + subscribe 250ms 节流 | 跨站 `Origin` 在解析与消耗票据前直接返回 `403`；通过同源校验的请求**严禁在 URL 中传递票据或长期 JWT**（WS 路径收到 `?ticket=` / `?token=` 时先从请求 URI 剥离防落日志再返回 `401`）；用户登出、改密或删除后活跃 WS 立即收到 `4003` 断开且旧票据失效（注：隧道日志 SSE 因浏览器 `EventSource` 限制另走一次性 `?ticket=` 并先行擦除，见 §5.1） |
+| **WebSocket 认证与防滥用** | URL `?token=` 或 Cookie | `POST /api/traffic/ws-ticket`（30 秒一次性、绑定 `userID` + `tokenKey`，单用户待用上限 10 张且超限淘汰最旧、每分钟最多签发 30 次）+ 仅 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>`（不支持 URL `?ticket=` / `?token=`）+ 同源 `Origin` 校验 + 每用户最多 8 条并发 WS + subscribe 250ms 节流 | 仅允许通过子协议传票，严禁在 URL 中携带 `?ticket=` / `?token=`（收到时会先从 `r.URL` / `r.RequestURI` 擦除防落日志并拒绝）；跨站 `Origin`（`403`）或禁用 URL 传票（`401`）被拒绝时均**不消费**一次性票据；用户登出、改密或删除后活跃 WS 立即收到 `4003` 断开且旧票据失效（注：隧道日志 SSE 因浏览器 `EventSource` 限制另走一次性 `?ticket=` 并先行擦除，见 §5.1） |
 | **GeoIP `local` 模式（有意偏离采集行为）** | MMDB 未就绪或未命中时**会回退在线查询**（`geo.service.ts:242-258`） | `local` 模式**严格只查本地 MMDB**，绝不向任何第三方发送 IP（切到 `local` 时立即清空已排队在线请求并取消在途请求）；未命中记为 `Unknown`。另补充 IPv6 过渡/保留段（`::/96`、`64:ff9b::/96`、`64:ff9b:1::/48`、`2002::/16`、`2001::/32`、`fec0::/10`）归 `RESERVED` | 需先本地后在线回退时请选择 `local_first`（新安装默认值）；纯在线为 `online` |
 | **响应附加字段** | 概览无 `activeConnections`；单规则流向无 `maxLayer`/`layer` | `GET /api/traffic/summary` 附带 `activeConnections`（当前追踪活动连接数）；规则流向图节点含 `layer`、顶层含 `maxLayer` | 便于前端直接渲染连接数与多层流向图，向后兼容 |
 | **实时分页合并与排序口径** | `stats.service.ts:470-490` & `realtime.store.ts:823-950`；JS `localeCompare` | `/api/traffic/domains` 与 `/api/traffic/ips` 按调用方实际 `offset`/`limit` 查库，实时增量合入当页匹配键，仅在第 0 页注入实时新键，`total = dbTotal + addedCount`（与 neko-master 行为保持一致，库中排在后续页但有实时增量的键会以增量值注入第 0 页，不影响落库准确性）；字符串排序与并列次序采用 Go UTF-8 字节序 | `/api/traffic/global`、`/api/traffic/hourly` 与 `summary.hourlyStats` 与 neko-master 一致，仅读库不合并实时增量；刷盘提交与清空实时增量受每实例读写锁保护，消除并发双计/漏计窗口 |
@@ -310,13 +310,12 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
    浏览器端通过 `new WebSocket(wsUrl, ["ohmynet-ticket." + ticket])` 发起握手，服务端校验通过后在响应头回显匹配的子协议。
 3. 安全规则与流式通道区分：
    - 票据仅可使用一次，消费后立即失效，超时 30 秒自动失效。
-   - **同源校验优先**：浏览器携带 `Origin` 请求头时必须与 `Host` 同源，跨站请求在解析和消耗票据前直接返回 `403 Forbidden`。
-   - **WS 禁止 URL 传票据**：流量 WS（`/api/traffic/ws`）与代理控制台日志 WS（`/api/proxy/instances/{id}/console/logs/ws`）均只从 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` 提取票据；若请求 URL 中携带 `?ticket=` 或 `?token=`，服务端会先将其从 `r.URL` / `r.RequestURI` 中剥离以防落入请求日志，对通过同源校验的请求返回 `401 Unauthorized`。
+   - **同源校验与禁止 URL 传票据**：流量 WS（`/api/traffic/ws`）与代理控制台日志 WS（`/api/proxy/instances/{id}/console/logs/ws`）均仅通过 `Sec-WebSocket-Protocol: ohmynet-ticket.<ticket>` 接收票据，且浏览器携带 `Origin` 请求头时必须与 `Host` 同源；若请求 URL 中携带被禁用的 `?ticket=` 或 `?token=`，服务端第一时间从 `r.URL` / `r.RequestURI` 中剥离以防落入请求日志。跨站请求（`403 Forbidden`）或携带禁用 URL 票据的请求（`401 Unauthorized`）均会被拒绝，且**不会消费**一次性票据（流量 WS 对同源请求拒绝 URL 传票与缺失/无效票据均返回 `401`）。
    - **与隧道日志 SSE 的区别**：隧道实时日志接口 `GET /api/tunnel/servers/{id}/logs/stream` 使用浏览器原生 `EventSource`（无法自定义请求头），因此允许已认证会话或通过 `POST /api/tunnel/logs/ticket` 获取的 30 秒一次性 `?ticket=` 鉴权（服务端在鉴权前第一时间从 `r.URL` / `r.RequestURI` 提取并擦除 `?ticket=`），同样严禁传入长期 `?token=<JWT>`。
    - **待用容量与签发限流区分**：单用户同时保留的未消费票据上限为 `10` 张（超出时自动淘汰该用户最早的未消费票据，全局上限 `1000` 张，不触发 `429`）；签发频率按用户限流为每分钟最多 `30` 次，超出该签发配额时返回 `429 Too Many Requests` 并通过标准 HTTP `Retry-After` 响应头返回剩余等待秒数；单用户并发 WS 连接数上限 `8` 条，`subscribe` 同步推送最小间隔 `250ms`。
    - 前端重连采用带 full jitter 的指数退避（区间 `[250ms, min(30s, 1s * 2^attempt)]`），遇到 `429` 时严格遵循 `Retry-After` 响应头等待，且连接稳定打开 5 秒后才重置退避计数。
    - 票据与活跃连接均绑定签发用户的 `userID` 与 `tokenKey`；用户调用 `/api/auth/logout`、改密或被删除时，活跃 WS 立即以 Close Code `4003` 断开且旧票据失效。
-   - 通过同源校验但缺少或提供无效 `ticket` 的请求返回 `401 Unauthorized`。
+   - 缺少或提供无效子协议 `ticket` 的同源请求返回 `401 Unauthorized`。
 
 ### 5.2 消息格式
 
