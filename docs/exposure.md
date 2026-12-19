@@ -57,11 +57,11 @@
 
 多数家庭宽带运营商会封锁入站 `80` 与 `443` 端口，此时推荐按以下方式统一规划非标端口，使 `frp`、`ipv6` 与 `hybrid` 使用同一访客 URL：
 
-1. **探测可用入站端口**：在 **诊断 → 入站可达性** 中，通过已配对的 VPS `ohmynet-agent` 对候选端口（例如 `8443`、`9443`、`2053`、`2083`）做候选端口检测，选出路由器放行且运营商未封锁的端口（假设测得 `8443` 为 `open`）。
+1. **探测可用入站端口**：在 **诊断 → 网络环境 → 入站可达性探测** 中，通过已配对的 VPS `ohmynet-agent` 对候选端口（例如 `8443`、`9443`、`2053`、`2083`）做候选端口检测，选出路由器放行且运营商未封锁的端口（假设测得 `8443` 为 `open`）。
 2. **统一 `ingress` 监听**：在 **可达性 → 入口** 设置中：
    - `direct_listen` 配置 `[::]:8443`（对公网 IPv6 提供直连 HTTPS）；
    - `frp_listen` 配置 `127.0.0.1:18443`（仅本机回环监听，供 `frpc` 以 PROXY protocol v2 透传真实客户端 IP）。
-3. **对齐 VPS `frps` 端口**：在 **设置 → Agents** 中将该 VPS 的 `vhostHTTPSPort` 同样设为 `8443` 并应用。
+3. **对齐 VPS `frps` 端口**：在 **设置 → VPS Agent** 中将该 VPS 的 `vhostHTTPSPort` 同样设为 `8443` 并应用。
 4. **开启 `hybrid` 或 `auto`**：此时 `frps vhostHTTPSPort (8443) == ingress ipv6_port (8443)`，无论访客走 IPv4（VPS `198.51.100.10:8443`）还是 IPv6（NAS `[2001:db8:3d::10]:8443`），都访问同一个地址 `https://app.example.com:8443`。
 
 > 若你的 DNS 服务商使用 CDN 代理（如 Cloudflare Proxied），需要注意其仅支持特定回源 HTTPS 端口（如 `8443`、`2053`、`2083`、`2087`、`2096`）。
@@ -75,8 +75,8 @@
 ### 步骤 1：导入 podux 配置并核对 frp 服务器
 
 1. 在 **可达性 → frp 穿透** 点击 **导入 podux**，选择已有 `podux` 配置导入 `frp_servers` 与手动 `frp_proxies`（导入默认不会覆盖已有条目，也不会自动启动冲突代理）。
-2. 确认目标 VPS 的 `frp_server` 已配置好凭据（存于密钥库 `kind=frp`）；如 VPS 上部署了 `ohmynet-agent`，建议先在 **设置 → Agents** 配对并将该 `frp_server` 关联到 Agent，便于自动读取公网 IP 与 `vhostHTTPSPort`。
-3. 确认 DNS 服务商（**可达性 → DDNS → 服务商**，并核对托管域名 `zones`）与 ACME 账户（**设置 → ACME**）已就绪。
+2. 确认目标 VPS 的 `frp_server` 已配置好凭据（存于密钥库 `kind=frp`）；如 VPS 上部署了 `ohmynet-agent`，建议先在 **设置 → VPS Agent** 配对并将该 `frp_server` 关联到 Agent，便于自动读取公网 IP 与 `vhostHTTPSPort`。
+3. 确认 DNS 服务商（**可达性 → DDNS → 服务商**，并核对托管域名 `zones`）与 ACME 账户（**设置 → ACME 账户**）已就绪。
 
 ### 步骤 2：为每个待迁移的 HTTPS 代理创建 Service + Exposure
 
@@ -95,7 +95,7 @@
 3. 回到 Exposure 点击 **预览并应用**：
    - 若该域名在 DNS 服务商处已存在一条之前手动维护的同名记录（非 ohmynet 纳管），预览页面会列出原值与新值并提示红色告警；核对无误后勾选 **`confirm_overwrite`** 确认框再点击 **确认并执行 Apply**。
    - Apply 返回异步任务并严格按 **ACME → ingress → frp → DNS** 顺序执行，只有证书、入口和穿透全部就绪后才会切 DNS。
-4. Apply 成功后，若托管的 `mihomo` 实例未开启自动应用，前往 **设置 → mihomo** 预览并确认该域名的 `DIRECT` 与 `fake-ip-filter` 变更；在 **流量 → 域名** 即可看到该域名带有 **自有服务** 徽标并可筛选。
+4. Apply 成功后，若托管的 `mihomo` 实例未开启自动应用，前往 **设置 → mihomo 实例** 预览并确认该域名的 `DIRECT` 与 `fake-ip-filter` 变更；在 **流量 → 域名** 即可看到该域名带有 **自有服务** 徽标并可筛选。
 
 ---
 

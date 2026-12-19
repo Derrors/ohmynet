@@ -36,13 +36,13 @@
 - **最小文件能力与零 setuid/setgid 校验**：构建阶段对 `/usr/local/bin/ohmynet-agent` 授予 `setcap cap_net_bind_service=+ep`，随后立即卸载临时工具 `libcap-setcap`，并强制校验镜像内零 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空）；
 - **exec 形式 `ENTRYPOINT`**：镜像使用 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]` 直接启动 PID 1，确保在 `no-new-privileges:true` 下仍可按需继承 `CAP_NET_BIND_SERVICE`。
 
-正式发版后可直接拉取 GHCR 多架构镜像 `ghcr.io/derrors/ohmynet-agent:<version>`（`linux/amd64`、`linux/arm64`），也可按如下命令本地构建：
+可直接拉取 GHCR 已发布的多架构镜像 `ghcr.io/derrors/ohmynet-agent:v0.1.2`（`linux/amd64`、`linux/arm64`），也可按如下命令在本地源码目录构建本地测试镜像（与 GHCR 发布镜像名区分）：
 
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f Dockerfile.agent \
-  -t ohmynet-agent:latest .
+  -t ohmynet-agent:local .
 ```
 
 ### 3.2 准备数据目录并启动容器
@@ -55,12 +55,12 @@ chown 65532:65532 /srv/ohmynet-agent/data
 chmod 700 /srv/ohmynet-agent/data
 ```
 
-示例 `docker-compose.yml`：
+示例 `docker-compose.yml`（默认使用已发布的 GHCR 多架构镜像，支持通过环境变量 `OHMYNET_VERSION` 覆盖版本；若改为本地构建镜像，请将 `image` 设为 `ohmynet-agent:local`）：
 
 ```yaml
 services:
   ohmynet-agent:
-    image: ohmynet-agent:latest
+    image: ghcr.io/derrors/ohmynet-agent:${OHMYNET_VERSION:-v0.1.2}
     container_name: ohmynet-agent
     restart: unless-stopped
     user: "65532:65532"
@@ -103,7 +103,7 @@ docker compose logs ohmynet-agent
 输出示例：
 
 ```text
-ohmynet-agent v0.1.0 (frp 0.72.0) listening on https://[::]:9443
+ohmynet-agent v0.1.2 (frp 0.72.0) listening on https://[::]:9443
 SPKI_SHA256=sha256:0123456789abcdef...
 PAIR_CODE=ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567
 PAIR_CODE_EXPIRES_IN=15m
@@ -116,11 +116,11 @@ PAIR_CODE_EXPIRES_IN=15m
 - `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`（内含 `ohmynet-agent` 二进制、`LICENSE` 与 `NOTICE`）
 - `manifest-agent-linux_{amd64,arm64}.json` 与对应的 Ed25519 签名 `manifest-agent-linux_{amd64,arm64}.json.sig`
 
-下载并校验后安装（以 `v0.1.0`、`linux_amd64` 为例）：
+下载并校验后安装（以 `v0.1.2`、`linux_amd64` 为例）：
 
 ```bash
 # 1. 下载归档、签名清单与校验和文件
-VERSION="v0.1.0"
+VERSION="v0.1.2"
 TARGET="linux_amd64"
 BASE="https://github.com/Derrors/ohmynet/releases/download/${VERSION}"
 curl -fsSLO "${BASE}/ohmynet-agent_${VERSION}_${TARGET}.tar.gz"

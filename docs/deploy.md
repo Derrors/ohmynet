@@ -22,13 +22,14 @@ ohmynet 提供两种功能完全一致的部署方式：
 
 ### 1.1 前置依赖
 
+- 权限要求：安装与卸载须以 `root`（`sudo`）执行；运行态主服务以非特权系统用户/组 `ohmynet` 启动（不固定 UID/GID），特权身份仅用于安装与自更新落盘
 - 操作系统与架构：Linux `amd64`（`x86_64`）或 `arm64`（`aarch64`）
-- 基础工具：`curl` 或 `wget`（离线安装不需要）、**OpenSSL ≥ 3**（用于 Ed25519 签名校验）、`tar`、`gzip`、`sha256sum`
-- 服务管理：`systemd`（未运行 systemd 时脚本会自动退回 `--no-start` 模式仅完成安装）
+- 基础工具：POSIX `sh`、**OpenSSL ≥ 3**（用于 Ed25519 签名校验）、`tar`、`gzip`、`sha256sum`；`curl` 或 `wget` 仅在线安装时需要（离线 `--from-dir` 安装不需要）
+- 服务管理：`systemd`（未运行 `systemd` 时脚本会自动退回 `--no-start` 模式仅完成二进制、配置与单元文件落盘，不启动服务或定时器；非 systemd 环境不提供全自动定时自更新）
 
 ### 1.2 在线安装
 
-从目标版本的 GitHub Release 下载对应的独立 `install.sh`（不要直接运行源码仓库根目录下的占位 `install.sh`）：
+仓库根目录下的 `install.sh` 只是占位提示脚本，**不是** Release 安装器。请始终从目标版本的 GitHub Release 下载对应的独立 `install.sh`（内置发布者标识与 Ed25519 公钥）：
 
 ```bash
 # 下载发布页中的独立 install.sh（内置发布者标识与 Ed25519 公钥）
@@ -38,7 +39,7 @@ curl -fsSLO https://github.com/Derrors/ohmynet/releases/latest/download/install.
 sudo sh install.sh
 
 # 指定版本与监听地址
-sudo sh install.sh --version v0.1.0 --listen 192.168.1.10:8787 --update-policy check
+sudo sh install.sh --version v0.1.2 --listen 192.168.1.10:8787 --update-policy check
 ```
 
 脚本会在安装任何文件前先下载 `manifest-<target>.json` 与 `.sig`，通过 OpenSSL 3 校验 Ed25519 签名、发布者、版本号、平台、文件体积上限及归档 SHA-256；任意一项失败立即退出，不留半成品。
@@ -58,11 +59,12 @@ sudo sh /path/to/release/install.sh \
 常用参数一览：
 
 - `--version vX.Y.Z`：指定安装的版本（默认拉取最新稳定版）
-- `--listen ADDR`：控制面监听地址（默认 `127.0.0.1:8787`，仅首次安装写入配置文件）
+- `--listen ADDR`：写入 `/etc/ohmynet/ohmynet.env` 的 `OHMYNET_LISTEN`（默认 `127.0.0.1:8787`，仅首次安装写入；由 `ohmynet.service` 传递给 `ohmynet serve --http`，与直接执行二进制时的 `--http` 参数区分）
 - `--from-dir DIR`：从本地目录读取已签名发布物
 - `--update-policy off|check|auto`：定时更新策略（默认 `check`）
 - `--no-start`：仅安装文件与单元，不启动服务
 - `--allow-downgrade` / `--restore-snapshot <id>`：重跑安装脚本执行降级时透传给安全迁移路径
+- `--force-reinstall`：**仅当** `/usr/local/bin/ohmynet` 已存在但无法读取其版本号（如旧二进制损坏）时，允许在不创建旧版本快照的情况下覆盖二进制；**绝不跳过 Ed25519 签名 / SHA-256 校验，也不放宽任何降级检查**
 
 ### 1.4 目录布局与权限
 
@@ -73,8 +75,9 @@ sudo sh /path/to/release/install.sh \
 | `/var/lib/ohmynet/master.key` | `ohmynet:ohmynet` | `0600` | 密钥库主加密密钥（仅首次安装生成，重跑/升级绝不覆盖；**请妥善离线备份**） |
 | `/etc/ohmynet/ohmynet.env` | `root:ohmynet` | `0640` | 运行环境配置（`OHMYNET_LISTEN`、`OHMYNET_UPDATE_POLICY`，重跑/升级不覆盖） |
 | `/etc/ohmynet/install-receipt.txt` | `root:root` | `0644` | 安装回执，记录所安装文件与单元供卸载使用 |
-| `/usr/local/share/ohmynet/` | `root:root` | `0644` | `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES` |
-| `/etc/systemd/system/ohmynet.service` | `root:root` | `0644` | 主服务单元（以 `ohmynet` 系统用户运行） |
+| `/usr/local/share/ohmynet/` | `root:root` | `0755` | 开源许可与声明文件目录 |
+| `/usr/local/share/ohmynet/{LICENSE,NOTICE,THIRD_PARTY_LICENSES}` | `root:root` | `0644` | 随发布包分发的开源许可与第三方声明文件 |
+| `/etc/systemd/system/ohmynet.service` | `root:root` | `0644` | 主服务单元（以系统用户 `ohmynet` 运行，不固定 UID） |
 | `/etc/systemd/system/ohmynet-update.{service,timer}` | `root:root` | `0644` | 每日定时更新检查/应用单元（以 `root` 运行） |
 
 ### 1.5 服务加固与托管 mihomo 配置目录授权
@@ -114,12 +117,12 @@ sudo systemctl restart ohmynet.service
 
 ### 1.6 ACME 证书文件导出目录授权（可选，`OHMYNET_CERT_EXPORT_ROOT`）
 
-若需要将 ACME 签发/续签的证书同步导出到本机目录供外部程序读取，可在 `/etc/ohmynet/ohmynet.env`（Docker 部署则在 `docker-compose.yml` 环境变量中）设置 `OHMYNET_CERT_EXPORT_ROOT=/path/to/export-root`（不设置时文件导出默认关闭）。证书配置中的 `export_dir` 必须为相对路径（禁止绝对路径、`..` 与符号链接逃逸），且不同证书不可指向同一个真实导出目录：创建与更新时均按符号链接解析后的真实路径判重（目录尚不存在时按最长已存在前缀解析），冲突返回 `409 Conflict`；实际导出前还会在真实目录锁内再次复核唯一性，若检测到保存后才建立的符号链接别名冲突，会拒绝写入并产生 `acme.export_failed` 告警。服务启动时也会扫描全部证书配置，若发现存量重复目录（含符号链接别名），将仅记录告警日志并跳过冲突证书的自动残留恢复与重导——**已有的重复配置会导致涉及的这几张证书全部停止导出**，需要运维手动修正 `export_dir` 或清理冲突的符号链接后重新导出。正常导出后在该子目录下固定成对原子替换为 `fullchain.pem` 与 `privkey.pem`（权限 `0600`），任一步失败自动恢复原配对并做目录 `fsync`；若进程在两次替换之间异常中断遗留 `.ohmynet-fullchain-*.{tmp,bak}` 或 `.ohmynet-privkey-*.{tmp,bak}` 残留文件（绝不触碰目录内其他用户文件），服务启动时与下次导出前都会自动执行残留恢复：存在旧 `fullchain` 备份时恢复原一致配对；若原导出前不存在 `fullchain.pem`（无 `fullchain` 备份，即使目录内原本已有旧 `privkey.pem`），则会删除半成品 `fullchain.pem`，绝不留下「新证书 + 旧私钥」的不配对组合；若该证书当前已有有效签发材料且未处于并发签发中，启动恢复还会自动重新成对导出最新文件。
+`OHMYNET_CERT_EXPORT_ROOT` 默认为空——**留空仅关闭证书文件导出功能，绝不影响 ACME 证书签发/续签或内置 `ingress` 直接加载证书**。仅当需要将签发/续签的证书同步导出到本机目录供外部程序读取时，才在 `/etc/ohmynet/ohmynet.env`（Docker 部署则在 `docker-compose.yml` 环境变量中）将其设为已存在的授权根目录（如 `/path/to/export-root`）。证书配置中的 `export_dir` 必须为该授权根目录下的相对子目录（禁止绝对路径、`..` 与符号链接逃逸），且不同证书不可指向同一个真实导出目录：创建与更新时均按符号链接解析后的真实路径判重（目录尚不存在时按最长已存在前缀解析），冲突返回 `409 Conflict`；实际导出前还会在真实目录锁内再次复核唯一性，若检测到保存后才建立的符号链接别名冲突，会拒绝写入并产生 `acme.export_failed` 告警。服务启动时也会扫描全部证书配置，若发现存量重复目录（含符号链接别名），将仅记录告警日志并跳过冲突证书的自动残留恢复与重导——**已有的重复配置会导致涉及的这几张证书全部停止导出**，需要运维手动修正 `export_dir` 或清理冲突的符号链接后重新导出。正常导出后在该子目录下固定成对原子替换为 `fullchain.pem` 与 `privkey.pem`（权限 `0600`），任一步失败自动恢复原配对并做目录 `fsync`；若进程在两次替换之间异常中断遗留 `.ohmynet-fullchain-*.{tmp,bak}` 或 `.ohmynet-privkey-*.{tmp,bak}` 残留文件（绝不触碰目录内其他用户文件），服务启动时与下次导出前都会自动执行残留恢复：存在旧 `fullchain` 备份时恢复原一致配对；若原导出前不存在 `fullchain.pem`（无 `fullchain` 备份，即使目录内原本已有旧 `privkey.pem`），则会删除半成品 `fullchain.pem`，绝不留下「新证书 + 旧私钥」的不配对组合；若该证书当前已有有效签发材料且未处于并发签发中，启动恢复还会自动重新成对导出最新文件。
 
-在 systemd `ProtectSystem=strict` 加固下，除设置 `OHMYNET_CERT_EXPORT_ROOT` 外，还需为导出根目录放行写路径并授予 `ohmynet` 用户读写权限：
+在 systemd `ProtectSystem=strict` 加固下，除设置 `OHMYNET_CERT_EXPORT_ROOT` 外，还需确保授权根目录已存在、为服务单元放行写路径并授予 `ohmynet` 系统用户读写权限：
 
 ```bash
-sudo mkdir -p /etc/systemd/system/ohmynet.service.d
+sudo mkdir -p /path/to/export-root /etc/systemd/system/ohmynet.service.d
 sudo tee /etc/systemd/system/ohmynet.service.d/acme-export.conf >/dev/null <<'EOF'
 [Service]
 ReadWritePaths=/path/to/export-root
@@ -129,6 +132,8 @@ sudo setfacl -d -m u:ohmynet:rwX /path/to/export-root
 sudo systemctl daemon-reload
 sudo systemctl restart ohmynet.service
 ```
+
+在 Docker Compose 部署下，除在 `environment` 中设置 `OHMYNET_CERT_EXPORT_ROOT=/app/cert-export` 外，还须在 `volumes` 中添加可写挂载（如 `- /path/to/export-root:/app/cert-export`）并确保宿主机目录对容器运行身份 `1000:1000` 可写（`sudo chown 1000:1000 /path/to/export-root`）。
 
 > 维护子命令提示：`superuser` 等 PocketBase 管理子命令同样持有数据目录独占锁，**执行前必须先停止主服务**。在 systemd 部署下请务必以 `ohmynet` 系统用户身份执行，避免在 `/var/lib/ohmynet/pb_data` 下留下 `root` 属主的文件导致服务重启后无法写入：
 >
@@ -160,7 +165,7 @@ sudo chown 1000:1000 ./data
 ```yaml
 services:
   ohmynet:
-    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.0}
+    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.2}
     container_name: ohmynet
     network_mode: host
     restart: unless-stopped
@@ -293,7 +298,7 @@ Web 控制台的「设置 → 关于与更新」页面（管理员与只读用�
 
 ### 4.4 降级与跨数据结构恢复
 
-- 默认禁止降级；同数据结构版本降级必须显式指定 `--allow-downgrade`：
+- 默认禁止降级；同数据结构版本降级必须显式指定 `--allow-downgrade`（以下以回退到历史版本 `v0.1.0` 为例）：
   ```bash
   sudo ohmynet update apply --version v0.1.0 --allow-downgrade
   ```
