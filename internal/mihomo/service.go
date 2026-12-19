@@ -449,132 +449,136 @@ func (s *Service) CreateInstance(ctx context.Context, actor, ip string, in Insta
 	return &dto, nil
 }
 
-// UpdateInstance 在单个数据库事务中更新 mihomo 实例配置并调用事务内钩子（任一钩子失败则整体回滚）；
-// 提交后再通知 Hub 重连及下游钩子执行内存缓存失效。
-func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in InstanceInput) (*InstanceDTO, error) {
-	var (
-		validatedCtrlURL     string
-		hasNewCtrlURL        bool
-		validatedSecretID    string
-		validatedSampleMS    int
-		hasNewSampleInterval bool
-	)
+type validatedInstanceUpdate struct {
+	ctrlURL              string
+	hasNewCtrlURL        bool
+	secretID             string
+	sampleMS             int
+	hasNewSampleInterval bool
+}
+
+// validateUpdateInstanceInput 依次校验更新输入中的控制器地址、密钥引用和采样间隔。
+func (s *Service) validateUpdateInstanceInput(ctx context.Context, in InstanceInput) (validatedInstanceUpdate, error) {
+	var out validatedInstanceUpdate
 	if strings.TrimSpace(in.ControllerURL) != "" {
 		u, err := ValidateControllerURL(in.ControllerURL)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		validatedCtrlURL = u
-		hasNewCtrlURL = true
+		out.ctrlURL = u
+		out.hasNewCtrlURL = true
 	}
 	if in.Secret.Set {
-		validatedSecretID = strings.TrimSpace(in.Secret.Value)
-		if err := s.validateSecretRef(ctx, validatedSecretID); err != nil {
-			return nil, err
+		out.secretID = strings.TrimSpace(in.Secret.Value)
+		if err := s.validateSecretRef(ctx, out.secretID); err != nil {
+			return out, err
 		}
 	}
 	if in.SampleIntervalMS != nil {
 		ms, err := ValidateSampleIntervalMS(*in.SampleIntervalMS)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		validatedSampleMS = ms
-		hasNewSampleInterval = true
+		out.sampleMS = ms
+		out.hasNewSampleInterval = true
+	}
+	return out, nil
+}
+
+// applyInstanceUpdateInTx 在写事务内加载实例、校验重名、保存字段、执行事务内钩子并采样变更序号。
+func (s *Service) applyInstanceUpdateInTx(
+	ctx context.Context,
+	txApp core.App,
+	id string,
+	in InstanceInput,
+	validated validatedInstanceUpdate,
+	hooks []InstanceHooks,
+) (InstanceDTO, InstanceDTO, error) {
+	var beforeDTO, afterDTO InstanceDTO
+	rec, err := txApp.FindRecordById(collections.CollectionMihomoInstances, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return beforeDTO, afterDTO, ErrNotFound
+		}
+		return beforeDTO, afterDTO, err
+	}
+	beforeDTO = s.recordToDTOSimple(rec)
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = rec.GetString("name")
+	}
+	ctrlURL := rec.GetString("controller_url")
+	if validated.hasNewCtrlURL {
+		ctrlURL = validated.ctrlURL
+	}
+	secretID := rec.GetString("secret")
+	if in.Secret.Set {
+		secretID = validated.secretID
+	}
+	configPath := rec.GetString("config_path")
+	if in.ConfigPath.Set {
+		configPath = strings.TrimSpace(in.ConfigPath.Value)
+	}
+	reloadPath := rec.GetString("reload_path")
+	if in.ReloadPath.Set {
+		reloadPath = strings.TrimSpace(in.ReloadPath.Value)
 	}
 
-	// 进入数据库事务前复制钩子快照，避免在事务内获取进程内锁。
-	s.hooksMu.RLock()
-	hooks := append([]InstanceHooks(nil), s.hooks...)
-	s.hooksMu.RUnlock()
-
-	var (
-		beforeDTO InstanceDTO
-		afterDTO  InstanceDTO
-	)
-	if err := s.app.RunInTransaction(func(txApp core.App) error {
-		rec, err := txApp.FindRecordById(collections.CollectionMihomoInstances, id)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		beforeDTO = s.recordToDTOSimple(rec)
-
-		name := strings.TrimSpace(in.Name)
-		if name == "" {
-			name = rec.GetString("name")
-		}
-		ctrlURL := rec.GetString("controller_url")
-		if hasNewCtrlURL {
-			ctrlURL = validatedCtrlURL
-		}
-		secretID := rec.GetString("secret")
-		if in.Secret.Set {
-			secretID = validatedSecretID
-		}
-		configPath := rec.GetString("config_path")
-		if in.ConfigPath.Set {
-			configPath = strings.TrimSpace(in.ConfigPath.Value)
-		}
-		reloadPath := rec.GetString("reload_path")
-		if in.ReloadPath.Set {
-			reloadPath = strings.TrimSpace(in.ReloadPath.Value)
-		}
-
-		if exists, err := s.nameExists(txApp, rec.Collection(), name, rec.Id); err != nil {
-			return err
-		} else if exists {
-			return fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
-		}
-
-		finalSampleIntervalMS := beforeDTO.SampleIntervalMS
-		if hasNewSampleInterval {
-			finalSampleIntervalMS = validatedSampleMS
-		}
-		finalManageConfig := beforeDTO.ManageConfig
-		if in.ManageConfig != nil {
-			finalManageConfig = *in.ManageConfig
-		}
-
-		rec.Set("name", name)
-		rec.Set("controller_url", ctrlURL)
-		rec.Set("secret", secretID)
-		rec.Set("config_path", configPath)
-		rec.Set("reload_path", reloadPath)
-		rec.Set("manage_config", finalManageConfig)
-		if in.AutoApplyOwned != nil {
-			rec.Set("auto_apply_owned", *in.AutoApplyOwned)
-		}
-		if in.Enabled != nil {
-			rec.Set("enabled", *in.Enabled)
-		}
-		if in.CollectTraffic != nil {
-			rec.Set("collect_traffic", *in.CollectTraffic)
-		}
-		rec.Set("sample_interval_ms", finalSampleIntervalMS)
-
-		if err := txApp.Save(rec); err != nil {
-			return fmt.Errorf("update mihomo instance: %w", err)
-		}
-		afterDTO = s.recordToDTOSimple(rec)
-
-		for _, h := range hooks {
-			if h.OnInstanceUpdatedInTx != nil {
-				if err := h.OnInstanceUpdatedInTx(ctx, txApp, beforeDTO, afterDTO); err != nil {
-					return err
-				}
-			}
-		}
-		// 在 SQLite 写事务提交点采样单调序号（不修改任何进程内映射；若事务回滚则不会派发后置通知）。
-		afterDTO.MutationSeq = NextInstanceMutationSeq()
-		return nil
-	}); err != nil {
-		return nil, err
+	if exists, err := s.nameExists(txApp, rec.Collection(), name, rec.Id); err != nil {
+		return beforeDTO, afterDTO, err
+	} else if exists {
+		return beforeDTO, afterDTO, fmt.Errorf("%w: mihomo instance name %q already exists", ErrConflict, name)
 	}
 
+	finalSampleIntervalMS := beforeDTO.SampleIntervalMS
+	if validated.hasNewSampleInterval {
+		finalSampleIntervalMS = validated.sampleMS
+	}
+	finalManageConfig := beforeDTO.ManageConfig
+	if in.ManageConfig != nil {
+		finalManageConfig = *in.ManageConfig
+	}
+
+	rec.Set("name", name)
+	rec.Set("controller_url", ctrlURL)
+	rec.Set("secret", secretID)
+	rec.Set("config_path", configPath)
+	rec.Set("reload_path", reloadPath)
+	rec.Set("manage_config", finalManageConfig)
+	if in.AutoApplyOwned != nil {
+		rec.Set("auto_apply_owned", *in.AutoApplyOwned)
+	}
+	if in.Enabled != nil {
+		rec.Set("enabled", *in.Enabled)
+	}
+	if in.CollectTraffic != nil {
+		rec.Set("collect_traffic", *in.CollectTraffic)
+	}
+	rec.Set("sample_interval_ms", finalSampleIntervalMS)
+
+	if err := txApp.Save(rec); err != nil {
+		return beforeDTO, afterDTO, fmt.Errorf("update mihomo instance: %w", err)
+	}
+	afterDTO = s.recordToDTOSimple(rec)
+
+	for _, h := range hooks {
+		if h.OnInstanceUpdatedInTx != nil {
+			if err := h.OnInstanceUpdatedInTx(ctx, txApp, beforeDTO, afterDTO); err != nil {
+				return beforeDTO, afterDTO, err
+			}
+		}
+	}
+	// 在 SQLite 写事务提交点采样单调序号（不修改任何进程内映射；若事务回滚则不会派发后置通知）。
+	afterDTO.MutationSeq = NextInstanceMutationSeq()
+	return beforeDTO, afterDTO, nil
+}
+
+// notifyInstanceUpdated 在事务提交后串行读取最新实例状态、失效缓存并派发 Hub 与下游变更通知。
+func (s *Service) notifyInstanceUpdated(ctx context.Context, beforeDTO, afterDTO InstanceDTO) InstanceDTO {
 	dto := afterDTO
 	unlockNotify := s.lockInstanceNotify(afterDTO.ID)
+	defer unlockNotify()
 	if freshRec, findErr := s.app.FindRecordById(collections.CollectionMihomoInstances, afterDTO.ID); findErr == nil {
 		dto = s.recordToDTO(ctx, freshRec)
 		if s.gwCache != nil {
@@ -584,8 +588,11 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		s.notifyChanged(dto)
 		s.notifyUpdated(beforeDTO, afterDTO)
 	}
-	unlockNotify()
-	auditDetail := map[string]any{
+	return dto
+}
+
+func buildInstanceUpdateAuditDetail(beforeDTO, dto InstanceDTO) map[string]any {
+	return map[string]any{
 		"name":            dto.Name,
 		"controller_url":  dto.ControllerURL,
 		"enabled":         dto.Enabled,
@@ -604,12 +611,40 @@ func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in I
 		},
 		"has_secret": dto.Secret != "",
 	}
+}
+
+// UpdateInstance 在单个数据库事务中更新 mihomo 实例配置并调用事务内钩子（任一钩子失败则整体回滚）；
+// 提交后再通知 Hub 重连及下游钩子执行内存缓存失效。
+func (s *Service) UpdateInstance(ctx context.Context, actor, ip, id string, in InstanceInput) (*InstanceDTO, error) {
+	validated, err := s.validateUpdateInstanceInput(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+
+	// 进入数据库事务前复制钩子快照，避免在事务内获取进程内锁。
+	s.hooksMu.RLock()
+	hooks := append([]InstanceHooks(nil), s.hooks...)
+	s.hooksMu.RUnlock()
+
+	var (
+		beforeDTO InstanceDTO
+		afterDTO  InstanceDTO
+	)
+	if err := s.app.RunInTransaction(func(txApp core.App) error {
+		var txErr error
+		beforeDTO, afterDTO, txErr = s.applyInstanceUpdateInTx(ctx, txApp, id, in, validated, hooks)
+		return txErr
+	}); err != nil {
+		return nil, err
+	}
+
+	dto := s.notifyInstanceUpdated(ctx, beforeDTO, afterDTO)
 	audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 		Actor:  actor,
 		Action: "mihomo.instance.update",
 		Target: afterDTO.ID,
 		Result: audit.ResultOK,
-		Detail: auditDetail,
+		Detail: buildInstanceUpdateAuditDetail(beforeDTO, dto),
 		IP:     ip,
 	})
 	return &dto, nil

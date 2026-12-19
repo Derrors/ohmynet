@@ -51,37 +51,64 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 	target := targetForInstance(inst.GetString("name"))
 	snapTarget := snapshotTargetForInstance(inst.Id)
 
-	origBytes, _, err := readRegularConfigFile(configPath)
+	origBytes, curInspected, snapID, snapBytes, targetInspected, err := s.loadRollbackConfigs(ctx, inst, configPath, snapTarget, snapshotID)
 	if err != nil {
 		return nil, err
 	}
-	curInspected, err := InspectConfig(origBytes)
+
+	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
+	changes, warnings, noop, unmanagedChangedLines, expectedDirect := computeRollbackDiffAndWarnings(origBytes, snapBytes, curInspected, targetInspected)
+	pending := buildRollbackPendingPlan(
+		inst, configPath, target, snapTarget, snapID, latestSnapID,
+		curInspected, targetInspected, snapBytes, changes, warnings, noop, unmanagedChangedLines, expectedDirect,
+	)
+	s.storePendingPlan(pending)
+	return pending.preview, nil
+}
+
+// loadRollbackConfigs 读取当前磁盘配置与目标快照并解析托管条目，校验快照归属关系。
+func (s *Service) loadRollbackConfigs(
+	ctx context.Context,
+	inst *core.Record,
+	configPath, snapTarget, snapshotID string,
+) (origBytes []byte, curInspected *InspectResult, snapID string, snapBytes []byte, targetInspected *InspectResult, err error) {
+	origBytes, _, err = readRegularConfigFile(configPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", nil, nil, err
+	}
+	curInspected, err = InspectConfig(origBytes)
+	if err != nil {
+		return nil, nil, "", nil, nil, err
 	}
 
 	snap, plainContent, err := s.snapshots.GetDecrypted(ctx, snapshotID)
 	if err != nil {
 		if errors.Is(err, snapshot.ErrNotFound) {
-			return nil, ErrNotFound
+			return nil, nil, "", nil, nil, ErrNotFound
 		}
-		return nil, err
+		return nil, nil, "", nil, nil, err
 	}
 	if snap.Module != ModuleName || snap.Target != snapTarget {
-		return nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
+		return nil, nil, "", nil, nil, fmt.Errorf("%w: snapshot %q does not belong to instance %q", ErrInvalidInput, snapshotID, inst.GetString("name"))
 	}
 
 	bundle, _ := DecodeSnapshotBundle(plainContent)
-	snapBytes := []byte(bundle.ConfigYAML)
-	targetInspected, err := InspectConfig(snapBytes)
+	snapBytes = []byte(bundle.ConfigYAML)
+	targetInspected, err = InspectConfig(snapBytes)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot content is not valid YAML: %w", err)
+		return nil, nil, "", nil, nil, fmt.Errorf("snapshot content is not valid YAML: %w", err)
 	}
+	return origBytes, curInspected, snap.ID, snapBytes, targetInspected, nil
+}
 
-	latestSnapID := s.latestSnapshotID(ctx, snapTarget)
-	changes := diffManagedSnapshots(curInspected.ManagedItems, targetInspected.ManagedItems)
-	noop := curInspected.SHA256 == targetInspected.SHA256
-	warnings := make([]WarningItem, 0, 4)
+// computeRollbackDiffAndWarnings 计算当前配置与目标快照之间的托管差异、非托管变动行数与结构化告警。
+func computeRollbackDiffAndWarnings(
+	origBytes, snapBytes []byte,
+	curInspected, targetInspected *InspectResult,
+) (changes []EntryChange, warnings []WarningItem, noop bool, unmanagedChangedLines int, expectedDirect []string) {
+	changes = diffManagedSnapshots(curInspected.ManagedItems, targetInspected.ManagedItems)
+	noop = curInspected.SHA256 == targetInspected.SHA256
+	warnings = make([]WarningItem, 0, 4)
 	if !noop {
 		warnings = append(warnings, WarningItem{Code: WarnReloadTunInterrupt})
 	}
@@ -90,7 +117,6 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 	}
 
 	// 比较去掉托管行后的非托管正文哈希，若有差异则仅返回变动行数（绝不返回正文内容），并提示数据库条目不同步。
-	unmanagedChangedLines := 0
 	curUnmanaged := StripManagedLinesBytes(origBytes)
 	targetUnmanaged := StripManagedLinesBytes(snapBytes)
 	if SHA256Hex(curUnmanaged) != SHA256Hex(targetUnmanaged) {
@@ -108,13 +134,25 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		warnings = append(warnings, WarningItem{Code: WarnRollbackDBOutOfSync})
 	}
 
-	var expectedDirect []string
 	for _, m := range targetInspected.ManagedItems {
 		if m.Kind == KindRuleDirect {
 			expectedDirect = append(expectedDirect, m.Value)
 		}
 	}
+	return changes, warnings, noop, unmanagedChangedLines, expectedDirect
+}
 
+func buildRollbackPendingPlan(
+	inst *core.Record,
+	configPath, target, snapTarget, snapID, latestSnapID string,
+	curInspected, targetInspected *InspectResult,
+	snapBytes []byte,
+	changes []EntryChange,
+	warnings []WarningItem,
+	noop bool,
+	unmanagedChangedLines int,
+	expectedDirect []string,
+) *pendingPlan {
 	planID := core.GenerateDefaultRandomId()
 	op := reconcile.OpUpdate
 	if noop {
@@ -127,7 +165,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		InstanceName:          inst.GetString("name"),
 		Target:                target,
 		Mode:                  "rollback",
-		RollbackSnapshotID:    snap.ID,
+		RollbackSnapshotID:    snapID,
 		BeforeSHA256:          curInspected.SHA256,
 		AfterSHA256:           targetInspected.SHA256,
 		Noop:                  noop,
@@ -145,12 +183,12 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		configPath:         configPath,
 		reloadPath:         strings.TrimSpace(inst.GetString("reload_path")),
 		mode:               "rollback",
-		rollbackSnapshotID: snap.ID,
+		rollbackSnapshotID: snapID,
 		beforeSHA256:       curInspected.SHA256,
 		afterSHA256:        targetInspected.SHA256,
 		newBytes:           snapBytes,
 		expectedDirectVals: expectedDirect,
-		snapNote:           fmt.Sprintf("backup before rollback to %s", snap.ID),
+		snapNote:           fmt.Sprintf("backup before rollback to %s", snapID),
 		preview:            preview,
 	}
 
@@ -164,7 +202,7 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 		},
 		After: map[string]any{
 			"sha256":                  targetInspected.SHA256,
-			"rollback_to_snapshot_id": snap.ID,
+			"rollback_to_snapshot_id": snapID,
 			"unmanaged_changed_lines": unmanagedChangedLines,
 			"entries":                 summarizeManagedItems(targetInspected.ManagedItems),
 			"changes":                 changes,
@@ -177,12 +215,11 @@ func (s *Service) PreviewRollback(ctx context.Context, instanceID, snapshotID st
 
 	pending.plan = &reconcile.Plan{
 		ID:      planID,
-		Source:  fmt.Sprintf("mihomo_config:rollback:%s:%s", inst.Id, snap.ID),
+		Source:  fmt.Sprintf("mihomo_config:rollback:%s:%s", inst.Id, snapID),
 		Changes: []reconcile.Change{change},
 		Warns:   FormatPlanWarns(warnings),
 	}
-	s.storePendingPlan(pending)
-	return preview, nil
+	return pending
 }
 
 func (s *Service) buildApplyPlan(ctx context.Context, instanceID string) (*pendingPlan, error) {
