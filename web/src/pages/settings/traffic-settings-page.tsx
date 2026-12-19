@@ -30,7 +30,7 @@ import type {
   TrafficSettings,
   TrafficSettingsResponse,
 } from "@/lib/traffic-types";
-import { AdminOnlyGuard } from "./admin-only-guard";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

@@ -21,12 +21,14 @@ import { NAV_ITEMS, type HealthStatus, type NavItem } from "./nav-items";
 interface NavigationProps {
   healthStatus: HealthStatus;
   userEmail?: string;
+  isAdmin?: boolean;
   onLogout: () => void;
 }
 
 export function Navigation({
   healthStatus,
   userEmail,
+  isAdmin = false,
   onLogout,
 }: NavigationProps) {
   const { t } = useTranslation();
@@ -121,12 +123,17 @@ export function Navigation({
         {/* Nav Items */}
         <nav
           className="flex-1 p-4 space-y-1 overflow-y-auto"
-          aria-label="Main Navigation"
+          aria-label={t("nav.mainNavigation")}
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = isActivePath(item);
-            const hasChildren = Boolean(item.children && item.children.length > 0);
+            const visibleChildren = item.children?.filter(
+              (child) => !child.adminOnly || isAdmin,
+            );
+            const hasChildren = Boolean(
+              visibleChildren && visibleChildren.length > 0,
+            );
             const isExpanded = hasChildren
               ? (expandedGroups[item.id] ?? active)
               : false;
@@ -177,7 +184,7 @@ export function Navigation({
 
                 {hasChildren && isExpanded && (
                   <div className="ml-4 pl-3 border-l border-border/50 space-y-0.5 py-0.5">
-                    {item.children!.map((child) => {
+                    {visibleChildren!.map((child) => {
                       const ChildIcon = child.icon;
                       return (
                         <NavLink
@@ -226,7 +233,7 @@ export function Navigation({
       {/* Mobile Bottom Navigation */}
       <nav
         className="lg:hidden fixed bottom-0 left-0 right-0 z-50 border-t border-border/40 bg-background/85 backdrop-blur-md"
-        aria-label="Mobile Navigation"
+        aria-label={t("nav.mobileNavigation")}
       >
         <div className="h-16 overflow-x-auto overscroll-x-contain [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
           <div className="flex items-center h-full min-w-full px-1">

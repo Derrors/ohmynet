@@ -50,7 +50,10 @@
     "diagnosticsSub": {
       "environment": "Network Environment",
       "link": "Connectivity Tests"
-    }
+    },
+    "menu": "Menu",
+    "mainNavigation": "Main Navigation",
+    "mobileNavigation": "Mobile Navigation"
   },
   "theme": {
     "toggle": "Toggle theme",
@@ -2762,6 +2765,7 @@
       "allowPrivate": "Allow private / loopback targets (isolated tests only)",
       "filter": "Include regex (filter)",
       "excludeFilter": "Exclude regex",
+      "excludeFilterPlaceholder": "website|remaining|expire",
       "namePrefix": "Node name prefix",
       "renameRules": "Node rename rules",
       "addRenameRule": "Add rule",
@@ -2833,7 +2837,9 @@
       "regionPresets": "One-Click Region Presets",
       "useSources": "Use Sources",
       "filter": "Include regex (filter)",
+      "filterPlaceholder": "(?i)HK|Hong Kong|SG",
       "excludeFilter": "Exclude regex (exclude-filter)",
+      "excludeFilterPlaceholder": "expire|traffic|notice",
       "previewMembersTitle": "Member Filter Preview",
       "previewMembers": "Preview Members",
       "matchedCount": "Matched {{count}} node(s)",

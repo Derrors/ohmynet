@@ -38,7 +38,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { useManagedDevices } from "@/lib/use-devices";
 import { formatTimestamp } from "@/lib/utils";
 import { QrCodeSvg } from "@/components/common/qr-code-svg";
-import { AdminOnlyGuard } from "@/pages/settings/admin-only-guard";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import {
   DEFAULT_FORBIDDEN_TEMPLATE_KEYS,
   validateDeviceTemplateClient,

@@ -836,7 +836,7 @@ export function ProxySourcesPage() {
                           excludeFilter: e.target.value,
                         }))
                       }
-                      placeholder="官网|剩余流量"
+                      placeholder={t("proxy.sources.excludeFilterPlaceholder")}
                     />
                   </div>
                   <div className="space-y-1.5">

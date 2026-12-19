@@ -12,9 +12,9 @@ import {
   Radar,
   RefreshCw,
   Save,
-  ShieldAlert,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { APIError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
@@ -205,14 +205,7 @@ export function DiscoverySettingsPage() {
   });
 
   if (!isAdmin) {
-    return (
-      <Card>
-        <CardContent className="py-10 flex items-center justify-center gap-2 text-sm text-muted-foreground">
-          <ShieldAlert className="w-4 h-4" />
-          <span>{t("discoverySettings.adminOnly")}</span>
-        </CardContent>
-      </Card>
-    );
+    return <AdminOnlyGuard />;
   }
 
   const handleSave = (e: React.FormEvent) => {

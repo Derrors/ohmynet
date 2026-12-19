@@ -34,7 +34,7 @@ import type {
   MihomoInstanceInput,
   MihomoTestResult,
 } from "@/lib/traffic-types";
-import { AdminOnlyGuard } from "./admin-only-guard";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { MihomoManagedPanel } from "./mihomo-managed-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

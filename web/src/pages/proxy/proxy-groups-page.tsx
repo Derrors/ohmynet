@@ -541,7 +541,7 @@ export function ProxyGroupsPage() {
                   onChange={(e) =>
                     setForm((f) => ({ ...f, filter: e.target.value }))
                   }
-                  placeholder="(?i)HK|Hong Kong|香港"
+                  placeholder={t("proxy.groups.filterPlaceholder")}
                 />
               </div>
               <div className="space-y-1.5">
@@ -554,7 +554,7 @@ export function ProxyGroupsPage() {
                   onChange={(e) =>
                     setForm((f) => ({ ...f, excludeFilter: e.target.value }))
                   }
-                  placeholder="倍|过期"
+                  placeholder={t("proxy.groups.excludeFilterPlaceholder")}
                 />
               </div>
             </div>

@@ -12,7 +12,7 @@ import {
   type ACMECAType,
 } from "@/lib/m3a-api";
 import { formatTimestamp } from "@/lib/utils";
-import { AdminOnlyGuard } from "./admin-only-guard";
+import { AdminOnlyGuard } from "@/components/common/admin-only-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

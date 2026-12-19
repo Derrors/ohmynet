@@ -13,7 +13,9 @@ export function AdminOnlyGuard() {
         <div className="w-12 h-12 rounded-full bg-destructive/10 text-destructive flex items-center justify-center">
           <ShieldAlert className="w-6 h-6" />
         </div>
-        <h2 className="text-lg font-semibold">{t("settings.forbidden.title")}</h2>
+        <h2 className="text-lg font-semibold">
+          {t("settings.forbidden.title")}
+        </h2>
         <p className="text-sm text-muted-foreground max-w-md">
           {t("settings.forbidden.description")}
         </p>

@@ -28,6 +28,7 @@ export interface NavChildItem {
   to: string;
   icon: LucideIcon;
   end?: boolean;
+  adminOnly?: boolean;
 }
 
 export interface NavItem {
@@ -157,6 +158,7 @@ export const NAV_ITEMS: NavItem[] = [
         labelKey: "nav.proxySub.subscriptions",
         to: "/proxy/subscriptions",
         icon: QrCode,
+        adminOnly: true,
       },
       {
         id: "sources",

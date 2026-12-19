@@ -45,6 +45,7 @@ export function AppShell() {
       <Navigation
         healthStatus={healthStatus}
         userEmail={user?.email}
+        isAdmin={user?.role === "admin"}
         onLogout={() => void handleLogout()}
       />
       <main className="flex-1 min-w-0">

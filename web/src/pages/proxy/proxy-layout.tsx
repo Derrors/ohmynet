@@ -39,12 +39,18 @@ interface ProxyTab {
   id: string;
   to: string;
   icon: LucideIcon;
+  adminOnly?: boolean;
 }
 
 const PROXY_TABS: ProxyTab[] = [
   { id: "takeover", to: "/proxy/takeover", icon: ShieldCheck },
   { id: "console", to: "/proxy/console", icon: Terminal },
-  { id: "subscriptions", to: "/proxy/subscriptions", icon: QrCode },
+  {
+    id: "subscriptions",
+    to: "/proxy/subscriptions",
+    icon: QrCode,
+    adminOnly: true,
+  },
   { id: "sources", to: "/proxy/sources", icon: Rss },
   { id: "nodes", to: "/proxy/nodes", icon: Server },
   { id: "groups", to: "/proxy/groups", icon: Layers },
@@ -155,7 +161,7 @@ export function ProxyLayout() {
 
       <div className="overflow-x-auto pb-1">
         <div className="inline-flex items-center gap-1 rounded-xl bg-muted/80 p-1 border border-border/50">
-          {PROXY_TABS.map((tab) => {
+          {PROXY_TABS.filter((tab) => !tab.adminOnly || isAdmin).map((tab) => {
             const Icon = tab.icon;
             return (
               <NavLink
@@ -189,9 +195,11 @@ export function ProxyLayout() {
             <p className="text-sm text-muted-foreground max-w-md">
               {t("proxy.noInstances")}
             </p>
-            <Button asChild variant="outline" size="sm">
-              <Link to="/settings/mihomo">{t("proxy.goMihomoSettings")}</Link>
-            </Button>
+            {isAdmin && (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/settings/mihomo">{t("proxy.goMihomoSettings")}</Link>
+              </Button>
+            )}
           </CardContent>
         </Card>
       ) : (
