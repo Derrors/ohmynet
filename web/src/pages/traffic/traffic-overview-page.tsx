@@ -33,6 +33,14 @@ import type {
   TrafficTrendPoint,
 } from "@/lib/api/traffic-types";
 import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
+import {
   useSharedTrafficWsSubscription,
   useTrafficContext,
 } from "@/lib/traffic-context";
@@ -194,41 +202,64 @@ export default function TrafficOverviewPage() {
     () => ({ start: trendQuerySpec.start, end: trendQuerySpec.end }),
     [trendQuerySpec.start, trendQuerySpec.end],
   );
-  const isNearRealtime =
-    Math.abs(Date.now() - parsedRange.end.getTime()) <=
-    REALTIME_END_TOLERANCE_MS;
-  // 仅当趋势窗口与工作区窗口完全一致时复用共享 WS；独立局部窗口（如 24h 工作区下看 30m 趋势）
-  // 沿用既有聚合趋势 HTTP 查询，不额外建第二条 socket 也不覆盖全局摘要窗口。
-  const canShareWsTrend =
-    autoRefresh &&
-    !!activeInstanceId &&
-    isNearRealtime &&
-    isSameTimeRange(trendRange, stableRange);
-
-  const handleTrendMessage = useCallback(
-    (stats: StatsSummary) => {
-      if (!stats.trendStats || !activeInstanceId) return;
-      if (stats.instance?.id && stats.instance.id !== activeInstanceId) return;
-      const reportedBucket = stats.trendStats.find(
-        (pt) => pt.bucketMinutes !== undefined,
-      )?.bucketMinutes;
-      if (
-        trendQuerySpec.granularity === "day" &&
-        reportedBucket !== undefined &&
-        reportedBucket < 1440
-      ) {
-        return;
-      }
-      const key = getTrafficTrendQueryKey(
+  const trendQueryKey = useMemo(
+    () =>
+      getTrafficTrendQueryKey(
         activeInstanceId,
         trendQuerySpec.minutes,
         trendQuerySpec.bucketMinutes,
         trendRange,
         trendQuerySpec.tzOffsetMinutes,
-      );
-      queryClient.setQueryData(key, stats.trendStats);
+      ),
+    [activeInstanceId, trendQuerySpec, trendRange],
+  );
+  const isNearRealtime =
+    Math.abs(Date.now() - parsedRange.end.getTime()) <=
+    REALTIME_END_TOLERANCE_MS;
+  // 仅当趋势窗口与工作区窗口完全一致且不超过服务端 WS 上限（30 天）时复用共享 WS；
+  // 独立局部窗口（如 24h 工作区下看 30m 趋势）沿用既有聚合趋势 HTTP 查询，不建第二条 socket 也不覆盖全局摘要窗口。
+  const canShareWsTrend =
+    autoRefresh &&
+    !!activeInstanceId &&
+    isNearRealtime &&
+    trendQuerySpec.minutes >= 1 &&
+    trendQuerySpec.minutes <= 30 * 24 * 60 &&
+    isSameTimeRange(trendRange, stableRange);
+
+  const handleTrendMessage = useCallback(
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          trendRange,
+          stats.instance?.id,
+        )
+      ) {
+        return;
+      }
+      // 必须由服务端在信封上精确回显本次趋势订阅参数；未回显或不匹配时仅拒绝趋势片段，不影响同窗摘要
+      if (
+        meta.trendMinutes !== trendQuerySpec.minutes ||
+        meta.trendBucketMinutes !== trendQuerySpec.bucketMinutes ||
+        meta.tzOffsetMinutes !== trendQuerySpec.tzOffsetMinutes
+      ) {
+        return;
+      }
+      const nextTrend = stats.trendStats ?? [];
+      const reportedBucket = nextTrend.find(
+        (pt) => pt.bucketMinutes !== undefined,
+      )?.bucketMinutes;
+      // 保留合法保留期升桶（有效桶 >= 请求桶，例如 10 -> 60），拒绝有效桶反而更细的错位数据
+      if (
+        reportedBucket !== undefined &&
+        reportedBucket < trendQuerySpec.bucketMinutes
+      ) {
+        return;
+      }
+      applyWsQueryData(queryClient, trendQueryKey, nextTrend);
     },
-    [activeInstanceId, trendQuerySpec, trendRange, queryClient],
+    [activeInstanceId, trendQuerySpec, trendRange, trendQueryKey, queryClient],
   );
 
   const wsTrendStatus = useSharedTrafficWsSubscription(
@@ -248,20 +279,16 @@ export default function TrafficOverviewPage() {
   );
 
   const trendQuery = useQuery({
-    queryKey: getTrafficTrendQueryKey(
-      activeInstanceId,
-      trendQuerySpec.minutes,
-      trendQuerySpec.bucketMinutes,
-      trendRange,
-      trendQuerySpec.tzOffsetMinutes,
-    ),
+    queryKey: trendQueryKey,
     queryFn: () =>
-      trafficApi.getTrafficTrendAggregated(
-        activeInstanceId,
-        trendQuerySpec.minutes,
-        trendQuerySpec.bucketMinutes,
-        trendRange,
-        trendQuerySpec.tzOffsetMinutes,
+      fetchWithWsPrecedence(queryClient, trendQueryKey, () =>
+        trafficApi.getTrafficTrendAggregated(
+          activeInstanceId,
+          trendQuerySpec.minutes,
+          trendQuerySpec.bucketMinutes,
+          trendRange,
+          trendQuerySpec.tzOffsetMinutes,
+        ),
       ),
     enabled: !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,

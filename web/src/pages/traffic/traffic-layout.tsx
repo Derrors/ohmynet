@@ -41,13 +41,21 @@ import {
   selectDefaultMihomoInstance,
 } from "@/lib/queries/mihomo-queries";
 import { useManagedDevices } from "@/lib/hooks/use-devices";
-import { useTrafficWebSocket } from "@/lib/hooks/use-traffic-ws";
+import {
+  isMatchingTrafficWsFrame,
+  useTrafficWebSocket,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
   getCountriesQueryKey,
   getSummaryQueryKey,
 } from "@/lib/queries/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import type { StatsSummary } from "@/lib/api/traffic-types";
 import {
   resolveTrafficWsSubscriptions,
@@ -168,6 +176,15 @@ export function TrafficLayout() {
     [syncMergedPatch],
   );
 
+  const summaryQueryKey = useMemo(
+    () => getSummaryQueryKey(activeInstanceId, stableRange),
+    [activeInstanceId, stableRange],
+  );
+  const countriesQueryKey = useMemo(
+    () => getCountriesQueryKey(activeInstanceId, 50, stableRange),
+    [activeInstanceId, stableRange],
+  );
+
   const wsEnabled = !!user && !isInboundPage && autoRefresh && !!activeInstanceId;
   const { status: wsStatus } = useTrafficWebSocket({
     instance: activeInstanceId,
@@ -177,34 +194,47 @@ export function TrafficLayout() {
     ...wsResolution.mergedPatch,
     enabled: wsEnabled,
     onMessage: useCallback(
-      (payload: StatsSummary) => {
-        if (!activeInstanceId) return;
-        if (payload.instance?.id && payload.instance.id !== activeInstanceId) {
+      (payload: StatsSummary, meta: TrafficWsFrameMeta) => {
+        if (
+          !isMatchingTrafficWsFrame(
+            meta,
+            activeInstanceId,
+            stableRange,
+            payload.instance?.id,
+          )
+        ) {
           return;
         }
-        queryClient.setQueryData(
-          getSummaryQueryKey(activeInstanceId, stableRange),
-          payload,
-        );
+        applyWsQueryData(queryClient, summaryQueryKey, payload);
         if (payload.countryStats) {
-          queryClient.setQueryData(
-            getCountriesQueryKey(activeInstanceId, 50, stableRange),
+          applyWsQueryData(
+            queryClient,
+            countriesQueryKey,
             payload.countryStats,
           );
         }
         for (const [key, entry] of wsSubsRef.current.entries()) {
           if (wsGrantedKeysRef.current.has(key)) {
-            entry.onMessage?.(payload);
+            entry.onMessage?.(payload, meta);
           }
         }
       },
-      [activeInstanceId, stableRange, queryClient],
+      [
+        activeInstanceId,
+        stableRange,
+        summaryQueryKey,
+        countriesQueryKey,
+        queryClient,
+      ],
     ),
   });
 
   const summaryQuery = useQuery({
-    queryKey: getSummaryQueryKey(activeInstanceId, stableRange),
-    queryFn: () => trafficApi.getSummary(activeInstanceId, stableRange),
+    queryKey: summaryQueryKey,
+    queryFn: () =>
+      fetchWithWsPrecedence(queryClient, summaryQueryKey, () =>
+        trafficApi.getSummary(activeInstanceId, stableRange),
+      ),
     enabled: !!user && !isInboundPage && !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval:
@@ -212,8 +242,11 @@ export function TrafficLayout() {
   });
 
   const countriesQuery = useQuery({
-    queryKey: getCountriesQueryKey(activeInstanceId, 50, stableRange),
-    queryFn: () => trafficApi.getCountries(activeInstanceId, 50, stableRange),
+    queryKey: countriesQueryKey,
+    queryFn: () =>
+      fetchWithWsPrecedence(queryClient, countriesQueryKey, () =>
+        trafficApi.getCountries(activeInstanceId, 50, stableRange),
+      ),
     enabled: !!user && !isInboundPage && !!activeInstanceId,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval:

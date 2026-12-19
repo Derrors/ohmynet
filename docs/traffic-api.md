@@ -341,10 +341,19 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
   {
     "type": "stats",
     "instance": "inst_01",
+    "start": "2026-12-09T18:00:00Z",
+    "end": "2026-12-10T02:00:00Z",
+    "trendMinutes": 60,
+    "trendBucketMinutes": 1,
+    "tzOffsetMinutes": 480,
     "data": { "...StatsSummary..." },
     "timestamp": "2026-12-10T02:00:01Z"
   }
   ```
+  信封中的可选回显字段均取自实际生成该帧的订阅快照，用于前端精确归属校验：
+  - 当该帧在有界时间窗口上计算时，同时回显规范化 UTC `start` 与 `end`；无界快照（含建立连接后、首条 `subscribe` 前立即推送的默认快照）省略这两个字段。
+  - 当该帧成功执行趋势查询时，同时回显本次订阅采用的 `trendMinutes`、**请求桶宽** `trendBucketMinutes` 与 `tzOffsetMinutes`（UTC 时显式回显 `0`）；未订阅趋势或趋势查询未成功时省略这三项。
+  - 若起点早于分钟保留期触发自动升档（如请求 `10` 分钟桶而实际按 `60` 分钟小时表聚合），信封 `trendBucketMinutes` 仍回显请求桶宽 `10`，同时 `data.trendStats[]` 各点携带有效桶 `"bucketMinutes": 60`，二者职责分离。
   服务端对每个客户端使用 1-slot 最新覆盖缓冲（并对相同订阅参数的活跃连接进行广播查询结果去重），慢消费者自动跳过旧帧而不阻塞其他连接或增长内存。
 
 ---

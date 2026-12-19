@@ -62,11 +62,17 @@ interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
-interface WSServerMessage {
-  type: "stats" | "ping" | "pong";
+export interface TrafficWsFrameMeta {
   instance?: string;
   start?: string;
   end?: string;
+  trendMinutes?: number;
+  trendBucketMinutes?: number;
+  tzOffsetMinutes?: number;
+}
+
+interface WSServerMessage extends TrafficWsFrameMeta {
+  type: "stats" | "ping" | "pong";
   data?: StatsSummary;
   timestamp?: string;
 }
@@ -105,7 +111,7 @@ interface UseTrafficWebSocketOptions {
   ipsPageSortOrder?: "asc" | "desc";
   ipsPageSearch?: string;
   enabled?: boolean;
-  onMessage?: (data: StatsSummary) => void;
+  onMessage?: (data: StatsSummary, meta: TrafficWsFrameMeta) => void;
   onConnect?: () => void;
   onDisconnect?: () => void;
   onUnauthorized?: () => void;
@@ -118,19 +124,26 @@ interface UseTrafficWebSocketOptions {
 }
 
 function sameInstant(a?: string, b?: string): boolean {
-  if (!a || !b) return a === b;
-  return new Date(a).getTime() === new Date(b).getTime();
+  if (!a || !b) return false;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  return Number.isFinite(ta) && Number.isFinite(tb) && ta === tb;
 }
 
 function isOtherInstance(
   message: Pick<WSServerMessage, "instance" | "data">,
   instance?: string,
 ): boolean {
-  if (!instance) return false;
-  if (message.instance && message.instance !== instance) {
+  if (!instance) return true;
+  const envelopeInst = message.instance;
+  const payloadInst = message.data?.instance?.id;
+  if (!envelopeInst && !payloadInst) {
     return true;
   }
-  if (message.data?.instance?.id && message.data.instance.id !== instance) {
+  if (envelopeInst && envelopeInst !== instance) {
+    return true;
+  }
+  if (payloadInst && payloadInst !== instance) {
     return true;
   }
   return false;
@@ -140,13 +153,49 @@ function isOtherRange(
   message: Pick<WSServerMessage, "start" | "end">,
   range?: TimeRange,
 ): boolean {
-  if (!range || (message.start === undefined && message.end === undefined)) {
-    return false;
+  const wantBounded = Boolean(range?.start || range?.end);
+  const hasStart = typeof message.start === "string" && message.start.length > 0;
+  const hasEnd = typeof message.end === "string" && message.end.length > 0;
+
+  if (!wantBounded) {
+    // 无界订阅只接受同样省略 start/end 的无界帧
+    return hasStart || hasEnd;
+  }
+
+  // 有界订阅必须同时回显 start 与 end 且均与当前窗口一致（缺任一边界即拒绝）
+  if (!range?.start || !range?.end || !hasStart || !hasEnd) {
+    return true;
   }
   return (
     !sameInstant(message.start, range.start) ||
     !sameInstant(message.end, range.end)
   );
+}
+
+/**
+ * 校验单条 stats 帧是否明确归属于期望实例与时间窗口（缺实例或缺任一窗口边界一律拒绝）。
+ */
+export function isMatchingTrafficWsFrame(
+  meta: Pick<TrafficWsFrameMeta, "instance" | "start" | "end">,
+  expectedInstance?: string,
+  expectedRange?: TimeRange,
+  payloadInstanceId?: string,
+): boolean {
+  if (!expectedInstance) return false;
+  if (
+    isOtherInstance(
+      {
+        instance: meta.instance,
+        data: payloadInstanceId
+          ? ({ instance: { id: payloadInstanceId } } as StatsSummary)
+          : undefined,
+      },
+      expectedInstance,
+    )
+  ) {
+    return false;
+  }
+  return !isOtherRange(meta, expectedRange);
 }
 
 function normalizeSummaryFields(
@@ -320,9 +369,7 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
   const lastDeliveredAtRef = useRef<number>(0);
   const pendingPayloadRef = useRef<{
     data: StatsSummary;
-    instance?: string;
-    start?: string;
-    end?: string;
+    meta: TrafficWsFrameMeta;
   } | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
@@ -366,23 +413,21 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
     if (!pending) return;
     pendingPayloadRef.current = null;
     if (
-      isOtherInstance(pending, instanceRef.current) ||
-      isOtherRange(pending, rangeRef.current)
+      isOtherInstance(
+        { instance: pending.meta.instance, data: pending.data },
+        instanceRef.current,
+      ) ||
+      isOtherRange(pending.meta, rangeRef.current)
     ) {
       return;
     }
     lastDeliveredAtRef.current = Date.now();
     setLastUpdatedAt(lastDeliveredAtRef.current);
-    onMessageRef.current?.(pending.data);
+    onMessageRef.current?.(pending.data, pending.meta);
   }, []);
 
   const scheduleDelivery = useCallback(
-    (pending: {
-      data: StatsSummary;
-      instance?: string;
-      start?: string;
-      end?: string;
-    }) => {
+    (pending: { data: StatsSummary; meta: TrafficWsFrameMeta }) => {
       pendingPayloadRef.current = pending;
 
       // 标签页处于后台时暂停渲染，仅保留最新帧等待恢复可见时刷出
@@ -638,9 +683,14 @@ export function useTrafficWebSocket(options: UseTrafficWebSocketOptions) {
             }
             scheduleDelivery({
               data: msg.data,
-              instance: msg.instance,
-              start: msg.start,
-              end: msg.end,
+              meta: {
+                instance: msg.instance,
+                start: msg.start,
+                end: msg.end,
+                trendMinutes: msg.trendMinutes,
+                trendBucketMinutes: msg.trendBucketMinutes,
+                tzOffsetMinutes: msg.tzOffsetMinutes,
+              },
             });
           }
         } catch {

@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { BarChart3 } from "lucide-react";
 import {
@@ -28,8 +28,17 @@ import { DomainStatsTable } from "@/components/features/traffic/domain-stats-tab
 import { IPStatsTable } from "@/components/features/traffic/ip-stats-table";
 import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { getDomainsQueryKey, getIPsQueryKey } from "@/lib/queries/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import { keepPreviousByIdentity } from "@/lib/queries/query-placeholder";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import {
   COLORS,
   type DomainSortKey,
@@ -150,11 +159,18 @@ function RemoteDomainsTable({
   // own_service 筛选沿用 HTTP 查询，不复用未筛选分页槽位，避免退化成未筛选页
   const wsEnabled = autoRefresh && !!activeInstanceId && !ownServiceOnly;
   const handleDomainsPageMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!stats.domainsPage || !stats.domainsPageQuery || !activeInstanceId) {
         return;
       }
-      if (stats.instance?.id && stats.instance.id !== activeInstanceId) {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
         return;
       }
       const q = stats.domainsPageQuery;
@@ -170,7 +186,7 @@ function RemoteDomainsTable({
         },
         stableTimeRange,
       );
-      queryClient.setQueryData(echoedKey, stats.domainsPage);
+      applyWsQueryData(queryClient, echoedKey, stats.domainsPage);
       const echoedKeyStr = JSON.stringify(echoedKey);
       if (echoedKeyStr === currentKeyStrRef.current) {
         setWsSyncedKey(echoedKeyStr);
@@ -204,20 +220,29 @@ function RemoteDomainsTable({
   const query = useQuery({
     queryKey: currentQueryKey,
     queryFn: () =>
-      trafficApi.getDomains(activeInstanceId, {
-        offset,
-        limit: pageSize,
-        sortBy: sortKey,
-        sortOrder,
-        search: searchParam,
-        own_service: ownServiceOnly ? true : undefined,
-        start: stableTimeRange?.start,
-        end: stableTimeRange?.end,
-      }),
+      fetchWithWsPrecedence(queryClient, currentQueryKey, () =>
+        trafficApi.getDomains(activeInstanceId, {
+          offset,
+          limit: pageSize,
+          sortBy: sortKey,
+          sortOrder,
+          search: searchParam,
+          own_service: ownServiceOnly ? true : undefined,
+          start: stableTimeRange?.start,
+          end: stableTimeRange?.end,
+        }),
+      ),
     enabled: !!activeInstanceId && !wsMatches,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval: autoRefresh && !wsActive ? 15_000 : false,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      keepPreviousByIdentity(previousData, previousQuery, {
+        instanceId: activeInstanceId ?? null,
+        search: searchParam ?? "",
+        ownServiceOnly,
+        start: stableTimeRange?.start ?? "",
+        end: stableTimeRange?.end ?? "",
+      }),
   });
 
   const rows = query.data?.data ?? [];
@@ -330,11 +355,18 @@ function RemoteIPsTable({
 
   const wsEnabled = autoRefresh && !!activeInstanceId;
   const handleIPsPageMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!stats.ipsPage || !stats.ipsPageQuery || !activeInstanceId) {
         return;
       }
-      if (stats.instance?.id && stats.instance.id !== activeInstanceId) {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
         return;
       }
       const q = stats.ipsPageQuery;
@@ -349,7 +381,7 @@ function RemoteIPsTable({
         },
         stableTimeRange,
       );
-      queryClient.setQueryData(echoedKey, stats.ipsPage);
+      applyWsQueryData(queryClient, echoedKey, stats.ipsPage);
       const echoedKeyStr = JSON.stringify(echoedKey);
       if (echoedKeyStr === currentKeyStrRef.current) {
         setWsSyncedKey(echoedKeyStr);
@@ -382,19 +414,27 @@ function RemoteIPsTable({
   const query = useQuery({
     queryKey: currentQueryKey,
     queryFn: () =>
-      trafficApi.getIPs(activeInstanceId, {
-        offset,
-        limit: pageSize,
-        sortBy: sortKey,
-        sortOrder,
-        search: searchParam,
-        start: stableTimeRange?.start,
-        end: stableTimeRange?.end,
-      }),
+      fetchWithWsPrecedence(queryClient, currentQueryKey, () =>
+        trafficApi.getIPs(activeInstanceId, {
+          offset,
+          limit: pageSize,
+          sortBy: sortKey,
+          sortOrder,
+          search: searchParam,
+          start: stableTimeRange?.start,
+          end: stableTimeRange?.end,
+        }),
+      ),
     enabled: !!activeInstanceId && !wsMatches,
     staleTime: QUERY_CONFIG.STALE_TIME.REALTIME,
     refetchInterval: autoRefresh && !wsActive ? 15_000 : false,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      keepPreviousByIdentity(previousData, previousQuery, {
+        instanceId: activeInstanceId ?? null,
+        search: searchParam ?? "",
+        start: stableTimeRange?.start ?? "",
+        end: stableTimeRange?.end ?? "",
+      }),
   });
 
   const rows = query.data?.data ?? [];
@@ -465,10 +505,12 @@ export default function TrafficDomainsPage() {
     queryKey: [
       "traffic",
       "domains-top-chart",
-      activeInstanceId ?? null,
-      chartLimit,
-      stableRange?.start ?? null,
-      stableRange?.end ?? null,
+      {
+        instanceId: activeInstanceId ?? null,
+        chartLimit,
+        start: stableRange?.start ?? "",
+        end: stableRange?.end ?? "",
+      },
     ],
     queryFn: () =>
       trafficApi.getDomains(activeInstanceId, {
@@ -481,7 +523,12 @@ export default function TrafficDomainsPage() {
       }),
     enabled: !!activeInstanceId && chartLimit > 10,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      keepPreviousByIdentity(previousData, previousQuery, {
+        instanceId: activeInstanceId ?? null,
+        start: stableRange?.start ?? "",
+        end: stableRange?.end ?? "",
+      }),
   });
 
   const topChartData = useMemo(() => {

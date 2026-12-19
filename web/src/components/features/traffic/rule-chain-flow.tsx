@@ -31,6 +31,10 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatApiError } from "@/lib/format-api-error";
 import { trafficApi } from "@/lib/api/traffic-api";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
 import {
@@ -143,18 +147,45 @@ function UnifiedRuleChainFlowInner({
     };
   }, []);
 
+  const flowScopeKey = `${activeInstanceId ?? ""}|${stableRange?.start ?? ""}|${stableRange?.end ?? ""}`;
+  const flowScopeKeyRef = useRef(flowScopeKey);
+  flowScopeKeyRef.current = flowScopeKey;
+  const wsVersionRef = useRef(0);
+  const wsSyncedScopeRef = useRef<string | null>(null);
+  const lastRetryNonceRef = useRef(retryNonce);
+
+  useEffect(() => {
+    pendingDataRef.current = null;
+    if (throttleTimerRef.current) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    if (wsSyncedScopeRef.current !== flowScopeKey) {
+      wsSyncedScopeRef.current = null;
+    }
+  }, [flowScopeKey]);
+
   const wsEnabled = autoRefresh && !!activeInstanceId;
   const handleChainFlowMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!stats.ruleChainFlowAll) return;
-      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableRange,
+          stats.instance?.id,
+        )
+      ) {
         return;
       }
+      wsVersionRef.current += 1;
+      wsSyncedScopeRef.current = flowScopeKeyRef.current;
       commitChainFlowData(stats.ruleChainFlowAll);
     },
-    [activeInstanceId, commitChainFlowData],
+    [activeInstanceId, stableRange, commitChainFlowData],
   );
-  const wsStatus = useSharedTrafficWsSubscription(
+  useSharedTrafficWsSubscription(
     "ruleChainFlow",
     wsEnabled,
     {
@@ -166,8 +197,6 @@ function UnifiedRuleChainFlowInner({
       expectedRange: stableRange,
     },
   );
-
-  const useHttpFallback = !wsEnabled || wsStatus !== "connected";
 
   const toggleFullscreen = useCallback(async () => {
     if (typeof document === "undefined") return;
@@ -231,14 +260,23 @@ function UnifiedRuleChainFlowInner({
     };
   }, []);
 
-  // HTTP fallback when WebSocket is disabled or not connected
+  // 首载及范围/实例切换时通过 HTTP 获取流向图，直到当前完整作用域收到匹配 WS 帧前不停止也不忽略在途请求；
+  // 若匹配 WS 帧先到达，则通过版本号保底由 WS 优先，不被迟到的 HTTP 覆盖。
   useEffect(() => {
-    if (!useHttpFallback || !activeInstanceId) {
+    const isManualRetry = retryNonce !== lastRetryNonceRef.current;
+    lastRetryNonceRef.current = retryNonce;
+
+    if (!activeInstanceId) {
+      return;
+    }
+    if (!isManualRetry && wsSyncedScopeRef.current === flowScopeKey) {
       return;
     }
 
     let cancelled = false;
     const requestId = ++requestIdRef.current;
+    const reqScope = flowScopeKey;
+    const startWsVersion = wsVersionRef.current;
     const instanceChanged = prevInstanceRef.current !== activeInstanceId;
     const shouldShowLoading = !hasLoadedRef.current || instanceChanged;
     if (shouldShowLoading) {
@@ -252,10 +290,24 @@ function UnifiedRuleChainFlowInner({
           activeInstanceId,
           stableRange,
         );
-        if (cancelled || requestId !== requestIdRef.current) return;
+        if (
+          cancelled ||
+          requestId !== requestIdRef.current ||
+          reqScope !== flowScopeKeyRef.current ||
+          wsVersionRef.current !== startWsVersion
+        ) {
+          return;
+        }
         commitChainFlowData(result);
       } catch (err) {
-        if (cancelled || requestId !== requestIdRef.current) return;
+        if (
+          cancelled ||
+          requestId !== requestIdRef.current ||
+          reqScope !== flowScopeKeyRef.current ||
+          wsVersionRef.current !== startWsVersion
+        ) {
+          return;
+        }
         if (!hasLoadedRef.current) {
           setError(err);
         }
@@ -263,7 +315,8 @@ function UnifiedRuleChainFlowInner({
         if (
           shouldShowLoading &&
           !cancelled &&
-          requestId === requestIdRef.current
+          requestId === requestIdRef.current &&
+          reqScope === flowScopeKeyRef.current
         ) {
           setLoading(false);
         }
@@ -278,19 +331,10 @@ function UnifiedRuleChainFlowInner({
   }, [
     activeInstanceId,
     stableRange,
-    useHttpFallback,
+    flowScopeKey,
     commitChainFlowData,
     retryNonce,
   ]);
-
-  useEffect(() => {
-    if (!wsEnabled) return;
-    const instanceChanged = prevInstanceRef.current !== activeInstanceId;
-    if (instanceChanged) {
-      setLoading(true);
-      setError(null);
-    }
-  }, [activeInstanceId, wsEnabled]);
 
   // Read-only gateway queries (only when instance is enabled)
   const canQueryGateway = !!activeInstanceId && gatewayEnabled;

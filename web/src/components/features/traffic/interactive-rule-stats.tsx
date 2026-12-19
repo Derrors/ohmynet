@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/rules/interactive-rule-stats.tsx
  */
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Link2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -40,6 +40,10 @@ const UnifiedRuleChainFlow = lazy(() =>
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getRuleDomainsQueryKey,
@@ -47,6 +51,10 @@ import {
   getRulesQueryKey,
 } from "@/lib/queries/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import { COLORS, type PageSize } from "@/lib/stats-utils";
 import type {
   DeviceDTO,
@@ -212,36 +220,69 @@ export function InteractiveRuleStats({
     [chartData, selectedRule],
   );
 
+  const domainsQueryKey = useMemo(
+    () => getRuleDomainsQueryKey(selectedRule, activeInstanceId, stableTimeRange),
+    [selectedRule, activeInstanceId, stableTimeRange],
+  );
+  const ipsQueryKey = useMemo(
+    () => getRuleIPsQueryKey(selectedRule, activeInstanceId, stableTimeRange),
+    [selectedRule, activeInstanceId, stableTimeRange],
+  );
+  const domainsKeyStr = useMemo(
+    () => JSON.stringify(domainsQueryKey),
+    [domainsQueryKey],
+  );
+  const ipsKeyStr = useMemo(() => JSON.stringify(ipsQueryKey), [ipsQueryKey]);
+  const domainsKeyStrRef = useRef(domainsKeyStr);
+  domainsKeyStrRef.current = domainsKeyStr;
+  const ipsKeyStrRef = useRef(ipsKeyStr);
+  ipsKeyStrRef.current = ipsKeyStr;
+  const [wsSyncedDomainsKey, setWsSyncedDomainsKey] = useState<string | null>(
+    null,
+  );
+  const [wsSyncedIPsKey, setWsSyncedIPsKey] = useState<string | null>(null);
+
   const wsDetailEnabled =
     autoRefresh &&
     !!activeInstanceId &&
     !!selectedRule &&
     !!selectedRuleItem?.hasTraffic;
   const handleRuleDetailMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!selectedRule || stats.ruleDetailName !== selectedRule) return;
-      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
         return;
       }
       if (stats.ruleDomains) {
-        queryClient.setQueryData(
-          getRuleDomainsQueryKey(
-            selectedRule,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.ruleDomains,
+        const key = getRuleDomainsQueryKey(
+          selectedRule,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.ruleDomains);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === domainsKeyStrRef.current) {
+          setWsSyncedDomainsKey(keyStr);
+        }
       }
       if (stats.ruleIPs) {
-        queryClient.setQueryData(
-          getRuleIPsQueryKey(
-            selectedRule,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.ruleIPs,
+        const key = getRuleIPsQueryKey(
+          selectedRule,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.ruleIPs);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === ipsKeyStrRef.current) {
+          setWsSyncedIPsKey(keyStr);
+        }
       }
     },
     [selectedRule, activeInstanceId, stableTimeRange, queryClient],
@@ -261,39 +302,44 @@ export function InteractiveRuleStats({
     },
   );
 
+  const wsDetailActive = wsDetailEnabled && wsDetailStatus === "connected";
+  const domainsWsSynced =
+    wsDetailActive && wsSyncedDomainsKey === domainsKeyStr;
+  const ipsWsSynced = wsDetailActive && wsSyncedIPsKey === ipsKeyStr;
+
   const domainsQuery = useQuery({
-    queryKey: getRuleDomainsQueryKey(
-      selectedRule,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: domainsQueryKey,
     queryFn: () =>
-      trafficApi.getRuleDomains(
-        selectedRule!,
-        activeInstanceId,
-        stableTimeRange,
+      fetchWithWsPrecedence(queryClient, domainsQueryKey, () =>
+        trafficApi.getRuleDomains(
+          selectedRule!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
       ),
     enabled:
       !!selectedRule &&
       !!selectedRuleItem?.hasTraffic &&
       !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      !domainsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
   const ipsQuery = useQuery({
-    queryKey: getRuleIPsQueryKey(
-      selectedRule,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: ipsQueryKey,
     queryFn: () =>
-      trafficApi.getRuleIPs(selectedRule!, activeInstanceId, stableTimeRange),
+      fetchWithWsPrecedence(queryClient, ipsQueryKey, () =>
+        trafficApi.getRuleIPs(
+          selectedRule!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
+      ),
     enabled:
       !!selectedRule &&
       !!selectedRuleItem?.hasTraffic &&
       !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      !ipsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 

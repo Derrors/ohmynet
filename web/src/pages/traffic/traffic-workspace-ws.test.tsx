@@ -3,28 +3,41 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import "@/i18n";
+import { ThemeProvider } from "@/components/providers/theme-provider";
 import * as authModule from "@/lib/auth";
 import { trafficApi } from "@/lib/api/traffic-api";
 import {
   resolveTrafficWsSubscriptions,
   useSharedTrafficWsSubscription,
+  useTrafficContext,
   type TrafficWsSubscriptionEntry,
 } from "@/lib/traffic-context";
-import { getTrafficTrendQueryKey } from "@/lib/queries/stats-query-keys";
+import {
+  getDomainsQueryKey,
+  getIPsQueryKey,
+  getSummaryQueryKey,
+  getTrafficTrendQueryKey,
+} from "@/lib/queries/stats-query-keys";
 import { TrafficLayout } from "./traffic-layout";
 import TrafficOverviewPage from "./traffic-overview-page";
 import TrafficDomainsPage from "./traffic-domains-page";
 import TrafficDevicesPage from "./traffic-devices-page";
 import TrafficProxiesPage from "./traffic-proxies-page";
 import TrafficRulesPage from "./traffic-rules-page";
-import type { MihomoInstanceDTO, StatsSummary } from "@/lib/api/traffic-types";
+import type {
+  MihomoInstanceDTO,
+  RuleChainFlowAll,
+  StatsSummary,
+} from "@/lib/api/traffic-types";
 
 vi.mock("@xyflow/react", () => ({
   ReactFlow: () => <div data-testid="mock-react-flow" />,
   Background: () => null,
   Controls: () => null,
+  ControlButton: () => null,
   MiniMap: () => null,
   Handle: () => null,
+  getStraightPath: () => ["", 0, 0],
   Position: { Left: "left", Right: "right", Top: "top", Bottom: "bottom" },
   MarkerType: { ArrowClosed: "arrowclosed" },
   useNodesState: () => [[], vi.fn(), vi.fn()],
@@ -70,7 +83,14 @@ class HarnessWebSocket {
 
   emitStats(
     data: StatsSummary,
-    meta?: { instance?: string; start?: string; end?: string },
+    meta?: {
+      instance?: string;
+      start?: string;
+      end?: string;
+      trendMinutes?: number;
+      trendBucketMinutes?: number;
+      tzOffsetMinutes?: number;
+    },
   ) {
     this.onmessage?.(
       new MessageEvent("message", {
@@ -79,10 +99,17 @@ class HarnessWebSocket {
           instance: meta?.instance,
           start: meta?.start,
           end: meta?.end,
+          trendMinutes: meta?.trendMinutes,
+          trendBucketMinutes: meta?.trendBucketMinutes,
+          tzOffsetMinutes: meta?.tzOffsetMinutes,
           data,
         }),
       }),
     );
+  }
+
+  emitRaw(rawJson: string) {
+    this.onmessage?.(new MessageEvent("message", { data: rawJson }));
   }
 
   triggerClose(code = 1006, reason = "") {
@@ -392,134 +419,169 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
   });
 
   it("shares WS for matching 24h trend and uses HTTP without opening a 2nd socket for independent 30m trend", async () => {
-    const trend24hPoints = [
-      { time: "2026-12-19T06:00:00Z", upload: 1111, download: 2222 },
-    ];
-    const trend30mPoints = [
-      { time: "2026-12-19T06:55:00Z", upload: 3333, download: 4444 },
-    ];
-    const trendSpy = vi
-      .spyOn(trafficApi, "getTrafficTrendAggregated")
-      .mockImplementation(async (_inst, minutes) =>
-        minutes === 30 ? trend30mPoints : trend24hPoints,
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:15.000Z"));
+    try {
+      const trend24hPoints = [
+        { time: "2026-12-19T06:00:00Z", upload: 1111, download: 2222 },
+      ];
+      const trend30mPoints = [
+        { time: "2026-12-19T06:55:00Z", upload: 3333, download: 4444 },
+      ];
+      const trendSpy = vi
+        .spyOn(trafficApi, "getTrafficTrendAggregated")
+        .mockImplementation(async (_inst, minutes) =>
+          minutes === 30 ? trend30mPoints : trend24hPoints,
+        );
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/traffic"]}>
+            <Routes>
+              <Route path="/traffic" element={<TrafficLayout />}>
+                <Route index element={<TrafficOverviewPage />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
       );
 
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
 
-    render(
-      <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={["/traffic"]}>
-          <Routes>
-            <Route path="/traffic" element={<TrafficLayout />}>
-              <Route index element={<TrafficOverviewPage />} />
-            </Route>
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({
+          includeTrend: true,
+          trendMinutes: 1440,
+          trendBucketMinutes: 10,
+        });
+      });
 
-    await waitFor(() => {
+      const sentSub = sock.lastSent()!;
+      const range24h = {
+        start: String(sentSub.start),
+        end: String(sentSub.end),
+      };
+      const tzOffset = Number(sentSub.tzOffsetMinutes);
+
+      // WS push with matching echoed envelope populates 24h trend cache
+      const ws24hPoints = [
+        { time: "2026-12-19T06:40:00Z", upload: 7777, download: 8888 },
+      ];
+      act(() => {
+        sock.emitStats(
+          { ...BASE_SUMMARY, trendStats: ws24hPoints },
+          {
+            instance: "inst-1",
+            start: range24h.start,
+            end: range24h.end,
+            trendMinutes: 1440,
+            trendBucketMinutes: 10,
+            tzOffsetMinutes: tzOffset,
+          },
+        );
+      });
+
+      expect(
+        qc.getQueryData(
+          getTrafficTrendQueryKey("inst-1", 1440, 10, range24h, tzOffset),
+        ),
+      ).toEqual(ws24hPoints);
+
+      // Switch local trend to 30m while workspace stays on 24h
+      const btn30m = await screen.findByRole("button", { name: /30 min|30分钟/i });
+      fireEvent.click(btn30m);
+
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({
+          includeSummary: true,
+          includeTrend: false,
+        });
+      });
+      // Still only 1 live WS & 1 ticket; workspace start/end unchanged
       expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
-    });
-    const sock = HarnessWebSocket.liveSockets()[0];
-    act(() => {
-      sock.open();
-    });
+      expect(trafficApi.issueWSTicket).toHaveBeenCalledTimes(1);
+      expect(sock.lastSent()?.start).toBe(range24h.start);
+      expect(sock.lastSent()?.end).toBe(range24h.end);
 
-    await waitFor(() => {
-      expect(sock.lastSent()).toMatchObject({
-        includeTrend: true,
-        trendMinutes: 1440,
-        trendBucketMinutes: 10,
+      await waitFor(() => {
+        expect(trendSpy).toHaveBeenCalledWith(
+          "inst-1",
+          30,
+          1,
+          expect.objectContaining({ end: range24h.end }),
+          tzOffset,
+        );
       });
-    });
 
-    // WS push populates 24h trend cache with distinguishable values
-    const ws24hPoints = [
-      { time: "2026-12-19T06:40:00Z", upload: 7777, download: 8888 },
-    ];
-    act(() => {
-      sock.emitStats(
-        { ...BASE_SUMMARY, trendStats: ws24hPoints },
-        { instance: "inst-1" },
-      );
-    });
-
-    const sentSub = sock.lastSent()!;
-    const range24h = {
-      start: String(sentSub.start),
-      end: String(sentSub.end),
-    };
-    const tzOffset = Number(sentSub.tzOffsetMinutes);
-    expect(
-      qc.getQueryData(
-        getTrafficTrendQueryKey("inst-1", 1440, 10, range24h, tzOffset),
-      ),
-    ).toEqual(ws24hPoints);
-
-    // Switch local trend to 30m while workspace stays on 24h
-    const btn30m = await screen.findByRole("button", { name: /30 min|30分钟/i });
-    fireEvent.click(btn30m);
-
-    await waitFor(() => {
-      expect(sock.lastSent()).toMatchObject({
-        includeSummary: true,
-        includeTrend: false,
+      const httpCallsBeforeBurst = trendSpy.mock.calls.length;
+      // Receiving WS frames for global summary must NOT trigger 1 HTTP trend call per frame
+      act(() => {
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 9001, trendStats: ws24hPoints },
+          {
+            instance: "inst-1",
+            start: range24h.start,
+            end: range24h.end,
+            trendMinutes: 1440,
+            trendBucketMinutes: 10,
+            tzOffsetMinutes: tzOffset,
+          },
+        );
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 9002, trendStats: ws24hPoints },
+          {
+            instance: "inst-1",
+            start: range24h.start,
+            end: range24h.end,
+            trendMinutes: 1440,
+            trendBucketMinutes: 10,
+            tzOffsetMinutes: tzOffset,
+          },
+        );
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 9003, trendStats: ws24hPoints },
+          {
+            instance: "inst-1",
+            start: range24h.start,
+            end: range24h.end,
+            trendMinutes: 1440,
+            trendBucketMinutes: 10,
+            tzOffsetMinutes: tzOffset,
+          },
+        );
       });
-    });
-    // Still only 1 live WS & 1 ticket; workspace start/end unchanged
-    expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
-    expect(trafficApi.issueWSTicket).toHaveBeenCalledTimes(1);
-    expect(sock.lastSent()?.start).toBe(range24h.start);
-    expect(sock.lastSent()?.end).toBe(range24h.end);
+      expect(trendSpy.mock.calls.length).toBe(httpCallsBeforeBurst);
 
-    await waitFor(() => {
-      expect(trendSpy).toHaveBeenCalledWith(
-        "inst-1",
-        30,
-        1,
-        expect.objectContaining({ end: range24h.end }),
-        tzOffset,
-      );
-    });
-
-    const httpCallsBeforeBurst = trendSpy.mock.calls.length;
-    // Receiving WS frames for global summary must NOT trigger 1 HTTP trend call per frame
-    act(() => {
-      sock.emitStats(
-        { ...BASE_SUMMARY, totalDownload: 9001, trendStats: ws24hPoints },
-        { instance: "inst-1" },
-      );
-      sock.emitStats(
-        { ...BASE_SUMMARY, totalDownload: 9002, trendStats: ws24hPoints },
-        { instance: "inst-1" },
-      );
-      sock.emitStats(
-        { ...BASE_SUMMARY, totalDownload: 9003, trendStats: ws24hPoints },
-        { instance: "inst-1" },
-      );
-    });
-    expect(trendSpy.mock.calls.length).toBe(httpCallsBeforeBurst);
-
-    // 30m cache has 30m data; 24h cache retains 24h data without cross-contamination
-    const range30m = {
-      start: new Date(
-        new Date(range24h.end).getTime() - 30 * 60_000,
-      ).toISOString(),
-      end: range24h.end,
-    };
-    expect(
-      qc.getQueryData(
-        getTrafficTrendQueryKey("inst-1", 30, 1, range30m, tzOffset),
-      ),
-    ).toEqual(trend30mPoints);
-    expect(
-      qc.getQueryData(
-        getTrafficTrendQueryKey("inst-1", 1440, 10, range24h, tzOffset),
-      ),
-    ).toEqual(ws24hPoints);
+      // 30m cache has 30m data; 24h cache retains 24h data without cross-contamination
+      const range30m = {
+        start: new Date(
+          new Date(range24h.end).getTime() - 30 * 60_000,
+        ).toISOString(),
+        end: range24h.end,
+      };
+      expect(
+        qc.getQueryData(
+          getTrafficTrendQueryKey("inst-1", 30, 1, range30m, tzOffset),
+        ),
+      ).toEqual(trend30mPoints);
+      expect(
+        qc.getQueryData(
+          getTrafficTrendQueryKey("inst-1", 1440, 10, range24h, tzOffset),
+        ),
+      ).toEqual(ws24hPoints);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("isolates domains/IPs pagination, rejects late frames after page switch, and protects own_service filtering", async () => {
@@ -624,6 +686,7 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
     });
 
     // Late WS frame carrying offset=0 must NOT overwrite page 2
+    const activeSub = sock.lastSent()!;
     act(() => {
       sock.emitStats(
         {
@@ -650,7 +713,11 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
             sortOrder: "desc",
           },
         },
-        { instance: "inst-1" },
+        {
+          instance: "inst-1",
+          start: String(activeSub.start),
+          end: String(activeSub.end),
+        },
       );
     });
     expect(
@@ -700,7 +767,11 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
             own_service: false,
           },
         },
-        { instance: "inst-1" },
+        {
+          instance: "inst-1",
+          start: String(activeSub.start),
+          end: String(activeSub.end),
+        },
       );
     });
     expect(
@@ -879,5 +950,740 @@ describe("Traffic workspace single WebSocket multiplexing", () => {
       );
     });
     expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+  });
+
+  it("rejects unbound initial frames and stale previous-window frames while accepting verified new-window frames", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T09:00:00.000Z"));
+    try {
+      const win1 = {
+        start: "2026-12-19T07:00:00.000Z",
+        end: "2026-12-19T08:00:00.000Z",
+      };
+      const win2 = {
+        start: "2026-12-19T08:00:00.000Z",
+        end: "2026-12-19T09:00:00.000Z",
+      };
+
+      vi.spyOn(trafficApi, "getSummary").mockImplementation(async (_inst, range) => {
+        if (range?.start === win2.start && range?.end === win2.end) {
+          return { ...BASE_SUMMARY, totalDownload: 22 };
+        }
+        return { ...BASE_SUMMARY, totalDownload: 11 };
+      });
+
+      function RangeSwitchHarness() {
+        const { setTimeRange } = useTrafficContext();
+        return (
+          <>
+            <button
+              type="button"
+              data-testid="switch-win1"
+              onClick={() => setTimeRange(win1, "custom")}
+            >
+              win1
+            </button>
+            <button
+              type="button"
+              data-testid="switch-win2"
+              onClick={() => setTimeRange(win2, "custom")}
+            >
+              win2
+            </button>
+            <TrafficOverviewPage />
+          </>
+        );
+      }
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/traffic"]}>
+            <Routes>
+              <Route path="/traffic" element={<TrafficLayout />}>
+                <Route index element={<RangeSwitchHarness />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
+
+      fireEvent.click(screen.getByTestId("switch-win1"));
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({
+          start: win1.start,
+          end: win1.end,
+        });
+      });
+
+      fireEvent.click(screen.getByTestId("switch-win2"));
+      await waitFor(() => {
+        const cached = qc.getQueryData<StatsSummary>(
+          getSummaryQueryKey("inst-1", win2),
+        );
+        expect(cached?.totalDownload).toBe(22);
+      });
+
+      // 1. 首帧未绑定快照（无 start/end）不得污染新窗口缓存
+      act(() => {
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 9 },
+          { instance: "inst-1" },
+        );
+      });
+      expect(
+        qc.getQueryData<StatsSummary>(getSummaryQueryKey("inst-1", win2))
+          ?.totalDownload,
+      ).toBe(22);
+
+      // 2. 迟到的旧窗口帧（带 win1 的 start/end，值 11）不得覆盖新窗口缓存（值 22）
+      act(() => {
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 11 },
+          {
+            instance: "inst-1",
+            start: "2026-12-19T07:00:00Z",
+            end: "2026-12-19T08:00:00Z",
+          },
+        );
+      });
+      expect(
+        qc.getQueryData<StatsSummary>(getSummaryQueryKey("inst-1", win2))
+          ?.totalDownload,
+      ).toBe(22);
+
+      // 3. 归属明确的新窗口帧（带 win2 的 start/end，值 33）正常更新缓存
+      act(() => {
+        sock.emitStats(
+          { ...BASE_SUMMARY, totalDownload: 33 },
+          {
+            instance: "inst-1",
+            start: "2026-12-19T08:00:00Z",
+            end: "2026-12-19T09:00:00Z",
+          },
+        );
+      });
+      expect(
+        qc.getQueryData<StatsSummary>(getSummaryQueryKey("inst-1", win2))
+          ?.totalDownload,
+      ).toBe(33);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("isolates 7d day-bucket vs fallback minute-bucket frames while preserving same-window summary and 10->60 retention upgrades", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T09:00:00.000Z"));
+    // 固定 UTC(0) 偏移验证零时区显式回显
+    const tzSpy = vi
+      .spyOn(Date.prototype, "getTimezoneOffset")
+      .mockReturnValue(0);
+    try {
+      const range7d = {
+        start: "2026-12-12T09:00:00.000Z",
+        end: "2026-12-19T09:00:00.000Z",
+      };
+      const sparseDayPts = [
+        { time: "2026-12-19T00:00:00Z", upload: 1, download: 11 },
+      ];
+      const minutePts = [
+        { time: "2026-12-19T08:50:00Z", upload: 2, download: 22 },
+      ];
+
+      vi.spyOn(trafficApi, "getTrafficTrendAggregated").mockImplementation(
+        async (_inst, _minutes, bucket) =>
+          (bucket ?? 1) >= 1440 ? sparseDayPts : minutePts,
+      );
+
+      function SevenDayHarness() {
+        const { setTimeRange } = useTrafficContext();
+        return (
+          <>
+            <button
+              type="button"
+              data-testid="switch-7d"
+              onClick={() => setTimeRange(range7d, "7d")}
+            >
+              7d
+            </button>
+            <TrafficOverviewPage />
+          </>
+        );
+      }
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/traffic"]}>
+            <Routes>
+              <Route path="/traffic" element={<TrafficLayout />}>
+                <Route index element={<SevenDayHarness />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
+
+      fireEvent.click(screen.getByTestId("switch-7d"));
+
+      // 稀疏日桶自动回退至 10 分钟桶（trendMinutes=10080, trendBucketMinutes=10, tzOffsetMinutes=0）
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({
+          includeTrend: true,
+          trendMinutes: 10080,
+          trendBucketMinutes: 10,
+          tzOffsetMinutes: 0,
+        });
+      });
+
+      const minuteKey = getTrafficTrendQueryKey("inst-1", 10080, 10, range7d, 0);
+      await waitFor(() => {
+        expect(qc.getQueryData(minuteKey)).toEqual(minutePts);
+      });
+
+      // 1. 同范围旧日桶帧（envelope trendBucketMinutes=1440，值 11）：
+      // 摘要属于同一已验证窗口应更新为 88，而分钟趋势缓存必须保持 22 不被污染
+      act(() => {
+        sock.emitStats(
+          {
+            ...BASE_SUMMARY,
+            totalDownload: 88,
+            trendStats: sparseDayPts,
+          },
+          {
+            instance: "inst-1",
+            start: "2026-12-12T09:00:00Z",
+            end: "2026-12-19T09:00:00Z",
+            trendMinutes: 10080,
+            trendBucketMinutes: 1440,
+            tzOffsetMinutes: 0,
+          },
+        );
+      });
+      expect(
+        qc.getQueryData<StatsSummary>(getSummaryQueryKey("inst-1", range7d))
+          ?.totalDownload,
+      ).toBe(88);
+      expect(qc.getQueryData(minuteKey)).toEqual(minutePts);
+
+      // 2. 缺失趋势回显元数据的旧协议帧：拒绝写入趋势缓存（推进 1 秒越过 500ms 节流间隔）
+      vi.setSystemTime(new Date("2026-12-19T09:00:01.000Z"));
+      act(() => {
+        sock.emitStats(
+          {
+            ...BASE_SUMMARY,
+            totalDownload: 89,
+            trendStats: [{ time: "2026-12-19T08:00:00Z", upload: 0, download: 1 }],
+          },
+          {
+            instance: "inst-1",
+            start: "2026-12-12T09:00:00Z",
+            end: "2026-12-19T09:00:00Z",
+          },
+        );
+      });
+      expect(qc.getQueryData(minuteKey)).toEqual(minutePts);
+
+      // 3. 合法保留期升桶（信封请求桶=10、tzOffsetMinutes=0，点上有效桶=60）：必须接受并保留有效桶标注
+      vi.setSystemTime(new Date("2026-12-19T09:00:02.000Z"));
+      const upgradedPts = [
+        {
+          time: "2026-12-12T09:00:00Z",
+          upload: 5,
+          download: 55,
+          bucketMinutes: 60,
+        },
+      ];
+      act(() => {
+        sock.emitStats(
+          {
+            ...BASE_SUMMARY,
+            totalDownload: 95,
+            trendStats: upgradedPts,
+          },
+          {
+            instance: "inst-1",
+            start: "2026-12-12T09:00:00Z",
+            end: "2026-12-19T09:00:00Z",
+            trendMinutes: 10080,
+            trendBucketMinutes: 10,
+            tzOffsetMinutes: 0,
+          },
+        );
+      });
+      expect(qc.getQueryData(minuteKey)).toEqual(upgradedPts);
+    } finally {
+      tzSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps detail and chain-flow HTTP initial loads active until matching WS frames arrive, then honors WS precedence", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:15.000Z"));
+    try {
+      const summaryWithProxiesAndRules: StatsSummary = {
+        ...BASE_SUMMARY,
+        proxyStats: [
+          {
+            chain: "PROXY-A",
+            totalUpload: 100,
+            totalDownload: 500,
+            totalConnections: 4,
+            lastSeen: "2026-12-19T09:59:00Z",
+          },
+          {
+            chain: "PROXY-B",
+            totalUpload: 80,
+            totalDownload: 400,
+            totalConnections: 3,
+            lastSeen: "2026-12-19T09:59:00Z",
+          },
+        ],
+        ruleStats: [
+          {
+            rule: "RULE-A",
+            finalProxy: "PROXY-A",
+            totalUpload: 100,
+            totalDownload: 500,
+            totalConnections: 4,
+            lastSeen: "2026-12-19T09:59:00Z",
+          },
+        ],
+      };
+      vi.spyOn(trafficApi, "getSummary").mockResolvedValue(
+        summaryWithProxiesAndRules,
+      );
+
+      const proxyDomainsSpy = vi
+        .spyOn(trafficApi, "getProxyDomains")
+        .mockImplementation(async (chain) => [
+          {
+            domain: `${chain.toLowerCase()}-http.example.com`,
+            ips: ["198.51.100.10"],
+            totalUpload: 10,
+            totalDownload: 20,
+            totalConnections: 1,
+            lastSeen: "2026-12-19T09:59:00Z",
+            rules: ["MATCH"],
+            chains: [chain],
+          },
+        ]);
+      vi.spyOn(trafficApi, "getProxyIPs").mockResolvedValue([]);
+
+      let resolveFlowHttp: ((val: RuleChainFlowAll) => void) | null = null;
+      const chainFlowSpy = vi
+        .spyOn(trafficApi, "getAllRuleChainFlows")
+        .mockImplementation(
+          () =>
+            new Promise<RuleChainFlowAll>((resolve) => {
+              resolveFlowHttp = resolve;
+            }),
+        );
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      function NavSwitch() {
+        const navigate = useNavigate();
+        return (
+          <button
+            type="button"
+            data-testid="goto-rules"
+            onClick={() => navigate("/traffic/rules")}
+          >
+            rules
+          </button>
+        );
+      }
+
+      render(
+        <ThemeProvider>
+          <QueryClientProvider client={qc}>
+            <MemoryRouter initialEntries={["/traffic/proxies"]}>
+              <NavSwitch />
+              <Routes>
+                <Route path="/traffic" element={<TrafficLayout />}>
+                  <Route path="proxies" element={<TrafficProxiesPage />} />
+                  <Route path="rules" element={<TrafficRulesPage />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
+
+      // 已处于 connected 状态且未收到 PROXY-B 详情帧时，切换选中 PROXY-B 必须触发真实 HTTP 初载
+      const proxyBItems = await screen.findAllByText("PROXY-B");
+      fireEvent.click(proxyBItems[0]);
+
+      await waitFor(() => {
+        expect(proxyDomainsSpy).toHaveBeenCalledWith(
+          "PROXY-B",
+          "inst-1",
+          expect.objectContaining({ start: expect.any(String), end: expect.any(String) }),
+        );
+      });
+      expect(
+        (await screen.findAllByText("proxy-b-http.example.com")).length,
+      ).toBeGreaterThan(0);
+
+      // 收到匹配的 PROXY-B WS 帧后，由 WS 接管覆盖
+      const sub = sock.lastSent()!;
+      act(() => {
+        sock.emitStats(
+          {
+            ...summaryWithProxiesAndRules,
+            proxyDetailChain: "PROXY-B",
+            proxyDomains: [
+              {
+                domain: "proxy-b-ws.example.com",
+                ips: ["198.51.100.11"],
+                totalUpload: 100,
+                totalDownload: 999,
+                totalConnections: 2,
+                lastSeen: "2026-12-19T10:00:00Z",
+                rules: ["MATCH"],
+                chains: ["PROXY-B"],
+              },
+            ],
+            proxyIPs: [],
+          },
+          {
+            instance: "inst-1",
+            start: String(sub.start),
+            end: String(sub.end),
+          },
+        );
+      });
+      expect(
+        (await screen.findAllByText("proxy-b-ws.example.com")).length,
+      ).toBeGreaterThan(0);
+
+      // 切到规则页时，即使 WS 已 connected，流向图仍启动 HTTP 首载；若先完成 HTTP 应正常展示，不被 connected 丢弃
+      fireEvent.click(screen.getByTestId("goto-rules"));
+      await waitFor(() => {
+        expect(chainFlowSpy).toHaveBeenCalledTimes(1);
+      });
+      act(() => {
+        resolveFlowHttp?.({
+          nodes: [
+            {
+              name: "RULE-A",
+              layer: 0,
+              nodeType: "rule",
+              totalUpload: 10,
+              totalDownload: 20,
+              totalConnections: 1,
+              rules: ["RULE-A"],
+            },
+            {
+              name: "PROXY-A",
+              layer: 1,
+              nodeType: "proxy",
+              totalUpload: 10,
+              totalDownload: 20,
+              totalConnections: 1,
+              rules: ["RULE-A"],
+            },
+          ],
+          links: [{ source: 0, target: 1, rules: ["RULE-A"] }],
+          rulePaths: {
+            "RULE-A": { nodeIndices: [0, 1], linkIndices: [0] },
+          },
+          maxLayer: 1,
+        });
+      });
+      expect(await screen.findByTestId("mock-react-flow")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents late HTTP responses from rolling back newer WS pages and drops incompatible placeholder rows on own_service toggle", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:15.000Z"));
+    try {
+      let resolveDomainsInitial:
+        | ((val: {
+            data: Array<{
+              domain: string;
+              ips: string[];
+              totalUpload: number;
+              totalDownload: number;
+              totalConnections: number;
+              lastSeen: string;
+              rules: string[];
+              chains: string[];
+            }>;
+            total: number;
+          }) => void)
+        | null = null;
+      let resolveOwnService:
+        | ((val: { data: never[]; total: number }) => void)
+        | null = null;
+      let resolveIPsInitial:
+        | ((val: {
+            data: Array<{
+              ip: string;
+              domains: string[];
+              totalUpload: number;
+              totalDownload: number;
+              totalConnections: number;
+              lastSeen: string;
+            }>;
+            total: number;
+          }) => void)
+        | null = null;
+
+      vi.spyOn(trafficApi, "getDomains").mockImplementation((_inst, params) => {
+        if (params?.own_service) {
+          return new Promise((resolve) => {
+            resolveOwnService = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveDomainsInitial = resolve;
+        });
+      });
+
+      vi.spyOn(trafficApi, "getIPs").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveIPsInitial = resolve;
+          }),
+      );
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/traffic/domains"]}>
+            <Routes>
+              <Route path="/traffic" element={<TrafficLayout />}>
+                <Route path="domains" element={<TrafficDomainsPage />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(HarnessWebSocket.liveSockets()).toHaveLength(1);
+        expect(resolveDomainsInitial).not.toBeNull();
+      });
+      const sock = HarnessWebSocket.liveSockets()[0];
+      act(() => {
+        sock.open();
+      });
+
+      await waitFor(() => {
+        expect(sock.lastSent()).toMatchObject({ includeDomainsPage: true });
+      });
+      const sub = sock.lastSent()!;
+      const activeRange = {
+        start: String(sub.start),
+        end: String(sub.end),
+      };
+
+      // 1. 域名表：HTTP 已发未回 -> 匹配 WS 返回 total=12（含 outside.example.com） -> 旧 HTTP 迟到返回 total=10 -> 必须维持 12
+      act(() => {
+        sock.emitStats(
+          {
+            ...BASE_SUMMARY,
+            domainsPage: {
+              data: [
+                {
+                  domain: "outside.example.com",
+                  ips: ["198.51.100.7"],
+                  totalUpload: 50,
+                  totalDownload: 120,
+                  totalConnections: 2,
+                  lastSeen: "2026-12-19T10:00:00Z",
+                  rules: ["MATCH"],
+                  chains: ["PROXY-HK"],
+                  own_service: false,
+                },
+              ],
+              total: 12,
+            },
+            domainsPageQuery: {
+              offset: 0,
+              limit: 10,
+              sortBy: "totalDownload",
+              sortOrder: "desc",
+            },
+          },
+          {
+            instance: "inst-1",
+            start: activeRange.start,
+            end: activeRange.end,
+          },
+        );
+      });
+
+      const domainsKey = getDomainsQueryKey(
+        "inst-1",
+        {
+          offset: 0,
+          limit: 10,
+          sortBy: "totalDownload",
+          sortOrder: "desc",
+          search: undefined,
+          ownServiceOnly: false,
+        },
+        activeRange,
+      );
+      expect(
+        qc.getQueryData<{ total: number }>(domainsKey)?.total,
+      ).toBe(12);
+
+      // 迟到旧 HTTP 返回 total=10
+      await act(async () => {
+        resolveDomainsInitial?.({
+          data: [
+            {
+              domain: "stale-http.example.com",
+              ips: ["198.51.100.8"],
+              totalUpload: 1,
+              totalDownload: 10,
+              totalConnections: 1,
+              lastSeen: "2026-12-19T09:50:00Z",
+              rules: ["MATCH"],
+              chains: ["DIRECT"],
+            },
+          ],
+          total: 10,
+        });
+        await Promise.resolve();
+      });
+      expect(
+        qc.getQueryData<{ total: number }>(domainsKey)?.total,
+      ).toBe(12);
+      expect(screen.getAllByText("outside.example.com").length).toBeGreaterThan(0);
+
+      // 2. 开启「仅自有」后新 HTTP 尚在途：不相容的 outside.example.com 必须立即消失，不得作为占位继续展示
+      fireEvent.click(screen.getByTestId("own-service-filter-btn"));
+      await waitFor(() => {
+        expect(resolveOwnService).not.toBeNull();
+      });
+      expect(screen.queryByText("outside.example.com")).not.toBeInTheDocument();
+
+      // 结束 own_service 挂起请求，切到 IP 表测试同样 WS 12 vs 迟到 HTTP 10
+      await act(async () => {
+        resolveOwnService?.({ data: [], total: 0 });
+        await Promise.resolve();
+      });
+
+      const ipsTab = screen.getByRole("tab", { name: /IP/i });
+      fireEvent.mouseDown(ipsTab);
+      fireEvent.click(ipsTab);
+
+      await waitFor(() => {
+        expect(resolveIPsInitial).not.toBeNull();
+      });
+
+      // 匹配 WS 推送 IP 分页 total=12（推进 1 秒越过 500ms 节流间隔）
+      vi.setSystemTime(new Date("2026-12-19T10:00:16.000Z"));
+      act(() => {
+        sock.emitStats(
+          {
+            ...BASE_SUMMARY,
+            ipsPage: {
+              data: [
+                {
+                  ip: "198.51.100.12",
+                  domains: ["ws-ip.example.com"],
+                  totalUpload: 10,
+                  totalDownload: 200,
+                  totalConnections: 3,
+                  lastSeen: "2026-12-19T10:00:00Z",
+                },
+              ],
+              total: 12,
+            },
+            ipsPageQuery: {
+              offset: 0,
+              limit: 10,
+              sortBy: "totalDownload",
+              sortOrder: "desc",
+            },
+          },
+          {
+            instance: "inst-1",
+            start: activeRange.start,
+            end: activeRange.end,
+          },
+        );
+      });
+
+      const ipsKey = getIPsQueryKey(
+        "inst-1",
+        {
+          offset: 0,
+          limit: 10,
+          sortBy: "totalDownload",
+          sortOrder: "desc",
+          search: undefined,
+        },
+        activeRange,
+      );
+      expect(qc.getQueryData<{ total: number }>(ipsKey)?.total).toBe(12);
+
+      // 迟到旧 HTTP 返回 total=10 -> 不得倒退
+      await act(async () => {
+        resolveIPsInitial?.({
+          data: [
+            {
+              ip: "198.51.100.10",
+              domains: ["stale-ip.example.com"],
+              totalUpload: 1,
+              totalDownload: 10,
+              totalConnections: 1,
+              lastSeen: "2026-12-19T09:50:00Z",
+            },
+          ],
+          total: 10,
+        });
+        await Promise.resolve();
+      });
+      expect(qc.getQueryData<{ total: number }>(ipsKey)?.total).toBe(12);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

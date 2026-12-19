@@ -1,5 +1,8 @@
 import * as React from "react";
-import type { ConnectionStatus } from "@/lib/hooks/use-traffic-ws";
+import type {
+  ConnectionStatus,
+  TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { isSameTimeRange } from "@/lib/hooks/use-stable-time-range";
 import type {
   CountryStats,
@@ -64,7 +67,7 @@ export interface TrafficWsSubscriptionEntry {
   expectedInstance?: string;
   expectedRange?: TimeRange;
   patch: TrafficWsSubscriptionPatch;
-  onMessage?: (data: StatsSummary) => void;
+  onMessage?: (data: StatsSummary, meta: TrafficWsFrameMeta) => void;
 }
 
 interface TrafficWsResolution {
@@ -266,7 +269,7 @@ export function useSharedTrafficWsSubscription(
   slot: TrafficWsSlot,
   enabled: boolean,
   patch: TrafficWsSubscriptionPatch,
-  onMessage: (data: StatsSummary) => void,
+  onMessage: (data: StatsSummary, meta: TrafficWsFrameMeta) => void,
   options?: SharedTrafficWsOptions,
 ): ConnectionStatus {
   const ctx = React.useContext(TrafficContext);
@@ -296,7 +299,7 @@ export function useSharedTrafficWsSubscription(
       expectedInstance,
       expectedRange,
       patch: parsedPatch,
-      onMessage: (payload) => onMessageRef.current(payload),
+      onMessage: (payload, meta) => onMessageRef.current(payload, meta),
     });
   }, [
     enabled,

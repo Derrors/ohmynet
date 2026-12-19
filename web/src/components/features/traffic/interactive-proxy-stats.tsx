@@ -3,7 +3,7 @@
  * Source: apps/web/components/features/proxies/interactive-proxy-stats.tsx
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Link2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,6 +34,10 @@ import { IPStatsTable } from "./ip-stats-table";
 import { cn, formatBytes, formatNumber } from "@/lib/utils";
 import { trafficApi } from "@/lib/api/traffic-api";
 import { useStableTimeRange } from "@/lib/hooks/use-stable-time-range";
+import {
+  isMatchingTrafficWsFrame,
+  type TrafficWsFrameMeta,
+} from "@/lib/hooks/use-traffic-ws";
 import { useSharedTrafficWsSubscription } from "@/lib/traffic-context";
 import {
   getProxiesQueryKey,
@@ -41,6 +45,10 @@ import {
   getProxyIPsQueryKey,
 } from "@/lib/queries/stats-query-keys";
 import { QUERY_CONFIG } from "@/lib/queries/query-config";
+import {
+  applyWsQueryData,
+  fetchWithWsPrecedence,
+} from "@/lib/queries/ws-cache-guard";
 import {
   COLORS,
   normalizeProxyName,
@@ -155,33 +163,67 @@ export function InteractiveProxyStats({
     }
   }, [chartData, selectedProxy]);
 
+  const domainsQueryKey = useMemo(
+    () =>
+      getProxyDomainsQueryKey(selectedProxy, activeInstanceId, stableTimeRange),
+    [selectedProxy, activeInstanceId, stableTimeRange],
+  );
+  const ipsQueryKey = useMemo(
+    () => getProxyIPsQueryKey(selectedProxy, activeInstanceId, stableTimeRange),
+    [selectedProxy, activeInstanceId, stableTimeRange],
+  );
+  const domainsKeyStr = useMemo(
+    () => JSON.stringify(domainsQueryKey),
+    [domainsQueryKey],
+  );
+  const ipsKeyStr = useMemo(() => JSON.stringify(ipsQueryKey), [ipsQueryKey]);
+  const domainsKeyStrRef = useRef(domainsKeyStr);
+  domainsKeyStrRef.current = domainsKeyStr;
+  const ipsKeyStrRef = useRef(ipsKeyStr);
+  ipsKeyStrRef.current = ipsKeyStr;
+  const [wsSyncedDomainsKey, setWsSyncedDomainsKey] = useState<string | null>(
+    null,
+  );
+  const [wsSyncedIPsKey, setWsSyncedIPsKey] = useState<string | null>(null);
+
   const wsDetailEnabled =
     autoRefresh && !!activeInstanceId && !!selectedProxy;
   const handleProxyDetailMessage = useCallback(
-    (stats: StatsSummary) => {
+    (stats: StatsSummary, meta: TrafficWsFrameMeta) => {
       if (!selectedProxy || stats.proxyDetailChain !== selectedProxy) return;
-      if (stats.instance?.id && activeInstanceId && stats.instance.id !== activeInstanceId) {
+      if (
+        !isMatchingTrafficWsFrame(
+          meta,
+          activeInstanceId,
+          stableTimeRange,
+          stats.instance?.id,
+        )
+      ) {
         return;
       }
       if (stats.proxyDomains) {
-        queryClient.setQueryData(
-          getProxyDomainsQueryKey(
-            selectedProxy,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.proxyDomains,
+        const key = getProxyDomainsQueryKey(
+          selectedProxy,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.proxyDomains);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === domainsKeyStrRef.current) {
+          setWsSyncedDomainsKey(keyStr);
+        }
       }
       if (stats.proxyIPs) {
-        queryClient.setQueryData(
-          getProxyIPsQueryKey(
-            selectedProxy,
-            activeInstanceId,
-            stableTimeRange,
-          ),
-          stats.proxyIPs,
+        const key = getProxyIPsQueryKey(
+          selectedProxy,
+          activeInstanceId,
+          stableTimeRange,
         );
+        applyWsQueryData(queryClient, key, stats.proxyIPs);
+        const keyStr = JSON.stringify(key);
+        if (keyStr === ipsKeyStrRef.current) {
+          setWsSyncedIPsKey(keyStr);
+        }
       }
     },
     [selectedProxy, activeInstanceId, stableTimeRange, queryClient],
@@ -201,37 +243,36 @@ export function InteractiveProxyStats({
     },
   );
 
+  const wsDetailActive = wsDetailEnabled && wsDetailStatus === "connected";
+  const domainsWsSynced =
+    wsDetailActive && wsSyncedDomainsKey === domainsKeyStr;
+  const ipsWsSynced = wsDetailActive && wsSyncedIPsKey === ipsKeyStr;
+
   const domainsQuery = useQuery({
-    queryKey: getProxyDomainsQueryKey(
-      selectedProxy,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: domainsQueryKey,
     queryFn: () =>
-      trafficApi.getProxyDomains(
-        selectedProxy!,
-        activeInstanceId,
-        stableTimeRange,
+      fetchWithWsPrecedence(queryClient, domainsQueryKey, () =>
+        trafficApi.getProxyDomains(
+          selectedProxy!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
       ),
-    enabled:
-      !!selectedProxy &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+    enabled: !!selectedProxy && !!activeInstanceId && !domainsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 
   const ipsQuery = useQuery({
-    queryKey: getProxyIPsQueryKey(
-      selectedProxy,
-      activeInstanceId,
-      stableTimeRange,
-    ),
+    queryKey: ipsQueryKey,
     queryFn: () =>
-      trafficApi.getProxyIPs(selectedProxy!, activeInstanceId, stableTimeRange),
-    enabled:
-      !!selectedProxy &&
-      !!activeInstanceId &&
-      (!wsDetailEnabled || wsDetailStatus !== "connected"),
+      fetchWithWsPrecedence(queryClient, ipsQueryKey, () =>
+        trafficApi.getProxyIPs(
+          selectedProxy!,
+          activeInstanceId,
+          stableTimeRange,
+        ),
+      ),
+    enabled: !!selectedProxy && !!activeInstanceId && !ipsWsSynced,
     staleTime: QUERY_CONFIG.STALE_TIME.DETAIL,
   });
 

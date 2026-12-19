@@ -291,18 +291,22 @@ describe("useTrafficWebSocket", () => {
       // Burst 4 messages within 100ms
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-1",
         data: { ...SAMPLE_SUMMARY, totalDownload: 100 },
       });
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-1",
         data: { ...SAMPLE_SUMMARY, totalDownload: 200 },
       });
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-1",
         data: { ...SAMPLE_SUMMARY, totalDownload: 300 },
       });
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-1",
         data: { ...SAMPLE_SUMMARY, totalDownload: 400 },
       });
     });
@@ -311,6 +315,7 @@ describe("useTrafficWebSocket", () => {
     expect(onMessage).toHaveBeenCalledTimes(1);
     expect(onMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ totalDownload: 100 }),
+      expect.objectContaining({ instance: "inst-1" }),
     );
 
     act(() => {
@@ -319,6 +324,7 @@ describe("useTrafficWebSocket", () => {
     expect(onMessage).toHaveBeenCalledTimes(2);
     expect(onMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ totalDownload: 400 }),
+      expect.objectContaining({ instance: "inst-1" }),
     );
 
     // Disabling immediately closes socket (e.g. on logout)
@@ -525,10 +531,12 @@ describe("useTrafficWebSocket", () => {
       sockets[0].triggerOpen();
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-vis",
         data: { ...SAMPLE_SUMMARY, totalDownload: 111 },
       });
       sockets[0].triggerMessage({
         type: "stats",
+        instance: "inst-vis",
         data: { ...SAMPLE_SUMMARY, totalDownload: 999 },
       });
     });
@@ -544,6 +552,7 @@ describe("useTrafficWebSocket", () => {
     expect(onMessage).toHaveBeenCalledTimes(1);
     expect(onMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ totalDownload: 999 }),
+      expect.objectContaining({ instance: "inst-vis" }),
     );
 
     hiddenGetter.mockRestore();
@@ -614,6 +623,146 @@ describe("useTrafficWebSocket", () => {
       await flushMicrotasks();
     });
     expect(sockets).toHaveLength(4);
+    unmount();
+  });
+
+  it("enforces fail-closed instance and range attribution on receive and throttled flush", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const onMessage = vi.fn();
+    const issueTicket = vi
+      .fn()
+      .mockResolvedValue({ ticket: "tok-attr", expires_in: 30 });
+
+    const range1 = {
+      start: "2026-12-19T07:00:00.000Z",
+      end: "2026-12-19T08:00:00.000Z",
+    };
+    const range2 = {
+      start: "2026-12-19T08:00:00.000Z",
+      end: "2026-12-19T09:00:00.000Z",
+    };
+
+    const { rerender, unmount } = renderHook(
+      ({ range }) =>
+        useTrafficWebSocket({
+          instance: "inst-1",
+          range,
+          enabled: true,
+          onMessage,
+          issueTicket,
+          createWebSocket: (url, protocols) => {
+            const sock = new FakeWebSocket(url, protocols);
+            sockets.push(sock);
+            return sock;
+          },
+        }),
+      { initialProps: { range: range1 as typeof range1 | undefined } },
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    act(() => {
+      sockets[0].triggerOpen();
+      // 1. Missing instance -> rejected
+      sockets[0].triggerMessage({
+        type: "stats",
+        start: range1.start,
+        end: range1.end,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 1 },
+      });
+      // 2. Unbound initial snapshot (no start/end) on bounded subscription -> rejected
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        data: { ...SAMPLE_SUMMARY, totalDownload: 2 },
+      });
+      // 3. Partial range (missing end) -> rejected
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        start: range1.start,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 3 },
+      });
+      // 4. Mismatched window -> rejected
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        start: range2.start,
+        end: range2.end,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 4 },
+      });
+    });
+    expect(onMessage).not.toHaveBeenCalled();
+
+    // 5. Exact matching bounded frame (Go RFC3339 without .000 still equals epoch ms) -> delivered with trend meta
+    act(() => {
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        start: "2026-12-19T07:00:00Z",
+        end: "2026-12-19T08:00:00Z",
+        trendMinutes: 60,
+        trendBucketMinutes: 10,
+        tzOffsetMinutes: 0,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 11 },
+      });
+    });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    expect(onMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ totalDownload: 11 }),
+      {
+        instance: "inst-1",
+        start: "2026-12-19T07:00:00Z",
+        end: "2026-12-19T08:00:00Z",
+        trendMinutes: 60,
+        trendBucketMinutes: 10,
+        tzOffsetMinutes: 0,
+      },
+    );
+
+    // 6. Buffer a second range1 frame during throttle window, then switch to range2 -> buffered range1 frame is dropped
+    act(() => {
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        start: range1.start,
+        end: range1.end,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 12 },
+      });
+    });
+    rerender({ range: range2 });
+    act(() => {
+      vi.advanceTimersByTime(WS_THROTTLE_INTERVAL_MS);
+    });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+
+    // 7. Unbounded subscription rejects bounded frames and accepts unbound frames
+    rerender({ range: undefined });
+    act(() => {
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        start: range2.start,
+        end: range2.end,
+        data: { ...SAMPLE_SUMMARY, totalDownload: 99 },
+      });
+    });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      sockets[0].triggerMessage({
+        type: "stats",
+        instance: "inst-1",
+        data: { ...SAMPLE_SUMMARY, totalDownload: 77 },
+      });
+    });
+    expect(onMessage).toHaveBeenCalledTimes(2);
+    expect(onMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ totalDownload: 77 }),
+      expect.objectContaining({ instance: "inst-1", start: undefined, end: undefined }),
+    );
     unmount();
   });
 });
