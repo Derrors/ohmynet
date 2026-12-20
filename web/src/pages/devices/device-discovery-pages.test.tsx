@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
@@ -130,13 +137,15 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     renderWithProviders(<DevicesPage />);
 
     // 确认页显示已确认设备与未匹配流量 IP 提示
-    expect(await screen.findByText("Home NAS")).toBeTruthy();
+    const confirmedTable = await screen.findByRole("table");
+    expect(within(confirmedTable).getByText("Home NAS")).toBeTruthy();
     expect(screen.getByText(/192\.168\.1\.222/)).toBeTruthy();
 
     // 切换到「待确认」标签，确认待确认设备
     fireEvent.click(screen.getByRole("button", { name: /待确认/ }));
     expect((await screen.findAllByText("LivingTV")).length).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    const pendingTable = screen.getByRole("table");
+    fireEvent.click(within(pendingTable).getByRole("button", { name: "确认" }));
     await waitFor(() => {
       expect(confirmSpy).toHaveBeenCalledWith("dev-pend-1");
     });
@@ -730,7 +739,10 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
 
     // 切到待确认标签，验证去重副标题包含厂商与型号且不重复主机名
     fireEvent.click(await screen.findByRole("button", { name: /待确认/ }));
-    const triggerBtn = await screen.findByTitle("点击编辑名称、型号和主机名");
+    const pendingTable = await screen.findByRole("table");
+    const triggerBtn = within(pendingTable).getByTitle(
+      "点击编辑名称、型号和主机名",
+    );
     expect(triggerBtn.textContent).toContain("MacBook-Pro");
     expect(triggerBtn.textContent).toContain('Apple · MacBook Pro 14" (M3 Pro)');
 
@@ -757,7 +769,9 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     });
 
     // 验证待确认列表也有完整编辑按钮（编辑设备）
-    fireEvent.click(screen.getByRole("button", { name: "编辑设备" }));
+    fireEvent.click(
+      within(pendingTable).getByRole("button", { name: "编辑设备" }),
+    );
     expect(await screen.findByText("编辑设备")).toBeTruthy();
 
     // 验证 DeviceDetailDialog 在手动型号与手动主机名时可分别点击恢复自动识别

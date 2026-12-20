@@ -200,7 +200,10 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText("Router Main")).toBeInTheDocument();
+    // 桌面表格与窄屏卡片列表均在 DOM 中按断点显隐
+    expect(
+      (await screen.findAllByText("Router Main")).length,
+    ).toBeGreaterThanOrEqual(2);
     expect(screen.queryByRole("button", { name: /添加设备|Add Device/ })).toBeNull();
     unmount();
 
@@ -213,7 +216,9 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText("Router Main")).toBeInTheDocument();
+    expect(
+      (await screen.findAllByText("Router Main")).length,
+    ).toBeGreaterThanOrEqual(2);
     expect(
       screen.getByRole("button", { name: /添加设备|Add Device/ }),
     ).toBeInTheDocument();

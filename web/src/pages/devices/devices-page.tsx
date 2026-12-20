@@ -42,6 +42,7 @@ import {
   DeviceIgnoreDialog,
   DeviceMergeDialog,
 } from "./device-action-dialogs";
+import { DeviceCardList } from "./device-card-list";
 import { DeviceNameQuickEditCell } from "./device-quick-edit-popover";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -72,9 +73,11 @@ import {
 function DeviceLinkedSubscriptionsCell({
   deviceId,
   isAdmin,
+  hideWhenEmpty = false,
 }: {
   deviceId: string;
   isAdmin: boolean;
+  hideWhenEmpty?: boolean;
 }) {
   const { t } = useTranslation();
   const subsQuery = useQuery({
@@ -85,12 +88,16 @@ function DeviceLinkedSubscriptionsCell({
   });
 
   if (subsQuery.isLoading) {
-    return <span className="text-xs text-muted-foreground">…</span>;
+    return hideWhenEmpty ? null : (
+      <span className="text-xs text-muted-foreground">…</span>
+    );
   }
 
   const items = subsQuery.data ?? [];
   if (items.length === 0) {
-    return <span className="text-xs text-muted-foreground">—</span>;
+    return hideWhenEmpty ? null : (
+      <span className="text-xs text-muted-foreground">—</span>
+    );
   }
 
   return (
@@ -661,7 +668,32 @@ function DevicesPage() {
               );
               const nowMs = Date.now();
               return (
-              <div className="overflow-x-auto">
+              <>
+                <DeviceCardList
+                  devices={filteredDevices}
+                  activeTab={activeTab === "pending" ? "pending" : "confirmed"}
+                  isAdmin={isAdmin}
+                  nowMs={nowMs}
+                  locale={locale}
+                  confirmPending={confirmMutation.isPending}
+                  renderLinkedSubscriptions={(dev) => (
+                    <DeviceLinkedSubscriptionsCell
+                      deviceId={dev.id}
+                      isAdmin={isAdmin}
+                      hideWhenEmpty
+                    />
+                  )}
+                  onOpenDetail={(id) => setDetailId(id)}
+                  onOpenEdit={openEdit}
+                  onDelete={(dev) => setDeleting(dev)}
+                  onConfirm={(id) => confirmMutation.mutate(id)}
+                  onMerge={(dev) => setMerging(dev)}
+                  onIgnore={(dev) => setIgnoring(dev)}
+                />
+                <div
+                  data-testid="device-table-wrapper"
+                  className="hidden lg:block overflow-x-auto"
+                >
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -929,7 +961,8 @@ function DevicesPage() {
                     })}
                   </TableBody>
                 </Table>
-              </div>
+                </div>
+              </>
               );
             })()}
           </CardContent>
