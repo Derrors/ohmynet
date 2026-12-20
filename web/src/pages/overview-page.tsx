@@ -39,6 +39,7 @@ import {
   formatTimestamp,
   parseApiTimestamp,
 } from "@/lib/utils";
+import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -215,21 +216,15 @@ export function OverviewPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            {t("overview.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("overview.description")}
-          </p>
-        </div>
-        {user && !isAdmin && (
-          <Badge variant="secondary" className="self-start sm:self-auto">
-            {t("overview.viewerBadge")}
-          </Badge>
-        )}
-      </div>
+      <PageHeader
+        title={t("overview.title")}
+        description={t("overview.description")}
+        actions={
+          user && !isAdmin ? (
+            <Badge variant="secondary">{t("overview.viewerBadge")}</Badge>
+          ) : undefined
+        }
+      />
 
       {/* Top 4 Operational Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">

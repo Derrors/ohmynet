@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { deviceApi, type TopologyNodeDTO } from "@/lib/api/device-api";
 import { formatApiError } from "@/lib/format-api-error";
+import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -435,38 +436,33 @@ function DeviceTopologyPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Network className="w-6 h-6 text-primary" />
-            {t("topologyPage.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("topologyPage.description")}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to="/devices" className="gap-1.5">
-              <Smartphone className="w-4 h-4" />
-              {t("topologyPage.backToDevices")}
-            </Link>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void topoQuery.refetch()}
-            disabled={topoQuery.isFetching}
-            className="gap-1.5"
-          >
-            <RefreshCw
-              className={`w-4 h-4 ${topoQuery.isFetching ? "animate-spin" : ""}`}
-            />
-            {t("common.refresh")}
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={t("topologyPage.title")}
+        description={t("topologyPage.description")}
+        icon={<Network />}
+        actions={
+          <>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/devices" className="gap-1.5">
+                <Smartphone className="w-4 h-4" />
+                {t("topologyPage.backToDevices")}
+              </Link>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void topoQuery.refetch()}
+              disabled={topoQuery.isFetching}
+              className="gap-1.5"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${topoQuery.isFetching ? "animate-spin" : ""}`}
+              />
+              {t("common.refresh")}
+            </Button>
+          </>
+        }
+      />
 
       {topoQuery.isLoading ? (
         <div className="py-16 flex items-center justify-center gap-2 text-muted-foreground">

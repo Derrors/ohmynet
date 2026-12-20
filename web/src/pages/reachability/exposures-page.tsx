@@ -15,6 +15,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -263,45 +264,41 @@ function ExposuresPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Share2 className="w-6 h-6 text-primary" />
-            {t("exposure.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("exposure.subtitle")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              void refetch();
-              void refetchOrphans();
-              void refetchInbound();
-            }}
-            disabled={isLoading}
-          >
-            <RefreshCw className="w-4 h-4 mr-1.5" />
-            {t("common.refresh")}
-          </Button>
-          {isAdmin && (
+      <PageHeader
+        title={t("exposure.title")}
+        description={t("exposure.subtitle")}
+        icon={<Share2 />}
+        actions={
+          <>
             <Button
+              variant="outline"
               size="sm"
               onClick={() => {
-                setEditingExposure(null);
-                setWizardOpen(true);
+                void refetch();
+                void refetchOrphans();
+                void refetchInbound();
               }}
-              data-testid="new-exposure-btn"
+              disabled={isLoading}
             >
-              <Plus className="w-4 h-4 mr-1.5" />
-              {t("exposure.addExposure")}
+              <RefreshCw className="w-4 h-4 mr-1.5" />
+              {t("common.refresh")}
             </Button>
-          )}
-        </div>
-      </div>
+            {isAdmin && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditingExposure(null);
+                  setWizardOpen(true);
+                }}
+                data-testid="new-exposure-btn"
+              >
+                <Plus className="w-4 h-4 mr-1.5" />
+                {t("exposure.addExposure")}
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* Orphan banner */}
       {orphans && orphans.count > 0 && (

@@ -20,6 +20,7 @@ import {
   Smartphone,
   Trash2,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
 import { useAuth } from "@/lib/auth";
@@ -391,38 +392,33 @@ function DevicesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Smartphone className="w-6 h-6 text-primary" />
-            {t("devicesPage.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("devicesPage.description")}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to="/devices/topology" className="gap-1.5">
-              <Network className="w-4 h-4" />
-              {t("nav.devicesSub.topology")}
-            </Link>
-          </Button>
-          <Button asChild variant="outline" size="sm">
-            <Link to="/traffic/devices" className="gap-1.5">
-              <Activity className="w-4 h-4" />
-              {t("devicesPage.viewTraffic")}
-            </Link>
-          </Button>
-          {isAdmin && (
-            <Button size="sm" onClick={openCreate} className="gap-1.5">
-              <Plus className="w-4 h-4" />
-              {t("devicesPage.create")}
+      <PageHeader
+        title={t("devicesPage.title")}
+        description={t("devicesPage.description")}
+        icon={<Smartphone />}
+        actions={
+          <>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/devices/topology" className="gap-1.5">
+                <Network className="w-4 h-4" />
+                {t("nav.devicesSub.topology")}
+              </Link>
             </Button>
-          )}
-        </div>
-      </div>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/traffic/devices" className="gap-1.5">
+                <Activity className="w-4 h-4" />
+                {t("devicesPage.viewTraffic")}
+              </Link>
+            </Button>
+            {isAdmin && (
+              <Button size="sm" onClick={openCreate} className="gap-1.5">
+                <Plus className="w-4 h-4" />
+                {t("devicesPage.create")}
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* IPv6 隐私地址、跨网段光猫/交换机说明与只读权限提示 */}
       <div className="flex items-start gap-2.5 rounded-xl border border-border/60 bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
@@ -605,11 +601,11 @@ function DevicesPage() {
                   ? `${t("devicesPage.tabs.pending")} (${filteredDevices.length})`
                   : `${t("devicesPage.title")} (${filteredDevices.length})`}
               </CardTitle>
-              <CardDescription>
-                {activeTab === "pending"
-                  ? t("devicesPage.pending.description")
-                  : t("devicesPage.description")}
-              </CardDescription>
+              {activeTab === "pending" && (
+                <CardDescription>
+                  {t("devicesPage.pending.description")}
+                </CardDescription>
+              )}
             </div>
             <div className="relative w-full sm:w-72">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />

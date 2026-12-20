@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { Cloud, Globe, Network } from "lucide-react";
 import {
@@ -228,12 +229,10 @@ export function DDNSPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">{t("ddns.title")}</h1>
-        <p className="text-sm text-muted-foreground mt-1">
-          {t("ddns.description")}
-        </p>
-      </div>
+      <PageHeader
+        title={t("ddns.title")}
+        description={t("ddns.description")}
+      />
 
       {/* Sub-navigation tabs */}
       <div className="overflow-x-auto pb-1">

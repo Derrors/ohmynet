@@ -20,7 +20,7 @@ function DevicesLayout() {
 
   return (
     <div className="space-y-6">
-      <div className="overflow-x-auto pb-1">
+      <div className="overflow-x-auto pb-1 lg:hidden">
         <div className="inline-flex items-center gap-1 rounded-xl bg-muted/80 p-1 border border-border/50">
           {DEVICE_TABS.map((tab) => {
             const Icon = tab.icon;

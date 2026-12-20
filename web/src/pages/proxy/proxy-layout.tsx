@@ -23,6 +23,7 @@ import { useAuth } from "@/lib/auth";
 import { mihomoInstancesQueryOptions } from "@/lib/queries/mihomo-queries";
 import { getProxyInstanceStatus } from "@/lib/api/proxy-api";
 import type { ProxyOutletContext } from "./proxy-context";
+import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -108,58 +109,60 @@ function ProxyLayout() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {t("proxy.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground">{t("proxy.subtitle")}</p>
-        </div>
+      <PageHeader
+        title={t("proxy.title")}
+        description={t("proxy.subtitle")}
+        actions={
+          <>
+            {instances.length > 0 && (
+              <Select value={instanceId} onValueChange={handleSelectInstance}>
+                <SelectTrigger
+                  className="w-[220px]"
+                  aria-label={t("proxy.instanceSelector")}
+                >
+                  <SelectValue placeholder={t("proxy.selectInstance")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {instances.map((inst) => (
+                    <SelectItem key={inst.id} value={inst.id}>
+                      {inst.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {instances.length > 0 && (
-            <Select value={instanceId} onValueChange={handleSelectInstance}>
-              <SelectTrigger
-                className="w-[220px]"
-                aria-label={t("proxy.instanceSelector")}
-              >
-                <SelectValue placeholder={t("proxy.selectInstance")} />
-              </SelectTrigger>
-              <SelectContent>
-                {instances.map((inst) => (
-                  <SelectItem key={inst.id} value={inst.id}>
-                    {inst.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-
-          {status && (
-            <div className="flex items-center gap-1.5">
-              <Badge
-                variant={status.proxy_mode === "full" ? "default" : "secondary"}
-              >
-                {status.proxy_mode === "full"
-                  ? t("proxy.mode.full")
-                  : t("proxy.mode.off")}
-              </Badge>
-              {status.has_pending_changes && (
-                <Badge variant="outline" className="border-amber-500 text-amber-600">
-                  {t("proxy.status.pendingChanges")}
+            {status && (
+              <div className="flex items-center gap-1.5">
+                <Badge
+                  variant={
+                    status.proxy_mode === "full" ? "default" : "secondary"
+                  }
+                >
+                  {status.proxy_mode === "full"
+                    ? t("proxy.mode.full")
+                    : t("proxy.mode.off")}
                 </Badge>
-              )}
-              {status.externally_modified && (
-                <Badge variant="destructive">
-                  {t("proxy.status.externallyModified")}
-                </Badge>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+                {status.has_pending_changes && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500 text-amber-600"
+                  >
+                    {t("proxy.status.pendingChanges")}
+                  </Badge>
+                )}
+                {status.externally_modified && (
+                  <Badge variant="destructive">
+                    {t("proxy.status.externallyModified")}
+                  </Badge>
+                )}
+              </div>
+            )}
+          </>
+        }
+      />
 
-      <div className="overflow-x-auto pb-1">
+      <div className="overflow-x-auto pb-1 lg:hidden">
         <div className="inline-flex items-center gap-1 rounded-xl bg-muted/80 p-1 border border-border/50">
           {PROXY_TABS.filter((tab) => !tab.adminOnly || isAdmin).map((tab) => {
             const Icon = tab.icon;
