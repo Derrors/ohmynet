@@ -83,7 +83,7 @@ export function SetupPage() {
       <div className="flex-1 flex items-center justify-center px-4 pb-12">
         <Card className="w-full max-w-md shadow-lg border-border/60">
           <CardHeader className="space-y-3 text-center">
-            <div className="mx-auto w-14 h-14 rounded-2xl overflow-hidden shadow-md">
+            <div className="mx-auto w-14 h-14 rounded-[22.66%] overflow-hidden shadow-md dark:ring-1 dark:ring-white/10">
               <img
                 src="/favicon.svg"
                 alt={t("app.name")}

@@ -248,6 +248,8 @@ func collectStaticAssetLicenses(repoRoot string) ([]LicenseRecord, error) {
 
 	// 检查 web/public 下是否出现未登记的新非自研资源，防止遗漏许可。
 	knownPublic := map[string]bool{
+		"apple-touch-icon.png":         true,
+		"favicon.ico":                  true,
 		"favicon.svg":                  true,
 		"theme-init.js":                true,
 		"topojson/countries-110m.json": true,

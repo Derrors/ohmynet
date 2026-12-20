@@ -139,3 +139,17 @@ func TestDetectLicenseInDirFailsClosedOnUnknown(t *testing.T) {
 		t.Fatal("expected fail-closed error on unrecognized license text")
 	}
 }
+
+func TestCollectStaticAssetLicensesMatchesRepo(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err := collectStaticAssetLicenses(repoRoot)
+	if err != nil {
+		t.Fatalf("collectStaticAssetLicenses failed for repo web/public: %v", err)
+	}
+	if len(recs) == 0 {
+		t.Fatal("expected non-empty static asset license records")
+	}
+}
