@@ -159,6 +159,7 @@ func (b *schedWarnBridge) ListUnknownProviderFiles(_ context.Context, _ string, 
 // 在自动应用产生结构化告警时：持久化至 proxy_instance_settings 并输出告警日志，供接管页展示，
 // 且在下一次无告警成功应用后自动清除。
 func TestScheduledRefreshAutoApplyPersistsAndLogsWarnings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))

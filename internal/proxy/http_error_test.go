@@ -17,6 +17,7 @@ import (
 )
 
 func TestWriteProxyErrorHides5xxInternalDetails(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	svc := &Service{
 		logger: slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
@@ -54,6 +55,7 @@ func TestWriteProxyErrorHides5xxInternalDetails(t *testing.T) {
 }
 
 func TestWriteProxy5xxExtraDiagnosticParamsRedacted(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	svc := &Service{
 		logger: slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),

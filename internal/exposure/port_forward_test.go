@@ -420,6 +420,7 @@ func setupPortForwardE2EEnv(t *testing.T) *pfE2EEnv {
 // 6. 孤儿扫描 → 生成清理 Plan → 清理后 mock 上孤儿映射消失；
 // 7. WAN 退化为 CGNAT 时 DDNS 拒绝更新并使 Exposure 进入 degraded。
 func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
+	t.Parallel()
 	env := setupPortForwardE2EEnv(t)
 
 	// 1. Viewer 调用 availability 返回 403；Admin 在默认开关关闭时调用返回 port_mapping_disabled 且发 0 SOAP 请求。
@@ -687,6 +688,7 @@ func TestPortForwardHTTPAPIEndToEndWithIGDMock(t *testing.T) {
 // - auto 绝不选择 port_forward（即使 port_forward 完全可用）；
 // - direct_listen 仅绑定 IPv6 时 Plan 返回 internal_port_ipv6_only 且写请求数为 0。
 func TestPortForwardConstraintsAutoExclusionAndIPv6OnlyDirectPort(t *testing.T) {
+	t.Parallel()
 	env := setupPortForwardE2EEnv(t)
 
 	// 开启全局开关
@@ -805,6 +807,7 @@ func TestPortForwardConstraintsAutoExclusionAndIPv6OnlyDirectPort(t *testing.T) 
 // - 全局开关关闭时拆除预览返回包含「打开开关」与「有限租期失效分钟数」的告警；
 // - 真实配置变更（修改 pf_external_port）仍正确命中 409 ErrPlanFingerprintMismatch。
 func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.T) {
+	t.Parallel()
 	env := setupPortForwardE2EEnv(t)
 
 	if rec := env.doJSON(http.MethodPut, "/api/device/port-mapping/settings", env.adminTok, map[string]any{
@@ -984,6 +987,7 @@ func TestPortForwardPlanFingerprintStableAcrossTimeRenewalAndObserve(t *testing.
 // 启动恢复不发任何 UPnP 写请求，并明确转为 interrupted_manual_reconcile + port_mapping_disabled 提示码，
 // 避免后续每次重启都因开关关闭无限重试失败。
 func TestStartupRecoveryPortMappingDisabledMarksManualReconcileAndStopsRetryLoop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupPortForwardE2EEnv(t)
 

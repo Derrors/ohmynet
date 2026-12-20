@@ -98,6 +98,7 @@ func newTopologyIngressService(t *testing.T, sys netx.SysNet) (*Service, *netx.M
 }
 
 func TestIngressLANOnlyMatchesSubAcrossTopologiesFakeIPAndFallbackUplinkWarnings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	physTrue := true
 	physFalse := false

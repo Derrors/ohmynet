@@ -39,6 +39,7 @@ func (b *blockingOwnDomainSource) EnabledHostnames(ctx context.Context) (map[str
 // 1. 同实例刷盘与另一实例刷盘都不会被阻塞（无 writeMu <-> 实例锁 锁反转）；
 // 2. 慢查询读到的摘要在数据库与实时增量之间内部一致（不重复计数、不丢数、不撕裂）。
 func TestSlowSummaryQueryDoesNotBlockFlushesAndRemainsConsistent(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 	ctx := context.Background()
@@ -194,6 +195,7 @@ func TestSlowSummaryQueryDoesNotBlockFlushesAndRemainsConsistent(t *testing.T) {
 // TestInboundFlushFailureRetainsAndMergesDeltasWithoutLoss 验证入站增量刷盘失败或超时后
 // 不会丢失已交换取出的增量，在下一次成功刷盘后累计总量严格守恒。
 func TestInboundFlushFailureRetainsAndMergesDeltasWithoutLoss(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 	ctx := context.Background()
@@ -262,6 +264,7 @@ func TestInboundFlushFailureRetainsAndMergesDeltasWithoutLoss(t *testing.T) {
 // TestConcurrentFlushesAndSnapshotQueriesRemainConsistent 验证高频刷盘与多并发只读查询同时运行时，
 // 每次查询均看到数据库与实时增量的严格一致快照（不双计、不漏计、不撕裂）。
 func TestConcurrentFlushesAndSnapshotQueriesRemainConsistent(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 	ctx := context.Background()
@@ -437,6 +440,7 @@ func TestQueryRespectsTimeout(t *testing.T) {
 // TestInboundPendingBufferCapEvictsOldestMinuteOnRepeatedFailures 验证入站失败重试缓冲达到硬上限时，
 // 优先淘汰最老分钟桶、记录丢弃计数，且不丢失最新分钟的数据。
 func TestInboundPendingBufferCapEvictsOldestMinuteOnRepeatedFailures(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 	ctx := context.Background()

@@ -6,6 +6,7 @@ import (
 )
 
 func TestTruncateErrRedactsCredentials(t *testing.T) {
+	t.Parallel()
 	const (
 		probePass   = "TUNNEL_ERR_PW_33333"
 		probeToken  = "TUNNEL_ERR_TOK_44444"

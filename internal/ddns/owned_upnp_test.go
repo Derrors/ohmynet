@@ -35,6 +35,7 @@ func (m *mutableUPnPClient) ExternalIPv4(_ context.Context) (netip.Addr, error) 
 // TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic 验证：
 // owned A 记录支持 ipsource.KindUPnPWAN，公网地址可正常同步，退化为私网/CGNAT 地址时拒绝更新记录并写入 last_error。
 func TestOwnedUPnPWANSourceFollowsPublicIPAndRefusesNonPublic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(dir, "pb_data")})

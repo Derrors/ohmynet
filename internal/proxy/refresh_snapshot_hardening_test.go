@@ -1568,6 +1568,7 @@ func (a *hookFindSourceApp) FindRecordById(collectionNameOrId any, recordId stri
 //   - 数据库临时查询故障必须保留原始错误诊断链且不得误判为 404，不得执行抓取、快照、失败累加或部署，
 //     且日志与响应中不得泄露敏感凭据。
 func TestRefreshSourceInitialLoadDistinguishesDBErrorFromMissing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var fetchHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

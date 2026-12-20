@@ -15,6 +15,7 @@ import (
 )
 
 func TestUpdateInstanceLockedRereadSkipsNotifyAndGatewayCacheAfterConcurrentDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app := pbtest.NewApp(t)
 
@@ -125,6 +126,7 @@ func TestUpdateInstanceLockedRereadSkipsNotifyAndGatewayCacheAfterConcurrentDele
 }
 
 func TestPerInstanceNotifyLockDoesNotBlockOtherInstances(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app := pbtest.NewApp(t)
 
@@ -211,6 +213,7 @@ func TestPerInstanceNotifyLockDoesNotBlockOtherInstances(t *testing.T) {
 }
 
 func TestSameInstanceNotifyLockSerializesUpdateAndDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app := pbtest.NewApp(t)
 
@@ -375,6 +378,7 @@ func TestSameInstanceNotifyLockSerializesUpdateAndDelete(t *testing.T) {
 }
 
 func TestInstanceNotifyLockRefCountStressUnderRace(t *testing.T) {
+	t.Parallel()
 	svc := &Service{
 		notifyLocks: make(map[string]*instanceNotifyLock),
 	}

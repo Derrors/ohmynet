@@ -19,6 +19,7 @@ import (
 )
 
 func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDDNSTestEnv(t, true, "")
 
@@ -207,6 +208,7 @@ func TestOwnedRecordProtectionConflictAndScheduledIPv6PrefixRefresh(t *testing.T
 }
 
 func TestProviderZonesLongestMatchAndFakeDebugRoutes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. 默认配置（EnableFakeDNS=false）：/api/ddns/fake/* 必须不存在（返回 404）

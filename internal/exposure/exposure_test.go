@@ -29,6 +29,7 @@ import (
 // - passthrough 引用的 Service 禁止从 https 改为 http；
 // - 指向 ohmynet 管理界面的 Service 必须显式 allow_admin_ui=true。
 func TestServiceCRUDValidationAndExposureReplanFlag(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -167,6 +168,7 @@ func TestServiceCRUDValidationAndExposureReplanFlag(t *testing.T) {
 
 // TestIllegalCombinationsAndZoneValidation 验证非法的策略/TLS/访问控制组合与 zone 校验一律拒绝。
 func TestIllegalCombinationsAndZoneValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -280,6 +282,7 @@ func TestIllegalCombinationsAndZoneValidation(t *testing.T) {
 // TestThreeManualConflictsReturn409WithoutWriting 验证：
 // 手动 ingress 路由、手动 DNS 记录、同 frp_server 手动代理 custom_domain 冲突均返回 409 ConflictError 且什么都不写。
 func TestThreeManualConflictsReturn409WithoutWriting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -380,6 +383,7 @@ func TestThreeManualConflictsReturn409WithoutWriting(t *testing.T) {
 //     仅 ipv6->ipv6 并告警 IPv4 不可达、双不可用->报错、画像过期(>24h)、缺候选端口结果、多 direct 端口按配置顺序取首个 open；
 //   - auto 选定后画像变化不自动切换，仅写 suggest_replan。
 func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -601,6 +605,7 @@ func TestGoldenPlansAllValidCombosAndAutoBranches(t *testing.T) {
 //     断言执行顺序严格为 acme→ingress→tunnel→ddns，已成功步骤按逆序回滚，且 DNS 绝未残留写入；
 //   - 删除路径第 2 步(tunnel)失败时，验证 Executor 语义将已删除的第 1 步(ddns)回滚恢复。
 func TestExecutionOrderFailureInjectionRollbackAndDeleteRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -761,6 +766,7 @@ func TestExecutionOrderFailureInjectionRollbackAndDeleteRollback(t *testing.T) {
 // - 改 hostname、改策略（frp->hybrid->ipv6）、IPv6 前缀变化由 DDNS 调度器刷新且状态不变；
 // - disable 保留证书、re-enable 不重签、delete 连同证书一并删除。
 func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -989,6 +995,7 @@ func TestIdempotencyCertReuseLifecycleHostnameAndStrategySwitch(t *testing.T) {
 // - confirm_overwrite 保护：远端已存在未纳管记录（含 Preview 后才新增的情况）未传 confirm_overwrite 返回 409 ConfirmOverwriteError；
 // - 进程重启时 running job 标为 failed、applying Exposure 标为 error。
 func TestPlanValidityConfirmOverwriteConcurrencyAndRestartRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -1177,6 +1184,7 @@ func (b *blockingModule) ApplyChange(ctx context.Context, c reconcile.Change) er
 // - 孤儿对象只生成 Plan、绝不自动删除 DNS，确认后清理；
 // - 凭据哨兵测试：basic_auth 密码、frp token、ACME 私钥绝不出现在 Plan、Job、Exposure DTO、审计日志、slog 日志中。
 func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -1369,6 +1377,7 @@ func TestMihomoLinkageOrphanCleanupAndCredentialSentinels(t *testing.T) {
 // - Plan 生成后修改外部模块的 owned 对象，Apply 返回 409 ErrPlanFingerprintMismatch；
 // - 选用静态 unmanaged IPv6 ip_source 时预览告警，且引用期间删除该 ip_source 返回 409。
 func TestRepeatedApplyRevertIdempotencyOwnedFingerprintAndStaticIPv6Source(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 

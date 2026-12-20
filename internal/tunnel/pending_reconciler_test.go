@@ -99,6 +99,7 @@ func setupLoopbackTunnelService(t *testing.T, env *tunnelTestEnv, agentProv tunn
 }
 
 func TestNewServiceRequiresReconcilerAndSnapshots(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 
 	if _, err := tunnel.NewService(tunnel.ServiceConfig{
@@ -121,6 +122,7 @@ func TestNewServiceRequiresReconcilerAndSnapshots(t *testing.T) {
 }
 
 func TestManualEditsHoldUntilApplyUpdatesRunningEngineAndMCP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "hold-token-secret")
@@ -275,6 +277,7 @@ func TestManualEditsHoldUntilApplyUpdatesRunningEngineAndMCP(t *testing.T) {
 }
 
 func TestApplyFailureRevertsAppliedAndRunningEngine(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "revert-token")
@@ -377,6 +380,7 @@ func TestApplyFailureRevertsAppliedAndRunningEngine(t *testing.T) {
 }
 
 func TestPlanDriftReturns409AndHTTPRoutesWork(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -536,6 +540,7 @@ func TestPlanDriftReturns409AndHTTPRoutesWork(t *testing.T) {
 }
 
 func TestDiscardPendingChangesRestoresPublishedAndDeletesUnpublished(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	en := true
@@ -658,6 +663,7 @@ func TestDiscardPendingChangesRestoresPublishedAndDeletesUnpublished(t *testing.
 }
 
 func TestServerSnapshotRollbackAndOwnedConflictRejection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	en := true
@@ -748,6 +754,7 @@ func TestServerSnapshotRollbackAndOwnedConflictRejection(t *testing.T) {
 }
 
 func TestDeleteUnpublishedImmediateVsPublishedPendingDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	en := true
@@ -842,6 +849,7 @@ func TestDeleteUnpublishedImmediateVsPublishedPendingDelete(t *testing.T) {
 }
 
 func TestBatchEnableProxiesAndVisitorsStaysPendingUntilApply(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "batch-token")
@@ -923,6 +931,7 @@ func TestBatchEnableProxiesAndVisitorsStaysPendingUntilApply(t *testing.T) {
 }
 
 func TestPoduxImportCreatesPendingChangesWithoutEngineReload(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	inst, _ := env.createMihomoInstance(t, "imp-mihomo", true, false)
@@ -975,6 +984,7 @@ remotePort = 22999
 }
 
 func TestSecretReferencedByAppliedCannotBeDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	en := true
@@ -1029,6 +1039,7 @@ func TestSecretReferencedByAppliedCannotBeDeleted(t *testing.T) {
 }
 
 func TestSystemPathsNeverPublishUnrelatedManualPendingChanges(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "sys-path-token")
@@ -1157,6 +1168,7 @@ func TestSystemPathsNeverPublishUnrelatedManualPendingChanges(t *testing.T) {
 }
 
 func TestConcurrentManualApplyAndExposureOwnedProxyIsolated(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "race-token")

@@ -12,6 +12,7 @@ import (
 )
 
 func TestValidateRedirectStrictPrivateAndDowngrade(t *testing.T) {
+	t.Parallel()
 	resolver := func(_ context.Context, host string, _ int) ([]netip.Addr, error) {
 		switch strings.ToLower(host) {
 		case "private.example.com":

@@ -17,6 +17,7 @@ import (
 //  2. internal/proxy 生产代码禁止直接引用其他业务模块或核心安全模块的集合表名（包括 mihomo_managed_entries、secrets、snapshots 等），
 //     仅允许访问自身 7 张 proxy_* 表及只读/模式字段所属的 mihomo_instances。
 func TestProxyModuleBoundaryASTGuard(t *testing.T) {
+	t.Parallel()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("failed to locate ast_guard_test.go")

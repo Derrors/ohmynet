@@ -54,6 +54,7 @@ func (s *stubOwnDomainSource) EnabledHostnames(_ context.Context) (map[string]st
 // 3. 自有域名集合在内存中缓存，Exposure 变更调用 InvalidateOwnDomains 后立刻生效；
 // 4. 既有 neko-master 字段（domain/ips/totalUpload/totalDownload/totalConnections/lastSeen/rules/chains）完全不变。
 func TestOwnServiceTaggingFilteringAndCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 

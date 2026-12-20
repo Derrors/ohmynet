@@ -14,6 +14,7 @@ import (
 )
 
 func TestOnAgentFRPSConfigAppliedStartsSupervisedForUnsupervisedErrorServer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	clk := newTunnelFakeClock()

@@ -231,6 +231,7 @@ func (e *ddnsTestEnv) advance(d time.Duration) {
 }
 
 func TestDDNSFullFakeLifecycleScheduledSyncAndPlanGuardrails(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	ctx := context.Background()
 
@@ -409,6 +410,7 @@ func TestDDNSFullFakeLifecycleScheduledSyncAndPlanGuardrails(t *testing.T) {
 }
 
 func TestDDNSLocalPersistFailureManualActionsAndBackoff(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	ctx := context.Background()
 
@@ -494,6 +496,7 @@ func TestDDNSLocalPersistFailureManualActionsAndBackoff(t *testing.T) {
 }
 
 func TestDDNSAuthoritativeNSVerificationWarnOnlyNoRollback(t *testing.T) {
+	t.Parallel()
 	// 启动本地 miekg/dns 权威服务器模拟解析结果（先返回不一致，再返回一致）
 	var (
 		mu       sync.RWMutex
@@ -576,6 +579,7 @@ func TestDDNSAuthoritativeNSVerificationWarnOnlyNoRollback(t *testing.T) {
 }
 
 func TestDDNSConcurrentSyncMutexAndFakeHiddenByDefault(t *testing.T) {
+	t.Parallel()
 	// 默认配置下 fake 不可见、不可创建
 	defaultEnv := setupDDNSTestEnv(t, false, "")
 	wMeta := defaultEnv.do(http.MethodGet, "/api/ddns/meta", defaultEnv.adminTok, "")
@@ -636,6 +640,7 @@ func TestDDNSConcurrentSyncMutexAndFakeHiddenByDefault(t *testing.T) {
 // 1. 定时同步列出记录后、加锁之前若记录被改名，必须释放旧键锁并用新键重试，写入远端时严格持有新键的锁；
 // 2. 加锁后重新检查 enabled 与 next_retry_at，刚停用或刚进入退避冷却的记录不得再被同步。
 func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	ctx := context.Background()
 
@@ -779,6 +784,7 @@ func TestSyncSingleRecordRelocksOnRenameAndRechecksEnabled(t *testing.T) {
 // TestApplyPlanDetectsLocalConfigDrift 验证：同一记录存在两份并发更新预览时，
 // 先执行第一份（哪怕仅变更本地字段而不改远端），第二份执行时必须返回 409 Conflict 且不覆盖前一次修改。
 func TestApplyPlanDetectsLocalConfigDrift(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	ctx := context.Background()
 
@@ -941,6 +947,7 @@ func TestValidateProviderFailureAuditRedacted(t *testing.T) {
 }
 
 func TestValidateNamedProviderRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing.T) {
+	t.Parallel()
 	app := pbtest.NewApp(t)
 	auditSvc := audit.NewService(app, nil)
 	noop := func(context.Context, string) ([]ddns.RefRecord, error) { return nil, nil }

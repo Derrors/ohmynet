@@ -45,6 +45,7 @@ func downCountThroughPrefix(t *testing.T, prefix string) int {
 }
 
 func TestInitialCollectionsMigration(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 
 	// 验证 users 集合已收紧规则且包含 role 字段。
@@ -977,6 +978,7 @@ func TestMigrationBackfillSecretKindsAndMultiModuleConflict(t *testing.T) {
 }
 
 func TestACMEAndIngressCollectionsMigrationAndUniqueConstraints(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 
 	// 1. 验证 snapshots 与 mihomo_instances 新增字段。
@@ -1126,6 +1128,7 @@ func TestACMEAndIngressCollectionsMigrationAndUniqueConstraints(t *testing.T) {
 }
 
 func TestMigrationExposureDownCleansUnreferencedOwnedIPSources(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 
 	ipCol, err := app.FindCollectionByNameOrId(collections.CollectionIPSources)
@@ -1168,6 +1171,7 @@ func TestMigrationExposureDownCleansUnreferencedOwnedIPSources(t *testing.T) {
 // 现有设备在 1700000012 迁移后自动回填 source=manual、confirmed=true（且已有 vendor 标为 manual）；
 // 同时验证 device_observations (mac, ip, source) 与 device_ignored_macs (mac) 唯一约束。
 func TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1269,6 +1273,7 @@ func TestMigrationDeviceDiscoveryBackfillsExistingDevicesAndConstraints(t *testi
 // TestMigrationMihomoSampleInterval 验证迁移为 mihomo_instances 新增 sample_interval_ms 字段，
 // 存量记录升级后可读且默认 0（由上层按 1000 处理），支持双向迁移。
 func TestMigrationMihomoSampleInterval(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1319,6 +1324,7 @@ func TestMigrationMihomoSampleInterval(t *testing.T) {
 // TestMigration17DeviceModelAndPTR 验证 1700000017 为 devices 新增 model/model_source、
 // 为 device_observations.source 扩展 ptr 枚举值，且双向回滚/重升幂等安全。
 func TestMigration17DeviceModelAndPTR(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1369,6 +1375,7 @@ func TestMigration17DeviceModelAndPTR(t *testing.T) {
 // TestMigration18DeviceKindAndNameSource 验证 1700000018 为 devices 新增 kind_source/name_source、
 // 正确回填存量已确认/未确认设备，并支持双向回滚与重升。
 func TestMigration18DeviceKindAndNameSource(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1444,6 +1451,7 @@ func TestMigration18DeviceKindAndNameSource(t *testing.T) {
 // 1. 为 secrets 新增 system_owner 并严格按三条件回填存量 agent frps 恢复密钥（命中与不命中）；
 // 2. 删除 frp_servers 与 frp_visitors 的 owned_by 字段（保留 frp_proxies.owned_by）。
 func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	runner := core.NewMigrationsRunner(app, core.AppMigrations)
 
@@ -1594,6 +1602,7 @@ func TestMigration19SecretSystemOwnerAndTunnelOwnedBy(t *testing.T) {
 // 2. 升级后 mihomo_instances 已不包含这 6 个字段，proxy_instance_settings 强制实例唯一约束且不开放 API 规则；
 // 3. 反向回滚后 6 个字段及其数据完整还原至 mihomo_instances，proxy_instance_settings 集合被删除。
 func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
+	t.Parallel()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
@@ -1808,6 +1817,7 @@ func TestMigrationProxyInstanceSettingsUpAndDown(t *testing.T) {
 }
 
 func TestMigrationFRPPendingChangesUpAndDown(t *testing.T) {
+	t.Parallel()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: t.TempDir()})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)

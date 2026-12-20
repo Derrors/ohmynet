@@ -2,9 +2,10 @@ name: Release
 
 # 推送 v* 语义化版本标签时触发：
 # 1. verify：校验 tag 格式、双语 CHANGELOG 条目、全量 lint 与测试；
-# 2. release：使用仓库密钥 OHMYNET_RELEASE_SIGNING_KEY 调用 tools/release 构建可复现双架构签名发布物
-#    （ohmynet + ohmynet-agent + Ed25519 清单签名 + 独立 install.sh + SHA256SUMS），独立验签后发布 GitHub Release；
-# 3. docker：构建并推送多架构（linux/amd64、linux/arm64）控制面与 Agent 镜像至 GHCR。
+# 2. release-build：使用仓库密钥 OHMYNET_RELEASE_SIGNING_KEY 调用 tools/release 构建可复现双架构签名发布物
+#    （ohmynet + ohmynet-agent + Ed25519 清单签名 + 独立 install.sh + SHA256SUMS），独立验签后上传工作流暂存制品（不提前公开 Release）；
+# 3. docker：并行构建并推送多架构（linux/amd64、linux/arm64）控制面与 Agent 镜像至 GHCR；
+# 4. publish：仅在签名制品与双架构镜像全部成功后，二次校验 SHA256SUMS 并正式发布 GitHub Release。
 on:
   push:
     tags:
@@ -20,6 +21,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Validate release tag format
         run: |
@@ -52,6 +54,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/lint/go.sum
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -83,11 +88,13 @@ jobs:
           OHMYNET_NS_RUN_ALLOW_SUDO: "1"
         run: ./tools/ns-run.sh make test-app
 
-  release:
+  release-build:
+    name: Build & sign release artifacts
     needs: [verify]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     outputs:
       commit: ${{ steps.meta.outputs.commit }}
       build_time: ${{ steps.meta.outputs.build_time }}
@@ -139,13 +146,14 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing.key"
           chmod 600 "$RUNNER_TEMP/signing.key"
 
+          mkdir -p release-bundle/dist
           args=(
             --version "$GITHUB_REF_NAME"
             --key "$RUNNER_TEMP/signing.key"
             --publisher "$GITHUB_REPOSITORY"
             --commit "${{ steps.meta.outputs.commit }}"
             --build-time "${{ steps.meta.outputs.build_time }}"
-            --out dist
+            --out release-bundle/dist
             --with-agent=true
           )
           if [ -n "$EXTRA_PUBKEYS" ]; then
@@ -158,7 +166,7 @@ jobs:
 
       - name: Independently verify SHA256SUMS, Ed25519 signatures, and install.sh
         run: |
-          (cd dist && sha256sum -c SHA256SUMS)
+          (cd release-bundle/dist && sha256sum -c SHA256SUMS)
 
           expected_files=(
             "ohmynet_${GITHUB_REF_NAME}_linux_amd64.tar.gz"
@@ -177,18 +185,18 @@ jobs:
             "SHA256SUMS"
           )
           for f in "${expected_files[@]}"; do
-            test -f "dist/$f"
+            test -f "release-bundle/dist/$f"
           done
 
           if openssl pkey -in "$RUNNER_TEMP/signing.key" -pubout -out "$RUNNER_TEMP/signing.pub" 2>/dev/null; then
             for m in manifest-linux_amd64.json manifest-linux_arm64.json manifest-agent-linux_amd64.json manifest-agent-linux_arm64.json; do
-              openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/signing.pub" -rawin -in "dist/$m" -sigfile "dist/$m.sig"
+              openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/signing.pub" -rawin -in "release-bundle/dist/$m" -sigfile "release-bundle/dist/$m.sig"
             done
           fi
 
-          sh -n dist/install.sh
+          sh -n release-bundle/dist/install.sh
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s sh dist/install.sh
+            shellcheck -s sh release-bundle/dist/install.sh
           fi
 
       - name: Clean up temporary signing key material
@@ -224,27 +232,36 @@ jobs:
             echo "- **Docker (control plane):** \`ghcr.io/${owner_lc}/ohmynet:${GITHUB_REF_NAME}\`"
             echo "- **Docker (VPS agent):** \`ghcr.io/${owner_lc}/ohmynet-agent:${GITHUB_REF_NAME}\`"
             echo "- **Upgrade / 升级:** \`sudo ohmynet update apply\`"
-          } > notes.md
+          } > release-bundle/notes.md
 
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          flags=()
-          case "$GITHUB_REF_NAME" in
-            *-*) flags+=(--prerelease) ;;
-          esac
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md \
-            "${flags[@]}"
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle-${{ github.ref_name }}
+          path: release-bundle
+          retention-days: 1
+          if-no-files-found: error
 
   docker:
-    needs: [verify, release]
+    name: Docker publish (${{ matrix.target }})
+    needs: [verify, release-build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ohmynet
+            file: ./Dockerfile
+            cache_scope: ohmynet
+            include_publisher: true
+          - target: ohmynet-agent
+            file: ./Dockerfile.agent
+            cache_scope: ohmynet-agent
+            include_publisher: false
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -270,11 +287,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata (ohmynet)
-        id: meta_server
+      - name: Docker metadata (${{ matrix.target }})
+        id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ steps.repo.outputs.owner }}/ohmynet
+          images: ghcr.io/${{ steps.repo.outputs.owner }}/${{ matrix.target }}
           flavor: |
             latest=false
           tags: |
@@ -283,46 +300,50 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
-      - name: Build and push ohmynet image (linux/amd64, linux/arm64)
+      - name: Build and push ${{ matrix.target }} image (linux/amd64, linux/arm64)
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Dockerfile
+          file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta_server.outputs.tags }}
+          tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             VERSION=${{ github.ref_name }}
-            COMMIT=${{ needs.release.outputs.commit }}
-            BUILD_TIME=${{ needs.release.outputs.build_time }}
-            UPDATE_PUBLISHER=${{ github.repository }}
-          cache-from: type=gha,scope=ohmynet
-          cache-to: type=gha,mode=max,scope=ohmynet
+            COMMIT=${{ needs.release-build.outputs.commit }}
+            BUILD_TIME=${{ needs.release-build.outputs.build_time }}
+            ${{ matrix.include_publisher && format('UPDATE_PUBLISHER={0}', github.repository) || '' }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
 
-      - name: Docker metadata (ohmynet-agent)
-        id: meta_agent
-        uses: docker/metadata-action@v6
+  publish:
+    name: Publish GitHub Release
+    needs: [release-build, docker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v8
         with:
-          images: ghcr.io/${{ steps.repo.outputs.owner }}/ohmynet-agent
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=${{ github.ref_name }}
-            type=semver,pattern={{version}}
-            type=semver,pattern=v{{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          name: release-bundle-${{ github.ref_name }}
+          path: release-bundle
 
-      - name: Build and push ohmynet-agent image (linux/amd64, linux/arm64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile.agent
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta_agent.outputs.tags }}
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            COMMIT=${{ needs.release.outputs.commit }}
-            BUILD_TIME=${{ needs.release.outputs.build_time }}
-          cache-from: type=gha,scope=ohmynet-agent
-          cache-to: type=gha,mode=max,scope=ohmynet-agent
+      - name: Re-verify artifact checksums before publishing
+        run: |
+          (cd release-bundle/dist && sha256sum -c SHA256SUMS)
+          test -s release-bundle/notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" release-bundle/dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-bundle/notes.md \
+            "${flags[@]}"

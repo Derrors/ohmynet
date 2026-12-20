@@ -31,6 +31,7 @@ import (
 //     最终落库总量严格等于假服务端推送的真实增量；
 //  3. 每次 WS 握手 URL 严格匹配 "/connections" -> "/connections?interval=500" -> "/connections"。
 func TestSampleIntervalSwitchNoDoubleCountNoLoss(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{
 		DataDir: filepath.Join(tmpDir, "pb_data"),

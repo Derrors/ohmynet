@@ -73,6 +73,7 @@ func (b *blockingSecretStore) setValue(val string) {
 }
 
 func TestBasicAuthRotationDuringResolveRejectsStaleCredentialsAndIssuesNoCookie(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 
@@ -209,6 +210,7 @@ func TestBasicAuthRotationDuringResolveRejectsStaleCredentialsAndIssuesNoCookie(
 }
 
 func TestBasicAuthCookieFallbackReverifiesAfterCacheInvalidationAndReloadRoutesKeepsCookie(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -356,6 +358,7 @@ func TestBasicAuthCookieFallbackReverifiesAfterCacheInvalidationAndReloadRoutesK
 }
 
 func TestIngressStripsSpoofedBypassSetCookieFromBackend(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 	svc.verifyBasicAuthFn = func(_ string, user, pass string) bool {
@@ -524,6 +527,7 @@ func (l *chanListener) inject(remoteIP string) net.Conn {
 }
 
 func TestDirectListenerIPv6Slash56AggregateLimitAndIsolation(t *testing.T) {
+	t.Parallel()
 	// maxTotal=5, maxPerSource=2 -> IPv6 /56 聚合上限为 2*2=4。
 	rawLn := newChanListener()
 	limiter := newConnLimiter(5, 2)
@@ -650,6 +654,7 @@ func TestDirectListenerIPv6Slash56AggregateLimitAndIsolation(t *testing.T) {
 }
 
 func TestDirectPerSourceReleaseAndOverLimitIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 	// maxTotal=3, maxPerSource=2：127.0.0.2 占 1 条空闲连接，127.0.0.1 占满 2 条连接（全局 3/3），
@@ -790,6 +795,7 @@ func TestDirectPerSourceReleaseAndOverLimitIsolation(t *testing.T) {
 }
 
 func TestFRPListenerIPv6Slash56AggregateLimitIsolationAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 	// maxTotal=5, maxPerSource=2 -> IPv6 /56 聚合上限 = 4。

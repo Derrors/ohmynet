@@ -48,6 +48,7 @@ func (s *stubInboundLabelResolver) ResolveInboundLabels(_ context.Context) traff
 //  2. 参数校验：超出分钟/小时保留期返回 400，limit > 500 或 <= 0 返回 400；
 //  3. 业务语义：已删除路由/服务器标为 deleted=true；XTCP 代理即使无流量行也带 p2p_not_counted=true；Exposure 正确拆分 direct 与 frp。
 func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 
@@ -211,6 +212,7 @@ func TestInboundTrafficAPIAuthValidationAndLabels(t *testing.T) {
 }
 
 func TestInboundLabelResolverLogsErrorsAndResolvesLabels(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. 正常解析：Exposure 名称与策略回退、route 与 exposure 关联、tunnel 服务器与代理标签映射。

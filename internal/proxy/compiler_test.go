@@ -12,6 +12,7 @@ import (
 )
 
 func TestCompileDeterminismManagedRulesProvidersAndWarnings(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
 	input := proxy.CompileInput{
@@ -198,6 +199,7 @@ func TestCompileDeterminismManagedRulesProvidersAndWarnings(t *testing.T) {
 }
 
 func TestCompileValidationErrors(t *testing.T) {
+	t.Parallel()
 	baseValid := func() proxy.CompileInput {
 		return proxy.CompileInput{
 			Groups: []proxy.CompileGroupInput{
@@ -313,6 +315,7 @@ func TestCompileValidationErrors(t *testing.T) {
 }
 
 func TestRedactedYAMLAndUnifiedDiffSentinels(t *testing.T) {
+	t.Parallel()
 	const (
 		ctrlSecret   = "CTRL_SECRET_SENTINEL_111"
 		nodePass1    = "NODE_PASS_OLD_222"

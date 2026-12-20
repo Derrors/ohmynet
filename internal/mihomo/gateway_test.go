@@ -23,6 +23,7 @@ import (
 )
 
 func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
+	t.Parallel()
 	const wantSecret = "gw-secret-token-xyz"
 	var (
 		mu            sync.Mutex
@@ -285,6 +286,7 @@ func TestGatewayReadOnlyEndpointsCacheSanitizationAndRBAC(t *testing.T) {
 }
 
 func TestGatewaySingleflightInvalidationRaceAndFixed502Message(t *testing.T) {
+	t.Parallel()
 	var (
 		hits        atomic.Int32
 		returnError atomic.Bool

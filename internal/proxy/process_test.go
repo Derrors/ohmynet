@@ -9,6 +9,7 @@ import (
 )
 
 func TestIsPlaceholderServerHostTable(t *testing.T) {
+	t.Parallel()
 	// 只判断 IP 字面量与 localhost/*.local/*.localhost，放行 RFC 5737/3849 文档测试段与普通域名。
 	cases := []struct {
 		host string
@@ -55,6 +56,7 @@ func TestIsPlaceholderServerHostTable(t *testing.T) {
 }
 
 func TestProcessNodesWhitelistStripPlaceholderDedupAndRename(t *testing.T) {
+	t.Parallel()
 	longName := strings.Repeat("a", 129)
 	raw := []proxy.ProxyNode{
 		// 1. 合法节点且携带被禁字段 -> 剥离危险字段后保留
@@ -166,6 +168,7 @@ func TestProcessNodesWhitelistStripPlaceholderDedupAndRename(t *testing.T) {
 }
 
 func TestRegionKeywordWordBoundary(t *testing.T) {
+	t.Parallel()
 	// 地域关键字匹配按词边界，Russia 和 Australia 绝不能被当成 US（neko-cube 已知缺陷）。
 	cases := []struct {
 		name   string
@@ -203,6 +206,7 @@ func TestRegionKeywordWordBoundary(t *testing.T) {
 }
 
 func TestNodeFingerprintDeterministicAndCollisionResistant(t *testing.T) {
+	t.Parallel()
 	n1 := proxy.ProxyNode{
 		"name":    "HK-Node-A",
 		"type":    "vmess",

@@ -24,6 +24,7 @@ import (
 )
 
 func TestNekoCubeSubscriptionPortedCases(t *testing.T) {
+	t.Parallel()
 	t.Run("subscription.test.ts:24 parses base64 encoded uri subscriptions", func(t *testing.T) {
 		rawURIs := "hysteria2://password@example.com:443/?insecure=1&sni=cdn.example.com#%F0%9F%87%AF%F0%9F%87%B5%E6%97%A5%E6%9C%AC\n" +
 			"vless://uuid@example.com:443?type=ws&encryption=none&security=tls&host=cdn.example.com&path=%2Fws&sni=cdn.example.com#US-01"
@@ -98,6 +99,7 @@ proxies:
 }
 
 func TestNekoCubeCompilePortedCases(t *testing.T) {
+	t.Parallel()
 	t.Run("compile.test.ts:6 deduplicates proxies and builds groups", func(t *testing.T) {
 		// 两条相同指纹端点在源内去重，再经地域 filter 组与 FINAL 组编译输出。
 		out, err := proxy.Compile(proxy.CompileInput{
@@ -329,6 +331,7 @@ func TestNekoCubeCompilePortedCases(t *testing.T) {
 //   - compile.test.ts:398: 不同设备共用同一份已部署记录，通过各自设备模板覆盖默认 dns/tun/mixed-port 片段；
 //   - compile.test.ts:443: 某台设备可通过自定义精简模板关闭/省略默认模板中的全局片段（如 dns / ipv6），而其他设备不受影响。
 func TestNekoCubeDeviceOverridePortedCases(t *testing.T) {
+	t.Parallel()
 	baseNASConfig := `mixed-port: 17890
 external-controller: 127.0.0.1:9090
 secret: nas-only-secret

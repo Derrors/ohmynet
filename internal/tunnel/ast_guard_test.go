@@ -19,6 +19,7 @@ import (
 //     ServerAddr、Transport.ConnectServerLocalIP、Transport.TLS.ServerName、DNSServer、Transport.ProxyURL；
 //  3. 断言 internal/tunnel 不直接访问 mihomo_managed_entries 表（遵守 docs/design.md §9 模块边界）。
 func TestClientCommonConfigSingleConstructorASTGuard(t *testing.T) {
+	t.Parallel()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot resolve ast_guard_test.go path")

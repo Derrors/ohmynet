@@ -10,6 +10,7 @@ import (
 )
 
 func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -155,6 +156,7 @@ func TestOwnedProxyReconcilerProtectionAndIdempotency(t *testing.T) {
 //  2. UpsertOwnedProxy 传入空 spec.Name 时，必须使用推导后的 norm.Name 参与预检并返回 OwnerConflictError；
 //  3. DeleteOwnedProxy 在 serverID 为空但指定 proxyName 时，仅删除匹配名称的 owned 代理而不误删同 owner 的其他代理。
 func TestCheckManualProxyConflictDetectsPendingDeleteCurrentNameAndDerivedUpsertName(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -228,6 +230,7 @@ func TestCheckManualProxyConflictDetectsPendingDeleteCurrentNameAndDerivedUpsert
 // TestDeleteOwnedProxyByNameAcrossServersPreservesSiblings 验证 DeleteOwnedProxy 在 serverID 为空但指定 proxyName 时，
 // 仅删除匹配名称的 owned 代理，不得误删同 owner 的其他代理。
 func TestDeleteOwnedProxyByNameAcrossServersPreservesSiblings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 

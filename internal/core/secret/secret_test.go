@@ -36,6 +36,7 @@ func randomKeyB64(t *testing.T, n int) string {
 }
 
 func TestLoadOrGenerateMasterKey(t *testing.T) {
+	t.Parallel()
 	t.Run("auto_generate_0600_and_warn_without_key_leak", func(t *testing.T) {
 		dir := t.TempDir()
 		var logBuf bytes.Buffer
@@ -232,6 +233,7 @@ func setupSecretTestEnv(t *testing.T) (core.App, *audit.Service, *secret.Service
 }
 
 func TestSecretCRUDAPIAndNoPlaintextOrCiphertextLeak(t *testing.T) {
+	t.Parallel()
 	app, auditSvc, secSvc, mux, token := setupSecretTestEnv(t)
 	ctx := context.Background()
 	const plainValue = "test-cloudflare-token-9f8e7d6c5b4a"
@@ -358,6 +360,7 @@ func TestSecretCRUDAPIAndNoPlaintextOrCiphertextLeak(t *testing.T) {
 }
 
 func TestSecretAADBindingPreventsCiphertextSwap(t *testing.T) {
+	t.Parallel()
 	app, _, secSvc, _, _ := setupSecretTestEnv(t)
 	ctx := context.Background()
 
@@ -393,6 +396,7 @@ func TestSecretAADBindingPreventsCiphertextSwap(t *testing.T) {
 }
 
 func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
+	t.Parallel()
 	app, auditSvc, secSvc, _, _ := setupSecretTestEnv(t)
 	ctx := context.Background()
 
@@ -470,6 +474,7 @@ func TestWrongMasterKeyDoesNotCrashOrCorruptCiphertext(t *testing.T) {
 }
 
 func TestMissingMasterKeyFailsWhenSecretsExistAndFingerprintPersisted(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	app := core.NewBaseApp(core.BaseAppConfig{DataDir: filepath.Join(rootDir, "pb_data")})
 	if err := app.Bootstrap(); err != nil {
@@ -533,6 +538,7 @@ func TestMissingMasterKeyFailsWhenSecretsExistAndFingerprintPersisted(t *testing
 }
 
 func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
+	t.Parallel()
 	app, _, secSvc, mux, token := setupSecretTestEnv(t)
 	ctx := context.Background()
 
@@ -606,6 +612,7 @@ func TestSecretUpdateValueAndDuplicateName(t *testing.T) {
 }
 
 func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
+	t.Parallel()
 	app, _, _, mux, _ := setupSecretTestEnv(t)
 
 	usersCol, err := app.FindCollectionByNameOrId(collections.CollectionUsers)
@@ -673,6 +680,7 @@ func TestSecretRBACViewerAndSuperuserRejected(t *testing.T) {
 // 3. 更新修改 kind 时拒绝空值与非法值；
 // 4. ErrScopeMismatch 错误消息明确指明「密钥类型不符，请把 kind 改为 X」。
 func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
+	t.Parallel()
 	_, _, secSvc, mux, adminToken := setupSecretTestEnv(t)
 	ctx := context.Background()
 
@@ -793,6 +801,7 @@ func TestSecretKindEnumValidationAndAllowedKindsAPI(t *testing.T) {
 }
 
 func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
+	t.Parallel()
 	_, _, secSvc, _, _ := setupSecretTestEnv(t)
 	ctx := context.Background()
 
@@ -996,6 +1005,7 @@ func TestSecretScopesAndBasicAuthBcrypt(t *testing.T) {
 }
 
 func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing.T) {
+	t.Parallel()
 	app := pbtest.NewApp(t)
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})
 	if err != nil {
@@ -1085,6 +1095,7 @@ func TestValidateNamedRefCheckersEnforcesBidirectionalSetAndNoUnnamed(t *testing
 }
 
 func TestSecretValueRevisionAtomicAndOpaque(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app := pbtest.NewApp(t)
 	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{DataRootDir: t.TempDir()})

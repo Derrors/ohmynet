@@ -10,6 +10,7 @@ import (
 )
 
 func TestUpdateServiceAndCreatePassthroughExposureNeverProduceIllegalHTTPCombo(t *testing.T) {
+	t.Parallel()
 	env := newExposureTestEnv(t)
 	ctx := context.Background()
 

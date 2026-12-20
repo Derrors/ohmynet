@@ -11,6 +11,7 @@ import (
 )
 
 func TestParseSubscriptionFormatsAndSevenURISchemes(t *testing.T) {
+	t.Parallel()
 	// 1. Clash YAML：只取 proxies，忽略其他顶层键并告警。
 	clashYAML := `
 mixed-port: 7890
@@ -118,6 +119,7 @@ rules:
 }
 
 func TestParseSubscriptionErrorsAndLimits(t *testing.T) {
+	t.Parallel()
 	// 1. 超过 10 MiB 拒绝，绝不截断后继续解析。
 	oversized := append([]byte("proxies:\n  - {name: A, type: ss, server: 192.0.2.1, port: 443}\n# "), bytes.Repeat([]byte("a"), proxy.MaxSubscriptionBytes)...)
 	if _, err := proxy.ParseSubscription(oversized); !errors.Is(err, proxy.ErrResponseTooLarge) {
@@ -156,6 +158,7 @@ proxies:
 }
 
 func TestParseUserInfoHeader(t *testing.T) {
+	t.Parallel()
 	info := proxy.ParseUserInfoHeader("upload=1024; download=2048; total=1048576; expire=1893456000")
 	if info == nil {
 		t.Fatalf("expected parsed UserInfo")

@@ -68,6 +68,7 @@ func setupMihomoHTTPTest(t *testing.T) (*core.BaseApp, *mihomo.Service, http.Han
 // 携带已迁出至 proxy_instance_settings 的字段时返回 HTTP 400 并引导改用 proxy 接口，
 // 且 GET 响应体不再包含这些字段。
 func TestMihomoHTTPRejectsLegacyProxyFieldsWith400(t *testing.T) {
+	t.Parallel()
 	_, _, handler, token := setupMihomoHTTPTest(t)
 
 	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
@@ -165,6 +166,7 @@ func TestMihomoHTTPRejectsLegacyProxyFieldsWith400(t *testing.T) {
 // TestMihomoUpdateInstanceRollsBackWhenInTxHookFails 验证 UpdateInstance 在单事务中保存实例并执行
 // OnInstanceUpdatedInTx：钩子返回错误时实例更新整体回滚，且不触发提交后的 OnInstanceChanged。
 func TestMihomoUpdateInstanceRollsBackWhenInTxHookFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	app, mihomoSvc, _, _ := setupMihomoHTTPTest(t)
 
@@ -222,6 +224,7 @@ func TestMihomoUpdateInstanceRollsBackWhenInTxHookFails(t *testing.T) {
 
 // TestMihomoGetInstanceInTxRequiresTxApp 验证 GetInstanceInTx 传入 nil txApp 时返回错误，不静默回退到非事务读取。
 func TestMihomoGetInstanceInTxRequiresTxApp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, mihomoSvc, _, _ := setupMihomoHTTPTest(t)
 

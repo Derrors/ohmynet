@@ -214,6 +214,7 @@ func newTrafficTestEnv(t *testing.T, initialNow time.Time) *trafficTestEnv {
 // -----------------------------------------------------------------------------
 
 func TestParseTZOffsetMinutesMatrix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want int
@@ -242,6 +243,7 @@ func TestParseTZOffsetMinutesMatrix(t *testing.T) {
 }
 
 func TestStatsControllerLocalDailyBucketsAndSummaryAPIs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -348,6 +350,7 @@ func TestStatsControllerLocalDailyBucketsAndSummaryAPIs(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestTrendAggregatedStampsBucketMinutesPastRetention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -409,6 +412,7 @@ func TestTrendAggregatedStampsBucketMinutesPastRetention(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -562,6 +566,7 @@ func TestWebSocketOneTimeTicketOriginCheckProtocolAndRevocation(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestTrafficSettingsRBACStatusAndDeleteTrafficLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -649,6 +654,7 @@ func TestTrafficSettingsRBACStatusAndDeleteTrafficLifecycle(t *testing.T) {
 // 合并实时增量时，域名与 IP 分页必须按实际 offset/limit 查库，total 正确且 offset>=200 的页面正常返回，
 // 实时新增键仅在第 0 页注入（与 neko-master realtime.store.ts:823-950 一致）。
 func TestDomainsAndIPsPaginationPast200WithRealtimeMerge(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -769,6 +775,7 @@ func TestDomainsAndIPsPaginationPast200WithRealtimeMerge(t *testing.T) {
 
 // TestWSTicketHardeningAndSettingsSecurityGuards 验证 WebSocket 票据安全加固与流量设置校验约束。
 func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -877,6 +884,7 @@ func TestWSTicketHardeningAndSettingsSecurityGuards(t *testing.T) {
 // 若数据库中已存有历史不安全 GeoIP URL（含 userinfo 或敏感 query 参数），启动加载时输出告警（不含明文凭据），
 // 且 GET /api/traffic/settings 与 GET /api/traffic/status 返回打码后的 URL，绝不泄露明文凭据。
 func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
 
@@ -936,6 +944,7 @@ func TestStoredUnsafeGeoIPURLWarnsAndMasksOnGET(t *testing.T) {
 }
 
 func TestFindSecretReferencesBlocksMaxMindLicenseDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -999,6 +1008,7 @@ func TestFindSecretReferencesBlocksMaxMindLicenseDeletion(t *testing.T) {
 }
 
 func TestWSBroadcastDeduplicationAndCleanDrainOnStop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -1125,6 +1135,7 @@ func TestWSBroadcastDeduplicationAndCleanDrainOnStop(t *testing.T) {
 // 第 8 条连接在 websocket.Accept 已返回 101 但尚未登记进 clients 时（通过 afterAcceptHook 暂停），
 // 第 9 条并发握手必须立即被预占槽位拦截并返回 HTTP 429，且第 8 条关闭后槽位能正常释放。
 func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -1227,6 +1238,7 @@ func TestWSConcurrentSlotReservationPreventsAcceptRace(t *testing.T) {
 }
 
 func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)
@@ -1299,6 +1311,7 @@ func TestTrafficRequiresDeviceIPIndexReaderForStartAndDeviceTop(t *testing.T) {
 }
 
 func TestWebSocketStatsEnvelopeEchoAndRetentionBucket(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
 	env := newTrafficTestEnv(t, now)

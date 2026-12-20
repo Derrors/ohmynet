@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X github.com/Derrors/ohmynet/internal/core/version.Commit=$(COMMIT) \
 	-X github.com/Derrors/ohmynet/internal/core/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: web-install web-build build build-arm64 build-agent build-agent-amd64 build-agent-arm64 test test-ns-runner test-app lint lint-deadcode dev clean
+.PHONY: web-install web-build build-go build-go-arm64 build build-arm64 build-agent build-agent-amd64 build-agent-arm64 build-all test test-ns-runner test-app lint lint-deadcode dev clean
 
 LINT_MODFILE ?= $(CURDIR)/tools/lint/go.mod
 DEADCODE_DIR ?= .
@@ -28,13 +28,19 @@ web-build: web/node_modules
 	cp -R web/dist/. internal/webui/dist/
 	@touch internal/webui/dist/.gitkeep
 
-build: web-build
+build-go:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet ./cmd/ohmynet
 
-build-arm64: web-build
+build-go-arm64:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-linux-arm64 ./cmd/ohmynet
+
+build: web-build
+	$(MAKE) --no-print-directory build-go
+
+build-arm64: web-build
+	$(MAKE) --no-print-directory build-go-arm64
 
 build-agent:
 	mkdir -p bin
@@ -47,6 +53,9 @@ build-agent-amd64:
 build-agent-arm64:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ohmynet-agent-linux-arm64 ./cmd/ohmynet-agent
+
+build-all: web-build
+	$(MAKE) --no-print-directory build-go build-go-arm64 build-agent-amd64 build-agent-arm64
 
 test-ns-runner:
 	CGO_ENABLED=0 go test -count=1 ./tools

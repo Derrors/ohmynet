@@ -61,6 +61,7 @@ func generateTestSelfSignedCertAndKey(t *testing.T) (certPEM, keyPEM string) {
 }
 
 func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -210,6 +211,7 @@ func TestRotatingMultiADNSOrderDoesNotRestartFRPC(t *testing.T) {
 }
 
 func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -346,6 +348,7 @@ func TestDeleteServerRemovesMaterializedCertFilesAndCleansOrphans(t *testing.T) 
 }
 
 func TestStickyTargetIPAndSupervisedAutoStartDeleteNoDeadlock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -759,6 +762,7 @@ func (p *stubAgentProvider) LockAgentLink(_ string) func() {
 }
 
 func TestMultiADNSRotatingSubsetDoesNotRestartAndFailoverRotatesDeadIP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("rotating DNS subset keeping active target does not restart until target disappears", func(t *testing.T) {
@@ -1085,6 +1089,7 @@ func createTestAgentRecord(t *testing.T, app core.App, name string) string {
 }
 
 func TestSupervisionLifecycleManualStopAgentSyncDeleteAndAutoStartToggle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("manual Stop during backoff persists stopped and agent sync does not revive", func(t *testing.T) {

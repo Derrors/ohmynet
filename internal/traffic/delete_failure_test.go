@@ -183,6 +183,7 @@ func queryStoredDomainTraffic(t *testing.T, svc *traffic.Service, instID string)
 }
 
 func TestDeleteMihomoInstanceFailurePreservesHistoryAndRestoresCollection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDeleteLifecycleEnv(t)
 
@@ -253,6 +254,7 @@ func TestDeleteMihomoInstanceFailurePreservesHistoryAndRestoresCollection(t *tes
 }
 
 func TestDeleteMihomoInstanceCleanupCompletesWhenRequestCtxCanceled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDeleteLifecycleEnv(t)
 
@@ -298,6 +300,7 @@ func TestDeleteMihomoInstanceCleanupCompletesWhenRequestCtxCanceled(t *testing.T
 }
 
 func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDeleteLifecycleEnv(t)
 
@@ -424,6 +427,7 @@ func TestDeleteMihomoInstanceCleanupFailureSurfacesErrorAndRecoversOnRestart(t *
 }
 
 func TestDeleteMihomoInstanceConcurrentUpdateLeavesNoCollectorAndAbortReloadsFreshRecord(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("concurrent_update_during_delete_leaves_zero_collectors", func(t *testing.T) {

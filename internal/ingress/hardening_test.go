@@ -163,6 +163,7 @@ func insertInternalTestCert(t *testing.T, app *core.BaseApp, secSvc *secret.Serv
 }
 
 func TestBasicAuthSignedBypassCookiePreventsBruteForceAndStripsFromUpstream(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
@@ -621,6 +622,7 @@ func TestApplyListenersDiffPreservesUnchangedListenerAndActiveSSE(t *testing.T) 
 }
 
 func TestIngressListenerResourceLimitsAndSlowHeaderTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("default_limits_applied_to_direct_and_frp_without_overall_rw_timeout", func(t *testing.T) {
@@ -1309,6 +1311,7 @@ func (w *fakeTLSWrapperConn) SetDeadline(t time.Time) error { return w.Conn.SetD
 func (w *fakeTLSWrapperConn) Close() error { return w.Conn.Close() }
 
 func TestConnLimiterEvictsOnlyRequiredSlotWhenCloseAndReleaseAreSeparated(t *testing.T) {
+	t.Parallel()
 	t.Run("delayed_release_evicts_only_c1_and_preserves_c2", func(t *testing.T) {
 		lim := newConnLimiter(2, 10)
 		defer lim.close()

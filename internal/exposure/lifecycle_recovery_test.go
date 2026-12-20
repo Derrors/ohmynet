@@ -38,6 +38,7 @@ func (m *ctxBlockingModule) ApplyChange(ctx context.Context, c reconcile.Change)
 // TestStopCancelsInFlightApplyAndRevertsCompletedSteps 验证服务 Stop 取消在途 Apply 任务并触发 Executor 逆序回滚：
 // 在两步外部写入之间调用 Stop，第一步已写入的受管资源（ingress 路由）必须被逆序回滚清理。
 func TestStopCancelsInFlightApplyAndRevertsCompletedSteps(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -135,6 +136,7 @@ func TestStopCancelsInFlightApplyAndRevertsCompletedSteps(t *testing.T) {
 // 1. 首次 Apply（从未生效）中断遗留部分受管对象时，启动自动补偿清理；
 // 2. 已生效 Exposure 的 Apply 中断无法安全自动删除时，在 Job 与 Exposure 上给出明确的恢复状态与人工处理提示。
 func TestStartupRecoveryCompensatesOrReportsInterruptedJobs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -284,6 +286,7 @@ func (m *percentVBlockingModule) ApplyChange(ctx context.Context, _ reconcile.Ch
 // 1. 直接中止且绝不触发逆序回滚（已删除的 DNS 记录不得被重建）；
 // 2. 下次启动恢复重新按模块当前记录拆除剩余资源并完成收缩。
 func TestContractionNormalStopDoesNotRollbackAndNextStartupFinishes(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{exposure.PlanActionDelete, exposure.PlanActionDisable} {
 		t.Run(action, func(t *testing.T) {
 			ctx := context.Background()
@@ -395,6 +398,7 @@ func TestContractionNormalStopDoesNotRollbackAndNextStartupFinishes(t *testing.T
 // TestStopDetectsShutdownWhenModuleWrapsCanceledWithPercentV 验证即使依赖模块用 %v 包装取消错误，
 // runApplyJob 仍按生命周期上下文状态准确记录 rolled_back_on_shutdown。
 func TestStopDetectsShutdownWhenModuleWrapsCanceledWithPercentV(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -471,6 +475,7 @@ func (m *gatedModule) ApplyChange(ctx context.Context, c reconcile.Change) error
 // 1. 收缩方向（delete）崩溃重启后，若启动恢复在已删除 DNS 之后于 tunnel 步骤超时，严禁反向重建已删 DNS；
 // 2. Exposure 与 Job 保持 interrupted 状态，且下次启动恢复会自动继续拆完剩余资源并删除 Exposure。
 func TestStartupRecoveryTeardownTimeoutNeverRecreatesResourcesAndRetriesNextStartup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -742,6 +747,7 @@ func TestStartupRecoveryNonBlockingAllowsHTTPRequestsAndSharesExposureLock(t *te
 // 2. 用户随后发起新 apply 并因 DNS 500 普通失败（非中断）：必须清空旧 interrupted 状态；
 // 3. 再次重启时，启动恢复不得触碰或改写该条普通失败的 apply 任务（真实错误与结果必须保留）。
 func TestStaleInterruptedStateClearedOnNewApplyAndFinishedJobsNeverOverwritten(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -930,6 +936,7 @@ func TestStaleInterruptedStateClearedOnNewApplyAndFinishedJobsNeverOverwritten(t
 // 收缩任务（delete/disable）遇到单纯的 applyTimeout 超时（进程未停止，lifeCtx 未取消）时，
 // 按普通失败处理：Executor 逆序回滚已删除步骤，且不得标记 recovery_state="interrupted"。
 func TestContractionApplyTimeoutRollsBackAndIsNotInterrupted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -1162,6 +1169,7 @@ func (b *syncedLogBuffer) String() string {
 }
 
 func TestStartupRecoveryJobSaveFailureLogsWarning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 

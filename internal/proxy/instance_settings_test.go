@@ -71,6 +71,7 @@ func importAndEnableFull(t *testing.T, h *testProxyHarness) {
 // 1. proxy_instance_settings 记录不存在时按默认值（off、false、空）返回；
 // 2. 多个并发首次写入经由 proxy.instanceLock 与 SQLite 单写事务串行收敛，不报错也不丢更新。
 func TestProxyInstanceSettingsDefaultsAndSerializedFirstCreate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, _ := setupInstanceSettingsTest(t)
 
@@ -126,6 +127,7 @@ func TestProxyInstanceSettingsDefaultsAndSerializedFirstCreate(t *testing.T) {
 // ApplyInstanceSettings 与 SwitchProxyMode 持实例锁串行化整个读改写过程（不依赖任何 sleep 或超时阈值）；
 // 去掉实例锁时，并发模式切换会抢先落库导致设置更新失败并丢失 speedtest_url。
 func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("speedtest_url_concurrent_with_auto_apply_subscriptions", func(t *testing.T) {
@@ -274,6 +276,7 @@ func TestApplyInstanceSettingsConcurrentWithAutoApplyAndModeSwitch(t *testing.T)
 // 1. 事务内钩子不获取 proxy 实例锁，因此不会发生死锁；
 // 2. ApplyInstanceSettings 进入事务重读后，绝不覆盖复位结果。
 func TestApplyInstanceSettingsConcurrentWithMihomoUpdateReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("auto_apply_rejected_when_reset_commits_first", func(t *testing.T) {
@@ -433,6 +436,7 @@ func TestApplyInstanceSettingsConcurrentWithMihomoUpdateReset(t *testing.T) {
 // TestMihomoUpdateInTxResetAndRollback 验证修改 config_path/reload_path 与关闭 manage_config 的各项复位，
 // 以及事务内复位失败时整个 mihomo_instances 更新回滚。
 func TestMihomoUpdateInTxResetAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("reload_path_change_resets_all_fields_atomically", func(t *testing.T) {
@@ -535,6 +539,7 @@ func TestMihomoUpdateInTxResetAndRollback(t *testing.T) {
 // AdvanceProxyApplySHA 在进入事务前遇到并发路径变更复位（last_apply_sha256 变空且 proxy_mode=off）时，
 // 绝不把空状态覆写为推进后的新哈希。
 func TestAdvanceProxyApplySHAConcurrentWithMihomoReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -590,6 +595,7 @@ func TestAdvanceProxyApplySHAConcurrentWithMihomoReset(t *testing.T) {
 // TestImportRoundTripSaveDoesNotClobberConcurrentPathReset 验证导入事务提交后、往返结果写回前
 // 发生并发 reload_path 变更复位时，延迟写回不得把 round_trip_ok 覆写回 true，且在未重新导入前禁止开启 full。
 func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 
@@ -759,6 +765,7 @@ func TestImportRoundTripSaveDoesNotClobberConcurrentPathReset(t *testing.T) {
 // TestPathChangeResetCleansUpOrphanDeployedArtifactSecret 验证修改 config_path 触发复位时，
 // 在事务提交后的回调中立即清理已不再被引用的 proxy-deployed-* 密钥，避免成为密钥库孤儿。
 func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	h.secretSvc.RegisterRefCheckerForTest(h.svc.FindSecretReferences)
@@ -807,6 +814,7 @@ func TestPathChangeResetCleansUpOrphanDeployedArtifactSecret(t *testing.T) {
 // TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull 验证 CAS 等值检查：
 // 即使实例仍处于 full 模式，若当前 last_apply_sha256 已与 expectedBeforeSHA 不一致，绝不推进哈希。
 func TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, _ := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -837,6 +845,7 @@ func TestAdvanceProxyApplySHADoesNotAdvanceWhenHashChangedWhileStillFull(t *test
 // TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate 验证路径变更更新在事务内回滚后，
 // 不会在进程内存中残留待删除 DeployedRef 队列，从而在随后的良性更新提交时误删活跃密钥或误清有效内存告警。
 func TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -925,6 +934,7 @@ func TestPathResetTxRollbackDoesNotPolluteSubsequentBenignUpdate(t *testing.T) {
 // TestSaveProxyFullApplyStateConcurrentWithMihomoReset 使用确定性同步钩子验证：
 // SaveProxyFullApplyState 进入事务前遭遇并发路径变更复位时，事务内重读发现已退出 full 模式，绝不覆盖复位结果。
 func TestSaveProxyFullApplyStateConcurrentWithMihomoReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -985,6 +995,7 @@ func TestSaveProxyFullApplyStateConcurrentWithMihomoReset(t *testing.T) {
 // TestManagedDirectRulesAutoApplyPersistsAndClearsWarnings 验证 full 模式下托管直连规则自动应用路径：
 // ExecuteProxyFull 返回结构化告警时既回传给调用方，又持久化到 proxy 实例状态，直到下一次无告警应用成功后清除。
 func TestManagedDirectRulesAutoApplyPersistsAndClearsWarnings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, _ := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -1051,6 +1062,7 @@ func TestManagedDirectRulesAutoApplyPersistsAndClearsWarnings(t *testing.T) {
 // 1. 按告警码分别构造 reason（非状态保存失败告警不得误写成 deployed state save failed）；
 // 2. 告警持久化到实例状态，并在下一次无告警成功应用后清除。
 func TestSubscriptionAutoApplyWarningClassificationAndPersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	subBody := "proxies:\n  - {name: Sub-1, type: ss, server: 198.51.100.11, port: 443, cipher: aes-128-gcm, password: p1}\n  - {name: Sub-2, type: ss, server: 198.51.100.12, port: 443, cipher: aes-128-gcm, password: p2}\n"
 	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1122,6 +1134,7 @@ func TestSubscriptionAutoApplyWarningClassificationAndPersistence(t *testing.T) 
 // TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete 验证告警在全生命周期节点均能同步清除（含 DB 与内存镜像），
 // 且实例关闭 manage_config 后迟到的 RecordApplyWarnings 不得重新写回旧告警。
 func TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete(t *testing.T) {
+	t.Parallel()
 	sampleWarn := []reconcile.StepWarning{
 		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "transient"}},
 	}
@@ -1326,6 +1339,7 @@ func TestApplyWarningsLifecycleClearedOnResetModeOffAndDelete(t *testing.T) {
 // TestReImportConflictInRoundTripTxStillCleansSupersededSecrets 验证重导入第一事务已提交删除旧来源、
 // 第二事务在写回往返结果前遭遇并发配置变更返回 ErrConflict 时，第一事务替换掉的旧凭据密钥仍会被清理而非永久泄漏。
 func TestReImportConflictInRoundTripTxStillCleansSupersededSecrets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 
@@ -1421,6 +1435,7 @@ rules:
 // TestImportFailureRollsBackPreCreatedSecrets 验证导入第一事务前提前创建的凭据密钥，
 // 若第一事务回滚失败必须立即回滚清理，不得在密钥库中残留孤儿 proxy-imp-* 密钥。
 func TestImportFailureRollsBackPreCreatedSecrets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, _ := setupInstanceSettingsTest(t)
 
@@ -1467,6 +1482,7 @@ rules:
 // 已持有 proxy.instanceLock 创建新密钥但尚未把 deployed_ref 写回数据库，
 // OnMihomoInstanceUpdated 必须通过获取 proxy.instanceLock 串行等待，不得物理误删正在创建的新活跃密钥。
 func TestOnMihomoInstanceUpdatedAcquiresInstanceLockAndProtectsActiveDeployedSecret(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -1636,6 +1652,7 @@ func TestOnMihomoInstanceUpdatedAcquiresInstanceLockAndProtectsActiveDeployedSec
 //  1. 并发依次提交 ManageConfig: true->false（TX1）与 false->true（TX2）时，TX1 仍须清理旧内存告警；
 //  2. 仅改名的 TX1 若晚于改路径的 TX2 进入后置通知，不得误判 configPathChanged 清理新路径上的内存告警。
 func TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated(t *testing.T) {
+	t.Parallel()
 	sampleWarn := []reconcile.StepWarning{
 		{Code: "mihomo.proxy_apply_state_save_failed", Params: map[string]any{"error": "transient"}},
 	}
@@ -1803,6 +1820,7 @@ func TestUpdateInstancePassesExactTxAfterDTOToOnInstanceUpdated(t *testing.T) {
 }
 
 func TestRecordApplyWarningsEmptyClearsRespectBaseline(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, mihomoSvc := setupInstanceSettingsTest(t)
 	importAndEnableFull(t, h)
@@ -1862,6 +1880,7 @@ func TestRecordApplyWarningsEmptyClearsRespectBaseline(t *testing.T) {
 }
 
 func TestLateResetNotificationDoesNotClearNewerMemoryApplyWarning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("late_path_change_notification_preserves_new_path_memory_warning", func(t *testing.T) {

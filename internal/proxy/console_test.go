@@ -833,6 +833,7 @@ func TestConsoleDelaySlotReleasedOnErrorAndCancel(t *testing.T) {
 
 // ValidateSpeedtestURL 必须拒绝空主机名、非法 scheme、userinfo 和控制字符，并规范化大写 scheme。
 func TestSpeedtestURLValidationEdgeCases(t *testing.T) {
+	t.Parallel()
 	for _, u := range []string{"http://:80/generate_204", "https://:443"} {
 		if _, err := mihomo.ValidateSpeedtestURL(u, false); err == nil {
 			t.Errorf("ValidateSpeedtestURL(%q) accepted URL with empty hostname", u)

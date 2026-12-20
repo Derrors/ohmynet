@@ -54,11 +54,18 @@ type dockerCopyInstruction struct {
 	RawInstr string
 }
 
+type dockerArgInstruction struct {
+	Line int
+	Name string
+}
+
 type dockerStage struct {
-	Index      int
-	BuildLine  int
-	Copies     []dockerCopyInstruction
-	HasGoBuild bool
+	Index           int
+	BuildLine       int
+	ModDownloadLine int
+	Args            []dockerArgInstruction
+	Copies          []dockerCopyInstruction
+	HasGoBuild      bool
 }
 
 func checkDockerfileGoBuildContext(repoRoot, dockerfileRel, targetPkgDir string) []string {
@@ -128,8 +135,26 @@ func verifyDockerfileContentAgainstDeps(
 		}
 	}
 
+	// 防止 TARGETOS/TARGETARCH/VERSION/COMMIT/BUILD_TIME 等易变 ARG 出现在 go mod download 之前导致多架构层缓存击穿。
+	if builder.ModDownloadLine > 0 {
+		for _, arg := range builder.Args {
+			if arg.Line < builder.ModDownloadLine && isVolatileBuildArg(arg.Name) {
+				errs = append(errs, fmt.Sprintf("%s: volatile ARG %s (line %d) must appear after go mod download (line %d) to preserve BuildKit layer cache", dockerfileName, arg.Name, arg.Line, builder.ModDownloadLine))
+			}
+		}
+	}
+
 	sort.Strings(errs)
 	return errs
+}
+
+func isVolatileBuildArg(name string) bool {
+	switch name {
+	case "TARGETOS", "TARGETARCH", "VERSION", "COMMIT", "BUILD_TIME", "UPDATE_PUBLISHER":
+		return true
+	default:
+		return false
+	}
 }
 
 func readGoModulePath(goModPath string) (string, error) {
@@ -315,12 +340,31 @@ func parseDockerfileStages(content, targetPkgDir string) ([]dockerStage, []strin
 				continue
 			}
 			stages[len(stages)-1].Copies = append(stages[len(stages)-1].Copies, ci)
+		case "ARG":
+			if len(stages) == 0 {
+				continue
+			}
+			for _, tok := range strings.Fields(rest) {
+				name := tok
+				if eq := strings.IndexByte(name, '='); eq >= 0 {
+					name = name[:eq]
+				}
+				if name != "" {
+					stages[len(stages)-1].Args = append(stages[len(stages)-1].Args, dockerArgInstruction{
+						Line: dl.StartLine,
+						Name: name,
+					})
+				}
+			}
 		case "RUN":
 			if len(stages) == 0 {
 				continue
 			}
+			st := &stages[len(stages)-1]
+			if strings.Contains(rest, "go mod download") && st.ModDownloadLine == 0 {
+				st.ModDownloadLine = dl.StartLine
+			}
 			if isGoBuildCommandForTarget(rest, targetArg) {
-				st := &stages[len(stages)-1]
 				if !st.HasGoBuild {
 					st.HasGoBuild = true
 					st.BuildLine = dl.StartLine
@@ -539,17 +583,23 @@ func TestDockerfileGoBuildContextGuardCases(t *testing.T) {
 			content string
 		}{
 			{
-				name: "exact_copies",
+				name: "exact_copies_and_buildkit_cache_mounts",
 				content: `
 FROM golang:1.27-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd/ohmynet-agent ./cmd/ohmynet-agent
 COPY internal/agentd ./internal/agentd
 COPY internal/agentproto ./internal/agentproto
 COPY internal/core/version ./internal/core/version
 COPY --chown=1000:1000 internal/netx/ipclass ./internal/netx/ipclass
-RUN CGO_ENABLED=0 go build \
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build \
     -o /out/ohmynet-agent ./cmd/ohmynet-agent
 FROM alpine:3.24
 COPY --from=builder /out/ohmynet-agent /usr/local/bin/ohmynet-agent
@@ -653,6 +703,26 @@ RUN go build ./cmd/ohmynet-agent
 		errs := verifyDockerfileContentAgainstDeps("Dockerfile.agent", valid, "cmd/ohmynet-agent", deps, []string{"internal/netx"})
 		if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "internal/netx/ipclass") {
 			t.Fatalf("expected .dockerignore exclusion to be rejected, got: %v", errs)
+		}
+	})
+
+	t.Run("volatile_arg_before_go_mod_download_is_rejected", func(t *testing.T) {
+		badOrder := `
+FROM golang:1.27-alpine AS builder
+WORKDIR /src
+ARG TARGETARCH
+ARG COMMIT=unknown
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build ./cmd/ohmynet-agent
+`
+		errs := verifyDockerfileContentAgainstDeps("Dockerfile.agent", badOrder, "cmd/ohmynet-agent", deps, nil)
+		joined := strings.Join(errs, "\n")
+		for _, want := range []string{"TARGETARCH", "COMMIT", "go mod download"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected volatile ARG cache-order violation mentioning %q, got: %v", want, errs)
+			}
 		}
 	})
 }

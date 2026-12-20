@@ -224,6 +224,7 @@ func (e *ddnsCacheTestEnv) countSyncAudits(t *testing.T, targetID, result string
 }
 
 func TestRunScheduledSyncSharesUnchangedSourceAcrossRecordsAndRounds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var currentIP netip.Addr = netip.MustParseAddr("198.51.100.10")
 	var ipMu sync.Mutex
@@ -328,6 +329,7 @@ func TestRunScheduledSyncSharesUnchangedSourceAcrossRecordsAndRounds(t *testing.
 }
 
 func TestRunScheduledSyncCacheKeyCoversAllEffectiveParams(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	env := setupDDNSResolveCacheEnv(t, func(_ context.Context, cfg ipsource.Config) (netip.Addr, error) {
@@ -443,6 +445,7 @@ func TestRunScheduledSyncCacheKeyCoversAllEffectiveParams(t *testing.T) {
 }
 
 func TestRunScheduledSyncDetectsMidRoundSourceConfigUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	env := setupDDNSResolveCacheEnv(t, func(_ context.Context, cfg ipsource.Config) (netip.Addr, error) {
@@ -501,6 +504,7 @@ func TestRunScheduledSyncDetectsMidRoundSourceConfigUpdate(t *testing.T) {
 }
 
 func TestRunScheduledSyncSharesNormalFailureAndRespectsCancellation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	resolveErr := errors.New("simulated echo timeout")
 

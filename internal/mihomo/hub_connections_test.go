@@ -30,6 +30,7 @@ func (r *singleConnConfigResolver) ResolveConnectionConfig(_ context.Context, _ 
 //  3. 有 runner 但最新快照已超过 5 秒：走 HTTP 回退；
 //  4. 响应体超过 16 MiB 时报错（不截断继续使用）。
 func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
+	t.Parallel()
 	var httpGetCount atomic.Int32
 	var wsSent atomic.Bool
 	var sendOversized atomic.Bool
@@ -197,6 +198,7 @@ func TestHubConnectionsAllPathsSingleflightAndSizeLimit(t *testing.T) {
 }
 
 func TestValidateSpeedtestURLA2(t *testing.T) {
+	t.Parallel()
 	if _, err := mihomo.ValidateSpeedtestURL("", true); err != nil {
 		t.Fatalf("expected empty allowed when allowEmpty=true: %v", err)
 	}
@@ -237,6 +239,7 @@ func (r *switchingConnConfigResolver) ResolveConnectionConfig(_ context.Context,
 
 // controller 地址变更发生在 HTTP 回退请求飞行期间时，旧 controller 的结果不得在失效之后回填缓存。
 func TestFallbackCacheInvalidationDuringInflight(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
 	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

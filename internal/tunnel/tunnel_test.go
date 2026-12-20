@@ -254,6 +254,7 @@ func boolPtr(v bool) *bool { return &v }
 
 // TestRuntimeRestrictionsAndLocalTargetLiteralValidation 覆盖运行期禁用项与本地目标地址校验。
 func TestRuntimeRestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -327,6 +328,7 @@ func TestRuntimeRestrictionsAndLocalTargetLiteralValidation(t *testing.T) {
 
 // TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup 验证明文密钥拒绝、引用检查与级联清理。
 func TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 	const sentinel = "Q3-SUPER-SECRET-SENTINEL-998877"
@@ -474,6 +476,7 @@ func TestPlaintextSecretSentinelRejectionRefCheckerAndCascadeCleanup(t *testing.
 
 // TestTUNExcludeSyncLifecycle 覆盖隧道服务器与 mihomo TUN 排除条目的全生命周期联动。
 func TestTUNExcludeSyncLifecycle(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -593,6 +596,7 @@ func TestTUNExcludeSyncLifecycle(t *testing.T) {
 
 // TestPortedPoduxConflicts 移植 podux internal/application/proxy/conflicts_test.go 全部冲突用例。
 func TestPortedPoduxConflicts(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -722,6 +726,7 @@ func TestPortedPoduxConflicts(t *testing.T) {
 
 // TestExportRedactionAuditAndLogTicketOneTimeUse 验证导出脱敏/带凭据审计以及 SSE 一次性票据不可重放。
 func TestExportRedactionAuditAndLogTicketOneTimeUse(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -942,6 +947,7 @@ func countManagedOwnerEntries(t *testing.T, env *tunnelTestEnv, instID, owner st
 //   - 开启或关闭 tls_insecure_skip_verify 均记录 tunnel.server.tls_insecure_changed 审计日志；
 //   - API 校验拒绝插件 LocalAddr 大小写变体域名。
 func TestTLSCAValidationAndInsecureAudit(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -1028,6 +1034,7 @@ func TestTLSCAValidationAndInsecureAudit(t *testing.T) {
 //   - 关停取消上下文时不得把 context canceled 写入 last_error；
 //   - RefreshAllServers / OnMihomoInstanceChanged 兜底清理孤儿 frp_server:* 托管条目。
 func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
+	t.Parallel()
 	t.Run("refresh preserves concurrent port edit", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
@@ -1178,6 +1185,7 @@ func TestConcurrentRefreshPreservesUserEditsAndDeletedServer(t *testing.T) {
 //   - 禁用 -> 重新启用时解析失败 -> DNS 恢复且 IP 未变 -> 定时刷新必须补回 TUN 排除条目；
 //   - A、B 共享同一 IP（条目由 A 持有），A 改地址后，共享 IP 必须自动交接给 B。
 func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
+	t.Parallel()
 	t.Run("re-enable after DNS failure recovers TUN exclude on periodic refresh", func(t *testing.T) {
 		env := setupTunnelTestEnv(t)
 		ctx := context.Background()
@@ -1249,6 +1257,7 @@ func TestReenableAfterResolveFailureAndSharedIPHandoff(t *testing.T) {
 // UpdateServer and UpdateProxy only update config columns so concurrent OnServerState / OnProxiesObserved
 // runtime updates are never clobbered back to stale values.
 func TestUpdateServerProxyPreservesRuntimeCols(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 

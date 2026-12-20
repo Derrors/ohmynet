@@ -50,6 +50,7 @@ func ScanPrivateKeys(path string, raw []byte, isGoTestFile bool) []Violation {
 }
 
 func TestScanContentDetectsNonReservedIPsAndRealMACs(t *testing.T) {
+	t.Parallel()
 	clean := `
 <root>
   <IPAddress>198.51.100.42</IPAddress>
@@ -77,6 +78,7 @@ func TestScanContentDetectsNonReservedIPsAndRealMACs(t *testing.T) {
 }
 
 func TestScanGoTestFileAndNonFalsePositives(t *testing.T) {
+	t.Parallel()
 	// 允许 CLAUDE.md 公共 DNS、UUID 末尾 12 位与多段 OID，但拦截内联 fixture 中的私网/公网 IP 与真实 MAC。
 	clean := `
 RequestId: 11111111-2222-3333-4444-AA5CC38C5382
@@ -100,6 +102,7 @@ DocMAC: 00:00:5e:00:53:01
 }
 
 func TestScanPrivateKeysBlocksPEMAndOpenSSHHeaders(t *testing.T) {
+	t.Parallel()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ed25519 key: %v", err)
@@ -164,6 +167,7 @@ func TestScanPrivateKeysBlocksPEMAndOpenSSHHeaders(t *testing.T) {
 }
 
 func TestCheckFixturesEdgeShapes(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"mac_no_separator_upper": "<MACAddress>A4B1C2D3E4F5</MACAddress>",
 		"mac_cisco_dotted":       "mac=a4b1.c2d3.e4f5",
@@ -186,6 +190,7 @@ func TestCheckFixturesEdgeShapes(t *testing.T) {
 }
 
 func TestScanTSTestFileStrictFixturesAndSingleLineVectors(t *testing.T) {
+	t.Parallel()
 	cleanTSX := `
 import { describe, expect, it, vi } from "vitest";
 
@@ -249,6 +254,7 @@ describe("dirty", () => {
 }
 
 func TestScanGeneralTextMarkdownAndJSONPolicies(t *testing.T) {
+	t.Parallel()
 	// Markdown 文档：放行带 CIDR 前缀长度的保留网段基址与标准组播协议地址，
 	// 但严格拦截落入这些网段的具体主机 IP、裸网段地址、非保留公网 IP 与非占位 MAC。
 	cleanMD := `# Network Rules
@@ -304,6 +310,7 @@ func TestScanGeneralTextMarkdownAndJSONPolicies(t *testing.T) {
 }
 
 func TestScanGoTestFileSupports6to4AndChecksComments(t *testing.T) {
+	t.Parallel()
 	cleanGo := []byte("package demo_test\nfunc TestSpecial() {\n\t_ = \"192.88.99.1\"\n\t_ = \"100.64.1.2\"\n}\n")
 	if v, err := ScanGoTestFile("special_test.go", cleanGo); err != nil || len(v) != 0 {
 		t.Fatalf("expected 0 violations for RFC 7526 6to4 / CGNAT single-line test vectors, got err=%v v=%+v", err, v)
@@ -330,6 +337,7 @@ func TestScanGoTestFileSupports6to4AndChecksComments(t *testing.T) {
 }
 
 func TestScanRootsCoversFullRepoRetainsLockfileKeyScanAndSkipsGitFile(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -375,6 +383,7 @@ func TestScanRootsCoversFullRepoRetainsLockfileKeyScanAndSkipsGitFile(t *testing
 }
 
 func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
+	t.Parallel()
 	// 1. 超过 1 MiB 的单行文本之后的违规 IP 必须被完整扫出（不得因 bufio.Scanner 截断静默放行）。
 	t.Run("line_over_1MiB", func(t *testing.T) {
 		tmp := t.TempDir()
@@ -473,6 +482,7 @@ func TestScanRootsHandlesLongLinesLargeTextSymlinksAndFIFOs(t *testing.T) {
 }
 
 func TestScanRootsBoundedStreamingAndExplicitLimits(t *testing.T) {
+	t.Parallel()
 	// 1. 注入极小滑动窗口，验证跨块边界的单行 IP/CIDR/MAC/UUID/私钥头既不漏检也不重复上报。
 	t.Run("chunk_boundary_straddling_tokens_no_miss_no_dup", func(t *testing.T) {
 		smallLim := scanLimits{

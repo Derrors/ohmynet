@@ -14,6 +14,7 @@ import (
 )
 
 func TestOwnedRouteReconcilerProtectionAndIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	app := pbtest.NewApp(t)

@@ -8,6 +8,7 @@ import (
 )
 
 func TestDriftCheckUsesSHAOnlyWithoutFullRead(t *testing.T) {
+	t.Parallel()
 	const baseCfg = `mixed-port: 7890
 proxies:
   - name: Manual-01

@@ -6,6 +6,7 @@ import (
 )
 
 func TestInstanceRunnerSetStateRedactsCredentials(t *testing.T) {
+	t.Parallel()
 	const (
 		probePass   = "MIHOMO_ERR_PW_66666"
 		probeBearer = "MIHOMO_BEARER_SECRET_77777"

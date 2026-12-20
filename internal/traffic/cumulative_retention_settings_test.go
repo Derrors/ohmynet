@@ -30,6 +30,7 @@ import (
 // 5. viewer 访问 GET/PUT /api/traffic/settings 返回 403；修改设置不隐式同步删库；
 // 6. 与 retention_minute_days / retention_hourly_days 独立（如 minute=7, hourly=30, cumulative=15 合法）。
 func TestCumulativeRetentionSettingsCompatZeroPersistAuditAndRBAC(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tmpDir := t.TempDir()
 	pbDir := filepath.Join(tmpDir, "pb_data")

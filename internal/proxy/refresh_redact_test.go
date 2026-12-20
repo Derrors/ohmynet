@@ -21,6 +21,7 @@ import (
 )
 
 func TestRefreshFailureRedactsBearerAndPEMAcrossPersistedAndNotifiedSinks(t *testing.T) {
+	t.Parallel()
 	const (
 		probeBearerHead = "PROXY_REFRESH_BEARER_HEAD_1111"
 		probeBearerTail = "PROXY_REFRESH_BEARER_TAIL_2222"
