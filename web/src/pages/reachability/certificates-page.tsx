@@ -17,6 +17,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { ddnsApi } from "@/lib/api/ddns-api";
 import { useAuth } from "@/lib/auth";
@@ -362,45 +363,41 @@ function CertificatesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <ShieldCheck className="w-6 h-6 text-primary" />
-            {t("certificates.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("certificates.description")}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && (
-            <Button variant="outline" size="sm" asChild className="gap-1.5">
-              <Link to="/settings/acme">
-                <Settings className="w-4 h-4" />
-                {t("certificates.manageAccounts")}
-              </Link>
+      <PageHeader
+        title={t("certificates.title")}
+        description={t("certificates.description")}
+        icon={<ShieldCheck />}
+        actions={
+          <>
+            {isAdmin && (
+              <Button variant="outline" size="sm" asChild className="gap-1.5">
+                <Link to="/settings/acme">
+                  <Settings className="w-4 h-4" />
+                  {t("certificates.manageAccounts")}
+                </Link>
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void certsQuery.refetch()}
+              disabled={certsQuery.isFetching}
+              className="gap-1.5"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${certsQuery.isFetching ? "animate-spin" : ""}`}
+              />
+              {t("certificates.refresh")}
             </Button>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void certsQuery.refetch()}
-            disabled={certsQuery.isFetching}
-            className="gap-1.5"
-          >
-            <RefreshCw
-              className={`w-4 h-4 ${certsQuery.isFetching ? "animate-spin" : ""}`}
-            />
-            {t("certificates.refresh")}
-          </Button>
-          {isAdmin && (
-            <Button size="sm" onClick={openCreate} className="gap-1.5">
-              <Plus className="w-4 h-4" />
-              {t("certificates.create")}
-            </Button>
-          )}
-        </div>
-      </div>
+            {isAdmin && (
+              <Button size="sm" onClick={openCreate} className="gap-1.5">
+                <Plus className="w-4 h-4" />
+                {t("certificates.create")}
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {operationWarnings.length > 0 && (
         <div

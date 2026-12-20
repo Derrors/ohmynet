@@ -8,6 +8,7 @@ import { netdiagApi, type NetdiagReportRecord } from "@/lib/api/netdiag-api";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
 import { cn, formatTimestamp } from "@/lib/utils";
+import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -75,37 +76,32 @@ export function DiagnosticsPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            {t("diagnostics.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("diagnostics.description")}
-          </p>
-        </div>
-        {isAdmin && (
-          <Button
-            onClick={() => runMutation.mutate()}
-            disabled={runMutation.isPending || cooldownSec > 0}
-            className="w-full sm:w-auto"
-          >
-            {runMutation.isPending ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-4 h-4" />
-            )}
-            <span>
-              {runMutation.isPending
-                ? t("diagnostics.running")
-                : cooldownSec > 0
-                  ? t("diagnostics.cooldownWait", { seconds: cooldownSec })
-                  : t("diagnostics.runNow")}
-            </span>
-          </Button>
-        )}
-      </div>
+      <PageHeader
+        title={t("diagnostics.title")}
+        description={t("diagnostics.description")}
+        actions={
+          isAdmin ? (
+            <Button
+              onClick={() => runMutation.mutate()}
+              disabled={runMutation.isPending || cooldownSec > 0}
+              className="w-full sm:w-auto"
+            >
+              {runMutation.isPending ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+              <span>
+                {runMutation.isPending
+                  ? t("diagnostics.running")
+                  : cooldownSec > 0
+                    ? t("diagnostics.cooldownWait", { seconds: cooldownSec })
+                    : t("diagnostics.runNow")}
+              </span>
+            </Button>
+          ) : undefined
+        }
+      />
 
       {/* Sub-navigation tabs */}
       <div className="overflow-x-auto pb-1">

@@ -11,6 +11,7 @@ import {
   Share2,
   ShieldCheck,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -258,70 +259,64 @@ function TrafficInboundPage() {
 
   return (
     <div className="space-y-5" data-testid="traffic-inbound-page">
-      {/* Header & Window Controls */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
-            <ArrowDownToLine className="w-5 h-5 text-primary" />
-            {t("traffic.inbound.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t("traffic.inbound.subtitle")}
-          </p>
-        </div>
+      <PageHeader
+        title={t("traffic.inbound.title")}
+        description={t("traffic.inbound.subtitle")}
+        icon={<ArrowDownToLine />}
+        actions={
+          <>
+            <div
+              className="inline-flex items-center rounded-xl bg-muted/70 p-1 border border-border/50"
+              role="group"
+              aria-label={t("traffic.inbound.windowLabel")}
+            >
+              {WINDOW_OPTIONS.map((w) => {
+                const allowed = isInboundWindowAllowed(w, retentionHourlyDays);
+                return (
+                  <button
+                    key={w}
+                    type="button"
+                    disabled={!allowed}
+                    title={
+                      !allowed && retentionHourlyDays
+                        ? t("traffic.inbound.windowExceedsRetention", {
+                            days: retentionHourlyDays,
+                          })
+                        : undefined
+                    }
+                    onClick={() => setWindowPreset(w)}
+                    data-testid={`inbound-window-${w}`}
+                    className={cn(
+                      "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                      windowPreset === w
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                      !allowed &&
+                        "opacity-45 cursor-not-allowed hover:text-muted-foreground",
+                    )}
+                  >
+                    {t(`traffic.inbound.windows.${w}`)}
+                  </button>
+                );
+              })}
+            </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
-          <div
-            className="inline-flex items-center rounded-xl bg-muted/70 p-1 border border-border/50"
-            role="group"
-            aria-label={t("traffic.inbound.windowLabel")}
-          >
-            {WINDOW_OPTIONS.map((w) => {
-              const allowed = isInboundWindowAllowed(w, retentionHourlyDays);
-              return (
-                <button
-                  key={w}
-                  type="button"
-                  disabled={!allowed}
-                  title={
-                    !allowed && retentionHourlyDays
-                      ? t("traffic.inbound.windowExceedsRetention", {
-                          days: retentionHourlyDays,
-                        })
-                      : undefined
-                  }
-                  onClick={() => setWindowPreset(w)}
-                  data-testid={`inbound-window-${w}`}
-                  className={cn(
-                    "px-3 py-1 text-xs font-medium rounded-lg transition-all",
-                    windowPreset === w
-                      ? "bg-card text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                    !allowed &&
-                      "opacity-45 cursor-not-allowed hover:text-muted-foreground",
-                  )}
-                >
-                  {t(`traffic.inbound.windows.${w}`)}
-                </button>
-              );
-            })}
-          </div>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleRefresh}
-            disabled={isRefreshing}
-            className="gap-1.5"
-          >
-            <RefreshCw
-              className={cn("w-3.5 h-3.5", isRefreshing && "animate-spin")}
-            />
-            {t("common.refresh")}
-          </Button>
-        </div>
-      </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleRefresh}
+              disabled={isRefreshing}
+              className="gap-1.5"
+            >
+              <RefreshCw
+                className={cn("w-3.5 h-3.5", isRefreshing && "animate-spin")}
+              />
+              {t("common.refresh")}
+            </Button>
+          </>
+        }
+      />
 
       {/* Top-level error banner when any inbound query fails */}
       {firstError && (

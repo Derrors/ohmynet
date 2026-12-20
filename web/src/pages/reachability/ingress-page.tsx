@@ -16,6 +16,7 @@ import {
   Waypoints,
   XCircle,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -322,40 +323,36 @@ function IngressPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Waypoints className="w-6 h-6 text-primary" />
-            {t("ingress.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("ingress.description")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              void statusQuery.refetch();
-              void routesQuery.refetch();
-            }}
-            disabled={statusQuery.isFetching || routesQuery.isFetching}
-            className="gap-1.5"
-          >
-            <RefreshCw
-              className={`w-4 h-4 ${statusQuery.isFetching ? "animate-spin" : ""}`}
-            />
-            {t("ingress.refresh")}
-          </Button>
-          {isAdmin && (
-            <Button size="sm" onClick={openCreate} className="gap-1.5">
-              <Plus className="w-4 h-4" />
-              {t("ingress.createRoute")}
+      <PageHeader
+        title={t("ingress.title")}
+        description={t("ingress.description")}
+        icon={<Waypoints />}
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                void statusQuery.refetch();
+                void routesQuery.refetch();
+              }}
+              disabled={statusQuery.isFetching || routesQuery.isFetching}
+              className="gap-1.5"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${statusQuery.isFetching ? "animate-spin" : ""}`}
+              />
+              {t("ingress.refresh")}
             </Button>
-          )}
-        </div>
-      </div>
+            {isAdmin && (
+              <Button size="sm" onClick={openCreate} className="gap-1.5">
+                <Plus className="w-4 h-4" />
+                {t("ingress.createRoute")}
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {status?.cert_load_error && (
         <div

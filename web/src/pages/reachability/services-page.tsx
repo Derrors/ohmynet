@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -203,34 +204,30 @@ function ServicesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Server className="w-6 h-6 text-primary" />
-            {t("services.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("services.subtitle")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void refetch()}
-            disabled={isLoading}
-          >
-            <RefreshCw className="w-4 h-4 mr-1.5" />
-            {t("common.refresh")}
-          </Button>
-          {isAdmin && (
-            <Button size="sm" onClick={openCreate}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              {t("services.addService")}
+      <PageHeader
+        title={t("services.title")}
+        description={t("services.subtitle")}
+        icon={<Server />}
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void refetch()}
+              disabled={isLoading}
+            >
+              <RefreshCw className="w-4 h-4 mr-1.5" />
+              {t("common.refresh")}
             </Button>
-          )}
-        </div>
-      </div>
+            {isAdmin && (
+              <Button size="sm" onClick={openCreate}>
+                <Plus className="w-4 h-4 mr-1.5" />
+                {t("services.addService")}
+              </Button>
+            )}
+          </>
+        }
+      />
 
       <Card>
         <CardHeader>

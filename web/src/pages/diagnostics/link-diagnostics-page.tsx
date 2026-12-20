@@ -15,6 +15,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { PageHeader } from "@/components/layout/page-header";
 import type { RawChartDatum } from "./link-diagnostics-charts";
 
 const LinkDiagnosticsCharts = lazy(() => import("./link-diagnostics-charts"));
@@ -414,80 +415,81 @@ function LinkDiagnosticsPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            {t("linkDiag.title")}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            {t("linkDiag.description")}
-          </p>
-        </div>
+      <PageHeader
+        title={t("linkDiag.title")}
+        description={t("linkDiag.description")}
+        actions={
+          <>
+            {status && (
+              <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 bg-card">
+                <Switch
+                  id="link-global-switch"
+                  checked={status.enabled}
+                  disabled={!isAdmin || toggleEnabledMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleEnabledMutation.mutate(checked)
+                  }
+                />
+                <Label
+                  htmlFor="link-global-switch"
+                  className="text-xs font-medium"
+                >
+                  {status.enabled
+                    ? t("linkDiag.actions.enabled")
+                    : t("linkDiag.actions.disabled")}
+                </Label>
+              </div>
+            )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {status && (
-            <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 bg-card">
-              <Switch
-                id="link-global-switch"
-                checked={status.enabled}
-                disabled={!isAdmin || toggleEnabledMutation.isPending}
-                onCheckedChange={(checked) =>
-                  toggleEnabledMutation.mutate(checked)
-                }
-              />
-              <Label htmlFor="link-global-switch" className="text-xs font-medium">
-                {status.enabled
-                  ? t("linkDiag.actions.enabled")
-                  : t("linkDiag.actions.disabled")}
-              </Label>
-            </div>
-          )}
-
-          {isAdmin && (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => applyRecommendedMutation.mutate()}
-                disabled={applyRecommendedMutation.isPending}
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>{t("linkDiag.actions.recommended")}</span>
-              </Button>
-              <Button variant="outline" size="sm" onClick={openCreateDialog}>
-                <Plus className="w-4 h-4" />
-                <span>{t("linkDiag.actions.addTarget")}</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={openSettingsDialog}
-              >
-                <Settings2 className="w-4 h-4" />
-                <span>{t("linkDiag.actions.settings")}</span>
-              </Button>
-              <Button
-                size="sm"
-                onClick={() => runMutation.mutate(undefined)}
-                disabled={
-                  runMutation.isPending || !status?.enabled || targets.length === 0
-                }
-                title={
-                  !status?.enabled ? t("linkDiag.actions.enableFirst") : undefined
-                }
-              >
-                {runMutation.isPending ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Play className="w-4 h-4" />
-                )}
-                <span>{t("linkDiag.actions.runNow")}</span>
-              </Button>
-            </>
-          )}
-        </div>
-      </div>
+            {isAdmin && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => applyRecommendedMutation.mutate()}
+                  disabled={applyRecommendedMutation.isPending}
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{t("linkDiag.actions.recommended")}</span>
+                </Button>
+                <Button variant="outline" size="sm" onClick={openCreateDialog}>
+                  <Plus className="w-4 h-4" />
+                  <span>{t("linkDiag.actions.addTarget")}</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={openSettingsDialog}
+                >
+                  <Settings2 className="w-4 h-4" />
+                  <span>{t("linkDiag.actions.settings")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => runMutation.mutate(undefined)}
+                  disabled={
+                    runMutation.isPending ||
+                    !status?.enabled ||
+                    targets.length === 0
+                  }
+                  title={
+                    !status?.enabled
+                      ? t("linkDiag.actions.enableFirst")
+                      : undefined
+                  }
+                >
+                  {runMutation.isPending ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Play className="w-4 h-4" />
+                  )}
+                  <span>{t("linkDiag.actions.runNow")}</span>
+                </Button>
+              </>
+            )}
+          </>
+        }
+      />
 
       {/* Top diagnosis banner (localized via code + rule + proxy_uncompared) */}
       {diag && tone && (
