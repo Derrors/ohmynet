@@ -26,4 +26,6 @@ services:
       # - /path/to/mihomo/config:/mihomo
     environment:
       - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
+      # 若经由外部 HTTPS 反向代理访问控制面，取消注释并填入反代直连来源 IP 或 CIDR（禁止 0.0.0.0/0 / ::/0）：
+      # - OHMYNET_TRUSTED_PROXIES=127.0.0.1,::1
     command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]

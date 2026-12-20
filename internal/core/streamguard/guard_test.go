@@ -497,3 +497,109 @@ func TestGuardCloseConcurrentlyClosesUnresponsiveWebSocketsUnderOneSecond(t *tes
 		t.Fatalf("expected 0 active connections after Guard.Close, got %d", got)
 	}
 }
+
+func TestParseTrustedProxiesValidation(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := streamguard.ParseTrustedProxies([]string{
+		"127.0.0.1, ::1",
+		"192.168.1.0/24",
+		"::ffff:192.0.2.10",
+		"127.0.0.1/32", // duplicate
+	})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies valid inputs failed: %v", err)
+	}
+	if len(parsed) != 4 {
+		t.Fatalf("expected 4 unique prefixes, got %d: %v", len(parsed), parsed)
+	}
+
+	for _, bad := range [][]string{
+		{"0.0.0.0/0"},
+		{"::/0"},
+		{"not-an-ip"},
+		{"192.168.1.1/99"},
+	} {
+		if _, err := streamguard.ParseTrustedProxies(bad); err == nil {
+			t.Fatalf("expected error for invalid trusted proxy %v, got nil", bad)
+		}
+	}
+}
+
+func TestStripAndVerifyRequestSchemeTrustedProxies(t *testing.T) {
+	t.Parallel()
+	tok, err := streamguard.NewIngressProtoToken()
+	if err != nil {
+		t.Fatalf("NewIngressProtoToken: %v", err)
+	}
+	trusted, err := streamguard.ParseTrustedProxies([]string{"127.0.0.1/32", "192.168.1.0/24"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	makeReq := func(remoteAddr, host, origin, xfp string, headers map[string]string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "http://"+host+"/ws", nil)
+		r.RemoteAddr = remoteAddr
+		r.Host = host
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		if xfp != "" {
+			r.Header.Set("X-Forwarded-Proto", xfp)
+		}
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+
+	// 1. 可信反代发送 X-Forwarded-Proto: https -> 放行 https Origin（含显式 :443 归一化），拒绝 http 降级 Origin，且 IsViaIngress 为 false。
+	rTrusted := streamguard.StripAndVerifyRequestScheme(
+		makeReq("127.0.0.1:54321", "admin.example.com:443", "https://admin.example.com", "https, http", nil),
+		tok, trusted,
+	)
+	if got := streamguard.RequestScheme(rTrusted, tok); got != "https" {
+		t.Fatalf("trusted proxy RequestScheme = %q, want https", got)
+	}
+	if !streamguard.VerifySameOrigin(rTrusted, tok) {
+		t.Fatalf("expected VerifySameOrigin=true for trusted proxy https origin")
+	}
+	if streamguard.IsViaIngress(rTrusted, tok) {
+		t.Fatalf("external trusted proxy must not be marked IsViaIngress=true")
+	}
+
+	rDowngrade := streamguard.StripAndVerifyRequestScheme(
+		makeReq("192.168.1.10:44444", "admin.example.com", "http://admin.example.com", "https", nil),
+		tok, trusted,
+	)
+	if streamguard.VerifySameOrigin(rDowngrade, tok) {
+		t.Fatalf("expected VerifySameOrigin=false for http origin when trusted proxy declared https")
+	}
+
+	// 2. 非可信对端伪造 X-Forwarded-Proto: https -> 忽略，继续按 http 判定并拒绝 https Origin。
+	rUntrusted := streamguard.StripAndVerifyRequestScheme(
+		makeReq("198.51.100.20:12345", "admin.example.com", "https://admin.example.com", "https", nil),
+		tok, trusted,
+	)
+	if got := streamguard.RequestScheme(rUntrusted, tok); got != "http" {
+		t.Fatalf("untrusted peer RequestScheme = %q, want http", got)
+	}
+	if streamguard.VerifySameOrigin(rUntrusted, tok) {
+		t.Fatalf("expected VerifySameOrigin=false for untrusted peer spoofing X-Forwarded-Proto")
+	}
+
+	// 3. 内置 ingress 令牌优先级高于 X-Forwarded-Proto，且正确设置 IsViaIngress=true。
+	rIngress := streamguard.StripAndVerifyRequestScheme(
+		makeReq("127.0.0.1:54321", "admin.example.com", "http://admin.example.com", "https", map[string]string{
+			streamguard.HeaderIngressProto: "http",
+			streamguard.HeaderIngressToken: tok,
+		}),
+		tok, trusted,
+	)
+	if got := streamguard.RequestScheme(rIngress, tok); got != "http" {
+		t.Fatalf("built-in ingress RequestScheme = %q, want http", got)
+	}
+	if !streamguard.IsViaIngress(rIngress, tok) {
+		t.Fatalf("expected IsViaIngress=true when valid built-in ingress token is present")
+	}
+}

@@ -288,6 +288,11 @@ func (g *Guard) VerifySameOrigin(r *http.Request) bool {
 	return VerifySameOrigin(r, g.IngressToken())
 }
 
+// SameOriginMismatchReason 返回脱敏的同源校验失败原因类别，供服务端日志记录。
+func (g *Guard) SameOriginMismatchReason(r *http.Request) string {
+	return SameOriginMismatchReason(r, g.IngressToken())
+}
+
 // IssueTicket 为已登录用户签发短时一次性票据，绑定 userID、会话 tokenKey 与可选作用域 scope。
 func (g *Guard) IssueTicket(userID, tokenKey, scope string) (TicketResponse, error) {
 	userID = strings.TrimSpace(userID)
