@@ -30,7 +30,8 @@ func countSelfFDs(t *testing.T) int {
 }
 
 func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
-	t.Parallel()
+	// 本测试通过 /proc/self/fd 断言进程级文件描述符回落到基线，不可与同包其他网络测试并行，
+	// 否则并行测试打开的监听/连接句柄会抬高进程总 FD 数导致误报。
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 	svc.maxConnectionsOverride = 2
