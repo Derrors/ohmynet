@@ -7,14 +7,10 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpCircle,
-  CheckCircle2,
   Globe,
   HeartPulse,
   Laptop,
-  Route,
   Server,
-  ShieldCheck,
-  XCircle,
 } from "lucide-react";
 import { getSystemDNSStatus, netdiagApi } from "@/lib/api/netdiag-api";
 import { systemApi } from "@/lib/api/system-api";
@@ -33,8 +29,13 @@ import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { getSummaryQueryKey } from "@/lib/queries/stats-query-keys";
 import { isDeviceOnline } from "@/lib/device-status";
-import { formatBytes, formatNumber, formatTimestamp } from "@/lib/utils";
+import { cn, formatBytes, formatNumber, formatTimestamp } from "@/lib/utils";
 import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState } from "@/components/common/empty-state";
+import {
+  MetricStrip,
+  type MetricStripItem,
+} from "@/components/common/metric-strip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -139,8 +140,11 @@ export function OverviewPage() {
   const versionText = updateStatus?.current_version || info?.version || "-";
   const commitText = updateStatus?.commit || info?.commit || "";
   const deploymentMode = updateStatus?.deployment ?? "unknown";
+  const hasUpdate = Boolean(
+    updateStatus?.update_available && updateStatus.latest_version,
+  );
 
-  // Reachability summary metrics
+  // 可达性摘要指标
   const exposures = useMemo(
     () => exposuresQuery.data?.items ?? [],
     [exposuresQuery.data?.items],
@@ -175,7 +179,7 @@ export function OverviewPage() {
     tunnels.length === 0 &&
     certs.length === 0;
 
-  // Devices summary metrics
+  // 设备摘要指标
   const devices = useMemo(
     () => devicesQuery.data?.items ?? [],
     [devicesQuery.data?.items],
@@ -189,15 +193,128 @@ export function OverviewPage() {
     const nowMs = Date.now();
     return confirmedDevices.filter((d) => isDeviceOnline(d, nowMs)).length;
   }, [confirmedDevices]);
-  const unmatchedTrafficIPs = devicesQuery.data?.unmatched_traffic_ips?.length ?? 0;
+  const unmatchedTrafficIPs =
+    devicesQuery.data?.unmatched_traffic_ips?.length ?? 0;
 
-  // Traffic & Proxy summary metrics
+  // 流量与代理摘要指标
   const enabledInstances = instances.filter((i) => i.enabled).length;
   const summary24h = trafficSummaryQuery.data;
 
-  // Network Environment summary
+  // 网络环境画像
   const latestReport = netdiagQuery.data?.report ?? null;
   const profile = latestReport?.profile ?? null;
+
+  // 顶部仪器指标条（5 格）：用简洁读数，完整带单位/计数串保留在下方状态面板避免重复
+  const metricItems: MetricStripItem[] = [
+    {
+      key: "control-plane",
+      label: t("overview.metrics.controlPlane"),
+      value: healthQuery.isPending
+        ? t("app.loading")
+        : isHealthy
+          ? t("overview.healthy")
+          : t("overview.unavailable"),
+      sub:
+        hasUpdate && updateStatus?.latest_version ? (
+          <span className="font-medium text-warning">
+            {`${versionText} · ${t("overview.updateAvailable", { version: updateStatus.latest_version })}`}
+          </span>
+        ) : commitText ? (
+          `${versionText} (${commitText.slice(0, 7)})`
+        ) : (
+          `${versionText} · ${t(`overview.deployment.${deploymentMode}`, { defaultValue: deploymentMode })}`
+        ),
+      tone: healthQuery.isPending
+        ? "default"
+        : isHealthy
+          ? "success"
+          : "danger",
+      to: "/settings/about",
+    },
+    {
+      key: "devices",
+      label: t("overview.metrics.devices"),
+      value: devicesQuery.isError
+        ? "—"
+        : devicesQuery.isPending
+          ? "—"
+          : `${onlineDevices} / ${confirmedDevices.length}`,
+      sub:
+        devicesQuery.isError || devicesQuery.isPending ? (
+          "—"
+        ) : pendingDevices > 0 ? (
+          <span className="font-medium text-warning">
+            {`${t("devicesPage.statusOnline")} · ${t("overview.devicesCard.pendingCount", { count: pendingDevices })}`}
+          </span>
+        ) : unmatchedTrafficIPs > 0 ? (
+          `${t("devicesPage.statusOnline")} · ${t("overview.devicesCard.unmatchedCount", { count: unmatchedTrafficIPs })}`
+        ) : confirmedDevices.length > 0 ? (
+          t("devicesPage.statusOnline")
+        ) : (
+          "—"
+        ),
+      tone:
+        !devicesQuery.isError && !devicesQuery.isPending && onlineDevices > 0
+          ? "success"
+          : "default",
+      to: "/devices",
+    },
+    {
+      key: "reachability",
+      label: t("overview.metrics.reachability"),
+      value:
+        reachabilityAllFailed || exposuresQuery.isError
+          ? "—"
+          : `${activeExposures} / ${exposures.length}`,
+      sub:
+        reachabilityAllFailed || reachabilityEmpty
+          ? "—"
+          : `${t("overview.reachabilityCard.tunnels")} ${runningTunnels}/${tunnels.length} · ${t("overview.reachabilityCard.certificates")} ${validCerts}/${certs.length}`,
+      tone:
+        reachabilityAllFailed || exposuresQuery.isError
+          ? "default"
+          : degradedExposures > 0 || issueCerts > 0
+            ? "warning"
+            : activeExposures > 0
+              ? "success"
+              : "default",
+      to: "/reachability/exposures",
+    },
+    {
+      key: "traffic-24h",
+      label: t("overview.metrics.traffic24h"),
+      value:
+        instancesQuery.isError || trafficSummaryQuery.isError || !summary24h
+          ? "—"
+          : formatBytes(summary24h.totalDownload + summary24h.totalUpload),
+      sub: summary24h
+        ? `↓ ${formatBytes(summary24h.totalDownload)} · ↑ ${formatBytes(summary24h.totalUpload)}`
+        : primaryInstance?.name || "—",
+      tone: "default",
+      to: "/traffic",
+    },
+    {
+      key: "connections",
+      label: t("overview.metrics.connections"),
+      value:
+        instancesQuery.isError || trafficSummaryQuery.isError || !summary24h
+          ? "—"
+          : formatNumber(summary24h.totalConnections),
+      sub:
+        instancesQuery.isError || instances.length === 0
+          ? "—"
+          : primaryInstance
+            ? `${primaryInstance.name} · ${enabledInstances}/${instances.length}`
+            : `${enabledInstances} / ${instances.length}`,
+      tone: "default",
+      to: "/traffic",
+    },
+  ];
+
+  const showUpdateRow = Boolean(
+    updateStatus &&
+      (hasUpdate || (!updateStatus.update_available && !updateStatus.check_error)),
+  );
 
   return (
     <div className="space-y-6">
@@ -211,104 +328,38 @@ export function OverviewPage() {
         }
       />
 
-      {/* Top 4 Operational Summary Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-        {/* 1. System Health & Version */}
-        <Card className="py-5 gap-3 flex flex-col justify-between hover-lift">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
-            <CardDescription className="text-xs font-medium uppercase tracking-wider">
-              {t("overview.controlPlaneStatus")}
-            </CardDescription>
-            {isHealthy ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-            ) : healthQuery.isPending ? (
-              <HeartPulse className="w-4 h-4 text-muted-foreground" />
-            ) : (
-              <XCircle className="w-4 h-4 text-rose-500" />
-            )}
-          </CardHeader>
-          <CardContent className="space-y-3 flex-1 flex flex-col justify-between">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xl font-bold tracking-tight">
-                  {healthQuery.isPending
-                    ? t("app.loading")
-                    : isHealthy
-                      ? t("overview.healthy")
-                      : t("overview.unavailable")}
-                </span>
-                {updateStatus?.update_available && updateStatus.latest_version && (
-                  <Badge
-                    className="bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40 gap-1 text-[11px]"
-                    data-testid="overview-update-badge"
-                  >
-                    <ArrowUpCircle className="w-3 h-3" />
-                    {t("overview.updateAvailable", {
-                      version: updateStatus.latest_version,
-                    })}
-                  </Badge>
-                )}
-              </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
-                <span className="font-mono font-medium text-foreground">
-                  {versionText}
-                </span>
-                {commitText && (
-                  <span className="font-mono text-[11px] opacity-80">
-                    ({commitText.slice(0, 8)})
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                {updateStatus && (
-                  <Badge variant="outline" className="text-[11px]">
-                    {t(`overview.deployment.${deploymentMode}`, {
-                      defaultValue: deploymentMode,
-                    })}
-                  </Badge>
-                )}
-                {updateStatus && !updateStatus.update_available && !updateStatus.check_error && (
-                  <Badge
-                    variant="secondary"
-                    className="text-[11px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                  >
-                    {t("overview.upToDate")}
-                  </Badge>
-                )}
-              </div>
-            </div>
-            <div className="pt-2 border-t border-border/50">
-              <Link
-                to="/settings/about"
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                {t("overview.viewAbout")}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
+      {/* 顶部 5 格仪器指标条 */}
+      <MetricStrip items={metricItems} />
 
-        {/* 2. Reachability Card */}
-        <Card className="py-5 gap-3 flex flex-col justify-between hover-lift">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
-            <CardDescription className="text-xs font-medium uppercase tracking-wider">
+      {/* 三张紧凑运营状态面板 */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        {/* 可达性明细面板 */}
+        <Card className="gap-3">
+          <CardHeader className="flex-row items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[15px] font-bold">
+              <Globe className="size-4 text-muted-foreground shrink-0" />
               {t("overview.reachabilityCard.title")}
-            </CardDescription>
-            <Globe className="w-4 h-4 text-primary" />
+            </CardTitle>
+            <Link
+              to="/reachability/exposures"
+              className="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline shrink-0"
+            >
+              {t("overview.reachabilityCard.openExposures")}
+              <ArrowRight className="size-3.5" />
+            </Link>
           </CardHeader>
-          <CardContent className="space-y-3 flex-1 flex flex-col justify-between">
+          <CardContent>
             {reachabilityAllFailed ? (
-              <p className="text-xs text-muted-foreground">
+              <p className="py-1.5 text-[13px] text-muted-foreground">
                 {t("overview.cardError")}
               </p>
             ) : reachabilityEmpty ? (
-              <p className="text-xs text-muted-foreground">
+              <p className="py-1.5 text-[13px] text-muted-foreground">
                 {t("overview.reachabilityCard.empty")}
               </p>
             ) : (
-              <div className="space-y-1.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
                   <span className="text-muted-foreground">
                     {t("overview.reachabilityCard.exposures")}
                   </span>
@@ -322,7 +373,10 @@ export function OverviewPage() {
                           })}
                     </span>
                     {degradedExposures > 0 && (
-                      <Badge variant="destructive" className="text-[10px] px-1.5 py-0">
+                      <Badge
+                        variant="destructive"
+                        className="text-[10px] px-1.5 py-0"
+                      >
                         {t("overview.reachabilityCard.exposuresDegraded", {
                           count: degradedExposures,
                         })}
@@ -330,7 +384,7 @@ export function OverviewPage() {
                     )}
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
                   <span className="text-muted-foreground">
                     {t("overview.reachabilityCard.tunnels")}
                   </span>
@@ -343,7 +397,7 @@ export function OverviewPage() {
                         })}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50 last:border-0">
                   <span className="text-muted-foreground">
                     {t("overview.reachabilityCard.certificates")}
                   </span>
@@ -358,8 +412,8 @@ export function OverviewPage() {
                     </span>
                     {issueCerts > 0 && (
                       <Badge
-                        variant="outline"
-                        className="text-[10px] px-1.5 py-0 border-amber-500/50 text-amber-700 dark:text-amber-300"
+                        variant="warning"
+                        className="text-[10px] px-1.5 py-0"
                       >
                         {t("overview.reachabilityCard.certificatesIssue", {
                           count: issueCerts,
@@ -370,372 +424,442 @@ export function OverviewPage() {
                 </div>
               </div>
             )}
-            <div className="pt-2 border-t border-border/50 flex items-center gap-3">
-              <Link
-                to="/reachability/exposures"
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                {t("overview.reachabilityCard.openExposures")}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
+            <div className="mt-2 pt-2 border-t border-border/50 flex items-center gap-3">
               <Link
                 to="/reachability/frp"
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
               >
                 {t("overview.reachabilityCard.openFrp")}
+                <ArrowRight className="size-3" />
               </Link>
             </div>
           </CardContent>
         </Card>
 
-        {/* 3. Devices Card */}
-        <Card className="py-5 gap-3 flex flex-col justify-between hover-lift">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
-            <CardDescription className="text-xs font-medium uppercase tracking-wider">
+        {/* 局域网设备明细面板 */}
+        <Card className="gap-3">
+          <CardHeader className="flex-row items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[15px] font-bold">
+              <Laptop className="size-4 text-muted-foreground shrink-0" />
               {t("overview.devicesCard.title")}
-            </CardDescription>
-            <Laptop className="w-4 h-4 text-[#00c7ff]" />
+            </CardTitle>
+            <Link
+              to="/devices"
+              className="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline shrink-0"
+            >
+              {t("overview.devicesCard.openDevices")}
+              <ArrowRight className="size-3.5" />
+            </Link>
           </CardHeader>
-          <CardContent className="space-y-3 flex-1 flex flex-col justify-between">
+          <CardContent>
             {devicesQuery.isError ? (
-              <p className="text-xs text-muted-foreground">
+              <p className="py-1.5 text-[13px] text-muted-foreground">
                 {t("overview.cardError")}
               </p>
             ) : devicesQuery.isPending ? (
-              <p className="text-xs text-muted-foreground">{t("app.loading")}</p>
+              <p className="py-1.5 text-[13px] text-muted-foreground">
+                {t("app.loading")}
+              </p>
             ) : confirmedDevices.length === 0 && pendingDevices === 0 ? (
-              <p className="text-xs text-muted-foreground">
+              <p className="py-1.5 text-[13px] text-muted-foreground">
                 {t("overview.devicesCard.empty")}
               </p>
             ) : (
-              <div className="space-y-1.5">
-                <div className="text-xl font-bold font-mono tabular-nums">
-                  {t("overview.devicesCard.onlineRatio", {
-                    online: onlineDevices,
-                    total: confirmedDevices.length,
-                  })}
+              <div>
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
+                  <span className="text-muted-foreground">
+                    {t("devicesPage.status")}
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-foreground">
+                    {t("overview.devicesCard.onlineRatio", {
+                      online: onlineDevices,
+                      total: confirmedDevices.length,
+                    })}
+                  </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50 last:border-0">
+                  <span className="text-muted-foreground">
+                    {t("devicesPage.tabs.pending")}
+                  </span>
                   {pendingDevices > 0 ? (
-                    <Badge
-                      variant="outline"
-                      className="text-[11px] border-amber-500/40 text-amber-700 dark:text-amber-300"
-                    >
+                    <Badge variant="warning">
                       {t("overview.devicesCard.pendingCount", {
                         count: pendingDevices,
                       })}
                     </Badge>
                   ) : (
-                    <span className="text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       {t("overview.devicesCard.allConfirmed")}
                     </span>
                   )}
-                  {unmatchedTrafficIPs > 0 && (
-                    <Badge variant="secondary" className="text-[11px]">
+                </div>
+                {unmatchedTrafficIPs > 0 && (
+                  <div className="pt-2">
+                    <Badge variant="secondary">
                       {t("overview.devicesCard.unmatchedCount", {
                         count: unmatchedTrafficIPs,
                       })}
                     </Badge>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             )}
-            <div className="pt-2 border-t border-border/50">
-              <Link
-                to="/devices"
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                {t("overview.devicesCard.openDevices")}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
           </CardContent>
         </Card>
 
-        {/* 4. Traffic & Proxy Card */}
-        <Card className="py-5 gap-3 flex flex-col justify-between hover-lift">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
-            <CardDescription className="text-xs font-medium uppercase tracking-wider">
+        {/* 流量与代理明细面板 */}
+        <Card className="gap-3">
+          <CardHeader className="flex-row items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[15px] font-bold">
+              <Activity className="size-4 text-muted-foreground shrink-0" />
               {t("overview.trafficProxyCard.title")}
-            </CardDescription>
-            <Activity className="w-4 h-4 text-[#7b61ff]" />
+            </CardTitle>
+            <Link
+              to="/traffic"
+              className="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline shrink-0"
+            >
+              {t("overview.trafficProxyCard.openTraffic")}
+              <ArrowRight className="size-3.5" />
+            </Link>
           </CardHeader>
-          <CardContent className="space-y-3 flex-1 flex flex-col justify-between">
+          <CardContent>
             {instancesQuery.isError ? (
-              <p className="text-xs text-muted-foreground">
+              <p className="py-1.5 text-[13px] text-muted-foreground">
                 {t("overview.cardError")}
               </p>
             ) : instancesQuery.isPending ? (
-              <p className="text-xs text-muted-foreground">{t("app.loading")}</p>
+              <p className="py-1.5 text-[13px] text-muted-foreground">
+                {t("app.loading")}
+              </p>
             ) : instances.length === 0 ? (
-              <div className="space-y-2">
-                <p className="text-xs text-muted-foreground">
+              <div className="space-y-2 py-1">
+                <p className="text-[13px] text-muted-foreground">
                   {t("overview.trafficProxyCard.noInstances")}
                 </p>
                 {isAdmin && (
-                  <Button asChild variant="outline" size="sm" className="h-7 text-xs">
+                  <Button
+                    asChild
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                  >
                     <Link to="/settings/mihomo">
-                      <Server className="w-3.5 h-3.5 mr-1" />
+                      <Server className="size-3.5 mr-1" />
                       {t("overview.trafficProxyCard.configureMihomo")}
                     </Link>
                   </Button>
                 )}
               </div>
             ) : (
-              <div className="space-y-1.5">
-                <div className="text-sm font-semibold font-mono tabular-nums">
-                  {t("overview.trafficProxyCard.instancesActive", {
-                    enabled: enabledInstances,
-                    total: instances.length,
-                  })}
+              <div>
+                <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
+                  <span className="text-muted-foreground">
+                    {t("settings.tabs.mihomo")}
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-foreground">
+                    {t("overview.trafficProxyCard.instancesActive", {
+                      enabled: enabledInstances,
+                      total: instances.length,
+                    })}
+                  </span>
                 </div>
                 {summary24h ? (
-                  <div className="space-y-0.5 text-xs">
-                    <div className="text-muted-foreground">
-                      {t("overview.trafficProxyCard.recent24h")}
+                  <>
+                    <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
+                      <span className="text-muted-foreground">
+                        {t("overview.trafficProxyCard.recent24h")}
+                      </span>
+                      <span className="font-mono tabular-nums font-medium text-foreground">
+                        ↓ {formatBytes(summary24h.totalDownload)} · ↑{" "}
+                        {formatBytes(summary24h.totalUpload)}
+                      </span>
                     </div>
-                    <div className="font-mono tabular-nums font-medium text-foreground">
-                      ↓ {formatBytes(summary24h.totalDownload)} · ↑{" "}
-                      {formatBytes(summary24h.totalUpload)}
+                    <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50 last:border-0">
+                      <span className="text-muted-foreground">
+                        {t("overview.metrics.connections")}
+                      </span>
+                      <span className="font-mono tabular-nums text-foreground">
+                        {t("overview.trafficProxyCard.connections", {
+                          count: formatNumber(summary24h.totalConnections),
+                        })}
+                      </span>
                     </div>
-                    <div className="text-[11px] text-muted-foreground tabular-nums">
-                      {t("overview.trafficProxyCard.connections", {
-                        count: formatNumber(summary24h.totalConnections),
-                      })}
-                    </div>
-                  </div>
+                  </>
                 ) : (
-                  <p className="text-xs text-muted-foreground truncate">
-                    {primaryInstance?.name ?? "-"}
-                  </p>
+                  <div className="flex items-center justify-between gap-2 py-1.5 text-[13px]">
+                    <span className="text-muted-foreground">
+                      {t("overview.trafficProxyCard.recent24h")}
+                    </span>
+                    <span className="text-xs text-muted-foreground truncate">
+                      {primaryInstance?.name ?? "-"}
+                    </span>
+                  </div>
                 )}
               </div>
             )}
-            <div className="pt-2 border-t border-border/50 flex items-center gap-3">
-              <Link
-                to="/traffic"
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                {t("overview.trafficProxyCard.openTraffic")}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
+            <div className="mt-2 pt-2 border-t border-border/50 flex items-center gap-3">
               <Link
                 to="/proxy/console"
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
               >
                 {t("overview.trafficProxyCard.openProxy")}
+                <ArrowRight className="size-3" />
               </Link>
             </div>
           </CardContent>
         </Card>
       </div>
 
-      {/* Network Environment Summary Card */}
-      <Card>
-        <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <HeartPulse className="w-5 h-5 text-primary" />
-              {t("overview.networkSummary.title")}
+      {/* 下排：网络环境画像（2 列） + 系统与版本（1 列） */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <Card className="lg:col-span-2">
+          <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-[15px] font-bold">
+                <HeartPulse className="size-4 text-muted-foreground shrink-0" />
+                {t("overview.networkSummary.title")}
+              </CardTitle>
+              <CardDescription className="mt-1">
+                {latestReport
+                  ? t("overview.networkSummary.lastChecked", {
+                      time: formatTimestamp(latestReport.created, locale),
+                    })
+                  : t("overview.networkSummary.description")}
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button asChild variant="outline" size="sm">
+                <Link to="/diagnostics/link">
+                  {t("overview.networkSummary.goLinkDiagnostics")}
+                </Link>
+              </Button>
+              <Button asChild size="sm">
+                <Link to="/diagnostics">
+                  {t("overview.networkSummary.goDiagnostics")}
+                  <ArrowRight className="size-3.5" />
+                </Link>
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {netdiagQuery.isPending ? (
+              <p className="text-sm text-muted-foreground">
+                {t("app.loading")}
+              </p>
+            ) : netdiagQuery.isError ? (
+              <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
+                <AlertTriangle className="size-4 text-warning shrink-0" />
+                <span>{t("overview.cardError")}</span>
+              </div>
+            ) : !profile ? (
+              <EmptyState
+                className="py-6"
+                icon={<HeartPulse strokeWidth={1.6} />}
+                title={t("overview.networkSummary.noReport")}
+                description={t("overview.networkSummary.noReportHint")}
+              />
+            ) : (
+              <div className="space-y-4">
+                <dl className="grid grid-cols-2 xl:grid-cols-4 gap-x-4 gap-y-3 pb-3 border-b border-border/50">
+                  <div className="min-w-0">
+                    <dt className="text-[11px] leading-4 text-muted-foreground">
+                      {t("overview.networkSummary.egress")}
+                    </dt>
+                    <dd className="mt-0.5 text-[13px] font-semibold font-mono truncate">
+                      {profile.egress.interface || "-"}
+                    </dd>
+                    <dd className="font-mono text-[11px] text-muted-foreground truncate tabular-nums">
+                      {profile.egress.ipv4 || "-"}
+                    </dd>
+                  </div>
+
+                  <div className="min-w-0">
+                    <dt className="text-[11px] leading-4 text-muted-foreground">
+                      {t("overview.networkSummary.natType")}
+                    </dt>
+                    <dd className="mt-0.5 text-[13px] font-semibold truncate">
+                      {t(`diagnostics.nat.${profile.nat.type}`, {
+                        defaultValue: profile.nat.type,
+                      })}
+                    </dd>
+                    <dd className="font-mono text-[11px] text-muted-foreground truncate tabular-nums">
+                      {profile.public_ipv4.ip || "-"}
+                    </dd>
+                  </div>
+
+                  <div className="min-w-0">
+                    <dt className="text-[11px] leading-4 text-muted-foreground">
+                      {t("overview.networkSummary.publicIPv6")}
+                    </dt>
+                    <dd className="mt-0.5 text-[13px] font-semibold truncate">
+                      {profile.ipv6.available
+                        ? t("diagnostics.cards.ipv6Ready")
+                        : t("diagnostics.cards.ipv6None")}
+                    </dd>
+                    <dd className="font-mono text-[11px] text-muted-foreground truncate tabular-nums">
+                      {profile.ipv6.prefix || "-"}
+                    </dd>
+                  </div>
+
+                  <div className="min-w-0">
+                    <dt className="text-[11px] leading-4 text-muted-foreground">
+                      {t("diagnostics.cards.tunDns")}
+                    </dt>
+                    <dd className="mt-0.5 text-[13px] font-semibold truncate">
+                      {profile.recommendations.length > 0
+                        ? t("overview.networkSummary.warningsCount", {
+                            count: profile.recommendations.length,
+                          })
+                        : t("overview.networkSummary.allClear")}
+                    </dd>
+                    <dd className="text-[11px] text-muted-foreground truncate">
+                      {(() => {
+                        const status = getSystemDNSStatus(profile.dns);
+                        if (status === "hijacked") {
+                          return t("diagnostics.cards.dnsHijacked");
+                        }
+                        if (status === "failed") {
+                          return t("diagnostics.cards.dnsFailed");
+                        }
+                        return t("diagnostics.cards.dnsClean");
+                      })()}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted-foreground mr-1">
+                    {t("overview.networkSummary.availablePaths")}:
+                  </span>
+                  {profile.exposure_paths.map((ep) => (
+                    <Badge
+                      key={ep.path}
+                      variant={ep.available ? "outline" : "secondary"}
+                      className={
+                        ep.available
+                          ? "border-success/30 bg-success-soft text-success-strong"
+                          : "text-muted-foreground"
+                      }
+                    >
+                      {t(`diagnostics.paths.names.${ep.path}`, {
+                        defaultValue: ep.path,
+                      })}{" "}
+                      ·{" "}
+                      {ep.available
+                        ? t("diagnostics.paths.available")
+                        : t("diagnostics.paths.unavailable")}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* 系统与版本面板 */}
+        <Card className="gap-3">
+          <CardHeader className="flex-row items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[15px] font-bold">
+              <Server className="size-4 text-muted-foreground shrink-0" />
+              {t("overview.controlPlaneStatus")}
             </CardTitle>
-            <CardDescription className="mt-1">
-              {latestReport
-                ? t("overview.networkSummary.lastChecked", {
-                    time: formatTimestamp(latestReport.created, locale),
-                  })
-                : t("overview.networkSummary.description")}
-            </CardDescription>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <Button asChild variant="outline" size="sm">
-              <Link to="/diagnostics/link">
-                {t("overview.networkSummary.goLinkDiagnostics")}
-              </Link>
-            </Button>
-            <Button asChild size="sm">
-              <Link to="/diagnostics">
-                {t("overview.networkSummary.goDiagnostics")}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {netdiagQuery.isPending ? (
-            <p className="text-sm text-muted-foreground">{t("app.loading")}</p>
-          ) : netdiagQuery.isError ? (
-            <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
-              <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
-              <span>{t("overview.cardError")}</span>
+            <Link
+              to="/settings/about"
+              className="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline shrink-0"
+            >
+              {t("overview.viewAbout")}
+              <ArrowRight className="size-3.5" />
+            </Link>
+          </CardHeader>
+          <CardContent>
+            <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50">
+              <span className="text-muted-foreground">
+                {t("devicesPage.status")}
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <span
+                  className={cn(
+                    "size-2 rounded-full shrink-0",
+                    healthQuery.isPending
+                      ? "bg-faint"
+                      : isHealthy
+                        ? "bg-success"
+                        : "bg-destructive",
+                  )}
+                  aria-hidden="true"
+                />
+                <span
+                  className={
+                    healthQuery.isPending
+                      ? "text-muted-foreground"
+                      : isHealthy
+                        ? "text-success-strong"
+                        : "text-destructive"
+                  }
+                >
+                  {healthQuery.isPending
+                    ? t("app.loading")
+                    : isHealthy
+                      ? t("overview.healthy")
+                      : t("overview.unavailable")}
+                </span>
+              </span>
             </div>
-          ) : !profile ? (
-            <div className="rounded-xl border border-dashed border-border/70 p-6 text-center space-y-2">
-              <p className="text-sm font-medium">
-                {t("overview.networkSummary.noReport")}
-              </p>
-              <p className="text-xs text-muted-foreground max-w-lg mx-auto">
-                {t("overview.networkSummary.noReportHint")}
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="rounded-xl border border-border/60 bg-secondary/20 p-3.5 space-y-1">
-                  <div className="text-xs text-muted-foreground">
-                    {t("overview.networkSummary.egress")}
-                  </div>
-                  <div className="text-sm font-semibold font-mono truncate">
-                    {profile.egress.interface || "-"}
-                  </div>
-                  <div className="text-xs font-mono text-muted-foreground truncate">
-                    {profile.egress.ipv4 || "-"}
-                  </div>
-                </div>
 
-                <div className="rounded-xl border border-border/60 bg-secondary/20 p-3.5 space-y-1">
-                  <div className="text-xs text-muted-foreground">
-                    {t("overview.networkSummary.natType")}
-                  </div>
-                  <div className="text-sm font-semibold">
-                    {t(`diagnostics.nat.${profile.nat.type}`, {
-                      defaultValue: profile.nat.type,
+            <div className="flex items-center justify-between gap-2 py-1.5 text-[13px] border-b border-border/50 last:border-0">
+              <span className="text-muted-foreground">
+                {t("settings.about.currentVersion")}
+              </span>
+              <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                <span className="font-semibold text-foreground">
+                  {versionText}
+                </span>
+                {commitText && (
+                  <span className="text-[11px] text-muted-foreground">
+                    ({commitText.slice(0, 8)})
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {updateStatus && (
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2 py-1.5 text-[13px]",
+                  showUpdateRow && "border-b border-border/50",
+                )}
+              >
+                <span className="text-muted-foreground">
+                  {t("settings.about.deployment")}
+                </span>
+                <Badge variant="outline">
+                  {t(`overview.deployment.${deploymentMode}`, {
+                    defaultValue: deploymentMode,
+                  })}
+                </Badge>
+              </div>
+            )}
+
+            {showUpdateRow && updateStatus && (
+              <div className="flex items-center justify-between gap-2 py-1.5 text-[13px]">
+                <span className="text-muted-foreground">
+                  {t("settings.about.updateTitle")}
+                </span>
+                {hasUpdate && updateStatus.latest_version ? (
+                  <Badge variant="warning" data-testid="overview-update-badge">
+                    <ArrowUpCircle className="size-3" />
+                    {t("overview.updateAvailable", {
+                      version: updateStatus.latest_version,
                     })}
-                  </div>
-                  <div className="text-xs font-mono text-muted-foreground truncate">
-                    {profile.public_ipv4.ip || "-"}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-border/60 bg-secondary/20 p-3.5 space-y-1">
-                  <div className="text-xs text-muted-foreground">
-                    {t("overview.networkSummary.publicIPv6")}
-                  </div>
-                  <div className="text-sm font-semibold">
-                    {profile.ipv6.available
-                      ? t("diagnostics.cards.ipv6Ready")
-                      : t("diagnostics.cards.ipv6None")}
-                  </div>
-                  <div className="text-xs font-mono text-muted-foreground truncate">
-                    {profile.ipv6.prefix || "-"}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-border/60 bg-secondary/20 p-3.5 space-y-1">
-                  <div className="text-xs text-muted-foreground">
-                    {t("diagnostics.cards.tunDns")}
-                  </div>
-                  <div className="text-sm font-semibold">
-                    {profile.recommendations.length > 0
-                      ? t("overview.networkSummary.warningsCount", {
-                          count: profile.recommendations.length,
-                        })
-                      : t("overview.networkSummary.allClear")}
-                  </div>
-                  <div className="text-xs text-muted-foreground truncate">
-                    {(() => {
-                      const status = getSystemDNSStatus(profile.dns);
-                      if (status === "hijacked") {
-                        return t("diagnostics.cards.dnsHijacked");
-                      }
-                      if (status === "failed") {
-                        return t("diagnostics.cards.dnsFailed");
-                      }
-                      return t("diagnostics.cards.dnsClean");
-                    })()}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-muted-foreground mr-1">
-                  {t("overview.networkSummary.availablePaths")}:
-                </span>
-                {profile.exposure_paths.map((ep) => (
-                  <Badge
-                    key={ep.path}
-                    variant={ep.available ? "outline" : "secondary"}
-                    className={
-                      ep.available
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-                        : "opacity-65"
-                    }
-                  >
-                    {t(`diagnostics.paths.names.${ep.path}`, {
-                      defaultValue: ep.path,
-                    })}{" "}
-                    ·{" "}
-                    {ep.available
-                      ? t("diagnostics.paths.available")
-                      : t("diagnostics.paths.unavailable")}
                   </Badge>
-                ))}
+                ) : (
+                  <Badge variant="success">{t("overview.upToDate")}</Badge>
+                )}
               </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 3-Pillar Quick Navigation Shortcuts */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheck className="w-4 h-4 text-primary" />
-            {t("overview.quickNav.title")}
-          </CardTitle>
-          <CardDescription>{t("overview.quickNav.description")}</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <Link
-              to="/reachability/exposures"
-              className="group rounded-xl border border-border/60 bg-secondary/25 hover:bg-secondary/50 hover:border-primary/40 p-4 space-y-1.5 transition-colors block"
-            >
-              <div className="flex items-center justify-between gap-2 font-medium text-sm">
-                <span className="flex items-center gap-2">
-                  <Globe className="w-4 h-4 text-primary" />
-                  {t("overview.pillars.reachability")}
-                </span>
-                <ArrowRight className="w-4 h-4 text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all" />
-              </div>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                {t("overview.pillars.reachabilityDesc")}
-              </p>
-            </Link>
-
-            <Link
-              to="/traffic"
-              className="group rounded-xl border border-border/60 bg-secondary/25 hover:bg-secondary/50 hover:border-primary/40 p-4 space-y-1.5 transition-colors block"
-            >
-              <div className="flex items-center justify-between gap-2 font-medium text-sm">
-                <span className="flex items-center gap-2">
-                  <Activity className="w-4 h-4 text-[#7b61ff]" />
-                  {t("overview.pillars.traffic")}
-                </span>
-                <ArrowRight className="w-4 h-4 text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all" />
-              </div>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                {t("overview.pillars.trafficDesc")}
-              </p>
-            </Link>
-
-            <Link
-              to="/proxy/console"
-              className="group rounded-xl border border-border/60 bg-secondary/25 hover:bg-secondary/50 hover:border-primary/40 p-4 space-y-1.5 transition-colors block"
-            >
-              <div className="flex items-center justify-between gap-2 font-medium text-sm">
-                <span className="flex items-center gap-2">
-                  <Route className="w-4 h-4 text-[#00d084]" />
-                  {t("overview.pillars.proxy")}
-                </span>
-                <ArrowRight className="w-4 h-4 text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all" />
-              </div>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                {t("overview.pillars.proxyDesc")}
-              </p>
-            </Link>
-          </div>
-        </CardContent>
-      </Card>
+            )}
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }

@@ -138,6 +138,13 @@
     "title": "Overview",
     "description": "Operational summary across your home network control plane",
     "viewerBadge": "Read-only",
+    "metrics": {
+      "controlPlane": "Control plane",
+      "devices": "Devices",
+      "reachability": "Reachability",
+      "traffic24h": "24h traffic",
+      "connections": "Connections"
+    },
     "controlPlaneStatus": "System Health & Version",
     "healthy": "Healthy",
     "unavailable": "Unavailable",
