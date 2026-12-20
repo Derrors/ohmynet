@@ -439,7 +439,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     expect(screen.getByText(/状态: 已限流/)).toBeTruthy();
   });
 
-  it("renders DeviceTopologyPage SVG graph, double NAT warning, and node detail drawer", async () => {
+  it("renders DeviceTopologyPage with name+IP device cards, animations, path highlight, and detail drawer", async () => {
     vi.spyOn(deviceApi, "getTopology").mockResolvedValue({
       generated_at: "2026-12-12T03:00:00Z",
       nat_type: "double_nat",
@@ -447,17 +447,17 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
         {
           cidr: "192.168.1.0/24",
           label: "192.168.1.0/24",
-          device_count: 2,
+          device_count: 3,
           online_count: 2,
           pending_count: 1,
         },
       ],
       summary: {
-        total_devices: 3,
-        confirmed_devices: 2,
+        total_devices: 4,
+        confirmed_devices: 3,
         pending_devices: 1,
         online_devices: 3,
-        offline_devices: 0,
+        offline_devices: 1,
         has_ont: true,
         has_router: true,
         nat_type: "double_nat",
@@ -479,11 +479,11 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
           id: "router",
           role: "router",
           label: "Home Router",
-          subtitle: "192.168.1.1",
+          subtitle: "ModelX-9000",
           status: "ok",
           confirmed: true,
           online: true,
-          ips: ["192.168.1.1"],
+          ips: ["2001:db8::1", "192.168.1.1"],
         },
         {
           id: "subnet",
@@ -497,7 +497,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
           id: "nas",
           role: "nas",
           label: "ohmynet NAS",
-          subtitle: "192.168.1.2",
+          subtitle: "eth0 · 192.168.1.2",
           status: "ok",
           confirmed: true,
           online: true,
@@ -507,31 +507,99 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
           id: "dev-pend",
           role: "device",
           label: "NewPhone",
-          subtitle: "192.168.1.66",
+          subtitle: "Acme Mobile",
           status: "warn",
           confirmed: false,
           online: true,
           device_id: "dev-pend-1",
           ips: ["192.168.1.66"],
         },
+        {
+          id: "dev-off",
+          role: "device",
+          label: "OldTablet",
+          subtitle: "Legacy Vendor",
+          status: "offline",
+          confirmed: true,
+          online: false,
+          device_id: "dev-off-1",
+          ips: ["192.168.1.77"],
+        },
       ],
       edges: [
         { id: "e1", source: "ont-1", target: "router", label: "WAN" },
         { id: "e2", source: "router", target: "subnet", label: "LAN" },
         { id: "e3", source: "subnet", target: "nas" },
-        { id: "e4", source: "subnet", target: "dev-pend", dashed: true },
+        { id: "e4", source: "subnet", target: "dev-pend", label: "pending", dashed: true },
+        { id: "e5", source: "subnet", target: "dev-off" },
       ],
     });
 
-    renderWithProviders(<DeviceTopologyPage />);
+    const { container } = renderWithProviders(<DeviceTopologyPage />);
 
     expect(await screen.findByText(/双重 NAT/)).toBeTruthy();
-    expect(screen.getByText("ZTE ONT")).toBeTruthy();
-    expect(screen.getByText("NewPhone")).toBeTruthy();
 
-    // 点击节点查看右侧详情面板
-    fireEvent.click(screen.getByText("NewPhone"));
-    expect((await screen.findAllByText("192.168.1.66")).length).toBeGreaterThan(0);
+    const svg = container.querySelector('svg[role="img"]');
+    expect(svg).toBeTruthy();
+    expect(svg?.getAttribute("data-animations-enabled")).toBe("true");
+
+    // 每个设备节点仅展示「设备名称 + IP」（优先 IPv4），不展示厂商/型号/接口/光功率或角标文字
+    const textOfNode = (id: string) =>
+      Array.from(
+        container.querySelectorAll(`g[data-node-id="${id}"] text`),
+      ).map((el) => el.textContent);
+
+    expect(textOfNode("ont-1")).toEqual(["ZTE ONT", "192.168.1.254"]);
+    expect(textOfNode("router")).toEqual(["Home Router", "192.168.1.1"]);
+    expect(textOfNode("nas")).toEqual(["ohmynet NAS", "192.168.1.2"]);
+    expect(textOfNode("dev-pend")).toEqual(["NewPhone", "192.168.1.66"]);
+    expect(textOfNode("dev-off")).toEqual(["OldTablet", "192.168.1.77"]);
+    expect(textOfNode("subnet")).toEqual(["192.168.1.0/24", "3 台设备"]);
+
+    expect(screen.queryByText("O5 · -19.5 dBm")).toBeNull();
+    expect(screen.queryByText("ModelX-9000")).toBeNull();
+    expect(screen.queryByText("eth0 · 192.168.1.2")).toBeNull();
+    expect(screen.queryByText("Acme Mobile")).toBeNull();
+    expect(screen.queryByText("pending")).toBeNull();
+
+    // 默认开启动效：活跃链路有流动脉冲，在线节点有状态波纹，离线链路无脉冲
+    expect(container.querySelectorAll('[data-edge-pulse="true"]').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('[data-node-pulse="true"]').length).toBeGreaterThan(0);
+    expect(
+      container.querySelector('g[data-edge-id="e5"] [data-edge-pulse="true"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('g[data-node-id="dev-off"] [data-node-pulse="true"]'),
+    ).toBeNull();
+
+    // 悬停设备节点时高亮完整祖先链路，同级节点不高亮
+    const pendNode = container.querySelector('g[data-node-id="dev-pend"]');
+    expect(pendNode).toBeTruthy();
+    fireEvent.mouseEnter(pendNode!);
+    expect(pendNode?.getAttribute("data-highlighted")).toBe("true");
+    expect(
+      container.querySelector('g[data-node-id="ont-1"]')?.getAttribute("data-highlighted"),
+    ).toBe("true");
+    expect(
+      container.querySelector('g[data-edge-id="e4"]')?.getAttribute("data-highlighted"),
+    ).toBe("true");
+    expect(
+      container.querySelector('g[data-node-id="nas"]')?.getAttribute("data-highlighted"),
+    ).toBe("false");
+    fireEvent.mouseLeave(pendNode!);
+
+    // 点击节点查看底部详情面板（仍保留完整副标题与双栈 IP）
+    fireEvent.click(screen.getByText("Home Router"));
+    expect(await screen.findByText("ModelX-9000")).toBeTruthy();
+    expect(screen.getByText("2001:db8::1")).toBeTruthy();
+
+    // 切换关闭动效后所有脉冲与流动层停止渲染
+    const motionToggle = screen.getByRole("button", { name: "动效已开" });
+    fireEvent.click(motionToggle);
+    expect(screen.getByRole("button", { name: "动效已关" })).toBeTruthy();
+    expect(svg?.getAttribute("data-animations-enabled")).toBe("false");
+    expect(container.querySelectorAll('[data-edge-pulse="true"]').length).toBe(0);
+    expect(container.querySelectorAll('[data-node-pulse="true"]').length).toBe(0);
   });
 
   it("renders DiscoverySettingsPage with default-off switch, save settings, and run now", async () => {

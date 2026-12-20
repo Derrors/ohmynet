@@ -1664,7 +1664,10 @@
     "description": "Inferred logical topology (ONT -> Router -> LAN -> Devices) from ONT status, netdiag profile, and device inventory.",
     "backToDevices": "Back to Devices",
     "graphTitle": "Logical Topology View",
-    "graphHint": "Click any node to inspect details. Dashed lines indicate pending devices or inferred upstream; gray indicates offline past TTL.",
+    "graphHint": "Hover a node to trace its link path, or click to inspect details. Dashed lines indicate pending devices or inferred upstream; gray indicates offline past TTL.",
+    "motionOn": "Motion On",
+    "motionOff": "Motion Off",
+    "subnetDevices": "{{count}} devices",
     "pendingBadge": "Pending",
     "offlineBadge": "Offline",
     "summary": {
