@@ -6,6 +6,23 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-20
+
+A new "precision instrument / NOC" visual system and an overview workbench (the M-UI redesign series), systematically removing the generic AI-admin template look.
+
+### UI / UX
+- **Design-system rebuild:** Established an ohmynet-specific visual language — brand orange (`#D93A12` light / `#FF5A33` dark) + cool neutral grays + semantic status colors — an 8px radius scale, unified type scale and density. Removed blue-purple glows, glassmorphism, rainbow icon-tile KPIs, uppercase widened Chinese micro-labels, and non-interactive card lift.
+- **Primitives:** Button/Card/Badge/Input aligned to tokens with 34px controls; added `PageHeader` (single H1 per page), `MetricStrip`, and `EmptyState`; Badge gained success/warning/info soft variants; destructive foreground follows the theme.
+- **Navigation & IA:** Sidebar active state is now a soft-orange tint with a left indicator bar; top bar became a breadcrumb; all 13 pages use `PageHeader`; desktop duplicate module pill nav removed (retained on mobile); Settings regrouped into four sections with a vertical rail at `xl` and horizontal pills below, fixing 1024px double-column crowding and the clipped last tab.
+- **Overview workbench:** A 5-cell `MetricStrip` of headline metrics (control plane / devices / reachability / 24h traffic / connections); the old four tall cards' details moved into compact list panels; network profile flattened from nested tiles to a definition list; removed the duplicate "Core capabilities" tiles that repeated the sidebar; empty states unified via `EmptyState`.
+- **Devices:** Added an online-status column (dot + last-seen); row actions collapsed to "Details + ⋯ menu" (traffic/edit/delete via the existing confirm dialog), while pending-queue confirm/merge/ignore stay explicit; randomized MAC is now neutral (no false warning); empty Notes column auto-hidden; below 1024px devices render as cards.
+- **Data visualization:** New theme-aware `chart-palette` sourced from CSS tokens (with a contract test); unified download/in = orange and upload/out = teal; de-rainbowed traffic KPI cards; charts follow the dark theme live. Map heat scale and topology status colors remain as data/semantic encodings.
+- **Brand & mobile:** Branded login (dove-N mark + ohmynet wordmark, subtle orange glow, redundant lock icon removed); mobile bottom nav supports `env(safe-area-inset-bottom)`, auto-centers the active item, and respects `prefers-reduced-motion`; `theme-color` updated to the new backgrounds.
+
+### Engineering & docs
+- Frontend tests grew from 284 to 327 with token/palette contract, component, and interaction regressions; each stage passed independent gates and light/dark/mobile visual acceptance.
+- `docs/design.md` §6 rewritten as the authoritative frontend design specification.
+
 ## [0.1.7] - 2026-12-20
 
 Simplifies logical topology device cards to name + IP and adds lightweight pure-SVG/CSS motion effects.

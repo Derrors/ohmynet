@@ -39,7 +39,7 @@ curl -fsSLO https://github.com/Derrors/ohmynet/releases/latest/download/install.
 sudo sh install.sh
 
 # 指定版本与监听地址
-sudo sh install.sh --version v0.1.7 --listen 192.168.1.10:8787 --update-policy check
+sudo sh install.sh --version v0.1.8 --listen 192.168.1.10:8787 --update-policy check
 ```
 
 脚本会在安装任何文件前先下载 `manifest-<target>.json` 与 `.sig`，通过 OpenSSL 3 校验 Ed25519 签名、发布者、版本号、平台、文件体积上限及归档 SHA-256；任意一项失败立即退出，不留半成品。
@@ -165,7 +165,7 @@ sudo chown 1000:1000 ./data
 ```yaml
 services:
   ohmynet:
-    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.7}
+    image: ghcr.io/derrors/ohmynet:${OHMYNET_VERSION:-v0.1.8}
     container_name: ohmynet
     network_mode: host
     restart: unless-stopped
