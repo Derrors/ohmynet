@@ -496,7 +496,7 @@ Recharts 的 `stroke/fill/stopColor` 作为 SVG presentation attribute 对 CSS `
 
 - 断点沿用 Tailwind（`sm 640 / md 768 / lg 1024 / xl 1280`）。全局侧栏 `lg` 起显示；移动端为固定底部横滑导航。
 - 移动底栏必须含 `padding-bottom: env(safe-area-inset-bottom)`，内容容器底部留白 `pb-[calc(5.25rem+env(safe-area-inset-bottom))] lg:pb-6`；路由切换时激活项 `scrollIntoView({ inline:'center' })`，并在 `prefers-reduced-motion: reduce` 时用 `behavior:'auto'`。
-- 窄屏（<lg）设备页改为卡片列表（M-UI-7，规划中）；在此之前表格允许容器内横滚，但页面本身不得横向溢出。
+- 窄屏（<lg）设备页渲染卡片列表（M-UI-7 已实现，`pages/devices/device-card-list.tsx`，与桌面表格共用数据与动作）；≥lg 使用桌面表格。其它宽表在窄屏允许容器内横滚，但页面本身不得横向溢出。移动底栏滚动在 `prefers-reduced-motion: reduce` 时使用 `behavior: auto`。
 - 所有交互目标在触屏上 ≥36–40px。
 
 ### 6.8 动效与可访问性
