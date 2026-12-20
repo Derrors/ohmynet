@@ -66,14 +66,6 @@ func ParseTrustedProxies(raw []string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// ParseTrustedProxiesEnv 从环境变量字符串（逗号分隔的 IP/CIDR）解析可信反向代理列表。
-func ParseTrustedProxiesEnv(raw string) ([]netip.Prefix, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	return ParseTrustedProxies([]string{raw})
-}
-
 func parseRemoteAddrIP(remoteAddr string) (netip.Addr, bool) {
 	raw := strings.TrimSpace(remoteAddr)
 	if raw == "" {
