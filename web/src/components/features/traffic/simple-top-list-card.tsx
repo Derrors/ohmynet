@@ -189,13 +189,13 @@ export function SimpleTopListCard<T extends SimpleTopListCardItem>({
                 <div className="pl-7 space-y-1.5">
                   <div className="h-1.5 rounded-full bg-muted overflow-hidden flex">
                     <div
-                      className="h-full bg-blue-500 dark:bg-blue-400"
+                      className="h-full bg-chart-1"
                       style={{
                         width: `${total > 0 ? (item.totalDownload / total) * barPercent : 0}%`,
                       }}
                     />
                     <div
-                      className="h-full bg-purple-500 dark:bg-purple-400"
+                      className="h-full bg-chart-3"
                       style={{
                         width: `${total > 0 ? (item.totalUpload / total) * barPercent : 0}%`,
                       }}
@@ -203,10 +203,10 @@ export function SimpleTopListCard<T extends SimpleTopListCardItem>({
                   </div>
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <div className="flex items-center gap-2">
-                      <span className="text-blue-500 dark:text-blue-400">
+                      <span className="text-chart-1">
                         ↓ {formatBytes(item.totalDownload)}
                       </span>
-                      <span className="text-purple-500 dark:text-purple-400">
+                      <span className="text-chart-3">
                         ↑ {formatBytes(item.totalUpload)}
                       </span>
                       <span className="flex items-center gap-1 tabular-nums">

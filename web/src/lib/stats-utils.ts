@@ -5,19 +5,6 @@
 
 import { stripLeadingFlagEmoji } from "./country-code";
 
-export const COLORS = [
-  "#3B82F6",
-  "#8B5CF6",
-  "#06B6D4",
-  "#10B981",
-  "#F59E0B",
-  "#EF4444",
-  "#EC4899",
-  "#6366F1",
-  "#14B8A6",
-  "#F97316",
-];
-
 export const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 export type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 

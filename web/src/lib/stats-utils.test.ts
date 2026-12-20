@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  COLORS,
   getContinentColor,
   getIPGradient,
   getPageNumbers,
@@ -16,10 +15,6 @@ import {
 } from "./country-code";
 
 describe("stats-utils", () => {
-  it("exposes stable palette arrays", () => {
-    expect(COLORS.length).toBeGreaterThanOrEqual(10);
-  });
-
   it("returns deterministic gradient mappings for IPs", () => {
     expect(getIPGradient("2001:db8::1")).toBe(getIPGradient("2001:db8::1"));
     expect(getIPGradient("192.0.2.10")).toMatch(/^from-/);

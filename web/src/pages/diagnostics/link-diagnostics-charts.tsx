@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Bar,
@@ -12,6 +13,12 @@ import {
   YAxis,
 } from "recharts";
 import type { LinkHourlyPoint, LinkProbePath } from "@/lib/api/netdiag-api";
+import { useOptionalResolvedTheme } from "@/components/providers/theme-provider";
+import {
+  CHART_PALETTES,
+  resolveChartPalette,
+  type ChartPalette,
+} from "@/lib/chart-palette";
 
 export interface RawChartDatum {
   label: string;
@@ -34,14 +41,14 @@ interface LinkDiagnosticsChartsProps {
   stageBarData: RawChartDatum[];
 }
 
-const AXIS_TICK = { fontSize: 11 } as const;
-
 function CustomLatencyDot(props: {
   cx?: number;
   cy?: number;
   payload?: RawChartDatum;
+  palette: ChartPalette;
+  haloStroke: string;
 }) {
-  const { cx, cy, payload } = props;
+  const { cx, cy, payload, palette, haloStroke } = props;
   if (cx === undefined || cy === undefined || !payload) return null;
   if (!payload.ok) {
     return (
@@ -49,13 +56,13 @@ function CustomLatencyDot(props: {
         cx={cx}
         cy={cy}
         r={4.5}
-        fill="#e11d48"
-        stroke="#ffffff"
+        fill={palette.danger}
+        stroke={haloStroke}
         strokeWidth={1.5}
       />
     );
   }
-  return <circle cx={cx} cy={cy} r={2.5} fill="#10b981" />;
+  return <circle cx={cx} cy={cy} r={2.5} fill={palette.success} />;
 }
 
 /**
@@ -69,6 +76,12 @@ export default function LinkDiagnosticsCharts({
   stageBarData,
 }: LinkDiagnosticsChartsProps) {
   const { t } = useTranslation();
+  const palette = resolveChartPalette(useOptionalResolvedTheme());
+  const haloStroke = palette === CHART_PALETTES.dark ? "#141924" : "#FFFFFF";
+  const axisTick = useMemo(
+    () => ({ fontSize: 11, fill: palette.axis }),
+    [palette.axis],
+  );
 
   if (resolution === "hourly") {
     if (hourlyPoints.length === 0) {
@@ -86,16 +99,20 @@ export default function LinkDiagnosticsCharts({
         <div className="h-64 w-full">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={hourlyPoints}>
-              <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-              <XAxis dataKey="label" tick={AXIS_TICK} />
-              <YAxis tick={AXIS_TICK} unit="ms" />
+              <CartesianGrid strokeDasharray="3 3" stroke={palette.grid} />
+              <XAxis
+                dataKey="label"
+                stroke={palette.axis}
+                tick={axisTick}
+              />
+              <YAxis stroke={palette.axis} tick={axisTick} unit="ms" />
               <Tooltip />
               <Legend />
               <Line
                 type="monotone"
                 dataKey="p50_ms"
                 name="p50 (ms)"
-                stroke="#10b981"
+                stroke={palette.success}
                 strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
@@ -104,7 +121,7 @@ export default function LinkDiagnosticsCharts({
                 type="monotone"
                 dataKey="p95_ms"
                 name="p95 (ms)"
-                stroke="#f59e0b"
+                stroke={palette.warning}
                 strokeWidth={2}
                 dot={false}
                 isAnimationActive={false}
@@ -133,17 +150,26 @@ export default function LinkDiagnosticsCharts({
         <div className="h-64 w-full">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={rawPoints}>
-              <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-              <XAxis dataKey="label" tick={AXIS_TICK} />
-              <YAxis tick={AXIS_TICK} unit="ms" />
+              <CartesianGrid strokeDasharray="3 3" stroke={palette.grid} />
+              <XAxis
+                dataKey="label"
+                stroke={palette.axis}
+                tick={axisTick}
+              />
+              <YAxis stroke={palette.axis} tick={axisTick} unit="ms" />
               <Tooltip />
               <Line
                 type="monotone"
                 dataKey="total_ms"
                 name={t("linkDiag.detail.totalMs")}
-                stroke="#3b82f6"
+                stroke={palette.chart1}
                 strokeWidth={2}
-                dot={<CustomLatencyDot />}
+                dot={
+                  <CustomLatencyDot
+                    palette={palette}
+                    haloStroke={haloStroke}
+                  />
+                }
                 isAnimationActive={false}
               />
             </LineChart>
@@ -158,16 +184,20 @@ export default function LinkDiagnosticsCharts({
         <div className="h-64 w-full">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={stageBarData}>
-              <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-              <XAxis dataKey="label" tick={AXIS_TICK} />
-              <YAxis tick={AXIS_TICK} unit="ms" />
+              <CartesianGrid strokeDasharray="3 3" stroke={palette.grid} />
+              <XAxis
+                dataKey="label"
+                stroke={palette.axis}
+                tick={axisTick}
+              />
+              <YAxis stroke={palette.axis} tick={axisTick} unit="ms" />
               <Tooltip />
               <Legend />
               <Bar
                 dataKey="dns_ms"
                 stackId="stages"
                 name="DNS"
-                fill="#6366f1"
+                fill={palette.chart2}
                 isAnimationActive={false}
               />
               <Bar
@@ -178,21 +208,21 @@ export default function LinkDiagnosticsCharts({
                     ? t("linkDiag.detail.stageProxyConnect")
                     : t("linkDiag.detail.stageConnect")
                 }
-                fill="#10b981"
+                fill={palette.chart3}
                 isAnimationActive={false}
               />
               <Bar
                 dataKey="tls_ms"
                 stackId="stages"
                 name="TLS"
-                fill="#f59e0b"
+                fill={palette.chart4}
                 isAnimationActive={false}
               />
               <Bar
                 dataKey="ttfb_ms"
                 stackId="stages"
                 name="TTFB"
-                fill="#ec4899"
+                fill={palette.chart5}
                 isAnimationActive={false}
               />
             </BarChart>

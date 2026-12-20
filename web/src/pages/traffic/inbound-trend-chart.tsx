@@ -21,10 +21,11 @@ import {
   type InboundChartPoint,
 } from "@/lib/api/traffic-api";
 import type { InboundGranularity } from "@/lib/api/traffic-types";
+import { useOptionalResolvedTheme } from "@/components/providers/theme-provider";
+import { resolveChartPalette } from "@/lib/chart-palette";
 import { formatBytes, formatNumber, parseApiTimestamp } from "@/lib/utils";
 
 const INBOUND_CHART_MARGIN = { top: 8, right: 12, left: 0, bottom: 0 };
-const INBOUND_AXIS_TICK = { fontSize: 11 };
 
 function formatAxisTime(raw: string, granularity: InboundGranularity): string {
   const date = parseApiTimestamp(raw);
@@ -76,14 +77,14 @@ function InboundChartTooltip({
     <div className="bg-popover border border-border rounded-lg p-3 shadow-lg text-xs space-y-1">
       <p className="text-muted-foreground mb-1">{title}</p>
       <p className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-blue-500" />
+        <span className="w-2 h-2 rounded-full bg-chart-1" />
         <span className="text-muted-foreground">{labels.bytesIn}:</span>
         <span className="font-mono font-medium tabular-nums">
           {formatBytes(point.bytesIn)}
         </span>
       </p>
       <p className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+        <span className="w-2 h-2 rounded-full bg-chart-3" />
         <span className="text-muted-foreground">{labels.bytesOut}:</span>
         <span className="font-mono font-medium tabular-nums">
           {formatBytes(point.bytesOut)}
@@ -144,6 +145,11 @@ export function InboundTrendChartCard({
   emptyText,
   labels,
 }: InboundTrendChartCardProps) {
+  const palette = resolveChartPalette(useOptionalResolvedTheme());
+  const axisTick = useMemo(
+    () => ({ fontSize: 11, fill: palette.axis }),
+    [palette.axis],
+  );
   const filledData = useMemo(
     () => fillInboundTrendBuckets(points, start, end, granularity),
     [points, start, end, granularity],
@@ -178,16 +184,18 @@ export function InboundTrendChartCard({
               >
                 <CartesianGrid
                   strokeDasharray="3 3"
-                  className="stroke-border/40"
+                  stroke={palette.grid}
                 />
                 <XAxis
                   dataKey="time"
-                  tick={INBOUND_AXIS_TICK}
+                  stroke={palette.axis}
+                  tick={axisTick}
                   tickFormatter={(v: string) => formatAxisTime(v, granularity)}
                   minTickGap={24}
                 />
                 <YAxis
-                  tick={INBOUND_AXIS_TICK}
+                  stroke={palette.axis}
+                  tick={axisTick}
                   tickFormatter={(v: number) => formatBytes(v, 0)}
                   width={64}
                 />
@@ -195,8 +203,8 @@ export function InboundTrendChartCard({
                 <Area
                   type="linear"
                   dataKey="bytesIn"
-                  stroke="#3b82f6"
-                  fill="#3b82f6"
+                  stroke={palette.chart1}
+                  fill={palette.chart1}
                   fillOpacity={0.18}
                   strokeWidth={2}
                   isAnimationActive={false}
@@ -204,8 +212,8 @@ export function InboundTrendChartCard({
                 <Area
                   type="linear"
                   dataKey="bytesOut"
-                  stroke="#10b981"
-                  fill="#10b981"
+                  stroke={palette.chart3}
+                  fill={palette.chart3}
                   fillOpacity={0.18}
                   strokeWidth={2}
                   isAnimationActive={false}
