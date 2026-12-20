@@ -18,6 +18,17 @@ import {
 } from "@/components/ui/tooltip";
 import { NAV_ITEMS, type HealthStatus, type NavItem } from "./nav-items";
 
+function smoothOrAuto(): ScrollBehavior {
+  if (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return "auto";
+  }
+  return "smooth";
+}
+
 interface NavigationProps {
   healthStatus: HealthStatus;
   userEmail?: string;
@@ -43,7 +54,7 @@ export function Navigation({
       "[aria-current='page']",
     );
     active?.scrollIntoView?.({
-      behavior: "smooth",
+      behavior: smoothOrAuto(),
       inline: "center",
       block: "nearest",
     });
