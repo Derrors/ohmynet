@@ -1,6 +1,6 @@
 # ohmynet 设计文档
 
-> 文档基线：2026-12-20。本文描述主分支的设计；最近发布版是 v0.1.4，包含 M10 控制面与工程整改。各版本的交付范围见[更新日志](../CHANGELOG.zh-CN.md)。
+> 文档基线：2026-12-20。本文描述主分支的设计；最近发布版是 v0.1.7，包含 M10 控制面与工程整改；前端视觉体系经 M-UI 系列改版（见 §6）。各版本的交付范围见[更新日志](../CHANGELOG.zh-CN.md)。
 
 ## 1. 定位
 
@@ -394,31 +394,121 @@ type Adapter interface {
 
 ## 6. 前端
 
-**目标：首版 UI/UX 沿用 neko-master 的设计。**
+**演进说明：** 首版前端从 neko-master（MIT）移植，UI 沿用其设计变量与 `components/ui`。2026-12 的 M-UI 系列改版（PR #39–#44）确立了 ohmynet 自有视觉体系——方向为「精密仪器 / NOC 控制台」，品牌色取自信鸽 N 标识的暖橙，目标是让长时间盯数据的自托管用户获得高密度、克制、可信的界面，而非营销型 SaaS 模板。下文 §6.1–§6.9 是当前权威规范。
 
 | 选择 | 方案 | 理由 |
 |---|---|---|
 | 构建 | **Vite + React 19 + TypeScript** | 产物为静态文件，通过 `embed.FS` 打进 Go 二进制（与 podux 一致）；全路由及重型图表、`AppShell`、中文语言包按需懒加载，配合 `check-bundle-size.mjs` 体积预算守卫 |
-| 设计系统 | Tailwind 4 + shadcn/ui（Radix）+ lucide + CSS 过渡动效 | 沿用 neko-master 的设计变量（`@theme`）和 `components/ui`；M9 移除 `framer-motion` 以缩减首屏体积 |
+| 设计系统 | Tailwind 4 + shadcn/ui（Radix）+ lucide + CSS 过渡动效 | 设计变量集中在 `web/src/index.css`，基础组件在 `components/ui`，版式/业务组件在 `components/layout`、`components/common`、`components/features`；M9 移除 `framer-motion` |
 | 数据与容错 | TanStack Query + 统一 `http-client.ts` + 原生 WebSocket hook + `ErrorBoundary` | 统一会话鉴权、错误处理与页面级故障隔离 |
-| 图表/可视化 | Recharts、@xyflow/react（拓扑与规则流向图）、react-simple-maps（世界地图） | 均按子页独立拆包懒加载，链路诊断图表同样延迟加载 |
+| 图表/可视化 | Recharts、@xyflow/react（拓扑与规则流向图）、react-simple-maps（世界地图） | 均按子页独立拆包懒加载；Recharts 颜色走 `lib/chart-palette.ts` 主题调色板（见 §6.4） |
 | 路由 | React Router 7 | 与 podux 相同 |
 | 国际化 | i18next（中文 / 英文，键集合与插值占位符由 `check-i18n.mjs` 强校验） | 英文基础包内置、中文语言包按需懒加载 |
-| 主题 | 浅色 / 深色 / 跟随系统 | 与 neko-master 一致 |
+| 主题 | 浅色 / 深色 / 跟随系统（`ThemeProvider` + `theme-init.js` 首屏防闪烁） | 亮暗双套 token，图表颜色随 `resolvedTheme` 切换 |
 
 移植时替换的 Next.js 依赖：`next/link`、`next/image`、`next-intl`、`next-themes`、`[locale]` 路由以及 PWA 插件。
 
-信息架构（侧边栏与设置子页）：
+### 6.1 设计原则
+
+1. **一处标题、一处主导航**：每个页面只有一个 `<h1>`（统一用 `PageHeader`）；桌面端二级导航由全局侧栏承担，页内不再放与侧栏同构的 pill 导航。
+2. **颜色即语义**：中性灰承担约 95% 界面；品牌橙只用于当前位置、唯一主操作与关键品牌时刻；绿/黄/红/蓝只表达状态（成功/警告/危险/信息），不用于装饰或给模块随意配色。
+3. **密度服务任务**：默认紧凑（控件高 34px、表格单元格 `p-2`、卡片内边距 16px），用发丝分隔线与排版分层，而不是卡片套卡片、大阴影或悬浮上浮。
+
+明确禁止的模板化手法：蓝紫辉光背景、玻璃拟态、彩色图标底块 KPI、中文 `uppercase + tracking-widest` 微标签、不可点卡片的 `hover-lift`、与导航重复的营销瓷砖。
+
+### 6.2 设计令牌（`web/src/index.css`）
+
+圆角基准 `--radius: 8px`，Tailwind 阶梯：`rounded-sm=4 / rounded-md=6（控件）/ rounded-lg=8（卡片）/ rounded-xl=12`。
+
+| 令牌 | 浅色 | 深色 | 用途 |
+|---|---|---|---|
+| `--background` | `#F4F6F8` | `#0C0F15` | 应用底色 |
+| `--card` / `--popover` | `#FFFFFF` | `#141924`（实色） | 卡片/弹层 |
+| `--foreground` | `#141821` | `#F3F6FB` | 主文字 |
+| `--muted` | `#EEF1F5` | `#1A2030` | 弱填充/图标底 |
+| `--muted-foreground` | `#667085` | `#98A2B8` | 辅助文字（均 ≥4.5:1） |
+| `--faint` | `#98A2B3` | `#6B7589` | 占位/极弱图标 |
+| `--border` | `#E4E7EC` | `rgba(255,255,255,.10)` | 发丝边框 |
+| `--input` | `#D0D5DD` | `rgba(255,255,255,.16)` | 输入边框 |
+| `--primary` | `#D93A12` + 白字 | `#FF5A33` + `#1C1009` 墨字 | 默认主按钮（AA） |
+| `--brand-500` | `#FF4B1F` | `#FF5A33` | 品牌核心（logo/指示条/强调） |
+| `--brand-soft` | `rgba(255,75,31,.09)` | `rgba(255,106,69,.14)` | 选中浅底 |
+| `--success` / `-strong` | `#12B76A` / `#067647` | `#31D08A` / `#6CE9B0` | 在线/正常 |
+| `--warning` | `#B54708` | `#F79009` | 待确认/临期/异常 |
+| `--destructive` | `#D92D20` | `#F97066` | 故障/删除 |
+| `--info` | `#175CD3` | `#5B93FF` | 中性提示 |
+
+品牌橙来自信鸽 N 标识（`#FF4B1F` + 墨黑 `#181720` + 米白 `#FFF8E9`）。`#FF4B1F` 配白字仅 3.3:1，因此白字主按钮使用加深档 `#D93A12`；鲜亮橙配墨字（5.3:1）用于 `brand` 变体与品牌时刻。
+
+字体：界面中文走系统栈（`-apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`，不把 Geist 作为中文展示字体）；数字/IP/MAC/版本用 `Geist Mono Variable, ui-monospace, ...` 并加 `tabular-nums`。字阶：PageHeader H1 `20/28·700`、面板标题 `15/22·700`、正文 `13/20`、标签 `12/16·600`、微信息 `11/15`、指标值 `22/28·700`。
+
+密度尺寸：顶栏高 52px；全局侧栏宽 256px（`w-64`）；控件高 `sm=28 / 默认=34 / lg=40`；表格单元格 `p-2`；卡片内边距 16px。阴影只用于浮层（下拉/弹窗），卡片靠 1px 边框分层。
+
+### 6.3 基础组件与版式
+
+- **Button**：`default`（primary 橙，hover `--primary-hover`）、`brand`（鲜亮橙+墨字，品牌时刻）、`outline/secondary/ghost/link/destructive`；尺寸 `h-[34px]/h-7/h-10`、图标钮 `size-[34px]`。`destructive` 用 `text-destructive-foreground` 跟随主题。
+- **Card**：`rounded-lg border bg-card py-4 shadow-xs`，Header/Content/Footer `px-4`；页面可用 tailwind-merge 覆盖。
+- **Badge**：`rounded-[5px] text-[11px] font-semibold`，变体 `default/secondary/outline/destructive/success/warning/info`（软底 + 强色文字）。计数 pill 可用 `rounded-full`。
+- **Input**：`h-[34px] text-[13px] rounded-md`，focus 为品牌 ring。
+- **PageHeader**（`components/layout/page-header.tsx`）：统一页头，props `title/description/icon/badge/actions`，渲染唯一 `<h1>`（20px）。所有页面禁止再手写 `text-2xl` h1。
+- **MetricStrip**（`components/common/metric-strip.tsx`）：总览头条指标，hairline 网格（`gap-px bg-border` + `bg-card` 单元格），5 格 `2/3/5` 响应式，tone 语义色，可整格 Link。
+- **EmptyState**（`components/common/empty-state.tsx`）：紧凑空态（`py-10`、36px faint 图标、标题+描述+可选 action），不要在空态重复页头已有的主 CTA。
+- 行操作模式：高频列表「详情」常驻 + 行尾 `⋯` DropdownMenu 收纳次要/危险动作；删除必须走既有确认对话框，不新增删除逻辑。
+
+### 6.4 数据可视化色板
+
+`lib/chart-palette.ts` 导出亮/暗 `CHART_PALETTES` 与 `resolveChartPalette(resolvedTheme)`，其 `chart1..5` 与 `index.css` 的 `--chart-1..5` 同源，并有契约测试解析 CSS 锁死一致：
+
+| 序列 | 浅色 | 深色 | 统一语义 |
+|---|---|---|---|
+| chart1 | `#D93A12` | `#FF6A45` | 品牌橙：下载 / 入站 / 主序列 |
+| chart2 | `#344054` | `#C6CEDD` | 墨灰：次序列 / 分类 |
+| chart3 | `#0E9384` | `#2DD4BF` | 青：上传 / 出站 |
+| chart4 | `#7A5AF8` | `#9B8AFB` | 紫：分类 4 |
+| chart5 | `#EAAA08` | `#FDB022` | 黄：分类 5 |
+
+Recharts 的 `stroke/fill/stopColor` 作为 SVG presentation attribute 对 CSS `var()` 支持不可靠，因此图表组件通过 `useTheme()`/`useOptionalResolvedTheme()` 取 `resolvedTheme` 后传入具体 hex。语义状态点（成功/警告/危险）使用 `success/warning/danger`，分类柱使用 `series`。`world-traffic-map` 的热力色阶与 `device-topology` 的节点状态色属于数据/状态编码，豁免于分类色统一。
+
+### 6.5 导航与信息架构
+
+- 全局侧栏（`components/layout/navigation.tsx`）是桌面端唯一二级导航。父级激活为 `bg-brand-soft text-brand-700 dark:text-brand-400` + 左侧 3px 橙指示条（非实心药丸）；子级激活为中性 `bg-secondary text-foreground`。
+- 顶栏左侧为面包屑（`buildBreadcrumb`，`components/layout/breadcrumb.ts`），不再渲染与页面重复的模块标题；移动端保留品牌块。
+- 模块布局里与侧栏同构的 pill 子导航在桌面隐藏（`lg:hidden`，Traffic 范式），仅作移动端子导航；Settings 的分组纵导航在 `xl`(1280) 以上显示，以下回退横滑 pills，避免 1024 双左栏拥挤。
+- 设置（`pages/settings/settings-nav.ts`）分四组：连接与代理（mihomo、VPS Agent）、安全与证书（密钥库、ACME）、观测与自动化（流量与 GeoIP、设备发现、MCP、审计日志）、系统（外观、关于与更新）。
+
+信息架构（路由不变）：
 
 ```text
-概览（/）             运维仪表盘（网络画像 · 流量摘要 · 服务暴露 · 设备 · 告警）
+概览（/）             MetricStrip + 可达性/设备/流量状态面板 + 网络画像 + 系统版本
 流量（/traffic/*）    概览 / 域名（含 IP 视图）/ 地区 / 代理 / 规则 / 设备 / 入站
 可达性（/reachability/*） 服务暴露 / 服务 / DDNS / 证书 / 入口 / frp 穿透
 代理（/proxy/*）      实例接管 / 控制台 / 设备订阅（管理员）/ 订阅来源 / 节点 / 分组 / 规则
 设备（/devices/*）    设备清单 / 逻辑拓扑（含光猫只读状态）
 诊断（/diagnostics/*） 网络环境 / 连通性测试
-设置（/settings/*）   密钥库 · mihomo 实例 · VPS Agent · ACME 账户 · 流量与 GeoIP · 设备发现 · MCP · 审计日志 · 外观 · 关于与更新
+设置（/settings/*）   连接与代理 · 安全与证书 · 观测与自动化 · 系统（10 项，按角色过滤）
 ```
+
+### 6.6 品牌
+
+品牌标识为「双向信使」信鸽 N（橙红 + 墨黑 + 米白）。`web/public/favicon.svg` 与 `apple-touch-icon.png` 已采用新标；登录页与侧栏使用该标识 + `ohmynet` 字标。品牌源文件（含 wordmark/lockup）保存在仓库外的 `icon/ohmynet-N.zip`（本地，不入库）。登录页允许使用单团极克制的品牌橙径向光晕作为品牌时刻；内页不使用辉光。
+
+### 6.7 响应式与移动端
+
+- 断点沿用 Tailwind（`sm 640 / md 768 / lg 1024 / xl 1280`）。全局侧栏 `lg` 起显示；移动端为固定底部横滑导航。
+- 移动底栏必须含 `padding-bottom: env(safe-area-inset-bottom)`，内容容器底部留白 `pb-[calc(5.25rem+env(safe-area-inset-bottom))] lg:pb-6`；路由切换时激活项 `scrollIntoView({ inline:'center' })`，并在 `prefers-reduced-motion: reduce` 时用 `behavior:'auto'`。
+- 窄屏（<lg）设备页渲染卡片列表（M-UI-7 已实现，`pages/devices/device-card-list.tsx`，与桌面表格共用数据与动作）；≥lg 使用桌面表格。其它宽表在窄屏允许容器内横滚，但页面本身不得横向溢出。移动底栏滚动在 `prefers-reduced-motion: reduce` 时使用 `behavior: auto`。
+- 所有交互目标在触屏上 ≥36–40px。
+
+### 6.8 动效与可访问性
+
+- 动效时长 120–180ms，缓动 `cubic-bezier(.22,1,.36,1)`；保留数字 rAF 缓动（450ms）。页面级入场动画与装饰性无限脉冲不使用（实时 Live 指示除外）。
+- 遵循 `prefers-reduced-motion`；关键文字对比度 ≥4.5:1，UI 边界 ≥3:1；所有交互有可见 focus ring 与 `aria-label`，状态不只靠颜色（配文字/图标）。
+
+### 6.9 测试与视觉验收
+
+- 门禁：`pnpm test`（Vitest + jsdom + testing-library）、`pnpm typecheck`、`pnpm lint`（ESLint + `check-i18n` + `check-unused`）、`pnpm build`（含 bundle 预算）。
+- 设计 token 与 chart 调色板有源码契约测试（解析 `index.css` 比对）；新基础组件必须带单测；交互改动配「先红后绿」回归测试。
+- 视觉验收使用隔离静态服务 + 保留地址模拟数据，覆盖亮/暗、空态、390px 移动与关键断点；不得访问本机正式 8787 实例或真实环境数据。
 
 ## 7. 安全
 
