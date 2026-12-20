@@ -477,8 +477,15 @@ export function ProxyConsoleLogsPanel({
 
       <CardContent className="space-y-2">
         {logErrorText && (
-          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {logErrorText}
+          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive space-y-1">
+            <div>{logErrorText}</div>
+            {logErrorState?.kind === "ws" &&
+              typeof window !== "undefined" &&
+              window.location.protocol === "https:" && (
+                <div className="text-[11px] text-destructive/85">
+                  {t("proxy.console.logs.wsHttpsProxyHint")}
+                </div>
+              )}
           </div>
         )}
         <div className="rounded-lg border bg-muted/30 p-3 font-mono text-xs h-[420px] overflow-y-auto space-y-1">

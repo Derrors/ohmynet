@@ -1465,7 +1465,12 @@
   "devicesPage": {
     "title": "设备清单",
     "description": "维护局域网设备的名称、类型、MAC 与 IP 映射；流量分析页面会自动以设备名展示来源 IP。",
-    "ipv6Note": "提示：系统已支持按 MAC（ARP/NDP）自动归并 IPv4 与轮换中的 IPv6 隐私地址；手动维护的名称、类型、备注与 IP 永不被发现流程覆盖。",
+    "ipv6Note": "提示：系统已支持按 MAC（ARP/NDP）自动归并 IPv4 与轮换中的 IPv6 隐私地址；手动维护的名称、类型、主机名、备注与 IP 永不被发现流程覆盖。",
+    "discoveryCoverageNote": "跨网段光猫或非网管二层交换机无法经 ARP/mDNS/SSDP 自动发现，请手动添加；静默局域网设备与网管交换机可开启低频主动子网发现来补全。",
+    "openDiscoverySettings": "前往设备发现设置",
+    "quickAddOnt": "快速添加光猫",
+    "quickAddOntWithIp": "快速添加光猫（{{ip}}）",
+    "ontQuickAddDefaultName": "光猫",
     "create": "添加设备",
     "createTitle": "添加设备",
     "edit": "编辑设备",
@@ -1491,9 +1496,34 @@
     "vendorPlaceholder": "手动填写后将不被 OUI 自动覆盖",
     "model": "设备型号（可选）",
     "modelPlaceholder": "例如：MacBook Pro 14\" (M3 Pro) / SR7310",
+    "hostname": "主机名（可选）",
+    "hostnamePlaceholder": "例如：nas.local 或自定义主机名（留空保存将清空并不再被自动覆盖）",
+    "hostnameQuickPlaceholder": "留空保存可清空自动识别的主机名",
+    "hostnameHint": "留空保存会标记为手动清空，阻止后续自动发现回填；如需重新自动识别，请点击「恢复自动」。",
+    "aliasMacs": "附属 MAC 列表（可选）",
+    "aliasMacsPlaceholder": "输入附属 MAC（如 02:00:00:00:00:aa）后回车或点击添加",
+    "addAliasMac": "添加 MAC",
+    "invalidMac": "请输入合法的 MAC 地址（如 00:00:5e:00:53:01）",
+    "duplicateAliasMac": "该 MAC 已存在于主 MAC 或附属 MAC 列表中",
+    "restoreAutoShort": "恢复自动",
+    "cancelResetAuto": "取消恢复",
+    "willRestoreAutoHint": "保存后恢复自动识别",
+    "pinDiscoveredIp": "固定为手动 IP",
+    "pinDiscoveredIpTitle": "将该自动发现的 IP 加入上方手动 IP 列表（永不过期）",
+    "pinnedIpBadge": "已固定",
+    "fieldSources": {
+      "manual": "手动",
+      "oui": "OUI",
+      "mdns": "mDNS",
+      "ssdp": "SSDP",
+      "ptr": "PTR",
+      "neighbor": "邻居表",
+      "adapter": "适配器",
+      "traffic": "流量"
+    },
     "quickEdit": {
       "title": "快速编辑设备",
-      "triggerTooltip": "点击编辑名称和型号",
+      "triggerTooltip": "点击编辑名称、型号和主机名",
       "moreFields": "完整编辑"
     },
     "ips": "关联 IP 列表（IPv4 / IPv6）",
@@ -1563,6 +1593,9 @@
       "modelManualBadge": "手动型号",
       "restoreModelAuto": "恢复自动识别型号",
       "modelAutoRestoredToast": "已恢复自动识别设备型号",
+      "hostnameManualBadge": "手动主机名",
+      "restoreHostnameAuto": "恢复自动识别主机名",
+      "hostnameAutoRestoredToast": "已恢复自动识别主机名",
       "randomizedMacHint": "检测到本地管理随机 MAC：同一手机在不同网络下 MAC 不同，已跳过 OUI 厂商查询。",
       "hostnameSuggestion": "发现的主机名建议",
       "adoptHostname": "采用为名称",
@@ -1664,7 +1697,7 @@
     "title": "设备发现设置",
     "description": "配置被动邻居表、低频一次性 mDNS/SSDP 发现与地址 TTL；默认关闭，所有网络查询绑定物理网卡。",
     "runNow": "立即执行一轮发现",
-    "passiveSafetyNote": "安全说明：发现流程仅做被动邻居表读取和低频一次性 mDNS（临时端口，不占用 5353）/ SSDP（只读私网同源设备描述），不做主动 ARP/ping/端口扫描，且主动查询合计每分钟最多 1 次。",
+    "passiveSafetyNote": "安全说明：默认仅做被动邻居表读取、本机物理网卡自发现与低频一次性 mDNS（临时端口，不占用 5353）/ SSDP（只读私网同源设备描述），不做端口扫描；下方「低频主动子网发现」默认关闭，开启后仅以非特权 UDP 探测当前物理网卡所在私网 IPv4 网段（上限 /24、限速分批、最短 10 分钟间隔）触发内核 ARP 解析，用于补全静默局域网设备与网管交换机。",
     "switchesCardTitle": "总开关与发现来源",
     "switchesCardDesc": "总开关默认关闭；开启后才按计划运行。",
     "masterSwitch": "启用设备发现",
@@ -1672,7 +1705,7 @@
     "sources": {
       "neighbor": {
         "label": "ARP / NDP 邻居表",
-        "desc": "被动读取物理网卡内核邻居表，按 MAC 归并 IPv4 与 IPv6 隐私地址"
+        "desc": "被动读取物理网卡内核邻居表及本机物理网卡信息，按 MAC 归并 IPv4 与 IPv6 隐私地址"
       },
       "mdns": {
         "label": "mDNS 一次性查询",
@@ -1689,27 +1722,36 @@
       "traffic": {
         "label": "mihomo 流量源 IP",
         "desc": "仅刷新已知 IP 的最后活跃时间并提示未匹配源 IP，不自动建设备"
+      },
+      "subnetScan": {
+        "label": "低频主动子网发现（ARP 触发）",
+        "desc": "默认关闭。绑定物理网卡向当前私网 IPv4 网段（最多 /24）限速发送 UDP 探测以触发内核 ARP 解析，发现不主动发包的局域网设备与网管交换机（无需特权）"
       }
     },
     "paramsCardTitle": "间隔、TTL 与出口网卡",
     "neighborInterval": "邻居表读取间隔（秒，≥15）",
     "activeInterval": "主动查询间隔（秒，≥60）",
     "activeIntervalHint": "mDNS 与 SSDP 合并限频，硬下限 60 秒（默认 300 秒）。",
+    "subnetScanInterval": "主动子网发现间隔（秒，≥600）",
+    "subnetScanIntervalHint": "低频限速扫描，后台硬下限 600 秒（默认 1800 秒），手动触发冷却 5 分钟。",
     "ipv4Ttl": "发现 IPv4 TTL（小时）",
     "ipv6Ttl": "发现 IPv6 TTL（小时）",
     "interface": "绑定物理网卡",
     "interfaceAuto": "自动选择默认物理出口（当前：{{iface}}）",
     "activeIntervalMinError": "主动查询间隔不得小于 60 秒（每分钟最多 1 次）",
     "neighborIntervalMinError": "邻居表读取间隔不得小于 15 秒",
+    "subnetScanIntervalMinError": "主动子网发现间隔不得小于 600 秒（10 分钟）",
     "savedToast": "设备发现设置已保存",
     "runDoneToast": "发现完成：新增 {{created}} 台待确认设备，更新 {{updated}} 台",
     "runRateLimitedToast": "被动发现已完成；主动 mDNS/SSDP 距上次不足 1 分钟已限频跳过",
+    "runSubnetScanRateLimitedToast": "发现已完成；主动子网扫描距上次不足 5 分钟已限频跳过",
     "lastRunTitle": "最近一轮发现统计（已脱敏）",
     "stats": {
       "runs": "累计轮次：{{count}}",
       "neighbor": "邻居表命中：{{count}}",
       "mdns": "mDNS 命中：{{count}}",
       "ssdp": "SSDP 命中：{{count}}",
+      "subnetScan": "子网扫描：本轮 {{probes}} 包 / 累计 {{rounds}} 轮",
       "rejectedSsdp": "累计拒绝 SSDP LOCATION：{{count}}"
     }
   },
@@ -2970,6 +3012,7 @@
         "keywordPlaceholder": "按关键字过滤日志（URL 中的凭据已在服务端脱敏）…",
         "empty": "暂无日志记录",
         "wsError": "日志流连接失败或已断开，可点击重连",
+        "wsHttpsProxyHint": "若正通过外部 HTTPS 反向代理访问，请确认反代已转发 WebSocket 升级头（Upgrade / Connection / X-Forwarded-Proto），并在 ohmynet 配置 OHMYNET_TRUSTED_PROXIES（或 --trusted-proxies）信任反代来源地址。",
         "status": {
           "connected": "已连接",
           "connecting": "连接中",

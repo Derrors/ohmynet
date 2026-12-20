@@ -42,6 +42,23 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
       refresh: vi.fn(),
     });
     vi.spyOn(proxySubApi, "listDeviceLinkedSubscriptions").mockResolvedValue([]);
+    vi.spyOn(deviceApi, "getTopology").mockResolvedValue({
+      generated_at: "2026-12-20T00:00:00Z",
+      nat_type: "unknown",
+      nodes: [],
+      edges: [],
+      subnets: [],
+      summary: {
+        total_devices: 0,
+        confirmed_devices: 0,
+        pending_devices: 0,
+        online_devices: 0,
+        offline_devices: 0,
+        has_ont: false,
+        has_router: false,
+        nat_type: "unknown",
+      },
+    });
   });
 
   afterEach(() => {
@@ -568,19 +585,37 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     expect(await screen.findByText(/默认网关的 DNS 查询局域网设备的反向解析/)).toBeTruthy();
     const ptrSwitch = screen.getByRole("switch", { name: /PTR/ });
     expect(ptrSwitch).toHaveAttribute("aria-checked", "false");
+    const subnetScanSwitch = screen.getByRole("switch", { name: /低频主动子网发现/ });
+    expect(subnetScanSwitch).toHaveAttribute("aria-checked", "false");
 
-    // 开启总开关与 PTR 反查开关并保存
+    // 校验主动子网发现间隔低于 600 秒时拒绝提交
+    const subnetScanIntervalInput = screen.getByLabelText(/主动子网发现间隔/);
+    fireEvent.change(subnetScanIntervalInput, { target: { value: "300" } });
+    fireEvent.submit(subnetScanIntervalInput.closest("form")!);
+    expect(
+      await screen.findByText(/主动子网发现间隔不得小于 600 秒/),
+    ).toBeTruthy();
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    // 修正间隔并开启总开关、PTR 反查与主动子网发现后保存
+    fireEvent.change(subnetScanIntervalInput, { target: { value: "1200" } });
     fireEvent.click(screen.getByRole("switch", { name: /启用设备发现/ }));
     fireEvent.click(ptrSwitch);
+    fireEvent.click(subnetScanSwitch);
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ enabled: true, ptr_enabled: true }),
+        expect.objectContaining({
+          enabled: true,
+          ptr_enabled: true,
+          subnet_scan_enabled: true,
+          subnet_scan_interval_sec: 1200,
+        }),
       );
     });
   });
 
-  it("supports click-to-edit popover for name & model, pending edit button, and restore auto model", async () => {
+  it("supports click-to-edit popover for name, model & hostname, pending edit button, and restore auto model/hostname", async () => {
     const pendingDevice: DeviceDTO = {
       id: "dev-pend-mbp",
       name: "MacBook-Pro",
@@ -627,25 +662,29 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
 
     // 切到待确认标签，验证去重副标题包含厂商与型号且不重复主机名
     fireEvent.click(await screen.findByRole("button", { name: /待确认/ }));
-    const triggerBtn = await screen.findByTitle("点击编辑名称和型号");
+    const triggerBtn = await screen.findByTitle("点击编辑名称、型号和主机名");
     expect(triggerBtn.textContent).toContain("MacBook-Pro");
     expect(triggerBtn.textContent).toContain('Apple · MacBook Pro 14" (M3 Pro)');
 
-    // 点击名称单元格打开快速编辑 Popover，同时修改名称和型号并保存
+    // 点击名称单元格打开快速编辑 Popover，同时修改名称、型号与主机名并保存
     fireEvent.click(triggerBtn);
     const quickNameInput = (await screen.findByLabelText("设备名称")) as HTMLInputElement;
     const quickModelInput = screen.getByLabelText("设备型号（可选）") as HTMLInputElement;
+    const quickHostnameInput = screen.getByLabelText("主机名（可选）") as HTMLInputElement;
     expect(quickNameInput.value).toBe("MacBook-Pro");
     expect(quickModelInput.value).toBe('MacBook Pro 14" (M3 Pro)');
+    expect(quickHostnameInput.value).toBe("MacBook-Pro");
 
     fireEvent.change(quickNameInput, { target: { value: "My Work MacBook" } });
     fireEvent.change(quickModelInput, { target: { value: "MacBook Pro 14 M3 Pro" } });
+    fireEvent.change(quickHostnameInput, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
 
     await waitFor(() => {
       expect(updateSpy).toHaveBeenCalledWith("dev-pend-mbp", {
         name: "My Work MacBook",
         model: "MacBook Pro 14 M3 Pro",
+        hostname: "",
       });
     });
 
@@ -653,7 +692,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "编辑设备" }));
     expect(await screen.findByText("编辑设备")).toBeTruthy();
 
-    // 验证 DeviceDetailDialog 在手动型号时可点击「恢复自动识别型号」
+    // 验证 DeviceDetailDialog 在手动型号与手动主机名时可分别点击恢复自动识别
     cleanup();
     vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
     const manualModelDev: DeviceDTO = {
@@ -661,6 +700,8 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
       confirmed: true,
       model: "Custom Model",
       model_source: "manual",
+      hostname: "custom-host",
+      hostname_source: "manual",
     };
     const resetModelSpy = vi
       .spyOn(trafficApi, "updateManagedDevice")
@@ -680,6 +721,13 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     await waitFor(() => {
       expect(resetModelSpy).toHaveBeenCalledWith("dev-pend-mbp", {
         reset_model_auto: true,
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /恢复自动识别主机名/ }));
+    await waitFor(() => {
+      expect(resetModelSpy).toHaveBeenCalledWith("dev-pend-mbp", {
+        reset_hostname_auto: true,
       });
     });
   });

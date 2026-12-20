@@ -57,15 +57,19 @@ export function DeviceNameQuickEditCell({
   const [open, setOpen] = React.useState(false);
   const [draftName, setDraftName] = React.useState(device.name);
   const [draftModel, setDraftModel] = React.useState(device.model || "");
+  const [draftHostname, setDraftHostname] = React.useState(
+    device.hostname || "",
+  );
   const [errorMsg, setErrorMsg] = React.useState("");
 
   React.useEffect(() => {
     if (open) {
       setDraftName(device.name);
       setDraftModel(device.model || "");
+      setDraftHostname(device.hostname || "");
       setErrorMsg("");
     }
-  }, [open, device.name, device.model]);
+  }, [open, device.name, device.model, device.hostname]);
 
   const quickUpdateMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: DeviceUpdateInput }) =>
@@ -128,6 +132,8 @@ export function DeviceNameQuickEditCell({
     }
     const trimmedModel = draftModel.trim();
     const origModel = (device.model || "").trim();
+    const trimmedHostname = draftHostname.trim();
+    const origHostname = (device.hostname || "").trim();
 
     const body: DeviceUpdateInput = {};
     if (trimmedName !== device.name) {
@@ -135,6 +141,9 @@ export function DeviceNameQuickEditCell({
     }
     if (trimmedModel !== origModel) {
       body.model = trimmedModel;
+    }
+    if (trimmedHostname !== origHostname) {
+      body.hostname = trimmedHostname;
     }
     if (Object.keys(body).length === 0) {
       setOpen(false);
@@ -215,6 +224,22 @@ export function DeviceNameQuickEditCell({
               onChange={(e) => setDraftModel(e.target.value)}
               placeholder={t("devicesPage.modelPlaceholder")}
               className="h-8 text-sm"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label
+              htmlFor={`quick-hostname-${device.id}`}
+              className="text-xs font-normal text-muted-foreground"
+            >
+              {t("devicesPage.hostname")}
+            </Label>
+            <Input
+              id={`quick-hostname-${device.id}`}
+              value={draftHostname}
+              onChange={(e) => setDraftHostname(e.target.value)}
+              placeholder={t("devicesPage.hostnameQuickPlaceholder")}
+              className="h-8 text-sm font-mono"
             />
           </div>
 

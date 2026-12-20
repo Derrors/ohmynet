@@ -513,6 +513,7 @@ export interface DeviceDTO {
   source?: "manual" | "discovered";
   confirmed?: boolean;
   hostname?: string;
+  hostname_source?: string;
   mac_randomized?: boolean;
   vendor?: string;
   vendor_source?: string;
@@ -536,6 +537,7 @@ export interface DeviceCreateInput {
   kind?: DeviceKind;
   mac?: string;
   ips?: string[];
+  hostname?: string;
   vendor?: string;
   model?: string;
   notes?: string;
@@ -548,6 +550,8 @@ export interface DeviceUpdateInput {
   mac?: string;
   alias_macs?: string[];
   ips?: string[];
+  hostname?: string;
+  reset_hostname_auto?: boolean;
   vendor?: string;
   reset_vendor_auto?: boolean;
   model?: string;
