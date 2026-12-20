@@ -373,7 +373,11 @@
       "controllerUrlNoQueryOrFragment": "controller 地址不得包含查询参数（?）或片段（#）",
       "controllerUrlNeedsResaveBadge": "controller 地址需重新保存",
       "controllerUrlNeedsResaveBanner": "当前保存的 controller 地址包含查询参数或片段，出于安全限制已拒绝所有请求，请重新编辑并保存合法地址。",
-      "resaveNow": "立即重新保存"
+      "resaveNow": "立即重新保存",
+      "groupConnection": "连接",
+      "groupFiles": "配置文件",
+      "groupManaged": "托管写入",
+      "groupRuntime": "运行与采集"
     },
     "acme": {
       "title": "ACME 账户",
