@@ -72,7 +72,7 @@ export function Header({
         {/* Left: Mobile Brand + Current Page Title */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 lg:hidden">
-            <div className="w-8 h-8 rounded-lg flex items-center justify-center overflow-hidden shrink-0">
+            <div className="w-8 h-8 rounded-[22.66%] flex items-center justify-center overflow-hidden shrink-0 dark:ring-1 dark:ring-white/10">
               <img
                 src="/favicon.svg"
                 alt={t("app.name")}

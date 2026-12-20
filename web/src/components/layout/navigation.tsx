@@ -74,7 +74,7 @@ export function Navigation({
       <aside className="hidden lg:flex flex-col w-64 h-screen sticky top-0 border-r border-border/40 bg-background/80 backdrop-blur-md shrink-0">
         {/* Brand Logo */}
         <div className="flex items-start gap-3 p-6 border-b border-border/40">
-          <div className="w-12 h-12 rounded-xl shrink-0 flex items-center justify-center overflow-hidden shadow-sm">
+          <div className="w-12 h-12 rounded-[22.66%] shrink-0 flex items-center justify-center overflow-hidden shadow-sm dark:ring-1 dark:ring-white/10">
             <img
               src="/favicon.svg"
               alt={t("app.name")}
