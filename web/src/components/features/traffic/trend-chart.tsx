@@ -17,6 +17,8 @@ import { Activity, BarChart3, Clock, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useOptionalResolvedTheme } from "@/components/providers/theme-provider";
+import { resolveChartPalette } from "@/lib/chart-palette";
 import { cn, formatBytes, formatBytesPerSecond } from "@/lib/utils";
 import type { TrafficTrendPoint } from "@/lib/api/traffic-types";
 
@@ -79,14 +81,14 @@ function TrendTooltip({
         <p className="text-xs text-muted-foreground mb-2">{title}</p>
         <div className="space-y-1">
           <p className="text-sm flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-blue-500" />
+            <span className="w-2 h-2 rounded-full bg-chart-1" />
             <span className="text-muted-foreground">{labels.download}:</span>
             <span className="font-medium tabular-nums">
               {formatValue(dataPoint.download)}
             </span>
           </p>
           <p className="text-sm flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-purple-500" />
+            <span className="w-2 h-2 rounded-full bg-chart-3" />
             <span className="text-muted-foreground">{labels.upload}:</span>
             <span className="font-medium tabular-nums">
               {formatValue(dataPoint.upload)}
@@ -133,6 +135,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
   emptyHint,
 }: TrafficTrendChartProps) {
   const { t } = useTranslation();
+  const palette = resolveChartPalette(useOptionalResolvedTheme());
   const [mode, setMode] = useState<TrendMode>("traffic");
 
   const effectiveBucketMinutes = useMemo(
@@ -285,13 +288,13 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
           <div className="flex items-center gap-4">
             <span className="text-muted-foreground">
               {t("traffic.trend.totalDownload")}:{" "}
-              <span className="font-semibold text-blue-500">
+              <span className="font-semibold text-chart-1">
                 {formatBytes(stats.totalDownload)}
               </span>
             </span>
             <span className="text-muted-foreground">
               {t("traffic.trend.totalUpload")}:{" "}
-              <span className="font-semibold text-purple-500">
+              <span className="font-semibold text-chart-3">
                 {formatBytes(stats.totalUpload)}
               </span>
             </span>
@@ -312,7 +315,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
             {t("traffic.trend.loading")}
           </div>
         ) : chartData.length === 0 ? (
-          <div className="h-[260px] flex flex-col items-center justify-center text-center rounded-xl border border-dashed border-border/60 bg-card/30 px-4">
+          <div className="h-[260px] flex flex-col items-center justify-center text-center rounded-lg border border-dashed border-border/60 bg-card/30 px-4">
             <p className="text-sm font-medium text-muted-foreground">
               {t("traffic.trend.noData")}
             </p>
@@ -329,29 +332,28 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
               >
                 <defs>
                   <linearGradient id="trendDl" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#3B82F6" stopOpacity={0.32} />
-                    <stop offset="95%" stopColor="#3B82F6" stopOpacity={0} />
+                    <stop offset="5%" stopColor={palette.chart1} stopOpacity={0.32} />
+                    <stop offset="95%" stopColor={palette.chart1} stopOpacity={0} />
                   </linearGradient>
                   <linearGradient id="trendUl" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#8B5CF6" stopOpacity={0.32} />
-                    <stop offset="95%" stopColor="#8B5CF6" stopOpacity={0} />
+                    <stop offset="5%" stopColor={palette.chart3} stopOpacity={0.32} />
+                    <stop offset="95%" stopColor={palette.chart3} stopOpacity={0} />
                   </linearGradient>
                 </defs>
                 <CartesianGrid
                   strokeDasharray="3 3"
-                  stroke="var(--border)"
-                  opacity={0.5}
+                  stroke={palette.grid}
                 />
                 <XAxis
                   dataKey="timeLabel"
-                  stroke="var(--muted-foreground)"
+                  stroke={palette.axis}
                   fontSize={11}
                   tickLine={false}
                   axisLine={false}
                   minTickGap={28}
                 />
                 <YAxis
-                  stroke="var(--muted-foreground)"
+                  stroke={palette.axis}
                   fontSize={11}
                   tickLine={false}
                   axisLine={false}
@@ -374,7 +376,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
                 <Area
                   type="monotone"
                   dataKey="download"
-                  stroke="#3B82F6"
+                  stroke={palette.chart1}
                   strokeWidth={2}
                   fill="url(#trendDl)"
                   isAnimationActive={false}
@@ -382,7 +384,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
                 <Area
                   type="monotone"
                   dataKey="upload"
-                  stroke="#8B5CF6"
+                  stroke={palette.chart3}
                   strokeWidth={2}
                   fill="url(#trendUl)"
                   isAnimationActive={false}

@@ -55,7 +55,9 @@ import {
   applyWsQueryData,
   fetchWithWsPrecedence,
 } from "@/lib/queries/ws-cache-guard";
-import { COLORS, type PageSize } from "@/lib/stats-utils";
+import { type PageSize } from "@/lib/stats-utils";
+import { useOptionalResolvedTheme } from "@/components/providers/theme-provider";
+import { resolveChartPalette } from "@/lib/chart-palette";
 import type {
   DeviceDTO,
   RuleStats,
@@ -75,7 +77,6 @@ interface InteractiveRuleStatsProps {
 
 
 const RULE_BAR_MARGIN = { top: 5, right: 60, left: 0, bottom: 5 };
-const RULE_X_TICK = { fill: "#888888", fontSize: 10 };
 const RULE_Y_TICK = { fontSize: 10, fill: "currentColor" };
 const RULE_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 const RULE_BAR_RADIUS: [number, number, number, number] = [0, 4, 4, 0];
@@ -105,6 +106,11 @@ export function InteractiveRuleStats({
   deviceIPMap,
 }: InteractiveRuleStatsProps) {
   const { t } = useTranslation();
+  const palette = resolveChartPalette(useOptionalResolvedTheme());
+  const ruleXAxisTick = useMemo(
+    () => ({ fill: palette.axis, fontSize: 10 }),
+    [palette.axis],
+  );
   const queryClient = useQueryClient();
   const stableTimeRange = useStableTimeRange(timeRange, {
     roundToMinute: true,
@@ -152,7 +158,7 @@ export function InteractiveRuleStats({
         upload: rule.totalUpload,
         connections: rule.totalConnections,
         finalProxy: rule.finalProxy,
-        color: COLORS[index % COLORS.length],
+        color: palette.series[index % palette.series.length],
         rank: index,
         hasTraffic: true,
       });
@@ -172,7 +178,7 @@ export function InteractiveRuleStats({
           upload: 0,
           connections: 0,
           finalProxy: proxyTarget,
-          color: "#94A3B8",
+          color: palette.axis,
           rank: items.length,
           hasTraffic: false,
         });
@@ -180,7 +186,7 @@ export function InteractiveRuleStats({
     }
 
     return items;
-  }, [rulesData, gatewayRulesQuery.data]);
+  }, [rulesData, gatewayRulesQuery.data, palette.series, palette.axis]);
 
   const visibleRuleNames = useMemo(
     () => new Set(chartData.map((item) => item.rawName)),
@@ -374,9 +380,9 @@ export function InteractiveRuleStats({
           download: d.totalDownload,
           upload: d.totalUpload,
           connections: d.totalConnections,
-          color: COLORS[i % COLORS.length],
+          color: palette.series[i % palette.series.length],
         })),
-    [ruleDomains],
+    [ruleDomains, palette.series],
   );
 
   const topRules = useMemo(
@@ -577,13 +583,13 @@ export function InteractiveRuleStats({
                         <div className="pl-7 space-y-1">
                           <div className="h-1.5 rounded-full bg-muted overflow-hidden flex">
                             <div
-                              className="h-full bg-blue-500 dark:bg-blue-400"
+                              className="h-full bg-chart-1"
                               style={{
                                 width: `${item.value > 0 ? (item.download / item.value) * barPercent : 0}%`,
                               }}
                             />
                             <div
-                              className="h-full bg-purple-500 dark:bg-purple-400"
+                              className="h-full bg-chart-3"
                               style={{
                                 width: `${item.value > 0 ? (item.upload / item.value) * barPercent : 0}%`,
                               }}
@@ -591,10 +597,10 @@ export function InteractiveRuleStats({
                           </div>
                           <div className="flex items-center justify-between text-xs text-muted-foreground">
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                              <span className="text-blue-500 dark:text-blue-400 whitespace-nowrap tabular-nums">
+                              <span className="text-chart-1 whitespace-nowrap tabular-nums">
                                 ↓ {formatBytes(item.download)}
                               </span>
-                              <span className="text-purple-500 dark:text-purple-400 whitespace-nowrap tabular-nums">
+                              <span className="text-chart-3 whitespace-nowrap tabular-nums">
                                 ↑ {formatBytes(item.upload)}
                               </span>
                               <span className="flex items-center gap-1 tabular-nums">
@@ -651,14 +657,13 @@ export function InteractiveRuleStats({
                   >
                     <CartesianGrid
                       strokeDasharray="3 3"
-                      stroke="#888888"
-                      opacity={0.2}
+                      stroke={palette.grid}
                       horizontal={false}
                     />
                     <XAxis
                       type="number"
                       tickFormatter={(value) => formatBytes(Number(value), 0)}
-                      tick={RULE_X_TICK}
+                      tick={ruleXAxisTick}
                       tickLine={false}
                       axisLine={false}
                     />
@@ -693,19 +698,19 @@ export function InteractiveRuleStats({
                                 </span>
                               </div>
                               <div className="flex justify-between items-center">
-                                <span className="text-blue-500">
+                                <span className="text-chart-1">
                                   {t("traffic.rules.download")}
                                 </span>
                                 <span>{formatBytes(item.download)}</span>
                               </div>
                               <div className="flex justify-between items-center">
-                                <span className="text-purple-500">
+                                <span className="text-chart-3">
                                   {t("traffic.rules.upload")}
                                 </span>
                                 <span>{formatBytes(item.upload)}</span>
                               </div>
                               <div className="flex justify-between items-center pt-1 border-t border-border/50">
-                                <span className="text-emerald-500">
+                                <span className="text-muted-foreground">
                                   {t("traffic.rules.connections")}
                                 </span>
                                 <span>{formatNumber(item.connections)}</span>

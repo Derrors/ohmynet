@@ -128,25 +128,20 @@ function AnimatedStatCard({
   label,
   subvalue,
   icon: Icon,
-  color,
 }: {
   value: number;
   formatter: (n: number) => string;
   label: string;
   subvalue?: React.ReactNode;
   icon: React.ElementType;
-  color: string;
 }) {
   return (
-    <div className="rounded-xl p-3.5 border bg-card shadow-xs flex flex-col">
-      <div
-        className="w-8 h-8 rounded-md flex items-center justify-center mb-2.5"
-        style={{ backgroundColor: `${color}15` }}
-      >
-        <Icon className="w-4 h-4" style={{ color }} />
+    <div className="rounded-lg p-3.5 border bg-card shadow-xs flex flex-col">
+      <div className="h-8 w-8 rounded-md bg-secondary flex items-center justify-center mb-2.5">
+        <Icon className="w-4 h-4 text-muted-foreground" />
       </div>
       <div className="flex-1">
-        <p className="text-muted-foreground text-[11px] uppercase tracking-[0.14em] font-medium truncate">
+        <p className="text-[12px] font-medium text-muted-foreground truncate">
           {label}
         </p>
         <AnimatedValue
@@ -172,9 +167,7 @@ function RateLine({ value, label }: { value: number | null; label: string }) {
         aria-hidden
         className={cn(
           "w-1.5 h-1.5 rounded-full",
-          value === null
-            ? "bg-muted-foreground/40"
-            : "bg-emerald-500 dark:bg-emerald-400",
+          value === null ? "bg-muted-foreground/40" : "bg-success",
         )}
       />
       <span className="sr-only">{label}: </span>
@@ -186,29 +179,26 @@ function RateLine({ value, label }: { value: number | null; label: string }) {
 function PlaceholderStatCard({
   icon: Icon,
   label,
-  color,
   shimmer = false,
   unavailableText,
 }: {
   icon: React.ElementType;
   label: string;
-  color: string;
   shimmer?: boolean;
   unavailableText: string;
 }) {
   return (
-    <div className="rounded-xl p-3.5 border bg-card shadow-xs flex flex-col">
+    <div className="rounded-lg p-3.5 border bg-card shadow-xs flex flex-col">
       <div
         className={cn(
-          "w-8 h-8 rounded-md flex items-center justify-center mb-2.5",
+          "h-8 w-8 rounded-md bg-secondary flex items-center justify-center mb-2.5",
           shimmer && "animate-pulse",
         )}
-        style={{ backgroundColor: `${color}15` }}
       >
-        <Icon className="w-4 h-4" style={{ color }} />
+        <Icon className="w-4 h-4 text-muted-foreground" />
       </div>
       <div className="flex-1">
-        <p className="text-muted-foreground text-[11px] uppercase tracking-[0.14em] font-medium truncate">
+        <p className="text-[12px] font-medium text-muted-foreground truncate">
           {label}
         </p>
         {shimmer ? (
@@ -255,7 +245,7 @@ export function StatsCards({
     return (
       <div
         role="alert"
-        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 flex items-start gap-3"
+        className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 flex items-start gap-3"
       >
         <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
         <div className="min-w-0">
@@ -278,42 +268,36 @@ export function StatsCards({
         <PlaceholderStatCard
           icon={Download}
           label={t("traffic.stats.totalDownload")}
-          color="#3B82F6"
           shimmer
           unavailableText={unavailableText}
         />
         <PlaceholderStatCard
           icon={Upload}
           label={t("traffic.stats.totalUpload")}
-          color="#8B5CF6"
           shimmer
           unavailableText={unavailableText}
         />
         <PlaceholderStatCard
           icon={Server}
           label={t("traffic.stats.total")}
-          color="#EC4899"
           shimmer
           unavailableText={unavailableText}
         />
         <PlaceholderStatCard
           icon={Activity}
           label={t("traffic.stats.totalConnections")}
-          color="#10B981"
           shimmer
           unavailableText={unavailableText}
         />
         <PlaceholderStatCard
           icon={Globe}
           label={t("traffic.stats.domains")}
-          color="#06B6D4"
           shimmer
           unavailableText={unavailableText}
         />
         <PlaceholderStatCard
           icon={Route}
           label={t("traffic.stats.rules")}
-          color="#F59E0B"
           shimmer
           unavailableText={unavailableText}
         />
@@ -328,37 +312,31 @@ export function StatsCards({
           <PlaceholderStatCard
             icon={Download}
             label={t("traffic.stats.totalDownload")}
-            color="#3B82F6"
             unavailableText={unavailableText}
           />
           <PlaceholderStatCard
             icon={Upload}
             label={t("traffic.stats.totalUpload")}
-            color="#8B5CF6"
             unavailableText={unavailableText}
           />
           <PlaceholderStatCard
             icon={Server}
             label={t("traffic.stats.total")}
-            color="#EC4899"
             unavailableText={unavailableText}
           />
           <PlaceholderStatCard
             icon={Activity}
             label={t("traffic.stats.totalConnections")}
-            color="#10B981"
             unavailableText={unavailableText}
           />
           <PlaceholderStatCard
             icon={Globe}
             label={t("traffic.stats.domains")}
-            color="#06B6D4"
             unavailableText={unavailableText}
           />
           <PlaceholderStatCard
             icon={Route}
             label={t("traffic.stats.rules")}
-            color="#F59E0B"
             unavailableText={unavailableText}
           />
         </>
@@ -377,7 +355,6 @@ export function StatsCards({
                 />
               ) : undefined
             }
-            color="#3B82F6"
           />
           <AnimatedStatCard
             value={data?.totalUpload || 0}
@@ -392,14 +369,12 @@ export function StatsCards({
                 />
               ) : undefined
             }
-            color="#8B5CF6"
           />
           <AnimatedStatCard
             value={(data?.totalDownload || 0) + (data?.totalUpload || 0)}
             formatter={formatBytes}
             label={t("traffic.stats.total")}
             icon={Server}
-            color="#EC4899"
           />
           <AnimatedStatCard
             value={data?.totalConnections || 0}
@@ -411,21 +386,18 @@ export function StatsCards({
                 : undefined
             }
             icon={Activity}
-            color="#10B981"
           />
           <AnimatedStatCard
             value={data?.totalDomains || 0}
             formatter={formatCount}
             label={t("traffic.stats.domains")}
             icon={Globe}
-            color="#06B6D4"
           />
           <AnimatedStatCard
             value={data?.totalRules || 0}
             formatter={formatCount}
             label={t("traffic.stats.rules")}
             icon={Route}
-            color="#F59E0B"
           />
         </>
       )}

@@ -57,15 +57,15 @@ function CountryChartTooltip({
           <span className="font-medium">{formatBytes(item.value)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-blue-500">↓ {labels.download}:</span>
+          <span className="text-chart-1">↓ {labels.download}:</span>
           <span>{formatBytes(item.download)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-purple-500">↑ {labels.upload}:</span>
+          <span className="text-chart-3">↑ {labels.upload}:</span>
           <span>{formatBytes(item.upload)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-emerald-500">{labels.connections}:</span>
+          <span className="text-muted-foreground">{labels.connections}:</span>
           <span>{formatNumber(item.connections)}</span>
         </div>
       </div>

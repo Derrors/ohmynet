@@ -115,3 +115,9 @@ export function useTheme(): ThemeContextValue {
   }
   return ctx;
 }
+
+/** 图表等只读消费方使用：在 ThemeProvider 内随亮/暗切换响应式更新，脱离 Provider 的孤立测试默认回退亮色。 */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useOptionalResolvedTheme(): ResolvedTheme | undefined {
+  return React.useContext(ThemeContext)?.resolvedTheme;
+}

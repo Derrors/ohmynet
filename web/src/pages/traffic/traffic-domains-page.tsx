@@ -40,12 +40,13 @@ import {
   fetchWithWsPrecedence,
 } from "@/lib/queries/ws-cache-guard";
 import {
-  COLORS,
   type DomainSortKey,
   type IPSortKey,
   type PageSize,
   type SortOrder,
 } from "@/lib/stats-utils";
+import { useOptionalResolvedTheme } from "@/components/providers/theme-provider";
+import { resolveChartPalette } from "@/lib/chart-palette";
 import { formatBytes } from "@/lib/utils";
 import type {
   DeviceDTO,
@@ -58,7 +59,6 @@ import {
 } from "@/lib/traffic-context";
 
 const DOMAINS_BAR_MARGIN = { top: 10, right: 20, left: 0, bottom: 10 };
-const DOMAINS_X_TICK = { fill: "#888888", fontSize: 11 };
 const DOMAINS_Y_TICK = { fontSize: 11, fill: "currentColor" };
 const DOMAINS_TOOLTIP_CURSOR = { fill: "rgba(128, 128, 128, 0.1)" };
 
@@ -489,6 +489,11 @@ export default function TrafficDomainsPage() {
   } = useTrafficContext();
 
   const initialTab = searchParams.get("tab") === "ips" ? "ips" : "domains";
+  const palette = resolveChartPalette(useOptionalResolvedTheme());
+  const xAxisTick = useMemo(
+    () => ({ fill: palette.axis, fontSize: 11 }),
+    [palette.axis],
+  );
   const [tab, setTab] = useState<string>(initialTab);
   const [sharedPageSize, setSharedPageSize] = useState<PageSize>(10);
   const [chartLimit, setChartLimit] = useState<10 | 20 | 50 | 100>(10);
@@ -548,9 +553,9 @@ export default function TrafficDomainsPage() {
         download: d.totalDownload,
         upload: d.totalUpload,
         total: d.totalDownload + d.totalUpload,
-        baseColor: COLORS[idx % COLORS.length],
+        baseColor: palette.series[idx % palette.series.length],
       }));
-  }, [chartLimit, topChartQuery.data?.data, summary?.topDomains]);
+  }, [chartLimit, topChartQuery.data?.data, summary?.topDomains, palette.series]);
 
   const chartConfig = CHART_CONFIG[chartLimit];
 
@@ -602,14 +607,13 @@ export default function TrafficDomainsPage() {
                 >
                   <CartesianGrid
                     strokeDasharray="3 3"
-                    stroke="#888888"
-                    opacity={0.2}
+                    stroke={palette.grid}
                     horizontal={false}
                   />
                   <XAxis
                     type="number"
                     tickFormatter={(value) => formatBytes(Number(value), 0)}
-                    tick={DOMAINS_X_TICK}
+                    tick={xAxisTick}
                     tickLine={false}
                     axisLine={false}
                   />
@@ -645,13 +649,13 @@ export default function TrafficDomainsPage() {
                               </span>
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-blue-500">
+                              <span className="text-chart-1">
                                 {t("traffic.domains.download")}:
                               </span>
                               <span>{formatBytes(item.download)}</span>
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-purple-500">
+                              <span className="text-chart-3">
                                 {t("traffic.domains.upload")}:
                               </span>
                               <span>{formatBytes(item.upload)}</span>
