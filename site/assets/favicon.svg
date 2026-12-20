@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ohmynet">
+  <rect x="0" y="0" width="128" height="128" rx="29" fill="#181720"/>
+  <g transform="translate(16 16)">
+    <path d="M0 72V32A32 32 0 0 1 64 32V58.343L37.657 32A8 8 0 0 0 24 37.657V96L13 85V93L0 80ZM35.42 19.65a6.58 6.58 0 1 0 13.16 0a6.58 6.58 0 1 0 -13.16 0Z" fill="#ff4b1f" fill-rule="evenodd"/>
+    <g transform="rotate(180 48 48)">
+      <path d="M0 72V32A32 32 0 0 1 64 32V58.343L37.657 32A8 8 0 0 0 24 37.657V96L13 85V93L0 80ZM35.42 19.65a6.58 6.58 0 1 0 13.16 0a6.58 6.58 0 1 0 -13.16 0Z" fill="#fff8e9" fill-rule="evenodd"/>
+    </g>
+  </g>
+</svg>
