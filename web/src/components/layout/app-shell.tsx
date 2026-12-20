@@ -55,7 +55,7 @@ export function AppShell() {
           userEmail={user?.email}
           onLogout={() => void handleLogout()}
         />
-        <div className="p-4 lg:p-6 pb-24 lg:pb-6 max-w-7xl mx-auto">
+        <div className="p-4 lg:p-6 pb-[calc(5.25rem+env(safe-area-inset-bottom))] lg:pb-6 max-w-7xl mx-auto">
           <ErrorBoundary variant="route" resetKey={location.pathname}>
             <Outlet />
           </ErrorBoundary>

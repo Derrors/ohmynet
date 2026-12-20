@@ -24,8 +24,8 @@ export function SettingsLayout() {
         description={t("settings.description")}
       />
 
-      {/* 移动端：保留横向滚动 pill 条 */}
-      <div className="overflow-x-auto pb-1 lg:hidden">
+      {/* 移动端与窄桌面端（<1280px）：横向滚动 pill 条，避免 1024px 与全局侧栏双栏拥挤 */}
+      <div className="overflow-x-auto pb-1 xl:hidden">
         <div className="inline-flex items-center gap-1 rounded-xl bg-muted/80 p-1 border border-border/50">
           {visibleTabs.map((tab) => {
             const Icon = tab.icon;
@@ -50,11 +50,11 @@ export function SettingsLayout() {
         </div>
       </div>
 
-      {/* 桌面端：左侧 208px 分组纵向导航 + 右侧内容区 */}
-      <div className="lg:grid lg:grid-cols-[208px_minmax(0,1fr)] lg:gap-6 lg:items-start">
+      {/* 宽桌面端（≥1280px）：左侧 208px 分组纵向导航 + 右侧内容区 */}
+      <div className="xl:grid xl:grid-cols-[208px_minmax(0,1fr)] xl:gap-6 xl:items-start">
         <nav
           aria-label={t("settings.title")}
-          className="hidden lg:block sticky top-[76px] space-y-4"
+          className="hidden xl:block sticky top-[76px] space-y-4"
         >
           {visibleGroups.map((group) => (
             <div key={group.id} className="space-y-1">

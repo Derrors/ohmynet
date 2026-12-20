@@ -70,14 +70,27 @@ describe("SettingsLayout grouped desktop nav and RBAC", () => {
     expect(activeDesktopLink).toHaveAttribute("aria-current", "page");
     expect(activeDesktopLink).toHaveClass("bg-brand-soft", "text-brand-700");
 
-    // 移动端横向 pill 条仍存在于 DOM（仅 lg:hidden 控制桌面隐藏）
-    const mobileBar = container.querySelector(".lg\\:hidden");
+    // 移动端与 1024px 窄桌面端使用横向 pill 条（xl:hidden，≥1280px 隐藏）
+    const mobileBar = container.querySelector(".xl\\:hidden");
     expect(mobileBar).not.toBeNull();
+    expect(container.querySelector(".lg\\:hidden")).toBeNull();
     expect(
       within(mobileBar as HTMLElement).getByRole("link", {
         name: "mihomo 实例",
       }),
     ).toHaveAttribute("aria-current", "page");
+
+    // 纵向分组导航仅在 xl（≥1280px）显示，且外层网格不隐藏 <Outlet />
+    expect(desktopNav).toHaveClass("hidden", "xl:block", "sticky");
+    expect(desktopNav).not.toHaveClass("lg:block");
+    const gridWrapper = desktopNav.parentElement;
+    expect(gridWrapper).toHaveClass(
+      "xl:grid",
+      "xl:grid-cols-[208px_minmax(0,1fr)]",
+      "xl:gap-6",
+      "xl:items-start",
+    );
+    expect(gridWrapper).not.toHaveClass("hidden", "lg:grid");
     expect(screen.getByTestId("mihomo-outlet")).toBeInTheDocument();
   });
 
