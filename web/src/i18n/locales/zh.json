@@ -138,6 +138,13 @@
     "title": "概览",
     "description": "家庭网络运行态势与核心控制面摘要",
     "viewerBadge": "只读视图",
+    "metrics": {
+      "controlPlane": "控制面",
+      "devices": "设备",
+      "reachability": "可达性",
+      "traffic24h": "24h 流量",
+      "connections": "连接数"
+    },
     "controlPlaneStatus": "系统健康与版本",
     "healthy": "运行正常",
     "unavailable": "连接异常",

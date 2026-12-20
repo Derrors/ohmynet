@@ -443,4 +443,51 @@ describe("OverviewPage", () => {
     });
     expect(screen.queryByText("系统 DNS 正常")).not.toBeInTheDocument();
   });
+
+  it("renders the 5-cell workbench MetricStrip and removes the duplicate quick-nav pillar card", async () => {
+    mockRole("admin");
+    vi.spyOn(systemApi, "health").mockResolvedValue({
+      code: 200,
+      message: "API is healthy.",
+      data: {
+        version: "v1.0.0",
+        commit: "deadbeef1234",
+        build_time: "2026-12-12T10:00:00Z",
+      },
+    });
+    vi.spyOn(systemApi, "getUpdateStatus").mockResolvedValue({
+      current_version: "v1.0.0",
+      commit: "deadbeef1234",
+      build_time: "2026-12-12T10:00:00Z",
+      deployment: "systemd",
+      update_policy: "manual",
+      update_available: false,
+    });
+    vi.spyOn(exposureApi, "listExposures").mockResolvedValue({ items: [] });
+    vi.spyOn(tunnelApi, "listServers").mockResolvedValue({ items: [] });
+    vi.spyOn(acmeApi, "listCertificates").mockResolvedValue({
+      export_enabled: false,
+      items: [],
+    });
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+      unmatched_traffic_ips: [],
+    });
+    vi.spyOn(trafficApi, "listMihomoInstances").mockResolvedValue({
+      items: [],
+    });
+    vi.spyOn(netdiagApi, "latest").mockResolvedValue({ report: null });
+
+    const { container } = renderOverview();
+
+    await waitFor(() => {
+      const strip = container.querySelector('[data-slot="metric-strip"]');
+      expect(strip).not.toBeNull();
+      expect(strip?.children).toHaveLength(5);
+      expect(screen.getByText("v1.0.0")).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText("核心功能入口")).not.toBeInTheDocument();
+  });
 });
