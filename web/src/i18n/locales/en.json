@@ -373,7 +373,11 @@
       "controllerUrlNoQueryOrFragment": "Controller URL must not contain query string (?) or fragment (#)",
       "controllerUrlNeedsResaveBadge": "Controller URL needs re-save",
       "controllerUrlNeedsResaveBanner": "The saved controller URL contains a query string or fragment and all requests are blocked. Please edit and re-save a valid address.",
-      "resaveNow": "Re-save now"
+      "resaveNow": "Re-save now",
+      "groupConnection": "Connection",
+      "groupFiles": "Config files",
+      "groupManaged": "Managed writes",
+      "groupRuntime": "Runtime & collection"
     },
     "acme": {
       "title": "ACME Accounts",

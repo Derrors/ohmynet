@@ -649,9 +649,9 @@ function MihomoSettingsPage() {
 
       {/* Create / Edit Instance Dialog */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <DialogHeader>
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+          <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+            <DialogHeader className="shrink-0 border-b px-6 pb-4 pt-6 pr-12">
               <DialogTitle>
                 {editing
                   ? t("settings.mihomo.edit")
@@ -662,197 +662,223 @@ function MihomoSettingsPage() {
               </DialogDescription>
             </DialogHeader>
 
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="mihomo-name">{t("settings.mihomo.name")}</Label>
-                <Input
-                  id="mihomo-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={t("settings.mihomo.namePlaceholder")}
-                  required
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="mihomo-url">
-                  {t("settings.mihomo.controllerUrl")}
-                </Label>
-                <Input
-                  id="mihomo-url"
-                  value={controllerUrl}
-                  onChange={(e) => setControllerUrl(e.target.value)}
-                  placeholder={t("settings.mihomo.controllerUrlPlaceholder")}
-                  className="font-mono text-sm"
-                  required
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  {t("settings.mihomo.controllerUrlHint")}
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label>{t("settings.mihomo.secret")}</Label>
-                <Select value={secretChoice} onValueChange={setSecretChoice}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {editing && (
-                      <SelectItem value={SECRET_KEEP}>
-                        {t("settings.mihomo.secretKeep")}
-                      </SelectItem>
-                    )}
-                    <SelectItem value={SECRET_CLEAR}>
-                      {editing
-                        ? t("settings.mihomo.secretClear")
-                        : t("settings.mihomo.secretNone")}
-                    </SelectItem>
-                    {mihomoSecrets.map((s) => (
-                      <SelectItem key={s.id} value={s.id}>
-                        {s.name} ({s.kind})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("settings.mihomo.secretHint")}
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="mihomo-config-path">
-                  {t("settings.mihomo.configPath")}
-                </Label>
-                <Input
-                  id="mihomo-config-path"
-                  value={configPath}
-                  onChange={(e) => setConfigPath(e.target.value)}
-                  placeholder={t("settings.mihomo.configPathPlaceholder")}
-                  className="font-mono text-sm"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="mihomo-reload-path">
-                  {t("settings.mihomo.reloadPath")}
-                </Label>
-                <Input
-                  id="mihomo-reload-path"
-                  value={reloadPath}
-                  onChange={(e) => setReloadPath(e.target.value)}
-                  placeholder={t("settings.mihomo.reloadPathPlaceholder")}
-                  className="font-mono text-sm"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  {t("settings.mihomo.reloadPathHint")}
-                </p>
-              </div>
-
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <Label
-                    htmlFor="mihomo-manage-config"
-                    className="cursor-pointer font-medium"
-                  >
-                    {t("settings.mihomo.manageConfig")}
-                  </Label>
-                  <Switch
-                    id="mihomo-manage-config"
-                    checked={manageConfig}
-                    onCheckedChange={(checked) => {
-                      setManageConfig(checked);
-                      if (!checked) setAutoApplyOwned(false);
-                    }}
-                  />
-                </div>
-                <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
-                  {t("settings.mihomo.manageConfigRisk")}
-                </p>
-              </div>
-
-              <div className="rounded-lg border border-border/60 px-3 py-2.5 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <Label
-                    htmlFor="mihomo-auto-apply-owned"
-                    className="cursor-pointer font-medium"
-                  >
-                    {t("settings.mihomo.autoApplyOwned")}
-                  </Label>
-                  <Switch
-                    id="mihomo-auto-apply-owned"
-                    checked={manageConfig && autoApplyOwned}
-                    disabled={!manageConfig}
-                    onCheckedChange={setAutoApplyOwned}
-                  />
-                </div>
-                <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  {t("settings.mihomo.autoApplyOwnedHint")}
-                </p>
-              </div>
-
-              <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
-                <Label htmlFor="mihomo-enabled" className="cursor-pointer">
-                  {t("settings.mihomo.enabled")}
-                </Label>
-                <Switch
-                  id="mihomo-enabled"
-                  checked={enabled}
-                  onCheckedChange={setEnabled}
-                />
-              </div>
-
-              <div className="flex items-center justify-between rounded-lg border border-border/60 px-3 py-2.5">
-                <Label
-                  htmlFor="mihomo-collect-traffic"
-                  className="cursor-pointer"
-                >
-                  {t("settings.mihomo.collectTraffic")}
-                </Label>
-                <Switch
-                  id="mihomo-collect-traffic"
-                  checked={collectTraffic}
-                  onCheckedChange={setCollectTraffic}
-                />
-              </div>
-
-              <div className="space-y-1.5 rounded-lg border border-border/60 px-3 py-2.5">
-                <Label htmlFor="mihomo-sample-interval">
-                  {t("settings.mihomo.sampleInterval")}
-                </Label>
-                <Select
-                  value={String(sampleIntervalMs)}
-                  onValueChange={(v) =>
-                    setSampleIntervalMs(v === "500" ? 500 : 1000)
-                  }
-                >
-                  <SelectTrigger id="mihomo-sample-interval">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="1000">
-                      {t("settings.mihomo.sampleInterval1000")}
-                    </SelectItem>
-                    <SelectItem value="500">
-                      {t("settings.mihomo.sampleInterval500")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-muted-foreground leading-relaxed">
-                  <li>{t("settings.mihomo.sampleIntervalHintReduceMiss")}</li>
-                  <li>{t("settings.mihomo.sampleIntervalHintInternalConn")}</li>
-                  <li>{t("settings.mihomo.sampleIntervalHintCompare")}</li>
-                </ul>
-              </div>
-
+            <div className="mihomo-form-scroll min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-6 py-5">
               {formError && (
-                <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive">
                   {formError}
                 </div>
               )}
+
+              <section className="space-y-3">
+                <h4 className="border-b border-border/70 pb-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                  {t("settings.mihomo.groupConnection")}
+                </h4>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mihomo-name">{t("settings.mihomo.name")}</Label>
+                    <Input
+                      id="mihomo-name"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder={t("settings.mihomo.namePlaceholder")}
+                      required
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label>{t("settings.mihomo.secret")}</Label>
+                    <Select value={secretChoice} onValueChange={setSecretChoice}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {editing && (
+                          <SelectItem value={SECRET_KEEP}>
+                            {t("settings.mihomo.secretKeep")}
+                          </SelectItem>
+                        )}
+                        <SelectItem value={SECRET_CLEAR}>
+                          {editing
+                            ? t("settings.mihomo.secretClear")
+                            : t("settings.mihomo.secretNone")}
+                        </SelectItem>
+                        {mihomoSecrets.map((s) => (
+                          <SelectItem key={s.id} value={s.id}>
+                            {s.name} ({s.kind})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[11px] text-muted-foreground">
+                      {t("settings.mihomo.secretHint")}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="mihomo-url">
+                    {t("settings.mihomo.controllerUrl")}
+                  </Label>
+                  <Input
+                    id="mihomo-url"
+                    value={controllerUrl}
+                    onChange={(e) => setControllerUrl(e.target.value)}
+                    placeholder={t("settings.mihomo.controllerUrlPlaceholder")}
+                    className="font-mono text-sm"
+                    required
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    {t("settings.mihomo.controllerUrlHint")}
+                  </p>
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <h4 className="border-b border-border/70 pb-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                  {t("settings.mihomo.groupFiles")}
+                </h4>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mihomo-config-path">
+                      {t("settings.mihomo.configPath")}
+                    </Label>
+                    <Input
+                      id="mihomo-config-path"
+                      value={configPath}
+                      onChange={(e) => setConfigPath(e.target.value)}
+                      placeholder={t("settings.mihomo.configPathPlaceholder")}
+                      className="font-mono text-sm"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mihomo-reload-path">
+                      {t("settings.mihomo.reloadPath")}
+                    </Label>
+                    <Input
+                      id="mihomo-reload-path"
+                      value={reloadPath}
+                      onChange={(e) => setReloadPath(e.target.value)}
+                      placeholder={t("settings.mihomo.reloadPathPlaceholder")}
+                      className="font-mono text-sm"
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      {t("settings.mihomo.reloadPathHint")}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <h4 className="border-b border-border/70 pb-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                  {t("settings.mihomo.groupManaged")}
+                </h4>
+                <div className="space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label
+                      htmlFor="mihomo-manage-config"
+                      className="cursor-pointer font-medium"
+                    >
+                      {t("settings.mihomo.manageConfig")}
+                    </Label>
+                    <Switch
+                      id="mihomo-manage-config"
+                      checked={manageConfig}
+                      onCheckedChange={(checked) => {
+                        setManageConfig(checked);
+                        if (!checked) setAutoApplyOwned(false);
+                      }}
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
+                    {t("settings.mihomo.manageConfigRisk")}
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 rounded-lg border border-border/60 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label
+                      htmlFor="mihomo-auto-apply-owned"
+                      className="cursor-pointer font-medium"
+                    >
+                      {t("settings.mihomo.autoApplyOwned")}
+                    </Label>
+                    <Switch
+                      id="mihomo-auto-apply-owned"
+                      checked={manageConfig && autoApplyOwned}
+                      disabled={!manageConfig}
+                      onCheckedChange={setAutoApplyOwned}
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {t("settings.mihomo.autoApplyOwnedHint")}
+                  </p>
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <h4 className="border-b border-border/70 pb-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                  {t("settings.mihomo.groupRuntime")}
+                </h4>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2.5">
+                    <Label htmlFor="mihomo-enabled" className="cursor-pointer">
+                      {t("settings.mihomo.enabled")}
+                    </Label>
+                    <Switch
+                      id="mihomo-enabled"
+                      checked={enabled}
+                      onCheckedChange={setEnabled}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2.5">
+                    <Label
+                      htmlFor="mihomo-collect-traffic"
+                      className="cursor-pointer"
+                    >
+                      {t("settings.mihomo.collectTraffic")}
+                    </Label>
+                    <Switch
+                      id="mihomo-collect-traffic"
+                      checked={collectTraffic}
+                      onCheckedChange={setCollectTraffic}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 rounded-lg border border-border/60 px-3 py-2.5">
+                  <Label htmlFor="mihomo-sample-interval">
+                    {t("settings.mihomo.sampleInterval")}
+                  </Label>
+                  <Select
+                    value={String(sampleIntervalMs)}
+                    onValueChange={(v) =>
+                      setSampleIntervalMs(v === "500" ? 500 : 1000)
+                    }
+                  >
+                    <SelectTrigger id="mihomo-sample-interval">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="1000">
+                        {t("settings.mihomo.sampleInterval1000")}
+                      </SelectItem>
+                      <SelectItem value="500">
+                        {t("settings.mihomo.sampleInterval500")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                    <li>{t("settings.mihomo.sampleIntervalHintReduceMiss")}</li>
+                    <li>{t("settings.mihomo.sampleIntervalHintInternalConn")}</li>
+                    <li>{t("settings.mihomo.sampleIntervalHintCompare")}</li>
+                  </ul>
+                </div>
+              </section>
             </div>
 
-            <DialogFooter>
+            <DialogFooter className="shrink-0 border-t bg-background px-6 py-4">
               <Button
                 type="button"
                 variant="outline"
