@@ -37,6 +37,7 @@ func buildTestZip(t *testing.T, entries map[string]string) []byte {
 
 // TestImportPreviewNeverEchoesSecretsAndStripsPoduxSuffix 覆盖导入预览脱敏、podux 后缀剥离与凭据提取。
 func TestImportPreviewNeverEchoesSecretsAndStripsPoduxSuffix(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -224,6 +225,7 @@ bindPort = 6101
 
 // TestImportUnsupportedFeaturesAutoDisabled 验证不支持项在导入时自动禁用。
 func TestImportUnsupportedFeaturesAutoDisabled(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -335,6 +337,7 @@ bindPort = -1
 
 // TestImportZipSecurityAndExportImportRoundTrip 验证 zip 安全边界与全量导出/导入往返一致。
 func TestImportZipSecurityAndExportImportRoundTrip(t *testing.T) {
+	t.Parallel()
 	env := setupTunnelTestEnv(t)
 	ctx := context.Background()
 
@@ -500,6 +503,7 @@ func TestImportZipSecurityAndExportImportRoundTrip(t *testing.T) {
 //     requestHeaders.set.Authorization、plugin.requestHeaders.set.X-Api-Token），不通过的对象不导入且在预览标明原因，绝不回显哨兵；
 //   - zip 中 certFile / trustedCaFile / plugin.crtPath 指向私钥文件时被拒绝入库，且 DTO 与脱敏导出纵深脱敏私钥 PEM。
 func TestImportPlaintextSecretGuardAndZipPrivateKeyRejection(t *testing.T) {
+	t.Parallel()
 	const sentinel = "IMPORT-GUARD-SENTINEL-999"
 
 	t.Run("server metadatas.token rejected in preview and confirm without sentinel leak", func(t *testing.T) {
@@ -719,6 +723,7 @@ crtPath = "certs/key.pem"
 //   - 开启 TLS 但无 CA 时导入设为禁用且 tls_insecure_skip_verify=false，预览注明原因；
 //   - skip 模式仅名称+地址+端口全相同时才复用，名称冲突但地址不同时报错拒绝。
 func TestImportZipSymlinkCaseSuffixTLSAndSkipConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("zip symlink entry rejected", func(t *testing.T) {

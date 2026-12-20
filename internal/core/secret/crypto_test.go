@@ -15,6 +15,7 @@ import (
 )
 
 func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
+	t.Parallel()
 	mk := &secret.MasterKey{Bytes: bytes.Repeat([]byte{0x42}, 32), Version: 1}
 
 	// 以下三组样本由旧版 SealRecord(mk, "<domain>:<id>", plaintext) 生成，
@@ -107,6 +108,7 @@ func TestSealAndOpenRecordDomainIsolationAndLegacyCompatibility(t *testing.T) {
 }
 
 func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	var files []*ast.File
 
@@ -134,6 +136,7 @@ func TestNoExportedWritableRecordDomainVariables(t *testing.T) {
 }
 
 func TestRecordDomainExportGuardCatchesBypassPatterns(t *testing.T) {
+	t.Parallel()
 	const srcA = `package secret
 
 var ExportedDomain = SnapshotDomain()

@@ -38,6 +38,7 @@ import (
 )
 
 func TestBasicAuthRateLimiterBoundedCapacityAndEviction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	clock := func() time.Time {
@@ -89,6 +90,7 @@ func TestBasicAuthRateLimiterBoundedCapacityAndEviction(t *testing.T) {
 }
 
 func TestBasicAuthRateLimiterAcquireConcurrencyNoTOCTOU(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	rl := NewBasicAuthRateLimiter(func() time.Time { return now })
 
@@ -151,6 +153,7 @@ func (r *recordingRW) Write(p []byte) (int, error) {
 }
 
 func TestAccessLogResponseWriterInterim1xx(t *testing.T) {
+	t.Parallel()
 	t.Run("unit 103 Early Hints then 201 Created", func(t *testing.T) {
 		rec := &recordingRW{}
 		rw := newAccessLogResponseWriter(rec, nil)
@@ -421,6 +424,7 @@ func generateSelfSignedCertPEM(t *testing.T, dnsNames []string) (string, string)
 }
 
 func TestServiceCertificateProviderInjection(t *testing.T) {
+	t.Parallel()
 	app, secSvc := newInternalTestApp(t)
 	certPEM1, keyPEM1 := generateSelfSignedCertPEM(t, []string{"provider1.example.com"})
 	certPEM2, keyPEM2 := generateSelfSignedCertPEM(t, []string{"provider2.example.com"})
@@ -517,6 +521,7 @@ func (p *flakyCertProvider) ListIngressCertificates(_ context.Context) ([]Certif
 // 2. 启动带指数退避的后台重试并在证书提供者恢复后自动加载证书；
 // 3. 成功加载后清除 cert_load_error 并退出重试协程。
 func TestIngressStartupCertLoadFailureRetriesAndReportsStatus(t *testing.T) {
+	t.Parallel()
 	app, secSvc := newInternalTestApp(t)
 	certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"retry.example.com"})
 	provider := &flakyCertProvider{
@@ -626,6 +631,7 @@ func (p *hookCertProvider) ListIngressCertificates(ctx context.Context) ([]Certi
 }
 
 func TestIngressCertReloadConcurrencyAndStopSafety(t *testing.T) {
+	t.Parallel()
 	t.Run("external_reload_during_inflight_retry_keeps_cert_load_error_clear", func(t *testing.T) {
 		app, secSvc := newInternalTestApp(t)
 		certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"recover.example.com"})
@@ -957,6 +963,7 @@ func TestIngressCertReloadConcurrencyAndStopSafety(t *testing.T) {
 //  1. 外部调用 ReloadCertificates 时若调用方传入已取消或已超时的 callerCtx，不得将健康的 CertLoadError 污染为 context canceled/deadline exceeded，也不得覆写已有的真实加载故障；
 //  2. Stop() 完成后外部调用 ReloadCertificates 必须直接短路且不得改写 CertLoadError。
 func TestReloadCertificatesIsolatesCanceledCallerCtxAndStoppedState(t *testing.T) {
+	t.Parallel()
 	t.Run("canceled_or_timed_out_caller_ctx_preserves_healthy_and_existing_error", func(t *testing.T) {
 		app, secSvc := newInternalTestApp(t)
 		certPEM, keyPEM := generateSelfSignedCertPEM(t, []string{"caller-ctx.example.com"})

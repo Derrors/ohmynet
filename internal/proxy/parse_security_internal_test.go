@@ -9,6 +9,7 @@ import (
 
 // API 返回脱敏节点后由 UI 原样回传更新，嵌套字段中的脱敏占位值必须被还原，不得把字面量写回节点定义。
 func TestMergeRedactedNestedNodeFieldsRoundTrip(t *testing.T) {
+	t.Parallel()
 	orig := ProxyNode{
 		"name": "n", "type": "ss", "server": "203.0.113.1", "port": 443, "cipher": "aes-128-gcm", "password": "top",
 		"plugin": "shadow-tls", "plugin-opts": map[string]any{"host": "a.example.com", "password": "nested", "version": 3},
@@ -47,6 +48,7 @@ func FuzzParseSubscriptionURI(f *testing.F) {
 
 // 订阅节点禁用字段的大小写与下划线变体（顶层与嵌套位置）必须全部剥离或拒绝。
 func TestForbiddenKeyVariantsStrippedAndRejected(t *testing.T) {
+	t.Parallel()
 	for _, k := range []string{"Interface-Name", "interface_name", "ROUTING-MARK", "dialer_proxy", "Dialer-Proxy"} {
 		n := ProxyNode{
 			"name": "n1", "type": "ss", "server": "203.0.113.1", "port": 1, "cipher": "aes-128-gcm", "password": "x",
@@ -93,6 +95,7 @@ func TestForbiddenKeyVariantsStrippedAndRejected(t *testing.T) {
 
 // SSRF 地址过滤表格（去 zone、0.0.0.0/8、allow_private 边界）与带密钥 HMAC 脱敏标签隔离测试。
 func TestSubscriptionTargetIPSSRFAndHMACKeyIsolation(t *testing.T) {
+	t.Parallel()
 	deny := []string{
 		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "169.254.1.1", "100.64.0.1",
 		"198.18.0.1", "198.19.255.1", "0.0.0.0", "0.0.0.1", "0.1.2.3", "224.0.0.1", "255.255.255.255",
@@ -134,6 +137,7 @@ func TestSubscriptionTargetIPSSRFAndHMACKeyIsolation(t *testing.T) {
 
 // 无效订阅 URI 生成的 parse_warnings 不得携带 userinfo 或 query 凭据。
 func TestParseWarningRedactsSensitiveValues(t *testing.T) {
+	t.Parallel()
 	lines := []string{
 		"trojan://PW1SENTINEL@[203.0.113.1:443#t",
 		"vless://PW2SENTINEL@203.0.113.1:443%zz?pbk=x#v",

@@ -25,6 +25,7 @@ func (c *captureAuditRecorder) Record(_ context.Context, ev audit.Event) error {
 }
 
 func TestMarkSyncFailureRedactsCredentialsInLastErrorAndAudit(t *testing.T) {
+	t.Parallel()
 	app := pbtest.NewApp(t)
 	aud := &captureAuditRecorder{}
 	svc := &Service{

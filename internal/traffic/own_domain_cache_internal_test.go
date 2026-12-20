@@ -35,6 +35,7 @@ func (z *blockingOwnDomainSource) EnabledHostnames(context.Context) (map[string]
 }
 
 func TestOwnDomainCacheNotStaleAfterConcurrentInvalidate(t *testing.T) {
+	t.Parallel()
 	s := &Service{logger: slog.Default()}
 	src := &blockingOwnDomainSource{set: map[string]struct{}{}, block: true, entered: make(chan struct{}), release: make(chan struct{})}
 	s.SetOwnDomainSource(src)
@@ -59,6 +60,7 @@ func TestOwnDomainCacheNotStaleAfterConcurrentInvalidate(t *testing.T) {
 }
 
 func TestOwnDomainCacheFallbackTTL(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	s := &Service{
 		logger: slog.Default(),

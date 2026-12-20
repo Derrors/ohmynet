@@ -9,6 +9,7 @@ import (
 )
 
 func TestDeviceSubCacheLRUByteCapSingleflightAndInvalidation(t *testing.T) {
+	t.Parallel()
 	// 1. 单飞并发合并（singleflight）：10 个并发请求共享 1 次编译，随后命中缓存。
 	cache := newDeviceSubCache(4, 1024)
 	var loads atomic.Int64

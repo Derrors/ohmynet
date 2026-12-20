@@ -104,6 +104,7 @@ func setupIngressWithCapturedLogs(t *testing.T, adminAddr string) (*ingressTestE
 }
 
 func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. 正常上游（仅记录经由 ingress 反代转发的请求，忽略本机端口探测器的直连请求，验证反代转发不破坏原路径）
@@ -278,6 +279,7 @@ func TestIngressRedactsSubTokenInAccessAndErrorLogs(t *testing.T) {
 }
 
 func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var (
@@ -428,6 +430,7 @@ func TestAllowAdminUIRouteInjectsIngressTokenOnlyForVerifiedAdminListener(t *tes
 //     而包含非本机外部地址的混合解析（DNS 重绑定）仍被拒绝；
 //  3. 30 秒 TTL 缓存使同 host:port 连续请求复用预判结果，不重复触发解析。
 func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var adminMu sync.Mutex
@@ -621,6 +624,7 @@ func TestSingleLabelAdminHostnameTokenInjectionProtectionDualStackAndCache(t *te
 }
 
 func TestAdminTargetNegativeCacheUsesShortTTL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var (

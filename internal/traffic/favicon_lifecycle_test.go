@@ -27,6 +27,7 @@ var testPNGBytes = []byte{
 }
 
 func TestFaviconFirstCallerCancelDoesNotBreakWaiterOrTriggerCooldown(t *testing.T) {
+	t.Parallel()
 	reqStarted := make(chan struct{}, 2)
 	releaseUpstream := make(chan struct{})
 	var hits atomic.Int32
@@ -161,6 +162,7 @@ func TestFaviconFirstCallerCancelDoesNotBreakWaiterOrTriggerCooldown(t *testing.
 }
 
 func TestFaviconProxyStopCancelsInflightAndLeavesNoGoroutines(t *testing.T) {
+	t.Parallel()
 	reqStarted := make(chan struct{}, 1)
 	upstreamExited := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +250,7 @@ func TestFaviconProxyStopCancelsInflightAndLeavesNoGoroutines(t *testing.T) {
 }
 
 func TestFaviconStopBlocksUntilInflightFetchGoroutineExits(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(testPNGBytes)

@@ -20,6 +20,7 @@ import (
 )
 
 func TestWriteExposureErrorHides500InternalDetails(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	svc := &Service{
 		logger: slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
@@ -59,6 +60,7 @@ func (f failingExposureOrphanApplier) RevertChange(context.Context, reconcile.Ch
 }
 
 func TestExposure5xxExtraDiagnosticFieldsRedacted(t *testing.T) {
+	t.Parallel()
 	const (
 		credPass  = "EXPOSURE_CRED_PASS_8801"
 		credToken = "EXPOSURE_CRED_TOK_8802"

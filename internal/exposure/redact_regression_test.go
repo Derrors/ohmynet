@@ -26,6 +26,7 @@ func (m *failingCompensateModule) ApplyChange(context.Context, reconcile.Change)
 }
 
 func TestStartupRecoveryCompensationFailureRedactsCredentials(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 

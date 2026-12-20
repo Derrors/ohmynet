@@ -139,6 +139,7 @@ rules:
 }
 
 func TestDeviceSubTemplateValidationForbiddenKeysAndAnchors(t *testing.T) {
+	t.Parallel()
 	// 空模板允许（使用默认内置模板）
 	if _, err := proxy.ValidateDeviceSubTemplate(""); err != nil {
 		t.Fatalf("empty template should be valid, got %v", err)
@@ -209,6 +210,7 @@ dns:
 }
 
 func TestCompileDeviceSubscriptionPruningPoliciesAndDeterminism(t *testing.T) {
+	t.Parallel()
 	art, ctrlSecret := buildRichTestArtifact(t)
 
 	// 1. 默认编译（include_upstream_urls=false）
@@ -428,6 +430,7 @@ rules:
 }
 
 func TestAggregateSubscriptionUserInfo(t *testing.T) {
+	t.Parallel()
 	// 无有效数据时返回 false
 	if hdr, ok := proxy.AggregateSubscriptionUserInfo(nil); ok || hdr != "" {
 		t.Fatalf("expected empty userinfo -> false, got %q %v", hdr, ok)

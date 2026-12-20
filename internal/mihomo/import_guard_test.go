@@ -24,6 +24,7 @@ type goListPkgForImportGuard struct {
 // TestMihomoNeverImportsProxyGuard 使用 go list 校验 internal/mihomo/... 下的全部生产包
 // 既不直接导入也不传递依赖 internal/proxy 及其任何子包，确保依赖方向始终单向（proxy -> mihomo）。
 func TestMihomoNeverImportsProxyGuard(t *testing.T) {
+	t.Parallel()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("failed to locate import_guard_test.go")
@@ -61,6 +62,7 @@ func TestMihomoNeverImportsProxyGuard(t *testing.T) {
 }
 
 func TestMihomoNeverImportsProxyGuardNegativeCases(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		pkgs     []goListPkgForImportGuard

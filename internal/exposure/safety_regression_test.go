@@ -133,6 +133,7 @@ func createFRPExposureFixture(t *testing.T, svc *exposure.Service, env *exposure
 
 // job 执行到 ddns 步骤前远端新出现的未纳管同名记录，不得被 OpCreate 静默覆盖，必须报漂移并保留原值。
 func TestOpCreateRejectsUnmanagedRemoteDrift(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	hook := &hookModule{}
@@ -175,6 +176,7 @@ func TestOpCreateRejectsUnmanagedRemoteDrift(t *testing.T) {
 
 // ddns OpCreate 失败时，回滚不得删除远端未纳管同名记录。
 func TestFailedOpCreateRollbackPreservesUnmanagedRemote(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	hook := &hookModule{}
@@ -216,6 +218,7 @@ func TestFailedOpCreateRollbackPreservesUnmanagedRemote(t *testing.T) {
 
 // mihomo OwnerSync 失败时必须将 status_detail.mihomo 与 Exposure 标为 degraded，并可通过 RetryMihomoSync 单独重试恢复。
 func TestMihomoOwnerSyncFailureMarksDegradedAndRecoversOnRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	fm := &failingMihomo{stubMihomoManaged: newStubMihomoManaged()}
@@ -269,6 +272,7 @@ func TestMihomoOwnerSyncFailureMarksDegradedAndRecoversOnRetry(t *testing.T) {
 
 // 已确认 open 的 direct 端口中若存在等于 frps vhostHTTPSPort 的端口，auto 策略优先选用该端口并得到 hybrid。
 func TestAutoStrategyMatchesSecondOpenPortEqualToVhost(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	if _, err := env.ingressSvc.UpdateSettings(ctx, "admin", "127.0.0.1", ingress.Settings{
@@ -306,6 +310,7 @@ func TestAutoStrategyMatchesSecondOpenPortEqualToVhost(t *testing.T) {
 // UpdateExposure 改 hostname 后（尚未 Apply），EnabledHostnames 必须继续返回已生效旧域名，不暴露未生效新域名；
 // Apply 成功后切换为新域名并触发缓存失效。
 func TestEnabledHostnamesExcludesUnappliedHostnameChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns", []string{"example.com"})
@@ -367,6 +372,7 @@ func TestEnabledHostnamesExcludesUnappliedHostnameChange(t *testing.T) {
 
 // DeleteDraftExposure 检查受管资源时 ListOwned 报错不得被吞掉，必须返回错误且保留 Exposure 记录。
 func TestDeleteDraftDoesNotSwallowListOwnedError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	failDDNS := &failingListOwnedDDNS{
@@ -387,6 +393,7 @@ func TestDeleteDraftDoesNotSwallowListOwnedError(t *testing.T) {
 
 // PlanActionDelete 受管资源清理成功后若删除 exposures 行失败，不得把记录卡在 applying，必须标为 error 且 job 标为 failed。
 func TestDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns-m7del", []string{"example.com"})
@@ -441,6 +448,7 @@ func TestDeletePlanDBDeleteFailureMarksExposureError(t *testing.T) {
 
 // fingerprint 必须覆盖 agent 派生的公网 IP / vhost 端口以及被复用的外部证书；预览后若变化，Apply 必须返回 409 fingerprint mismatch。
 func TestPlanFingerprintCoversAgentConfigAndReusedCert(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 	provID := env.seedFakeDNSProvider(t, "fake-dns-s1", []string{"example.com"})

@@ -15,6 +15,7 @@ import (
 )
 
 func TestExtractCanonicalSubToken(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		path       string
@@ -52,6 +53,7 @@ func TestExtractCanonicalSubToken(t *testing.T) {
 }
 
 func TestWrapSubHTTPHandlerPassThroughNilSvcAndPanicRedaction(t *testing.T) {
+	t.Parallel()
 	// 1. 非 /sub 请求透传到 next。
 	nextCalled := false
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,6 +101,7 @@ func TestWrapSubHTTPHandlerPassThroughNilSvcAndPanicRedaction(t *testing.T) {
 }
 
 func TestSubLogsScrubMiddleware(t *testing.T) {
+	t.Parallel()
 	mw := SubLogsScrubMiddleware()
 	if mw == nil || mw.Id != "ohmynetSubLogsScrub" {
 		t.Fatalf("unexpected middleware metadata: %+v", mw)

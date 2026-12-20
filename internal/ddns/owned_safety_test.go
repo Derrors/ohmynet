@@ -34,6 +34,7 @@ func remoteStoreHasName(env *ddnsTestEnv, provID, name string) bool {
 
 // DeleteOwnedRecord 在本地不存在该 owner 的记录时，不得按名称删除远端未纳管记录。
 func TestDeleteOwnedRecordPreservesUnmanagedRemote(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	prov := createFakeSafetyProvider(t, env)
 	env.ddnsSvc.Registry().FakeStore().Seed(prov.ID, provider.Record{
@@ -51,6 +52,7 @@ func TestDeleteOwnedRecordPreservesUnmanagedRemote(t *testing.T) {
 
 // RevertChange(OpCreate) 在本步未成功创建远端记录时，不得按名称删除远端外部记录。
 func TestRevertCreatePreservesUnmanagedRemote(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	prov := createFakeSafetyProvider(t, env)
 	env.ddnsSvc.Registry().FakeStore().Seed(prov.ID, provider.Record{
@@ -79,6 +81,7 @@ func TestRevertCreatePreservesUnmanagedRemote(t *testing.T) {
 
 // 同一 owner 的两条同族记录各自持有独立的 owned ip_source，后写入的静态 IP 不得覆盖先写入记录的解析值。
 func TestOwnedIPSourceIsolatedAcrossRecordsOfSameOwner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDDNSTestEnv(t, true, "")
 	prov := createFakeSafetyProvider(t, env)
@@ -112,6 +115,7 @@ func TestOwnedIPSourceIsolatedAcrossRecordsOfSameOwner(t *testing.T) {
 
 // MatchLongestZone 正确处理域名大小写、尾部点与标签前缀边界。
 func TestMatchLongestZoneBoundaries(t *testing.T) {
+	t.Parallel()
 	zones := []string{"example.com", "sub.example.com"}
 	cases := map[string]string{
 		"badexample.com":       "",
@@ -131,6 +135,7 @@ func TestMatchLongestZoneBoundaries(t *testing.T) {
 
 // OpCreate 的 ApplyChange 遇到远端已存在的未纳管同名记录时必须报漂移并拒绝静默覆盖。
 func TestApplyCreateRejectsUnmanagedRemoteOverwrite(t *testing.T) {
+	t.Parallel()
 	env := setupDDNSTestEnv(t, true, "")
 	prov := createFakeSafetyProvider(t, env)
 	env.ddnsSvc.Registry().FakeStore().Seed(prov.ID, provider.Record{
@@ -156,6 +161,7 @@ func TestApplyCreateRejectsUnmanagedRemoteOverwrite(t *testing.T) {
 
 // 带用户确认的 ExistingRemote 的 OpCreate 仅在远端 ID 一致时覆盖，回滚时恢复原值而不是删除；ID 不一致时报漂移。
 func TestOpCreateWithConfirmedExistingRemoteOverwriteAndRevert(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDDNSTestEnv(t, true, "")
 	prov := createFakeSafetyProvider(t, env)
@@ -204,6 +210,7 @@ func TestOpCreateWithConfirmedExistingRemoteOverwriteAndRevert(t *testing.T) {
 
 // 被 exposure.ipv6_ip_source 引用的手动 IP 来源禁止通过 UpdateIPSource 改成 family=4 或非 interface/static 类型。
 func TestUpdateIPSourceRespectsExposureIPv6Constraint(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDDNSTestEnv(t, true, "")
 

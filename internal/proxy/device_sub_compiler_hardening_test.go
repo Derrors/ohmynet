@@ -10,6 +10,7 @@ import (
 
 // TestLogURLRedactionSentinelAllFiveBypasses 覆盖 5 种 URL 脱敏绕过写法哨兵测试。
 func TestLogURLRedactionSentinelAllFiveBypasses(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	cases := []struct {
 		name     string
@@ -38,6 +39,7 @@ func TestLogURLRedactionSentinelAllFiveBypasses(t *testing.T) {
 // TestDeviceSubCompilerHardening 覆盖 SUB-RULE、dialer-proxy/proxy 悬空引用、
 // 无效 filter/exclude-filter 正则不放宽 + 反引号多段顺序，以及 type: inline provider 内联。
 func TestDeviceSubCompilerHardening(t *testing.T) {
+	t.Parallel()
 	cfgYAML := `mixed-port: 7890
 proxies:
   - name: Manual-A

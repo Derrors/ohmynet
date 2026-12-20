@@ -70,6 +70,7 @@ func verifyCompiledMihomoLoadable(t *testing.T, out []byte) []string {
 
 // file provider 的节点名与策略组或内置策略同名时，内联到设备 profile 必须避免重名冲突。
 func TestDeviceSubInlinedNodeAvoidsGroupAndBuiltinCollision(t *testing.T) {
+	t.Parallel()
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxies: []
 proxy-providers:
   sub-file:
@@ -103,6 +104,7 @@ rules:
 
 // 组仅靠 include-all-providers 取成员且唯一的 http provider 被默认省略时，必须回退补 DIRECT 保证可加载。
 func TestDeviceSubIncludeAllProvidersWithOmittedHTTPProviderFallsBackToDirect(t *testing.T) {
+	t.Parallel()
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   up:
     type: http
@@ -129,6 +131,7 @@ rules:
 
 // AND/OR/NOT 逻辑规则内部引用被省略的 rule-provider 时，必须剔除或安全处理，确保下发配置可加载。
 func TestDeviceSubLogicRuleReferencingOmittedRuleProviderDropped(t *testing.T) {
+	t.Parallel()
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`rule-providers:
   local-rp:
     type: file
@@ -159,6 +162,7 @@ rules:
 
 // include_upstream_urls=true 时保留的 http proxy-provider 仍须剥离 override.interface-name 与 routing-mark 等 NAS 本机绑定字段。
 func TestDeviceSubKeptHTTPProviderStripsHostSpecificOverride(t *testing.T) {
+	t.Parallel()
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   up:
     type: http
@@ -191,6 +195,7 @@ rules:
 
 // 模板合并键 `<<` 不得绕过禁止键检查注入 external-controller/secret/interface-name。
 func TestDeviceSubTemplateRejectsMergeKeyBypass(t *testing.T) {
+	t.Parallel()
 	tpl := "mixed-port: 7890\n<<: {external-controller: 0.0.0.0:9090, secret: zz-merge-secret, interface-name: eth9}\n"
 	if _, err := proxy.ValidateDeviceSubTemplate(tpl); err == nil {
 		art, _ := proxy.ExtractDeployedArtifactFromFiles([]byte("rules:\n  - MATCH,DIRECT\n"), nil, nil, "2026-12-11T00:00:00Z")
@@ -209,6 +214,7 @@ func TestDeviceSubTemplateRejectsMergeKeyBypass(t *testing.T) {
 
 // `!!binary` 标签键不得绕过禁止键检查注入 secret 或 external-controller。
 func TestDeviceSubTemplateRejectsBinaryTaggedKeyBypass(t *testing.T) {
+	t.Parallel()
 	// c2VjcmV0 = "secret"，ZXh0ZXJuYWwtY29udHJvbGxlcg== = "external-controller"
 	tpl := "mixed-port: 7890\n!!binary c2VjcmV0: zz-bin-secret\n!!binary ZXh0ZXJuYWwtY29udHJvbGxlcg==: 0.0.0.0:9090\n"
 	if _, err := proxy.ValidateDeviceSubTemplate(tpl); err == nil {
@@ -227,6 +233,7 @@ func TestDeviceSubTemplateRejectsBinaryTaggedKeyBypass(t *testing.T) {
 
 // filter / exclude-filter 使用 mihomo 支持的 regexp2 负向前瞻语法时，编译设备订阅必须准确排除目标节点。
 func TestDeviceSubFilterSupportsRegexp2Lookahead(t *testing.T) {
+	t.Parallel()
 	art, err := proxy.ExtractDeployedArtifactFromFiles([]byte(`proxy-providers:
   sub-file:
     type: file

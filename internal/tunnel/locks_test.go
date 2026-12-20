@@ -12,6 +12,7 @@ import (
 // TestServerLocksRefCountedCleanup verifies:
 // lockServer serializes per-server callers and releases map entries once no holder/waiter remains.
 func TestServerLocksRefCountedCleanup(t *testing.T) {
+	t.Parallel()
 	s := &Service{}
 
 	var inFlight atomic.Int32
@@ -47,6 +48,7 @@ func TestServerLocksRefCountedCleanup(t *testing.T) {
 }
 
 func TestTruncateErrPreservesUTF8AndStripsControlChars(t *testing.T) {
+	t.Parallel()
 	// 1. 超过 1800 个多字节中文字符时按 rune 安全截断，输出必须是合法 UTF-8 且不超过 1800 runes。
 	longCN := strings.Repeat("错", 2000)
 	gotLong := truncateErr(longCN)

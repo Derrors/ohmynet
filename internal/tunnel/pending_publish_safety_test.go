@@ -45,6 +45,7 @@ func newTestTunnelServer(t *testing.T, svc *tunnel.Service, name string, enabled
 // TestMultiServerPlanDefersSecretCleanupUntilWholePlanSucceeds 验证多服务器 Plan 场景下，
 // 前一步解除引用的旧密钥在整份 Plan 成功前不得删除；后续步骤失败回滚后，回滚恢复的 applied 所引用的密钥必须依然存在。
 func TestMultiServerPlanDefersSecretCleanupUntilWholePlanSucceeds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -138,6 +139,7 @@ func TestMultiServerPlanDefersSecretCleanupUntilWholePlanSucceeds(t *testing.T) 
 // TestInFlightPublishBlocksConcurrentManualEditsAndPreservesRevert 验证同一服务器从应用开始到热加载/回滚结束前，
 // 阻止并发手动编辑与并发二次发布，避免间隙内产生第二个已成功发布被覆盖或删除行重建时唯一约束冲突导致回滚失败。
 func TestInFlightPublishBlocksConcurrentManualEditsAndPreservesRevert(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("gap_concurrent_edit_and_plan_rejected_before_revert", func(t *testing.T) {
@@ -253,6 +255,7 @@ func TestInFlightPublishBlocksConcurrentManualEditsAndPreservesRevert(t *testing
 // TestOwnedProxyChecksManualAppliedNameAndDomain 验证 UpsertOwnedProxy 不仅校验手动行的期望名称，
 // 也同时校验手动行已发布（applied）中的名称，防止同一服务器已发布配置中出现同名代理。
 func TestOwnedProxyChecksManualAppliedNameAndDomain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -294,6 +297,7 @@ func TestOwnedProxyChecksManualAppliedNameAndDomain(t *testing.T) {
 // TestApplyConflictChecksConsiderOtherServersPublishedState 验证应用时的跨服务器冲突校验基于「本次发布后的生效状态」：
 // 本 Plan 未涉及的其他服务器必须按已发布（applied）状态参与校验（含该其他服务器尚未发布的 pending_delete 行）。
 func TestApplyConflictChecksConsiderOtherServersPublishedState(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("other_server_published_port_blocks_single_server_apply", func(t *testing.T) {
@@ -373,6 +377,7 @@ func TestApplyConflictChecksConsiderOtherServersPublishedState(t *testing.T) {
 // TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput 验证 preview 与 discard 接口严格校验请求体与查询参数：
 // 非法 JSON、字段类型错误以及 query 与 body server_id 不一致均必须返回 400，且绝不误操作全部服务器的待发布变更。
 func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -475,6 +480,7 @@ func TestPreviewAndDiscardRejectMalformedOrConflictingScopeInput(t *testing.T) {
 // TestInFlightPublishIsolatesSystemWritePaths 验证手动发布在途期间，同服务器的系统写路径
 // （UpsertOwnedProxy 与 OnAgentFRPSConfigApplied）不会在 DB 提交到热加载间隙造成回滚后双启用同名/同域名代理或覆盖新 Agent 配置。
 func TestInFlightPublishIsolatesSystemWritePaths(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("rename_manual_proxy_gap_blocks_owned_upsert", func(t *testing.T) {
@@ -736,6 +742,7 @@ func TestInFlightPublishIsolatesSystemWritePaths(t *testing.T) {
 // TestInFlightServerDeleteProtectsServerNameFromCreateUpdateAndImport 验证待删服务器在物理删除到回滚窗口内保留其名称，
 // 禁止并发 CreateServer、UpdateServer 改名或 ConfirmPoduxImport 抢占，从而确保失败时可无冲突重建原服务器。
 func TestInFlightServerDeleteProtectsServerNameFromCreateUpdateAndImport(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -807,6 +814,7 @@ func TestInFlightServerDeleteProtectsServerNameFromCreateUpdateAndImport(t *test
 // TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap 验证跨服务器手动发布采用模块级互斥，
 // 防止 S1 释放端口后尚未热加载即回滚的窗口内，S2 并发发布占用了 S1 回滚要恢复的同一访问者端口。
 func TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -886,6 +894,7 @@ func TestCrossServerConcurrentPublishSerializedToPreventVisitorPortOverlap(t *te
 //  2. 保留已发布但 ap.Enabled == false 的服务器；
 //  3. 按已发布名称 ap.Name 排序，不受未发布改名草稿干扰。
 func TestListServerStatusesSkipsUnpublishedDraftsAndSortsByPublishedName(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -924,6 +933,7 @@ func TestListServerStatusesSkipsUnpublishedDraftsAndSortsByPublishedName(t *test
 // TestPreviewPendingChangesRejectedDuringInFlightPublish 验证在手动发布 DB 提交到热加载间隙内，
 // 单服务器与全量 PreviewPendingChanges 均返回 ErrConflict，绝不读取中间态并谎报 Noop: true。
 func TestPreviewPendingChangesRejectedDuringInFlightPublish(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -969,6 +979,7 @@ func TestPreviewPendingChangesRejectedDuringInFlightPublish(t *testing.T) {
 // 无论单机放弃其他服务器、全局放弃还是单机放弃待删服务器自身，均返回 ErrConflict（409），
 // 防止放弃操作抢占保留服务器名导致回滚唯一约束失败、原服务器及子行永久丢失。
 func TestDiscardPendingChangesBlockedDuringInFlightOpDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1066,6 +1077,7 @@ func TestDiscardPendingChangesBlockedDuringInFlightOpDelete(t *testing.T) {
 // CheckAgentReferences 与 FindSecretReferences 均纳入本 Plan Before/After 引用的 Agent 与密钥，
 // 阻止间隙内删除导致回滚外键失败丢服务器或重启失败留悬空密钥。
 func TestInFlightManualPublishProtectsReferencedAgentAndSecrets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("op_delete_protects_linked_agent_until_revert", func(t *testing.T) {
@@ -1300,6 +1312,7 @@ func (p *hookedAgentProvider) ResolveLinkedServerConfig(_ context.Context, _ str
 //  1. 同一 Agent 的延后重放与实时热同步必须按 agentID 串行化且在锁内读取最新配置，绝不发生 ABA 旧端口倒退覆盖；
 //  2. 热同步通过初始检查后、扫描 frp_servers 前发生并发 OpDelete 与回滚，仍能准确感知在途发布/代次推进并同步最新配置。
 func TestAgentFRPSHotSyncSerializesConcurrentABAAndOpDeleteTOCTOU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("concurrent_replay_and_realtime_sync_prevent_aba_port_regression", func(t *testing.T) {
@@ -1570,6 +1583,7 @@ func TestAgentFRPSHotSyncSerializesConcurrentABAAndOpDeleteTOCTOU(t *testing.T) 
 }
 
 func TestServerAgentLinkMutationsSerializeWithAgentFRPSHotSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	setupAgentEnv := func(t *testing.T, nameSuffix string) (*tunnelTestEnv, *tunnel.Service, *hookedAgentProvider, string, string, string) {

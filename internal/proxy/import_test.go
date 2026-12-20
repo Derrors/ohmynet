@@ -225,6 +225,7 @@ rules:
 }
 
 func TestImportRoundTripThreeFixturesAllowedAndDisallowedDiffs(t *testing.T) {
+	t.Parallel()
 	t.Run("fixture1_reference_structure_roundtrip_equivalent", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o750); err != nil {

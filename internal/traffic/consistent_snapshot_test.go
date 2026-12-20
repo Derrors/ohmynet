@@ -21,6 +21,7 @@ import (
 )
 
 func TestWithConsistentReadDeterministicCommitHookConservesTotalsAndRetries(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 14, 30, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
 		DBPath:     filepath.Join(t.TempDir(), "traffic.db"),
@@ -120,6 +121,7 @@ func TestWithConsistentReadDeterministicCommitHookConservesTotalsAndRetries(t *t
 }
 
 func TestWithConsistentReadReturnsErrorWhenRetryLimitExhausted(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 14, 35, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
 		DBPath:     ":memory:",
@@ -153,6 +155,7 @@ func TestWithConsistentReadReturnsErrorWhenRetryLimitExhausted(t *testing.T) {
 }
 
 func TestWithConsistentReadCommitDuringSQLDoesNotRetryAndConservesTotals(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 1, 30, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
 		DBPath:     filepath.Join(t.TempDir(), "traffic.db"),
@@ -253,6 +256,7 @@ func TestWithConsistentReadCommitDuringSQLDoesNotRetryAndConservesTotals(t *test
 }
 
 func TestBatchBufferEvictionSyncsRealtimeSummaryWithDB(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
 		DBPath:     ":memory:",
@@ -481,6 +485,7 @@ func (p stubBroadcastInstanceProvider) HubStatus(string) mihomo.HubInstanceStatu
 func (p stubBroadcastInstanceProvider) RegisterHooks(mihomo.InstanceHooks) {}
 
 func TestTodayTotalsConsistentAcrossFlushAfterShortRollbackAndCrossDaySkew(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	curNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	svc, err := NewService(ServiceConfig{
@@ -642,6 +647,7 @@ func TestTodayTotalsConsistentAcrossFlushAfterShortRollbackAndCrossDaySkew(t *te
 }
 
 func TestWSBroadcastCanceledDuringLastGroupSkipsAllEnqueueAndMetrics(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
 	instID := "inst-ws-cancel"
 	instDTO := mihomo.InstanceDTO{ID: instID, Name: "inst-ws-cancel", Enabled: true, CollectTraffic: true}
@@ -707,6 +713,7 @@ func TestWSBroadcastCanceledDuringLastGroupSkipsAllEnqueueAndMetrics(t *testing.
 }
 
 func TestExplicitRangeAndTrendConsistentAcrossFlushMinuteBoundaryAndHourlyRouting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("explicit_near_now_range_stable_across_flush_rest_and_ws", func(t *testing.T) {

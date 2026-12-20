@@ -114,6 +114,7 @@ func encodeProxyProtoV2(t *testing.T, srcIP string, srcPort uint16) []byte {
 //  4. 路由表重建（ReloadRoutes）后，新旧请求与仍在途的 WS 长连接均继续向同一 (route_id, listener_type) 计数器累加；
 //  5. owned_by="exposure:<id>" 的路由正确提取 exposure_id，手工路由 exposure_id 为空。
 func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
+	t.Parallel()
 	env, _ := setupIngressTestEnv(t, "")
 	_, pool := env.insertValidCert(t, []string{
 		"app.example.com",
@@ -460,6 +461,7 @@ func TestIngressInboundStatsAccuracyWebSocketAndRouteRebuild(t *testing.T) {
 // 已删除或停用的路由上仍有慢响应 HTTP 在途请求时，即使期间发生多次 SwapDeltas 刷盘，
 // 计数桶也不会在请求结束前被回收，最终响应字节与状态码仍能完整入账。
 func TestIngressInboundStatsInflightPreservedAcrossRouteDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	started := make(chan struct{})
 	var startOnce sync.Once

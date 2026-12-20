@@ -122,6 +122,7 @@ func assertLedgerMatchesDisk(t *testing.T, p *faviconProxy) (diskFiles int, disk
 //     稳态写入绝不触发 N 次 ReadDir 或全量 .meta 读取；
 //  2. 账本字节数与磁盘实际文件严格一致，容量上限与 TTL 优先清理规则精确保持。
 func TestFaviconLedgerNoFullDirScanOnSteadyStateWrites(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(testValidPNG)
@@ -205,6 +206,7 @@ func TestFaviconLedgerNoFullDirScanOnSteadyStateWrites(t *testing.T) {
 // 1. 两文件写中途（.bin 成功、.meta 失败）不残留单边文件且账实一致（含覆盖已有条目场景）；
 // 2. 重启后重建账本会清理上次异常遗留的单边 .bin/.meta、损坏 .meta 及 .fav-* 临时文件，保留有效条目。
 func TestFaviconLedgerMidWriteFailureLeftoverOrphansAndRestartRecovery(t *testing.T) {
+	t.Parallel()
 	curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return curTime }
 	cacheDir := filepath.Join(t.TempDir(), "favicons")
@@ -286,6 +288,7 @@ func TestFaviconLedgerMidWriteFailureLeftoverOrphansAndRestartRecovery(t *testin
 // 1. 多个读命中可真正并行执行（不因写互斥锁串行化）；
 // 2. 过期读从 RLock 切换到 Lock 删除前重新核验，绝不误删并发刚换新的缓存文件。
 func TestFaviconLedgerParallelReadAndReverifyBeforeExpireDelete(t *testing.T) {
+	t.Parallel()
 	var nowMu sync.Mutex
 	curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return curTime }
@@ -356,6 +359,7 @@ func TestFaviconLedgerParallelReadAndReverifyBeforeExpireDelete(t *testing.T) {
 // TestFaviconClearCacheBlocksStaleInflightRepublish 验证：
 // ClearCache 并发执行时，清空前已发出的在途上游抓取返回后不得重新把旧图标发布到磁盘缓存。
 func TestFaviconClearCacheBlocksStaleInflightRepublish(t *testing.T) {
+	t.Parallel()
 	upstreamEntered := make(chan struct{})
 	releaseUpstream := make(chan struct{})
 	var upstreamHits atomic.Int32
@@ -434,6 +438,7 @@ func TestFaviconClearCacheBlocksStaleInflightRepublish(t *testing.T) {
 // 首次枚举目录失败时绝不把 ledgerLoaded 置真，也不在低估账本下继续写盘扩容；
 // 故障恢复后下一次写盘重新扫描已有目录并精确执行容量淘汰，账实与堆索引完全一致。
 func TestFaviconLedgerRecoversAfterDirectoryReadError(t *testing.T) {
+	t.Parallel()
 	cacheDir := filepath.Join(t.TempDir(), "favicons")
 	netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 
@@ -520,6 +525,7 @@ func TestFaviconLedgerRecoversAfterDirectoryReadError(t *testing.T) {
 //  1. 淘汰删除失败时绝不扣减仍在磁盘的字节，并标脏待恢复；故障解除后下次写盘自动收敛；
 //  2. ClearCache 遇到目录读取失败或部分删除失败时绝不将未清空目录视为已加载空目录，恢复后仍受容量上限约束。
 func TestFaviconLedgerHandlesRemoveFailureAndPartialClear(t *testing.T) {
+	t.Parallel()
 	cacheDir := filepath.Join(t.TempDir(), "favicons")
 	netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 
@@ -605,6 +611,7 @@ func TestFaviconLedgerHandlesRemoveFailureAndPartialClear(t *testing.T) {
 // 即使 ClearCache 在释放 p.mu 后、进入 p.diskMu 之前暂停，清空前发起并失败的上游请求
 // 也绝不能把旧失败冷却写入 p.failed，ClearCache 后的下一次抓取必须立即重新访问上游。
 func TestFaviconClearCacheBlocksStaleFailureCooldownWithBarrier(t *testing.T) {
+	t.Parallel()
 	upstreamEntered := make(chan struct{})
 	releaseFailResp := make(chan struct{})
 	var upstreamHits atomic.Int32
@@ -690,7 +697,9 @@ func TestFaviconClearCacheBlocksStaleFailureCooldownWithBarrier(t *testing.T) {
 //  3. 若清理失败后进程重启（重开同目录新实例），新实例识别持久化 .clear-pending 标记，
 //     既不会把旧缓存当作有效命中，也会在恢复后完成清理而不是采纳旧文件。
 func TestFaviconFailedClearDoesNotServeOrRestoreOldCacheAndPersistsAcrossRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("failed_clear_dir_enum_blocks_old_reads_and_purges_on_next_write", func(t *testing.T) {
+		t.Parallel()
 		cacheDir := filepath.Join(t.TempDir(), "favicons")
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 		var nowMu sync.Mutex
@@ -770,8 +779,10 @@ func TestFaviconFailedClearDoesNotServeOrRestoreOldCacheAndPersistsAcrossRestart
 	})
 
 	t.Run("failed_clear_persists_marker_across_restart", func(t *testing.T) {
+		t.Parallel()
 		for _, mode := range []string{"read_first_after_restart", "write_first_after_restart"} {
 			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
 				cacheDir := filepath.Join(t.TempDir(), "favicons")
 				netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 				p1 := newFaviconProxy(FaviconProxyOptions{
@@ -825,7 +836,9 @@ func TestFaviconFailedClearDoesNotServeOrRestoreOldCacheAndPersistsAcrossRestart
 //  2. 单飞登记屏障：请求停在读盘 miss 之后、登记单飞之前发生 ClearCache -> 不得加入新代次单飞或回写旧结果；
 //  3. 上游抓取屏障：旧请求停在上游期间发生 ClearCache，新请求必须启动独立新代次抓取而不被旧请求污染。
 func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("clear_while_disk_lookup_pending_rejects_old_publication", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -910,6 +923,7 @@ func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
 	})
 
 	t.Run("clear_between_disk_miss_and_singleflight_register_blocks_joining_new_gen", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -975,6 +989,7 @@ func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
 	})
 
 	t.Run("post_clear_request_does_not_join_pre_clear_upstream_inflight", func(t *testing.T) {
+		t.Parallel()
 		oldPNG := testValidPNG
 		newPNG := append(append([]byte(nil), testValidPNG...), 0x01)
 		req1InUpstream := make(chan struct{})
@@ -1041,6 +1056,7 @@ func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
 	})
 
 	t.Run("registered_inflight_cancelled_before_upstream_start_on_disable", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -1105,7 +1121,9 @@ func TestFaviconClearBarriersCoverReadRegisterAndUpstreamPaths(t *testing.T) {
 //   - 重启后目录恢复并重新启用时先彻底删除旧文件，绝不采纳旧缓存；
 //   - Service + HTTP 接口清晰区分已启用 / 已禁用且清空 / 已禁用且待清理三种状态，且配置与代理切换原子可见。
 func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("standalone_proxy_same_process_restart_still_faulted_and_recovery", func(t *testing.T) {
+		t.Parallel()
 		cacheDir := filepath.Join(t.TempDir(), "favicons")
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.168.1.10")})
 
@@ -1222,6 +1240,7 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 	})
 
 	t.Run("service_http_three_states_restart_persistence_and_atomic_visibility", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -1544,6 +1563,7 @@ func TestFaviconReadOnlyClearSurvivesRestart(t *testing.T) {
 }
 
 func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSameProvider(t *testing.T) {
+	t.Parallel()
 	newStubServer := func(t *testing.T, payload []byte) (*httptest.Server, *atomic.Int32) {
 		t.Helper()
 		var hits atomic.Int32
@@ -1560,6 +1580,7 @@ func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSamePro
 	pngB := append(append([]byte(nil), testValidPNG...), byte('B'))
 
 	t.Run("switch_A_to_B_cancels_queued_before_upstream_start_via_service_settings", func(t *testing.T) {
+		t.Parallel()
 		srvA, hitsA := newStubServer(t, pngA)
 		srvB, hitsB := newStubServer(t, pngB)
 
@@ -1656,6 +1677,7 @@ func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSamePro
 	})
 
 	t.Run("switch_A_to_B_at_disk_read_and_registration_barriers", func(t *testing.T) {
+		t.Parallel()
 		srvA, hitsA := newStubServer(t, pngA)
 		srvB, hitsB := newStubServer(t, pngB)
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
@@ -1755,6 +1777,7 @@ func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSamePro
 	})
 
 	t.Run("resave_same_provider_does_not_interrupt_inflight_request", func(t *testing.T) {
+		t.Parallel()
 		srvA, hitsA := newStubServer(t, pngA)
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
 		now := time.Date(2026, 12, 19, 14, 20, 0, 0, time.UTC)
@@ -1839,6 +1862,7 @@ func TestFaviconEnabledProviderSwitchCancelsQueuedOldProviderAndPreservesSamePro
 }
 
 func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *testing.T) {
+	t.Parallel()
 	newPBAppAndAdmin := func(t *testing.T, pbDir string) (core.App, string) {
 		t.Helper()
 		app := core.NewBaseApp(core.BaseAppConfig{DataDir: pbDir})
@@ -1894,6 +1918,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	}
 
 	t.Run("staying_off_converges_to_physical_clear_when_filesystem_recovers", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2014,6 +2039,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("failed_settings_save_leaves_zero_clear_side_effect_across_restart", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2094,6 +2120,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("startup_marker_io_error_reports_pending_and_recovers_without_wiping_clean_cache", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2201,6 +2228,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("startup_marker_io_error_with_existing_marker_physically_clears_upon_recovery", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2305,6 +2333,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("stop_cancels_active_clear_recovery_worker_promptly", func(t *testing.T) {
+		t.Parallel()
 		cacheDir := filepath.Join(t.TempDir(), "favicons")
 		netMgr := netx.NewManager(netx.Config{OverrideSourceV4: netip.MustParseAddr("192.0.2.10")})
 		p := newFaviconProxy(FaviconProxyOptions{
@@ -2337,6 +2366,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("startup_marker_io_error_concurrent_explicit_disable_supersedes_auto_resume", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2441,6 +2471,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("physical_clear_succeeded_but_meta_confirm_failed_retries_confirm_without_rescan_and_gates_reenable", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2611,8 +2642,10 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("stale_generation_queued_result_not_delivered_to_leader_or_follower", func(t *testing.T) {
+		t.Parallel()
 		for _, mode := range []string{"clear_cache", "provider_switch_A_to_B"} {
 			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "image/png")
 					_, _ = w.Write(testValidPNG)
@@ -2723,6 +2756,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("startup_marker_eio_recovers_before_constructor_returns", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2835,6 +2869,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("sync_ensure_clear_succeeds_but_settings_save_fails_restores_committed_provider", func(t *testing.T) {
+		t.Parallel()
 		var upstreamHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			upstreamHits.Add(1)
@@ -2931,6 +2966,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("startup_recovery_observation_window_never_reports_disabled_clean", func(t *testing.T) {
+		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(testValidPNG)
@@ -3058,6 +3094,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("empty_cachedir_confirm_failure_retries_in_background_and_gates_reenable", func(t *testing.T) {
+		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(testValidPNG)
@@ -3190,8 +3227,10 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("old_confirmation_cannot_clear_new_disable_intent", func(t *testing.T) {
+		t.Parallel()
 		for _, mode := range []string{"new_disable_before_confirm_callback", "new_disable_during_confirm_callback"} {
 			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "image/png")
 					_, _ = w.Write(testValidPNG)
@@ -3399,12 +3438,14 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("older_physical_clear_superseded_by_newer_disable_returns_pending_not_nil", func(t *testing.T) {
+		t.Parallel()
 		for _, withConfirm := range []bool{false, true} {
 			name := "without_confirm_cb"
 			if withConfirm {
 				name = "with_confirm_cb"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				cacheDir := filepath.Join(t.TempDir(), "favicons")
 				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 					t.Fatal(err)
@@ -3463,8 +3504,10 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("ledger_rebuild_superseded_by_newer_disable_rejects_write_and_returns_not_loaded", func(t *testing.T) {
+		t.Parallel()
 		for _, mode := range []string{"normal_ledger_scan", "scan_finds_marker", "pending_clear_in_write", "provider_switch_during_ledger_scan"} {
 			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
 				cacheDir := filepath.Join(t.TempDir(), "favicons")
 				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 					t.Fatal(err)
@@ -3553,6 +3596,7 @@ func TestFaviconClearRecoveryWhileOffCommitConsistencyAndMarkerUnverified(t *tes
 	})
 
 	t.Run("refreshed_expired_read_cannot_deliver_hit_when_disabled_during_recheck", func(t *testing.T) {
+		t.Parallel()
 		cacheDir := filepath.Join(t.TempDir(), "favicons")
 		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 			t.Fatal(err)

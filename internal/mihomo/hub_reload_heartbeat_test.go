@@ -37,6 +37,7 @@ func (r *mutableTestResolver) set(instanceID string, cfg *ConnectionConfig) {
 }
 
 func TestHubReloadBetweenResolveAndActiveCancelReconnectsToNewConfig(t *testing.T) {
+	t.Parallel()
 	var oldHits atomic.Int32
 	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
@@ -120,6 +121,7 @@ func TestHubReloadBetweenResolveAndActiveCancelReconnectsToNewConfig(t *testing.
 }
 
 func TestHubStampsSessionAndCompleteSeqSkippingNilHeartbeats(t *testing.T) {
+	t.Parallel()
 	var connNum atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)

@@ -244,6 +244,7 @@ func TestImportPersistCompileFidelity(t *testing.T) {
 
 // 预览脱敏覆盖面：注释 URL、authentication、secret、流式节点密码、下划线凭据键与 DoH 路径均须脱敏。
 func TestPreviewYAMLRedactionCoverage(t *testing.T) {
+	t.Parallel()
 	in := `# old: https://sub.example.com/s?token=SC1
 authentication:
   - "user:SAUTHPASS"

@@ -30,6 +30,7 @@ func countSelfFDs(t *testing.T) int {
 }
 
 func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	svc, app, secSvc := setupInternalIngressService(t, nil)
 	svc.maxConnectionsOverride = 2
@@ -291,6 +292,7 @@ func TestFRPPreAdmitBoundedAndReclaimedOnDisconnectOrTimeout(t *testing.T) {
 }
 
 func TestFRPLimitedConnDoubleCloseReleasesCountersOnce(t *testing.T) {
+	t.Parallel()
 	limiter := newConnLimiter(10, 4)
 	frpLn := newFRPLimitListener(nil, limiter, time.Second)
 
@@ -361,6 +363,7 @@ func TestFRPLimitedConnDoubleCloseReleasesCountersOnce(t *testing.T) {
 }
 
 func TestBasicAuthVerifyEpochRetryPerSecretIsolationAndReloadNoRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("unrelated_secret_invalidation_keeps_other_route_cookie_and_global_invalidation_during_verify_retries_to_200", func(t *testing.T) {
@@ -869,6 +872,7 @@ func TestBasicAuthVerifyEpochRetryPerSecretIsolationAndReloadNoRetry(t *testing.
 //  3. 等待者超时离开时必须从 waitQueue 中彻底移除，不遗留僵尸元素；
 //  4. 满载且有等待者排队时，某条活跃连接进入 http.StateIdle 必须唤醒等待者、驱逐该空闲连接并让等待者拿到名额。
 func TestConnLimiterSingleWakeupAndQueueTransitions(t *testing.T) {
+	t.Parallel()
 	type acqRes struct {
 		slot *connSlot
 		ok   bool

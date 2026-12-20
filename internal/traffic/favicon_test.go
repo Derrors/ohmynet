@@ -38,6 +38,7 @@ var minimalValidPNG = []byte{
 }
 
 func TestFaviconProxySecurityCacheRateLimitAndDefaultOff(t *testing.T) {
+	t.Parallel()
 	var (
 		fimHits      atomic.Int32
 		googleHits   atomic.Int32

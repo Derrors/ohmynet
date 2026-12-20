@@ -20,6 +20,7 @@ import (
 // TestExposureUsesPublishedTunnelServerView 验证 Exposure 仅依据 frp_servers 的已发布（applied）状态
 // 读取关联 Agent、启用状态并生成外部 DNS/策略计划，不因未发布的期望修改指向错误的 VPS，并拒绝从未发布的服务器。
 func TestExposureUsesPublishedTunnelServerView(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 
@@ -205,6 +206,7 @@ func TestExposureUsesPublishedTunnelServerView(t *testing.T) {
 // TestExposurePreviewRejectsManualFRPProxyNameConflict 验证当同一 frp_server 上已有手动代理
 // 占用 Exposure 目标代理名称（即使自定义域名不同）时，PreviewApply 即返回 ConflictError，而非 200 通过到 Apply 才报 409。
 func TestExposurePreviewRejectsManualFRPProxyNameConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newExposureTestEnv(t)
 

@@ -16,6 +16,7 @@ import (
 //     只能读写 services / exposures / exposure_jobs 三张自有表，所有跨模块操作一律经由依赖接口；
 //  2. internal/exposure 绝不能调用任何密钥 Resolve(...) 读取明文（仅持有 secret ID 与只读元数据）。
 func TestModuleBoundaryASTGuard(t *testing.T) {
+	t.Parallel()
 	forbiddenCollectionLiterals := map[string]bool{
 		"dns_records":              true,
 		"dns_providers":            true,

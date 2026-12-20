@@ -153,6 +153,7 @@ rules:
 //   - 带 userinfo 或 query 的 health-check.url / 组 url 仍必须脱敏；
 //   - proxy-providers.*.url、rule-providers.*.url 与 dns.nameserver DoH 路径 URL 仍必须脱敏。
 func TestHealthCheckURLRedactionRules(t *testing.T) {
+	t.Parallel()
 	raw := `dns:
   enable: true
   nameserver:

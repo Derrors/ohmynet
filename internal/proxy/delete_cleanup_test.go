@@ -34,6 +34,7 @@ func (f *failingDeleteSecretStore) Delete(ctx context.Context, actor, ip, id str
 }
 
 func TestOnAfterDeleteInstanceReportsFailureAuditsErrorAndRecoversOnStartup(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 	logBuf := &syncLogBuf{}

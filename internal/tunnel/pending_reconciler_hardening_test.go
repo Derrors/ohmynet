@@ -27,6 +27,7 @@ import (
 
 // TestHandleApplyPlanReturnsStructuredResultOnFailure 验证应用计划失败时 HTTP 响应保留脱敏后的结构化执行结果（result/steps/manual_actions）。
 func TestHandleApplyPlanReturnsStructuredResultOnFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -131,6 +132,7 @@ func TestHandleApplyPlanReturnsStructuredResultOnFailure(t *testing.T) {
 // TestCorruptAppliedJSONIsRejectedEverywhere 验证 applied 字段 JSON 损坏时绝不当作「从未发布」放行：
 // 密钥引用检查、Agent 引用检查、放弃待发布变更、已发布视图查询均必须显式报错拒绝。
 func TestCorruptAppliedJSONIsRejectedEverywhere(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -193,6 +195,7 @@ func TestCorruptAppliedJSONIsRejectedEverywhere(t *testing.T) {
 // TestDiscardPendingChangesIsAtomicAcrossServers 验证全量放弃在多服务器间保持原子性：
 // 当第二台服务器不可放弃时，第一台服务器的待发布变更也不得被提前提交删除或还原。
 func TestDiscardPendingChangesIsAtomicAcrossServers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -220,6 +223,7 @@ func TestDiscardPendingChangesIsAtomicAcrossServers(t *testing.T) {
 // TestLargeValidFRPConfigFitsAppliedJSONAndReverts 验证合法的大配置（接近字段上限、applied 超过 256 KiB）
 // 能够正常应用并可经 PocketBase Save（如迁移或回滚重建行）保存，不会被 applied 字段上限误拒。
 func TestLargeValidFRPConfigFitsAppliedJSONAndReverts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -284,6 +288,7 @@ func TestLargeValidFRPConfigFitsAppliedJSONAndReverts(t *testing.T) {
 // 3. 快照引用的密钥已被删除时给出清晰说明；
 // 4. 被回滚替换掉、仅被期望列引用的密钥会被自动清理。
 func TestRollbackServerFromSnapshotValidatesAgentSecretsAndCleansOrphans(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -391,6 +396,7 @@ func TestRollbackServerFromSnapshotValidatesAgentSecretsAndCleansOrphans(t *test
 // 1. Apply 后快照保存失败记录告警到步骤结果；
 // 2. 多服务器计划后续步骤失败触发逆序回滚时，已回滚步骤写入的 applied 快照会被删除。
 func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -556,6 +562,7 @@ func TestPostApplySnapshotFailureWarnsAndRevertDeletesRolledBackSnapshot(t *test
 // TestPreviewPlanRedactsPluginPrivateKeyInChangeBeforeAfter 验证预览返回的 Plan.Changes[].Before/After
 // 中的 proxy.plugin 字段经过 PEM 私钥脱敏，与 diff 字段保持一致。
 func TestPreviewPlanRedactsPluginPrivateKeyInChangeBeforeAfter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -631,6 +638,7 @@ func TestPreviewPlanRedactsPluginPrivateKeyInChangeBeforeAfter(t *testing.T) {
 
 // TestApplyChangeManualServerIsIdempotent 验证同一个手动服务器 Change 第二次执行 ApplyChange 时保持幂等返回 nil。
 func TestApplyChangeManualServerIsIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -671,6 +679,7 @@ func findMigrationDownCount(t *testing.T, prefix string) int {
 // 含各类可选字段、非规范化空格、密钥、证书、fallback_to 与 owned 代理的存量配置在运行期均产生 0 条待发布变更，
 // 且全量预览为 noop，down 再 up 后仍然幂等保持 0 条待发布变更。
 func TestMigrationFRPPendingChangesRuntimeZeroPending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	app := env.app
@@ -836,6 +845,7 @@ func TestMigrationFRPPendingChangesRuntimeZeroPending(t *testing.T) {
 // TestManualApplyDetectsDriftBetweenPrecheckAndServerLock 验证预检通过后、进入持锁 Apply 前数据库被修改时，
 // 持锁后的二次指纹校验能检测到漂移并返回 ErrPlanDrifted。
 func TestManualApplyDetectsDriftBetweenPrecheckAndServerLock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -873,6 +883,7 @@ func TestManualApplyDetectsDriftBetweenPrecheckAndServerLock(t *testing.T) {
 // TestMultiServerRevertRestoresRunningEngineAfterConfigChanged 验证多服务器计划中第一台服务器的运行中引擎
 // 已完成热加载上线新代理后，第二台服务器失败触发逆序回滚时，第一台服务器的运行中引擎会被真正恢复到变更前状态。
 func TestMultiServerRevertRestoresRunningEngineAfterConfigChanged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	port, _ := startLocalFRPS(t, "127.0.0.1", "revert-engine-tok")
@@ -963,6 +974,7 @@ func TestMultiServerRevertRestoresRunningEngineAfterConfigChanged(t *testing.T) 
 // TestManualApplyDetectsPendingDeleteDriftInFingerprint 验证仅发生 pending_delete 标记切换时
 // （未修改其他任何字段），指纹校验也能准确识别漂移并拒绝应用过期计划。
 func TestManualApplyDetectsPendingDeleteDriftInFingerprint(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1008,6 +1020,7 @@ func TestManualApplyDetectsPendingDeleteDriftInFingerprint(t *testing.T) {
 //  2. 全局放弃支持已发布服务器改名后新建的未发布服务器占用原名（先删未发布服务器再恢复）；
 //  3. 单服务器放弃遇范围外另一台草稿服务器占用原名时返回 ErrConflict（HTTP 409）。
 func TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict(t *testing.T) {
+	t.Parallel()
 	t.Run("global_discard_handles_server_name_swap", func(t *testing.T) {
 		ctx := context.Background()
 		env := setupTunnelTestEnv(t)
@@ -1125,6 +1138,7 @@ func TestDiscardPendingChangesHandlesServerNameSwapReuseAndSingleScopeConflict(t
 // TestRevertClearsNewlyResolvedIPsAndTUNExcludeWhenPrevEmpty 验证回滚前服务器 resolved_ips 为空、
 // 本步解析写入新 IP 与 mihomo TUN 排除条目后因后续步骤失败触发回滚时，新写入的 resolved_ips 与 TUN 排除条目均被清空。
 func TestRevertClearsNewlyResolvedIPsAndTUNExcludeWhenPrevEmpty(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	inst, _ := env.createMihomoInstance(t, "tun-revert-mihomo", true, false)
@@ -1244,6 +1258,7 @@ func TestRevertClearsNewlyResolvedIPsAndTUNExcludeWhenPrevEmpty(t *testing.T) {
 // TestRollbackServerFromSnapshotRejectsCrossServerDesiredVisitorPortConflict 验证快照回滚与手动编辑一致，
 // 会拦截与另一台服务器上未发布草稿访问者的本地监听端口冲突。
 func TestRollbackServerFromSnapshotRejectsCrossServerDesiredVisitorPortConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1294,6 +1309,7 @@ func TestRollbackServerFromSnapshotRejectsCrossServerDesiredVisitorPortConflict(
 
 // TestOnAgentFRPSConfigAppliedEnforcesAppliedJSONSizeLimit 验证 Agent 热同步写回 applied 列时同样遵守 2 MiB 体积上限。
 func TestOnAgentFRPSConfigAppliedEnforcesAppliedJSONSizeLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -1358,6 +1374,7 @@ func TestOnAgentFRPSConfigAppliedEnforcesAppliedJSONSizeLimit(t *testing.T) {
 // TestRollbackRejectsOwnedProxyNameConflictWithDisjointDomains 验证快照回滚时即使域名完全不冲突，
 // 只要手动代理与现有 owned 代理同名也必须返回 ErrOwnerConflict。
 func TestRollbackRejectsOwnedProxyNameConflictWithDisjointDomains(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1394,6 +1411,7 @@ func TestRollbackRejectsOwnedProxyNameConflictWithDisjointDomains(t *testing.T) 
 // TestSecretReferencedOnlyByAppliedBlocksDeletion 验证当服务器、代理、访问者均在期望列更换了新密钥但尚未发布时，
 // 仍被 applied 引用的旧密钥均会被引用检查拦截、禁止从密钥库删除。
 func TestSecretReferencedOnlyByAppliedBlocksDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1466,6 +1484,7 @@ func TestSecretReferencedOnlyByAppliedBlocksDeletion(t *testing.T) {
 // TestFullPreviewReportsPerServerValidationErrorWithoutBlockingOthers 验证全量预览中若一台服务器校验失败，
 // 仅该服务器携带 ValidationError 且不加入执行计划，其余合法服务器仍可正常预览并应用。
 func TestFullPreviewReportsPerServerValidationErrorWithoutBlockingOthers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1543,6 +1562,7 @@ func setupAdminUserForTunnelHTTP(t *testing.T, env *tunnelTestEnv) *auth.AuthRes
 // TestOwnerConflictHTTPResponseIncludesConcreteConflictName 验证快照回滚遇到 owned 代理名称或域名冲突时，
 // HTTP 409 结构化响应包含具体冲突标识 conflict_name 与冲突字段 conflict_field（同时保留 resource="frp_proxy"）。
 func TestOwnerConflictHTTPResponseIncludesConcreteConflictName(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1645,6 +1665,7 @@ func TestOwnerConflictHTTPResponseIncludesConcreteConflictName(t *testing.T) {
 // TestGlobalPreviewSkippedServerOmitsDuplicateEnglishWarning 验证全局预览跳过校验失败的服务器时，
 // 服务器条目已有 ValidationError，顶层 Warnings 不应重复塞入未国际化的英文字符串。
 func TestGlobalPreviewSkippedServerOmitsDuplicateEnglishWarning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1681,6 +1702,7 @@ func TestGlobalPreviewSkippedServerOmitsDuplicateEnglishWarning(t *testing.T) {
 // TestListServerSnapshotsHTTPResolvesStructuredActorWithoutRawID 验证快照列表 HTTP 响应返回结构化
 // actor_kind 与可读 actor_label，且对已删除用户或系统动作绝不向前端暴露裸用户记录 ID。
 func TestListServerSnapshotsHTTPResolvesStructuredActorWithoutRawID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1775,6 +1797,7 @@ func TestListServerSnapshotsHTTPResolvesStructuredActorWithoutRawID(t *testing.T
 // TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason 验证 ServerDTO 区分已发布配置与期望草稿的
 // unsupported_reason，确保草稿切到禁用协议不会误置 published_unsupported_reason，反之亦然。
 func TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)
@@ -1876,6 +1899,7 @@ func TestServerDTOJSONDistinguishesPublishedAndDesiredUnsupportedReason(t *testi
 //  1. 区分大小写的不同服务器名（如 "Prod-VPS" 与 "prod-vps"）修改描述后放弃不得误报 409；
 //  2. 放弃操作恢复手动代理原名时若该名称已被同服务器 owned 代理占用，必须返回 OwnerConflictError（409）而非 500。
 func TestDiscardPendingChangesCaseSensitiveServerNamesAndOwnedProxyConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("case_distinct_server_names_do_not_false_conflict", func(t *testing.T) {
@@ -1966,6 +1990,7 @@ func TestDiscardPendingChangesCaseSensitiveServerNamesAndOwnedProxyConflict(t *t
 // TestOnAgentFRPSConfigAppliedEnforcesTLSTrustedCAAndDraftLimits 验证 Agent 热同步对未发布草稿服务器
 // 同样执行 tls_trusted_ca 64 KiB 上限与期望配置 2 MiB applied JSON 上限校验，拒绝超限写入。
 func TestOnAgentFRPSConfigAppliedEnforcesTLSTrustedCAAndDraftLimits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 
@@ -2032,6 +2057,7 @@ func TestOnAgentFRPSConfigAppliedEnforcesTLSTrustedCAAndDraftLimits(t *testing.T
 // TestImportDetectsPublishedAppliedServerNameConflictAndRenames 验证导入在冲突检测与自动改名时，
 // 同时纳入其他服务器已发布（applied）中的原名称，避免草稿改名后导入创建重名冲突服务器。
 func TestImportDetectsPublishedAppliedServerNameConflictAndRenames(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupTunnelTestEnv(t)
 	svc := setupLoopbackTunnelService(t, env, nil)

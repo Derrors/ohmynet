@@ -322,6 +322,7 @@ func (e *ingressTestEnv) doTLSRequest(t *testing.T, targetAddr, sni, hostHeader,
 }
 
 func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
+	t.Parallel()
 	env, accessLog := setupIngressTestEnv(t, "0.0.0.0:8090")
 
 	// 回显上游，返回它收到的所有关键请求头
@@ -445,6 +446,7 @@ func TestIngressSNIHost421XFFOverwriteAndCertHotReload(t *testing.T) {
 }
 
 func TestIngressProxyProtocolOnFRPAndIgnoredOnDirect(t *testing.T) {
+	t.Parallel()
 	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,6 +514,7 @@ func TestIngressProxyProtocolOnFRPAndIgnoredOnDirect(t *testing.T) {
 }
 
 func TestIngressLANOnlyAllCases(t *testing.T) {
+	t.Parallel()
 	// 端到端验证 lan_only 统一复用 netx.CheckDirectLANPeer：
 	// 本机回环地址（127.0.0.1）与 frp 监听（即便 PROXY 头声称私网地址）一律返回 403 Forbidden。
 	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
@@ -545,6 +548,7 @@ func TestIngressLANOnlyAllCases(t *testing.T) {
 }
 
 func TestIngressBasicAuthRateLimitHeaderStripAndSentinel(t *testing.T) {
+	t.Parallel()
 	env, accessLog := setupIngressTestEnv(t, "0.0.0.0:8090")
 
 	var upstreamSawAuth string
@@ -615,6 +619,7 @@ func TestIngressBasicAuthRateLimitHeaderStripAndSentinel(t *testing.T) {
 }
 
 func TestIngressWebSocketAndStreamingResponse(t *testing.T) {
+	t.Parallel()
 	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
 
 	chunk2Gate := make(chan struct{})
@@ -714,6 +719,7 @@ func TestIngressWebSocketAndStreamingResponse(t *testing.T) {
 }
 
 func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
+	t.Parallel()
 	env, _ := setupIngressTestEnv(t, "0.0.0.0:8090")
 	ctx := context.Background()
 
@@ -776,6 +782,7 @@ func TestIngressAdminUIProtectionAndSettingsValidation(t *testing.T) {
 // 3. 密钥更新并调用 InvalidateSecretCache 后缓存立即失效，旧密码被拒、新密码重新校验并缓存；
 // 4. 超过 5 分钟 TTL 后缓存自动失效并重新校验。
 func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	app := pbtest.NewAppAt(t, dir)
 
@@ -942,6 +949,7 @@ func TestIngressBasicAuthHMACCacheAndInvalidation(t *testing.T) {
 // 1. ingress 仅按叶子证书 SAN（Leaf.DNSNames）建立 SNI 映射，忽略数据库 domains 字段的篡改/修改；
 // 2. 即使不重新调用 ReloadCertificates，只要当前时间超过证书 NotAfter，GetCertificate 立即拒绝握手。
 func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	app := pbtest.NewAppAt(t, dir)
 
@@ -1062,6 +1070,7 @@ func TestIngressTLSLeafSANOnlyAndRuntimeExpiration(t *testing.T) {
 // 即使数据库路由绕过了保存期检查（如保存时 DNS 解析失败或事后 DNS 变更），
 // 只要 allow_admin_ui=false，DialContext 拨号期仍会拦截指向管理界面的连接并返回 403，管理端收到 0 次请求。
 func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
+	t.Parallel()
 	var adminHits atomic.Int64
 	mockAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 仅统计测试目标路径 /api/health，忽略宿主机本地端口探测器发往 GET / 的无关探针
@@ -1125,6 +1134,7 @@ func TestIngressAdminUIProtectionAtDialTime(t *testing.T) {
 // TestBasicAuthRateLimiterIPv6Slash64Bucketing 验证：
 // 同一 IPv6 /64 前缀下的不同主机地址共享每分钟 10 次失败限流桶，不同 /64 互不影响。
 func TestBasicAuthRateLimiterIPv6Slash64Bucketing(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	rl := ingress.NewBasicAuthRateLimiter(func() time.Time { return now })
 

@@ -20,6 +20,7 @@ import (
 )
 
 func TestValidateSubscriptionTargetIPSSRFTable(t *testing.T) {
+	t.Parallel()
 	// 覆盖每类被拒的 SSRF 地址，以及 allow_private 放行范围。
 	strictDenied := []string{
 		"127.0.0.1",
@@ -264,6 +265,7 @@ func loopbackFetchResolver(_ context.Context, _ string, _ int) ([]netip.Addr, er
 
 // 跨源重定向时不得把自定义认证请求头带到第三方主机。
 func TestSubscriptionFetchStripsAuthHeadersOnCrossOriginRedirect(t *testing.T) {
+	t.Parallel()
 	var gotB http.Header
 	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotB = r.Header.Clone()
@@ -295,6 +297,7 @@ func TestSubscriptionFetchStripsAuthHeadersOnCrossOriginRedirect(t *testing.T) {
 
 // gzip 压缩炸弹（解压后超过响应体积上限）必须被拒绝。
 func TestSubscriptionFetchRejectsGzipBomb(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	chunk := make([]byte, 1<<20)
@@ -320,6 +323,7 @@ func TestSubscriptionFetchRejectsGzipBomb(t *testing.T) {
 
 // 十进制/八进制/十六进制 IPv4 与回环 IPv6 变体主机写法均须被拒绝，绝不能连接到本地回环。
 func TestSubscriptionFetchRejectsNumericLoopbackHostForms(t *testing.T) {
+	t.Parallel()
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++

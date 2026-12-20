@@ -8,6 +8,7 @@ import (
 )
 
 func TestLowPortBindHint(t *testing.T) {
+	t.Parallel()
 	eacces := fmt.Errorf("listen tcp 127.0.0.1:443: bind: %w", syscall.EACCES)
 	hint := lowPortBindHint("127.0.0.1:443", eacces)
 	if !strings.Contains(hint, "CAP_NET_BIND_SERVICE") || !strings.Contains(hint, "ENTRYPOINT") || !strings.Contains(hint, "docs/deploy.md") {

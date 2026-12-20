@@ -14,6 +14,7 @@ import (
 )
 
 func TestWriteMihomoErrorHides5xxInternalDetails(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	svc := &Service{
 		logger: slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),

@@ -22,6 +22,7 @@ import (
 //  2. 两个实例共用同一 IP 时共享 geoip_cache；清理缓存导致缺失后，两实例的流量统计行完整保留；
 //  3. SQLite 写锁被独立事务占住时，传入带超时的 ctx 调用 SaveGeoIPCacheBatch / PruneGeoIPCache 会在释放写锁前取消退出。
 func TestGeoIPSQLiteBatchPruneSharedIPAndStatsIntegrity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "traffic.db")
@@ -199,6 +200,7 @@ func TestGeoIPSQLiteBatchPruneSharedIPAndStatsIntegrity(t *testing.T) {
 // SaveGeoIPCacheBatch 的批内去重与 SQL 条件更新使用在真正取得写权限后采样的同一参考时刻，
 // 且 PruneGeoIPCache 的异常未来时间清理同样在获写锁后采样参考时刻。
 func TestGeoIPBatchSamplesCutoffAfterAcquiringSQLiteWriteLock(t *testing.T) {
+	t.Parallel()
 	t.Run("forward_clock_step_while_waiting_accepts_newly_valid_entry", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx := context.Background()

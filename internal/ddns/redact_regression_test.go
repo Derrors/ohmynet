@@ -13,6 +13,7 @@ import (
 )
 
 func TestApplyLocalPersistFailureRedactsCredentialsInManualActionAndAudit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupDDNSTestEnv(t, true, "")
 

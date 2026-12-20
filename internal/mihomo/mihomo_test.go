@@ -31,6 +31,7 @@ import (
 // TestCalculateBackoffDelayPortedFromNekoMaster 移植自 neko-master:
 // apps/collector/src/shared/utils/backoff.test.ts
 func TestCalculateBackoffDelayPortedFromNekoMaster(t *testing.T) {
+	t.Parallel()
 	t.Run("grows exponentially and caps at maxDelay (no jitter)", func(t *testing.T) {
 		if got := mihomo.CalculateBackoffDelay(0, time.Second, 60*time.Second, false); got != time.Second {
 			t.Fatalf("attempt 0: got %v, want 1s", got)
@@ -74,6 +75,7 @@ func TestCalculateBackoffDelayPortedFromNekoMaster(t *testing.T) {
 // 2. secret 必须经由 Authorization: Bearer 头传递，绝不写入 URL 查询串；
 // 3. ValidateControllerURL 拒绝内嵌 userinfo 或 ?token=/secret=。
 func TestReadOnlyClientWhitelistAndHeaderAuth(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		seenAuthHeader string
@@ -182,6 +184,7 @@ func TestReadOnlyClientWhitelistAndHeaderAuth(t *testing.T) {
 
 // TestConnectionUnmarshalNormalizesStashCountersAndNumericIDs 验证对数字 ID 与 Stash 风格对象计数器的归一化。
 func TestConnectionUnmarshalNormalizesStashCountersAndNumericIDs(t *testing.T) {
+	t.Parallel()
 	raw := `{
 		"downloadTotal": 500,
 		"uploadTotal": 200,
@@ -214,6 +217,7 @@ func TestConnectionUnmarshalNormalizesStashCountersAndNumericIDs(t *testing.T) {
 // TestConnectionUnmarshalPreservesNumericStartPrecision 验证 JSON 裸数字 start 保留亚秒小数与大整数精度，
 // 避免与同内容字符串在下游归一化时出现偏差或提前舍入溢出。
 func TestConnectionUnmarshalPreservesNumericStartPrecision(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		rawJSON string
@@ -317,6 +321,7 @@ func (r *staticConfigResolver) Set(id string, c *mihomo.ConnectionConfig) {
 // 3. 无订阅者时自动断开 WS 连接；
 // 4. 配置变更时自动以新 secret 重连。
 func TestHubSharedSubscriptionSlowConsumerDropAndReload(t *testing.T) {
+	t.Parallel()
 	var (
 		connCount     atomic.Int32
 		activeConns   atomic.Int32
@@ -499,6 +504,7 @@ func TestHubSharedSubscriptionSlowConsumerDropAndReload(t *testing.T) {
 // TestHubHeartbeatWatchdogTerminatesSilentConn 验证心跳看门狗：
 // 当底层 TCP 静默且不响应 Ping（模拟网关假死/NAT 超时）超过 HeartbeatTimeout 时，Hub 强制断开并自动重连。
 func TestHubHeartbeatWatchdogTerminatesSilentConn(t *testing.T) {
+	t.Parallel()
 	var dialCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -564,6 +570,7 @@ func TestHubHeartbeatWatchdogTerminatesSilentConn(t *testing.T) {
 // TestMihomoInstancesServiceCRUDResolveAndDeleteHooks 验证实例 CRUD、RBAC、默认实例确定排序、
 // /test 只读测试以及删除时先停采刷盘再按 delete_traffic 清理。
 func TestMihomoInstancesServiceCRUDResolveAndDeleteHooks(t *testing.T) {
+	t.Parallel()
 	mockCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/version" {
 			http.Error(w, "forbidden", http.StatusMethodNotAllowed)
@@ -803,6 +810,7 @@ func newLoopbackNetMgr() *netx.Manager {
 // ValidateControllerURL 与 ReadOnlyClient 对含 ?x=、?、#x、# 的 controller_url 一律拒绝且不发出任何网络请求，
 // 同时允许带反向代理子路径前缀并规范化去掉尾斜杠。
 func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -857,6 +865,7 @@ func TestReadOnlyClientRejectsControllerURLQueryAndFragment(t *testing.T) {
 // 若数据库中已有历史保存的带 query controller_url，GetInstance/ListInstances 标记 controller_url_needs_resave=true，
 // TestInstance 拒绝请求且返回固定文案（不回显 URL）；重新保存合法地址后标志清零。
 func TestLegacyStoredControllerURLWithQueryFlagsNeedsResaveAndBlocksRequests(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(dataDir, "pb_data"))
 
