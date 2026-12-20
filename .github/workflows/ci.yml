@@ -6,9 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  lint-web:
+    name: Lint, web tests & multi-arch build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -17,6 +26,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/lint/go.sum
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -33,46 +45,146 @@ jobs:
       - name: Install web dependencies
         run: make web-install
 
-      - name: Lint
+      - name: Lint (Go, shell, privacy fixtures & web)
         run: |
           shellcheck tools/ns-run.sh
           make lint
 
-      - name: Test ns-run.sh (isolated runner self-tests)
-        env:
-          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
-        run: make test-ns-runner
+      - name: Web unit tests (UTC)
+        run: cd web && TZ=UTC pnpm test
 
-      - name: Test (isolated network namespace)
+      - name: Build linux/amd64 and linux/arm64 (ohmynet + ohmynet-agent)
+        run: make build-all
+
+  test-unit:
+    name: Go unit tests (CGO_ENABLED=0 & ns-runner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test ns-run.sh (isolated runner self-tests & race)
         env:
           OHMYNET_NS_RUN_ALLOW_SUDO: "1"
-        run: ./tools/ns-run.sh make test-app
+        run: |
+          make test-ns-runner
+          CGO_ENABLED=1 go test -race -count=1 ./tools
+
+      - name: Go unit tests (isolated network namespace, CGO_ENABLED=0)
+        env:
+          OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+        run: |
+          set -euo pipefail
+          pkgs="$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools')"
+          # shellcheck disable=SC2086
+          ./tools/ns-run.sh env CGO_ENABLED=0 go test -count=1 $pkgs
+
+  race:
+    name: Go race tests (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-traffic, network-proxy, rest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
 
       - name: Race tests (isolated network namespace)
         env:
           OHMYNET_NS_RUN_ALLOW_SUDO: "1"
+          SHARD: ${{ matrix.shard }}
         run: |
-          ./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 \
-            ./internal/core/... \
-            ./internal/traffic/... \
-            ./internal/proxy/... \
-            ./internal/exposure/... \
-            ./internal/geoip/... \
-            ./internal/mcp/... \
-            ./internal/tunnel/... \
-            ./internal/device/... \
-            ./internal/netdiag/... \
-            ./internal/agentd/... \
-            ./internal/ingress/... \
-            ./internal/netx/... \
-            ./internal/mihomo/... \
-            ./internal/agent/... \
-            ./internal/acme/... \
-            ./internal/upnp/...
+          set -euo pipefail
+          all_pkgs="$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools' | sort)"
+          shard_core_traffic="$(printf '%s\n' "$all_pkgs" | grep -E '^github\.com/Derrors/ohmynet/(internal/core(/|$)|internal/traffic(/|$)|internal/geoip(/|$))' || true)"
+          shard_network_proxy="$(printf '%s\n' "$all_pkgs" | grep -E '^github\.com/Derrors/ohmynet/(internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))' || true)"
+          shard_rest="$(printf '%s\n' "$all_pkgs" | grep -Ev '^github\.com/Derrors/ohmynet/(internal/core(/|$)|internal/traffic(/|$)|internal/geoip(/|$)|internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))' || true)"
 
-      - name: Build linux/amd64 and linux/arm64 (ohmynet + ohmynet-agent)
+          union="$(printf '%s\n%s\n%s\n' "$shard_core_traffic" "$shard_network_proxy" "$shard_rest" | sed '/^$/d' | sort)"
+          dup_count="$(printf '%s\n%s\n%s\n' "$shard_core_traffic" "$shard_network_proxy" "$shard_rest" | sed '/^$/d' | sort | uniq -d | wc -l)"
+          if [ "$dup_count" -ne 0 ] || ! diff -u <(printf '%s\n' "$all_pkgs") <(printf '%s\n' "$union"); then
+            echo "Race shard partition does not form an exact disjoint cover of non-tools packages" >&2
+            exit 1
+          fi
+
+          case "$SHARD" in
+            core-traffic) selected="$shard_core_traffic" ;;
+            network-proxy) selected="$shard_network_proxy" ;;
+            rest) selected="$shard_rest" ;;
+            *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
+          esac
+
+          pkg_count="$(printf '%s\n' "$selected" | sed '/^$/d' | wc -l)"
+          echo "Running race shard '$SHARD' ($pkg_count packages)"
+          # shellcheck disable=SC2086
+          ./tools/ns-run.sh env CGO_ENABLED=1 go test -race -count=1 $selected
+
+  docker-check:
+    name: Docker build check (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ohmynet
+            file: ./Dockerfile
+            cache_scope: ohmynet
+          - target: ohmynet-agent
+            file: ./Dockerfile.agent
+            cache_scope: ohmynet-agent
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build ${{ matrix.target }} image (linux/amd64, no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.cache_scope) || '' }}
+
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [lint-web, test-unit, race, docker-check]
+    if: always()
+    steps:
+      - name: Check all required CI jobs succeeded
+        env:
+          LINT_WEB_RESULT: ${{ needs.lint-web.result }}
+          TEST_UNIT_RESULT: ${{ needs.test-unit.result }}
+          RACE_RESULT: ${{ needs.race.result }}
+          DOCKER_CHECK_RESULT: ${{ needs.docker-check.result }}
         run: |
-          make build
-          make build-arm64
-          make build-agent-amd64
-          make build-agent-arm64
+          echo "lint-web:     $LINT_WEB_RESULT"
+          echo "test-unit:    $TEST_UNIT_RESULT"
+          echo "race:         $RACE_RESULT"
+          echo "docker-check: $DOCKER_CHECK_RESULT"
+          if [ "$LINT_WEB_RESULT" != "success" ] || \
+             [ "$TEST_UNIT_RESULT" != "success" ] || \
+             [ "$RACE_RESULT" != "success" ] || \
+             [ "$DOCKER_CHECK_RESULT" != "success" ]; then
+            echo "One or more required CI jobs failed, were cancelled, or were skipped." >&2
+            exit 1
+          fi
