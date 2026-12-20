@@ -36,7 +36,7 @@
 - **最小文件能力与零 setuid/setgid 校验**：构建阶段对 `/usr/local/bin/ohmynet-agent` 授予 `setcap cap_net_bind_service=+ep`，随后立即卸载临时工具 `libcap-setcap`，并强制校验镜像内零 setuid/setgid 文件（`find / -xdev -perm /6000 -type f` 为空）；
 - **exec 形式 `ENTRYPOINT`**：镜像使用 `ENTRYPOINT ["/usr/local/bin/ohmynet-agent"]` 直接启动 PID 1，确保在 `no-new-privileges:true` 下仍可按需继承 `CAP_NET_BIND_SERVICE`。
 
-可直接拉取 GHCR 已发布的多架构镜像 `ghcr.io/derrors/ohmynet-agent:v0.1.6`（`linux/amd64`、`linux/arm64`）。若需在本地源码目录为当前宿主架构构建并加载本地测试镜像（与 GHCR 发布镜像名区分；多架构 `buildx` 仅用于推送到镜像仓库，不会直接加载到本机 Docker daemon），可执行：
+可直接拉取 GHCR 已发布的多架构镜像 `ghcr.io/derrors/ohmynet-agent:v0.1.7`（`linux/amd64`、`linux/arm64`）。若需在本地源码目录为当前宿主架构构建并加载本地测试镜像（与 GHCR 发布镜像名区分；多架构 `buildx` 仅用于推送到镜像仓库，不会直接加载到本机 Docker daemon），可执行：
 
 ```bash
 docker build -f Dockerfile.agent -t ohmynet-agent:local .
@@ -59,7 +59,7 @@ chmod 700 /srv/ohmynet-agent/data
 ```yaml
 services:
   ohmynet-agent:
-    image: ghcr.io/derrors/ohmynet-agent:${OHMYNET_VERSION:-v0.1.6}
+    image: ghcr.io/derrors/ohmynet-agent:${OHMYNET_VERSION:-v0.1.7}
     container_name: ohmynet-agent
     restart: unless-stopped
     user: "65532:65532"
@@ -102,7 +102,7 @@ docker compose logs ohmynet-agent
 输出示例：
 
 ```text
-ohmynet-agent v0.1.6 (frp 0.72.1) listening on https://[::]:9443
+ohmynet-agent v0.1.7 (frp 0.72.1) listening on https://[::]:9443
 SPKI_SHA256=sha256:0123456789abcdef...
 PAIR_CODE=ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567
 PAIR_CODE_EXPIRES_IN=15m
@@ -115,11 +115,11 @@ PAIR_CODE_EXPIRES_IN=15m
 - `ohmynet-agent_<version>_linux_{amd64,arm64}.tar.gz`（内含 `ohmynet-agent` 二进制、`LICENSE` 与 `NOTICE`）
 - `manifest-agent-linux_{amd64,arm64}.json` 与对应的 Ed25519 签名 `manifest-agent-linux_{amd64,arm64}.json.sig`
 
-下载并校验后安装（以 `v0.1.6`、`linux_amd64` 为例）：
+下载并校验后安装（以 `v0.1.7`、`linux_amd64` 为例）：
 
 ```bash
 # 1. 下载归档、签名清单与校验和文件
-VERSION="v0.1.6"
+VERSION="v0.1.7"
 TARGET="linux_amd64"
 BASE="https://github.com/Derrors/ohmynet/releases/download/${VERSION}"
 curl -fsSLO "${BASE}/ohmynet-agent_${VERSION}_${TARGET}.tar.gz"

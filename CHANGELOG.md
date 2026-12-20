@@ -6,6 +6,14 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-20
+
+Simplifies logical topology device cards to name + IP and adds lightweight pure-SVG/CSS motion effects.
+
+### UI / UX
+- **Cleaner logical topology device cards:** All device nodes (`ont`, `router`, `nas`, `device`) in `/devices/topology` now display only the status indicator, device name, and primary IP in monospace (preferring IPv4 over non-link-local IPv6, with `meta` fallback), while keeping full vendor/model/dual-stack IP/MAC metadata in the click-to-inspect detail panel.
+- **Bus-tree routing & SVG animations:** Added rounded central-corridor bus-tree edge routing for single-subnet grids so links no longer cross behind device cards; added flowing link overlays, glowing `<animateMotion>` packet pulses, concentric online status ripples, staggered tier entry, ancestor/descendant lineage path highlighting on hover/selection, and a motion toggle button respecting `prefers-reduced-motion: reduce`.
+
 ## [0.1.6] - 2026-12-20
 
 Adds explicit trusted-proxy support for HTTPS realtime streams, completes device editing fields, and introduces optional low-frequency active LAN subnet discovery.
