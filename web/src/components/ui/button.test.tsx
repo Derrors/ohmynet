@@ -16,6 +16,14 @@ describe("Button primitive", () => {
     expect(btn).toHaveClass("bg-brand-500", "text-[#1C1009]");
   });
 
+  it("aligns destructive variant with semantic foreground token", () => {
+    render(<Button variant="destructive">删除</Button>);
+    const btn = screen.getByRole("button", { name: "删除" });
+    expect(btn).toHaveClass("bg-destructive", "text-destructive-foreground");
+    expect(btn).not.toHaveClass("text-white");
+    expect(btn).not.toHaveClass("dark:bg-destructive/60");
+  });
+
   it("supports sm, lg, and icon sizes", () => {
     const { rerender } = render(<Button size="sm">小按钮</Button>);
     expect(screen.getByRole("button", { name: "小按钮" })).toHaveClass("h-7");

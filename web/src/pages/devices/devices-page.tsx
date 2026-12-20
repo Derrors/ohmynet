@@ -12,6 +12,7 @@ import {
   Info,
   Link2,
   Loader2,
+  MoreHorizontal,
   Network,
   Pencil,
   Plus,
@@ -20,6 +21,7 @@ import {
   Smartphone,
   Trash2,
 } from "lucide-react";
+import { EmptyState } from "@/components/common/empty-state";
 import { PageHeader } from "@/components/layout/page-header";
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
@@ -29,6 +31,8 @@ import { listDeviceLinkedSubscriptions } from "@/lib/api/proxy-subscription-api"
 import { trafficApi } from "@/lib/api/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/hooks/use-devices";
 import { normalizeIP } from "@/lib/device-ip";
+import { isDeviceOnline } from "@/lib/device-status";
+import { cn, formatTimestamp, parseApiTimestamp } from "@/lib/utils";
 import type { DeviceDTO } from "@/lib/api/traffic-types";
 import { DeviceDetailDialog } from "./device-detail-dialog";
 import {
@@ -48,6 +52,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import {
   Table,
@@ -157,7 +168,8 @@ function inferSuggestedOntIP(
 }
 
 function DevicesPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const isAdmin = user?.role === "admin";
@@ -549,9 +561,10 @@ function DevicesPage() {
                 <Loader2 className="w-4 h-4 animate-spin" />
               </div>
             ) : (ignoredQuery.data?.items ?? []).length === 0 ? (
-              <p className="py-8 text-center text-sm text-muted-foreground">
-                {t("devicesPage.ignored.empty")}
-              </p>
+              <EmptyState
+                icon={<Smartphone strokeWidth={1.6} />}
+                title={t("devicesPage.ignored.empty")}
+              />
             ) : (
               <Table>
                 <TableHeader>
@@ -629,18 +642,25 @@ function DevicesPage() {
                 {formatApiError(t, error)}
               </div>
             ) : filteredDevices.length === 0 ? (
-              <div className="py-12 text-center space-y-2">
-                <Smartphone className="w-10 h-10 mx-auto text-muted-foreground/40" />
-                <p className="text-sm font-medium">
-                  {activeTab === "pending"
+              <EmptyState
+                icon={<Smartphone strokeWidth={1.6} />}
+                title={
+                  activeTab === "pending"
                     ? t("devicesPage.pending.empty")
-                    : t("devicesPage.empty")}
-                </p>
-                <p className="text-xs text-muted-foreground max-w-md mx-auto">
-                  {t("devicesPage.emptyHint")}
-                </p>
-              </div>
-            ) : (
+                    : t("devicesPage.empty")
+                }
+                description={
+                  activeTab === "pending"
+                    ? t("devicesPage.pending.description")
+                    : t("devicesPage.emptyHint")
+                }
+              />
+            ) : (() => {
+              const hasNotes = filteredDevices.some(
+                (d) => (d.notes ?? "").trim().length > 0,
+              );
+              const nowMs = Date.now();
+              return (
               <div className="overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -649,10 +669,13 @@ function DevicesPage() {
                       <TableHead>{t("devicesPage.kind")}</TableHead>
                       <TableHead>{t("devicesPage.ips")}</TableHead>
                       <TableHead>MAC</TableHead>
+                      <TableHead>{t("devicesPage.status")}</TableHead>
                       <TableHead>
                         {t("devicesPage.linkedSubscriptions")}
                       </TableHead>
-                      <TableHead>{t("devicesPage.notes")}</TableHead>
+                      {hasNotes && (
+                        <TableHead>{t("devicesPage.notes")}</TableHead>
+                      )}
                       <TableHead className="text-right">
                         {t("devicesPage.actions")}
                       </TableHead>
@@ -666,6 +689,17 @@ function DevicesPage() {
                         ? `/traffic/devices?ip=${encodeURIComponent(firstIP)}`
                         : "/traffic/devices";
                       const discIPs = dev.discovered_ips ?? [];
+                      const online = isDeviceOnline(dev, nowMs);
+                      const parsedLastSeen = dev.last_seen
+                        ? parseApiTimestamp(dev.last_seen)
+                        : null;
+                      const hasValidLastSeen = Boolean(
+                        parsedLastSeen &&
+                          Number.isFinite(parsedLastSeen.getTime()),
+                      );
+                      const lastSeenText = hasValidLastSeen
+                        ? formatTimestamp(parsedLastSeen!.toISOString(), locale)
+                        : "—";
                       return (
                         <TableRow key={dev.id}>
                           <TableCell className="font-medium whitespace-nowrap">
@@ -718,7 +752,7 @@ function DevicesPage() {
                               {dev.mac_randomized && (
                                 <Badge
                                   variant="outline"
-                                  className="text-[10px] border-amber-500 text-amber-600 px-1 py-0"
+                                  className="border-border bg-muted px-1 py-0 text-[10px] font-medium text-muted-foreground"
                                   title={t(
                                     "devicesPage.detail.randomizedMacHint",
                                   )}
@@ -728,30 +762,61 @@ function DevicesPage() {
                               )}
                             </div>
                           </TableCell>
+                          <TableCell className="whitespace-nowrap">
+                            <div className="flex flex-col gap-0.5">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1.5 text-xs font-semibold",
+                                  online
+                                    ? "text-success-strong"
+                                    : "text-muted-foreground",
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    "h-2 w-2 shrink-0 rounded-full",
+                                    online ? "bg-success" : "bg-faint",
+                                  )}
+                                />
+                                {online
+                                  ? t("devicesPage.statusOnline")
+                                  : t("devicesPage.statusOffline")}
+                              </span>
+                              <span
+                                className="font-mono text-[11px] tabular-nums text-muted-foreground truncate max-w-[132px]"
+                                title={
+                                  hasValidLastSeen ? lastSeenText : undefined
+                                }
+                              >
+                                {lastSeenText}
+                              </span>
+                            </div>
+                          </TableCell>
                           <TableCell className="max-w-[240px]">
                             <DeviceLinkedSubscriptionsCell
                               deviceId={dev.id}
                               isAdmin={isAdmin}
                             />
                           </TableCell>
-                          <TableCell className="text-xs text-muted-foreground max-w-[220px] truncate">
-                            {dev.notes || "—"}
-                          </TableCell>
+                          {hasNotes && (
+                            <TableCell className="text-xs text-muted-foreground max-w-[220px] truncate">
+                              {dev.notes || "—"}
+                            </TableCell>
+                          )}
                           <TableCell className="text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-8 px-2 text-xs gap-1"
-                                onClick={() => setDetailId(dev.id)}
-                                aria-label={t("devicesPage.detail.open")}
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                                {t("devicesPage.detail.open")}
-                              </Button>
-
+                            <div className="inline-flex items-center justify-end gap-1">
                               {activeTab === "pending" && isAdmin ? (
                                 <>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-8 px-2 text-xs gap-1"
+                                    onClick={() => setDetailId(dev.id)}
+                                    aria-label={t("devicesPage.detail.open")}
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    {t("devicesPage.detail.open")}
+                                  </Button>
                                   <Button
                                     variant="ghost"
                                     size="icon"
@@ -795,37 +860,65 @@ function DevicesPage() {
                               ) : (
                                 <>
                                   <Button
-                                    asChild
                                     variant="ghost"
                                     size="sm"
-                                    className="h-8 px-2 text-xs gap-1"
+                                    className="h-8 px-2 text-xs gap-1 text-brand-700 dark:text-brand-400 font-semibold"
+                                    onClick={() => setDetailId(dev.id)}
+                                    aria-label={t("devicesPage.detail.open")}
                                   >
-                                    <Link to={trafficHref}>
-                                      <Activity className="w-3.5 h-3.5" />
-                                      {t("devicesPage.viewTraffic")}
-                                    </Link>
+                                    <Eye className="w-3.5 h-3.5" />
+                                    {t("devicesPage.detail.open")}
                                   </Button>
-                                  {isAdmin && (
-                                    <>
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="h-8 w-8"
-                                        onClick={() => openEdit(dev)}
-                                        aria-label={t("devicesPage.edit")}
+                                  {isAdmin ? (
+                                    <DropdownMenu>
+                                      <DropdownMenuTrigger asChild>
+                                        <Button
+                                          variant="ghost"
+                                          size="icon"
+                                          className="h-8 w-8"
+                                          aria-label={t("devicesPage.actions")}
+                                        >
+                                          <MoreHorizontal className="w-4 h-4" />
+                                        </Button>
+                                      </DropdownMenuTrigger>
+                                      <DropdownMenuContent
+                                        align="end"
+                                        className="w-44"
                                       >
-                                        <Pencil className="w-3.5 h-3.5" />
-                                      </Button>
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="h-8 w-8 text-destructive hover:text-destructive"
-                                        onClick={() => setDeleting(dev)}
-                                        aria-label={t("devicesPage.delete")}
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </Button>
-                                    </>
+                                        <DropdownMenuItem asChild>
+                                          <Link to={trafficHref}>
+                                            <Activity className="w-4 h-4" />
+                                            {t("devicesPage.viewTraffic")}
+                                          </Link>
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem
+                                          onClick={() => openEdit(dev)}
+                                        >
+                                          <Pencil className="w-4 h-4" />
+                                          {t("devicesPage.edit")}
+                                        </DropdownMenuItem>
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuItem
+                                          variant="destructive"
+                                          onClick={() => setDeleting(dev)}
+                                        >
+                                          <Trash2 className="w-4 h-4" />
+                                          {t("devicesPage.delete")}
+                                        </DropdownMenuItem>
+                                      </DropdownMenuContent>
+                                    </DropdownMenu>
+                                  ) : (
+                                    <Button
+                                      asChild
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-8 px-2 text-xs gap-1"
+                                    >
+                                      <Link to={trafficHref}>
+                                        <Activity className="w-3.5 h-3.5" />
+                                        {t("devicesPage.viewTraffic")}
+                                      </Link>
+                                    </Button>
                                   )}
                                 </>
                               )}
@@ -837,7 +930,8 @@ function DevicesPage() {
                   </TableBody>
                 </Table>
               </div>
-            )}
+              );
+            })()}
           </CardContent>
         </Card>
       )}
