@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
@@ -10,6 +17,7 @@ import * as proxySubApi from "@/lib/api/proxy-subscription-api";
 import type { DeviceDTO } from "@/lib/api/traffic-types";
 import DevicesPage from "./devices-page";
 import { DeviceFormDialog, DeviceMergeDialog } from "./device-action-dialogs";
+import { DeviceDetailDialog } from "./device-detail-dialog";
 
 describe("DevicesPage linked subscriptions", () => {
   beforeEach(async () => {
@@ -313,5 +321,220 @@ describe("DevicesPage linked subscriptions", () => {
       "dev-router-1",
       expect.objectContaining({ reset_hostname_auto: true }),
     );
+  });
+
+  it("renders status column, neutral randomized MAC badge, hides empty notes column, and collapses confirmed admin actions into a dropdown menu", async () => {
+    const user = userEvent.setup();
+    const recent = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const stale = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [
+        {
+          id: "dev-online",
+          name: "Online-Laptop",
+          kind: "client",
+          ips: ["192.168.1.21"],
+          mac: "02:00:00:00:00:21",
+          mac_randomized: true,
+          confirmed: true,
+          last_seen: recent,
+          notes: "",
+          created: recent,
+          updated: recent,
+        },
+        {
+          id: "dev-offline",
+          name: "Offline-Box",
+          kind: "host",
+          ips: ["192.168.1.22"],
+          mac: "02:00:00:00:00:22",
+          confirmed: true,
+          last_seen: stale,
+          notes: "",
+          created: stale,
+          updated: stale,
+        },
+      ],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Online-Laptop");
+
+    // 状态列存在且在线/离线文案正确
+    expect(screen.getByRole("columnheader", { name: "状态" })).toBeInTheDocument();
+    expect(screen.getByText("在线")).toBeInTheDocument();
+    expect(screen.getByText("离线")).toBeInTheDocument();
+
+    // 备注列全空时自动隐藏；关联订阅列保留
+    expect(
+      screen.queryByRole("columnheader", { name: "备注" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: "关联订阅" }),
+    ).toBeInTheDocument();
+
+    // 随机 MAC 表格 badge 去警告化（无 amber）
+    const randBadge = screen.getByText("随机 MAC");
+    expect(randBadge).not.toHaveClass("border-amber-500");
+    expect(randBadge).not.toHaveClass("text-amber-600");
+    expect(randBadge).toHaveClass("text-muted-foreground");
+
+    // 已确认行管理员初始不平铺「编辑设备」「删除设备」，但保留品牌橙「详情」与 ⋯ 菜单触发器
+    expect(
+      screen.queryByRole("button", { name: "编辑设备" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "删除设备" }),
+    ).not.toBeInTheDocument();
+
+    const onlineRow = screen.getByText("Online-Laptop").closest("tr")!;
+    const detailBtn = within(onlineRow).getByRole("button", { name: "详情" });
+    expect(detailBtn).toHaveClass("text-brand-700");
+
+    // 点击 ⋯ 打开菜单，验证包含「查看流量」「编辑设备」「删除设备」，点删除触发确认对话框
+    const moreBtn = within(onlineRow).getByRole("button", { name: "操作" });
+    await user.click(moreBtn);
+
+    const trafficItem = await screen.findByRole("menuitem", {
+      name: /查看流量/,
+    });
+    expect(trafficItem).toHaveAttribute(
+      "href",
+      "/traffic/devices?ip=192.168.1.21",
+    );
+    expect(
+      screen.getByRole("menuitem", { name: /编辑设备/ }),
+    ).toBeInTheDocument();
+    const deleteItem = screen.getByRole("menuitem", { name: /删除设备/ });
+    await user.click(deleteItem);
+
+    // 删除仍走原 AlertDialog 确认流
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  it("renders direct traffic link without dropdown menu for non-admin viewer, keeps pending queue buttons explicit, and uses EmptyState when empty", async () => {
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u-viewer",
+        email: "viewer@example.com",
+        name: "Viewer",
+        role: "viewer",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [
+        {
+          id: "dev-v1",
+          name: "Viewer-Device",
+          kind: "client",
+          ips: ["192.168.1.30"],
+          mac: "02:00:00:00:00:30",
+          confirmed: true,
+          notes: "有备注显示列",
+          created: "2026-12-20T00:00:00Z",
+          updated: "2026-12-20T00:00:00Z",
+        },
+      ],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Viewer-Device");
+    expect(screen.getByRole("columnheader", { name: "备注" })).toBeInTheDocument();
+    const row = screen.getByText("Viewer-Device").closest("tr")!;
+    expect(
+      within(row).queryByRole("button", { name: "操作" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(row).getByRole("link", { name: /查看流量/ }),
+    ).toHaveAttribute("href", "/traffic/devices?ip=192.168.1.30");
+    unmount();
+
+    // 空列表渲染 EmptyState，且不含重复「添加设备」按钮
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+    });
+    const qcEmpty = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qcEmpty}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("尚未添加任何受管设备");
+    const emptyEl = container.querySelector('[data-slot="empty-state"]');
+    expect(emptyEl).not.toBeNull();
+    expect(
+      within(emptyEl as HTMLElement).queryByRole("button", {
+        name: /添加设备/,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders info-toned randomized MAC notice instead of amber warning inside DeviceDetailDialog", async () => {
+    vi.spyOn(deviceApi, "listObservations").mockResolvedValue({ items: [] });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DeviceDetailDialog
+            device={{
+              id: "dev-rand-1",
+              name: "Phone-Rand",
+              kind: "client",
+              ips: ["192.168.1.44"],
+              mac: "02:00:00:00:00:44",
+              mac_randomized: true,
+              notes: "",
+              created: "2026-12-20T00:00:00Z",
+              updated: "2026-12-20T00:00:00Z",
+            }}
+            open={true}
+            onOpenChange={vi.fn()}
+            isAdmin={true}
+            onEdit={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const hintText = await screen.findByText(/本地管理随机 MAC/);
+    const banner = hintText.closest("div")!;
+    expect(banner).toHaveClass("bg-info-soft", "text-info");
+    expect(banner).not.toHaveClass("bg-amber-500/10");
   });
 });

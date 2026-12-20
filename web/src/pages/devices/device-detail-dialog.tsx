@@ -323,8 +323,8 @@ export function DeviceDetailDialog({
         <div className="space-y-5 text-sm">
           {/* 随机 MAC 提示 */}
           {device.mac_randomized && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2 rounded-lg border border-info/25 bg-info-soft px-3 py-2 text-xs text-info">
+              <Info className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{t("devicesPage.detail.randomizedMacHint")}</span>
             </div>
           )}
