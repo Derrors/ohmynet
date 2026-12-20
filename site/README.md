@@ -20,7 +20,7 @@ python3 -m http.server 8900 --bind 127.0.0.1
 - `assets/favicon.svg` — 站点图标（新双鸽品牌标）。
 - `assets/apple-touch-icon.png` — iOS 主屏幕图标（方形底色）。
 - `assets/og-cover.png` / `og-cover-en.png` — 中 / 英社交分享图（1200×630，与本风格一致）。
-- `assets/architecture-zh.svg` — 仓库 `docs/images/architecture-zh-light.svg` 的副本，用于「官方架构详图」。
+- `assets/architecture-zh.svg` / `architecture-en.svg` — 仓库 `docs/images/architecture-zh-light.svg` / `architecture-light.svg` 的副本，分别用于中 / 英页面的「官方架构详图」。
 
 ## 发布到 GitHub Pages
 

@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="ohmynet architecture: browsers connect over HTTP/S and WebSocket, and AI clients connect via the ohmynet mcp stdio bridge to the single Go binary running on a NAS or Linux host. Inside ohmynet, Reachability, Proxy, and Observability share netx physical egress isolation, an AES-256-GCM secret vault, and the Reconciler engine, connecting locally to mihomo, home router, ISP ONT, and LAN devices, optionally to a VPS running ohmynet-agent with embedded frps, and directly over the physical NIC to DNS and ACME APIs.">
+  <title>ohmynet architecture (light)</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#57606a"/>
+    </marker>
+    <marker id="arrow-brand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#0063ff"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#b45309"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; fill: #1f2328; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #57606a; }
+      .sub { fill: #57606a; }
+    </style>
+  </defs>
+
+  <!-- NAS / Linux host dashed frame -->
+  <rect x="330" y="16" width="526" height="628" rx="22" fill="none" stroke="#d0d7de" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="352" y="50" font-size="14.5" font-weight="700" fill="#1f2328">NAS / Linux host</text>
+  <text x="480" y="50" font-size="14" class="sub">· systemd or Docker host network</text>
+
+  <!-- Left: Web browser -->
+  <rect x="24" y="76" width="248" height="122" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="44" y="112" font-size="18" font-weight="700">Web Browser</text>
+  <text x="44" y="140" font-size="13.5" class="sub">Embedded React UI · RBAC</text>
+  <text x="44" y="162" font-size="13.5" class="sub">REST API + live WebSocket</text>
+  <text x="44" y="184" font-size="12.5" class="mono">setup.token · admin/viewer</text>
+
+  <line x1="274" y1="137" x2="344" y2="137" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="309" y="124" font-size="12" class="mono" text-anchor="middle">HTTP/S</text>
+  <text x="309" y="158" font-size="12" class="mono" text-anchor="middle">WS</text>
+
+  <!-- Left: AI client -->
+  <rect x="24" y="248" width="248" height="106" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="44" y="284" font-size="18" font-weight="700">AI Client</text>
+  <text x="44" y="312" font-size="13.5" class="sub">Claude Code · Claude Desktop</text>
+  <text x="44" y="334" font-size="13.5" class="sub">any MCP stdio client</text>
+
+  <line x1="148" y1="356" x2="148" y2="408" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="160" y="387" font-size="12.5" class="mono">MCP · stdio</text>
+
+  <!-- Left: ohmynet mcp bridge -->
+  <rect x="24" y="412" width="248" height="132" rx="16" fill="#f5f3ff" stroke="#7b61ff" stroke-width="1.5"/>
+  <text x="44" y="448" font-size="17.5" font-weight="700" fill="#4f46e5">ohmynet mcp</text>
+  <text x="44" y="476" font-size="13.5" class="sub">Stateless stdio bridge</text>
+  <text x="44" y="498" font-size="13.5" class="sub">15 read-only tools · 6 scopes</text>
+  <text x="44" y="522" font-size="12.5" class="mono">omn_mcp_* token · 0600</text>
+
+  <line x1="274" y1="478" x2="344" y2="478" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="309" y="465" font-size="12" class="mono" text-anchor="middle">HTTP/S</text>
+  <text x="309" y="498" font-size="11.5" class="mono" text-anchor="middle">/api/mcp</text>
+
+  <!-- Center: ohmynet core -->
+  <rect x="348" y="76" width="490" height="546" rx="20" fill="#eef6ff" stroke="#0063ff" stroke-width="2"/>
+  <text x="374" y="114" font-size="24" font-weight="700" fill="#0052d4">ohmynet</text>
+  <rect x="666" y="92" width="146" height="26" rx="13" fill="#0063ff"/>
+  <text x="739" y="109.5" font-size="12.5" font-weight="600" fill="#ffffff" text-anchor="middle">single Go binary</text>
+  <text x="374" y="140" font-size="13.5" class="sub">Embedded Web UI · PocketBase SQLite + standalone traffic.db</text>
+
+  <!-- Pillar 1: Reachability -->
+  <rect x="374" y="162" width="438" height="98" rx="14" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="396" y="196" font-size="17" font-weight="700">Reachability</text>
+  <rect x="688" y="177" width="106" height="24" rx="12" fill="#dbeafe"/>
+  <text x="741" y="193" font-size="12" font-weight="600" fill="#1d4ed8" text-anchor="middle">5 strategies</text>
+  <text x="396" y="222" font-size="13.5" class="sub">Exposure · Ingress TLS reverse proxy · DDNS · ACME DNS-01</text>
+  <text x="396" y="244" font-size="13.5" class="sub">Embedded frpc · IPv6 direct · UPnP IGD port_forward</text>
+
+  <!-- Pillar 2: Proxy -->
+  <rect x="374" y="276" width="438" height="98" rx="14" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.5"/>
+  <text x="396" y="310" font-size="17" font-weight="700">Proxy &amp; mihomo</text>
+  <rect x="698" y="291" width="96" height="24" rx="12" fill="#ede9fe"/>
+  <text x="746" y="307" font-size="12" font-weight="600" fill="#5b21b6" text-anchor="middle">takeover</text>
+  <text x="396" y="336" font-size="13.5" class="sub">Subscriptions · node dedup · policy groups · rules compiler</text>
+  <text x="396" y="358" font-size="13.5" class="sub">Atomic mihomo apply · live console · per-device /sub/{token}</text>
+
+  <!-- Pillar 3: Observe -->
+  <rect x="374" y="390" width="438" height="98" rx="14" fill="#ffffff" stroke="#7dd3fc" stroke-width="1.5"/>
+  <text x="396" y="424" font-size="17" font-weight="700">Observe &amp; Diagnostics</text>
+  <rect x="676" y="405" width="118" height="24" rx="12" fill="#e0f2fe"/>
+  <text x="735" y="421" font-size="12" font-weight="600" fill="#0369a1" text-anchor="middle">read-only MCP</text>
+  <text x="396" y="450" font-size="13.5" class="sub">netdiag · direct vs. proxy link probes · rule fault locator</text>
+  <text x="396" y="472" font-size="13.5" class="sub">Outbound &amp; inbound traffic · LAN devices · ONT topology</text>
+
+  <!-- Core foundation -->
+  <rect x="374" y="504" width="438" height="94" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="396" y="536" font-size="16" font-weight="700">Core Foundation</text>
+  <text x="396" y="562" font-size="13.5" class="sub">netx physical egress · AES-256-GCM vault · Reconciler</text>
+  <text x="396" y="584" font-size="13.5" class="sub">Immutable audit log · Ed25519 signed updates &amp; rollback</text>
+
+  <!-- Right 1: Home LAN -->
+  <line x1="840" y1="158" x2="920" y2="158" stroke="#0063ff" stroke-width="2" marker-start="url(#arrow-brand)" marker-end="url(#arrow-brand)"/>
+  <text x="880" y="144" font-size="12" class="mono" text-anchor="middle">LAN</text>
+  <text x="880" y="178" font-size="11.5" class="mono" text-anchor="middle">NIC/API</text>
+
+  <rect x="924" y="76" width="252" height="164" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="944" y="110" font-size="17.5" font-weight="700">Home LAN &amp; Gateway</text>
+  <text x="944" y="138" font-size="13.5" class="sub">mihomo instance (local)</text>
+  <text x="944" y="162" font-size="13.5" class="sub">Home router (UPnP IGD)</text>
+  <text x="944" y="186" font-size="13.5" class="sub">ISP ONT (read-only status)</text>
+  <text x="944" y="210" font-size="13.5" class="sub">LAN devices (ARP/NDP/mDNS)</text>
+
+  <!-- Right 2: Optional VPS Agent -->
+  <line x1="840" y1="354" x2="920" y2="354" stroke="#57606a" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="880" y="340" font-size="11.5" class="mono" text-anchor="middle">SPKI TLS</text>
+  <text x="880" y="374" font-size="11.5" class="mono" text-anchor="middle">frp/probe</text>
+
+  <rect x="924" y="270" width="252" height="168" rx="16" fill="#f6f8fa" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text x="944" y="304" font-size="17" font-weight="700">VPS Agent</text>
+  <rect x="1084" y="285" width="74" height="24" rx="12" fill="#e2e8f0"/>
+  <text x="1121" y="301" font-size="12" font-weight="600" fill="#334155" text-anchor="middle">optional</text>
+  <text x="944" y="330" font-size="13" class="mono">ohmynet-agent</text>
+  <text x="944" y="356" font-size="13.5" class="sub">Embedded frps server</text>
+  <text x="944" y="380" font-size="13.5" class="sub">One-time pairing &amp; push cfg</text>
+  <text x="944" y="404" font-size="13.5" class="sub">Inbound reachability probe</text>
+
+  <!-- Right 3: Direct Outbound -->
+  <line x1="840" y1="538" x2="920" y2="538" stroke="#b45309" stroke-width="2" marker-end="url(#arrow-amber)"/>
+  <text x="880" y="524" font-size="12" class="mono" text-anchor="middle">netx</text>
+  <text x="880" y="558" font-size="11.5" class="mono" text-anchor="middle">direct</text>
+
+  <rect x="924" y="468" width="252" height="134" rx="16" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="944" y="502" font-size="16.5" font-weight="700" fill="#92400e">Physical NIC Outbound</text>
+  <text x="944" y="530" font-size="13.5" class="sub">DNS APIs (Cloudflare / Aliyun)</text>
+  <text x="944" y="554" font-size="13.5" class="sub">ACME CA (Let's Encrypt / etc.)</text>
+  <text x="944" y="578" font-size="13.5" class="sub">Optional IP echo &amp; GeoIP API</text>
+</svg>

@@ -295,7 +295,7 @@ section{scroll-margin-top:88px}
 }
 .hero-sub code{
   background:var(--paper);border:2px solid var(--ink);border-radius:6px;
-  padding:1px 7px;font-size:.86em;font-weight:700;box-shadow:2px 2px 0 var(--ink);
+  padding:1px 7px;font-size:.86em;font-weight:700;box-shadow:2px 2px 0 var(--ink);white-space:nowrap;
 }
 .hero-cta{display:flex;flex-wrap:wrap;gap:18px;margin-top:34px}
 .hero-proof{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
@@ -989,7 +989,9 @@ section{scroll-margin-top:88px}
   .security-strip{grid-template-columns:1fr}
   .ss-item{border-right:0;border-bottom:var(--border)}
   .ss-item:last-child{border-bottom:0}
-  .mcp-grid{grid-template-columns:1fr}
+  .mcp-grid{grid-template-columns:minmax(0,1fr)}
+  .mcp-grid > *{min-width:0}
+  .mcp-left,.chat-card,.tool-matrix,.tm-group{min-width:0}
   .chat-card{position:static}
   .start-grid{grid-template-columns:1fr}
   .firstrun-card{position:static}
@@ -1924,9 +1926,9 @@ conn, err := netx.<span class="tok-fn">DialContext</span>(ctx, <span class="tok-
         <span>Module boundaries, the netx physical egress, the secret vault / Reconciler, and data flows — consistent with <code style="font-family:var(--font-mono)">docs/design.md</code> (scroll horizontally on narrow screens)</span>
       </figcaption>
       <div class="of-frame">
-        <img src="assets/architecture-zh.svg" alt="Official ohmynet architecture diagram: browsers connect via HTTP/WebSocket and AI clients via ohmynet mcp stdio to a single Go binary; the three pillars share the netx physical egress, AES-256-GCM secret vault, and Reconciler, orchestrating mihomo, the router, ONT, and the VPS agent/frps." width="1200" height="660" loading="lazy" decoding="async">
+        <img src="assets/architecture-en.svg" alt="Official ohmynet architecture diagram: browsers connect via HTTP/WebSocket and AI clients via ohmynet mcp stdio to a single Go binary; the three pillars share the netx physical egress, AES-256-GCM secret vault, and Reconciler, orchestrating mihomo, the router, ONT, and the VPS agent/frps." width="1200" height="660" loading="lazy" decoding="async">
       </div>
-      <a class="of-link" href="https://github.com/Derrors/ohmynet/blob/main/docs/images/architecture-zh-light.svg" target="_blank" rel="noopener noreferrer">View the vector original on GitHub ↗</a>
+      <a class="of-link" href="https://github.com/Derrors/ohmynet/blob/main/docs/images/architecture-light.svg" target="_blank" rel="noopener noreferrer">View the vector original on GitHub ↗</a>
     </figure>
   </div>
 </section>

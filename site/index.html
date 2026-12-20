@@ -295,7 +295,7 @@ section{scroll-margin-top:88px}
 }
 .hero-sub code{
   background:var(--paper);border:2px solid var(--ink);border-radius:6px;
-  padding:1px 7px;font-size:.86em;font-weight:700;box-shadow:2px 2px 0 var(--ink);
+  padding:1px 7px;font-size:.86em;font-weight:700;box-shadow:2px 2px 0 var(--ink);white-space:nowrap;
 }
 .hero-cta{display:flex;flex-wrap:wrap;gap:18px;margin-top:34px}
 .hero-proof{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
@@ -989,7 +989,9 @@ section{scroll-margin-top:88px}
   .security-strip{grid-template-columns:1fr}
   .ss-item{border-right:0;border-bottom:var(--border)}
   .ss-item:last-child{border-bottom:0}
-  .mcp-grid{grid-template-columns:1fr}
+  .mcp-grid{grid-template-columns:minmax(0,1fr)}
+  .mcp-grid > *{min-width:0}
+  .mcp-left,.chat-card,.tool-matrix,.tm-group{min-width:0}
   .chat-card{position:static}
   .start-grid{grid-template-columns:1fr}
   .firstrun-card{position:static}
@@ -1261,7 +1263,7 @@ section{scroll-margin-top:88px}
     <div class="hero-copy">
       <div class="hero-eyebrow">
         <span class="chip"><span class="dot"></span>OPEN SOURCE · MIT · SELF-HOSTED</span>
-        <span class="chip" style="background:var(--blue-soft)">GO 1.27 · AM D64 / ARM64</span>
+        <span class="chip" style="background:var(--blue-soft)">GO 1.27 · AMD64 / ARM64</span>
       </div>
       <h1 class="hero-title">
         你的家庭网络，
