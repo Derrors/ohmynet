@@ -100,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [traffic, core, network-proxy, devices-net, migrations-tools]
+        shard: [traffic-mihomo, exposure-ingress, tunnel-proxy, core, devices-net, migrations-tools]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -126,22 +126,24 @@ jobs:
           set -euo pipefail
           all_pkgs="$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools' | sort)"
 
-          re_traffic='^github\.com/Derrors/ohmynet/(internal/traffic(/|$)|internal/geoip(/|$))'
+          re_traffic_mihomo='^github\.com/Derrors/ohmynet/(internal/traffic(/|$)|internal/geoip(/|$)|internal/mihomo(/|$))'
+          re_exposure_ingress='^github\.com/Derrors/ohmynet/(internal/exposure(/|$)|internal/ingress(/|$))'
+          re_tunnel_proxy='^github\.com/Derrors/ohmynet/(internal/tunnel(/|$)|internal/proxy(/|$))'
           re_core='^github\.com/Derrors/ohmynet/internal/core(/|$)'
-          re_network_proxy='^github\.com/Derrors/ohmynet/(internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))'
           re_devices_net='^github\.com/Derrors/ohmynet/(internal/device(/|$)|internal/ddns(/|$)|internal/netdiag(/|$)|internal/netx(/|$)|internal/acme(/|$)|internal/agent(/|$)|internal/agentd(/|$)|internal/agentproto(/|$)|internal/mcp(/|$)|internal/upnp(/|$))'
 
-          shard_traffic="$(printf '%s\n' "$all_pkgs" | grep -E "$re_traffic" || true)"
+          shard_traffic_mihomo="$(printf '%s\n' "$all_pkgs" | grep -E "$re_traffic_mihomo" || true)"
+          shard_exposure_ingress="$(printf '%s\n' "$all_pkgs" | grep -E "$re_exposure_ingress" || true)"
+          shard_tunnel_proxy="$(printf '%s\n' "$all_pkgs" | grep -E "$re_tunnel_proxy" || true)"
           shard_core="$(printf '%s\n' "$all_pkgs" | grep -E "$re_core" || true)"
-          shard_network_proxy="$(printf '%s\n' "$all_pkgs" | grep -E "$re_network_proxy" || true)"
           shard_devices_net="$(printf '%s\n' "$all_pkgs" | grep -E "$re_devices_net" || true)"
-          shard_migrations_tools="$(printf '%s\n' "$all_pkgs" | grep -Ev "($re_traffic|$re_core|$re_network_proxy|$re_devices_net)" || true)"
+          shard_migrations_tools="$(printf '%s\n' "$all_pkgs" | grep -Ev "($re_traffic_mihomo|$re_exposure_ingress|$re_tunnel_proxy|$re_core|$re_devices_net)" || true)"
 
-          union="$(printf '%s\n%s\n%s\n%s\n%s\n' \
-            "$shard_traffic" "$shard_core" "$shard_network_proxy" "$shard_devices_net" "$shard_migrations_tools" \
+          union="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+            "$shard_traffic_mihomo" "$shard_exposure_ingress" "$shard_tunnel_proxy" "$shard_core" "$shard_devices_net" "$shard_migrations_tools" \
             | sed '/^$/d' | sort)"
-          dup_count="$(printf '%s\n%s\n%s\n%s\n%s\n' \
-            "$shard_traffic" "$shard_core" "$shard_network_proxy" "$shard_devices_net" "$shard_migrations_tools" \
+          dup_count="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+            "$shard_traffic_mihomo" "$shard_exposure_ingress" "$shard_tunnel_proxy" "$shard_core" "$shard_devices_net" "$shard_migrations_tools" \
             | sed '/^$/d' | sort | uniq -d | wc -l)"
           if [ "$dup_count" -ne 0 ] || ! diff -u <(printf '%s\n' "$all_pkgs") <(printf '%s\n' "$union"); then
             echo "Race shard partition does not form an exact disjoint cover of non-tools packages" >&2
@@ -149,9 +151,10 @@ jobs:
           fi
 
           case "$SHARD" in
-            traffic) selected="$shard_traffic" ;;
+            traffic-mihomo) selected="$shard_traffic_mihomo" ;;
+            exposure-ingress) selected="$shard_exposure_ingress" ;;
+            tunnel-proxy) selected="$shard_tunnel_proxy" ;;
             core) selected="$shard_core" ;;
-            network-proxy) selected="$shard_network_proxy" ;;
             devices-net) selected="$shard_devices_net" ;;
             migrations-tools) selected="$shard_migrations_tools" ;;
             *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
