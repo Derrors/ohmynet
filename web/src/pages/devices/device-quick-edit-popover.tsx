@@ -105,17 +105,22 @@ export function DeviceNameQuickEditCell({
 
   if (!isAdmin) {
     return (
-      <div className="flex flex-col gap-0.5">
+      <div className="flex flex-col gap-0.5 min-w-0 max-w-full">
         <button
           type="button"
           onClick={() => onOpenDetail(device.id)}
-          className="text-left hover:underline cursor-pointer inline-flex items-center gap-1.5"
+          className="text-left hover:underline cursor-pointer inline-flex items-center gap-1.5 min-w-0 max-w-full"
         >
-          <span>{device.name}</span>
+          <span className="truncate" title={device.name}>
+            {device.name}
+          </span>
           {ontBadge}
         </button>
         {subtitle && (
-          <span className="text-[11px] font-normal text-muted-foreground">
+          <span
+            className="text-[11px] font-normal text-muted-foreground truncate"
+            title={subtitle}
+          >
             {subtitle}
           </span>
         )}
@@ -159,17 +164,23 @@ export function DeviceNameQuickEditCell({
         <button
           type="button"
           title={t("devicesPage.quickEdit.triggerTooltip")}
-          className="group flex flex-col gap-0.5 text-left rounded-md -mx-1.5 px-1.5 py-0.5 hover:bg-muted/70 transition-colors cursor-pointer max-w-[280px]"
+          className="group flex flex-col gap-0.5 text-left rounded-md -mx-1.5 px-1.5 py-0.5 hover:bg-muted/70 transition-colors cursor-pointer min-w-0 max-w-full lg:max-w-[280px]"
         >
-          <span className="inline-flex items-center gap-1.5">
-            <span className="truncate group-hover:text-primary transition-colors">
+          <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+            <span
+              className="truncate group-hover:text-primary transition-colors"
+              title={device.name}
+            >
               {device.name}
             </span>
             {ontBadge}
             <Pencil className="w-3 h-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
           </span>
           {subtitle && (
-            <span className="text-[11px] font-normal text-muted-foreground truncate">
+            <span
+              className="text-[11px] font-normal text-muted-foreground truncate max-w-full"
+              title={subtitle}
+            >
               {subtitle}
             </span>
           )}

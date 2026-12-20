@@ -110,13 +110,16 @@ describe("DevicesPage linked subscriptions", () => {
       </QueryClientProvider>,
     );
 
-    await screen.findByText("Phone-A");
-    const subLink = await screen.findByRole("link", { name: /Phone-A-Sub/ });
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("Phone-A")).toBeInTheDocument();
+    const subLink = await within(table).findByRole("link", {
+      name: /Phone-A-Sub/,
+    });
     expect(subLink).toHaveAttribute(
       "href",
       "/proxy/subscriptions?instance=inst-1",
     );
-    expect(screen.getByText("p12345…")).toBeInTheDocument();
+    expect(within(table).getByText("p12345…")).toBeInTheDocument();
   });
 
   it("DeviceMergeDialog preserves selected target B when candidate A updates and clears target without silently switching when B disappears", async () => {
@@ -370,23 +373,26 @@ describe("DevicesPage linked subscriptions", () => {
       </QueryClientProvider>,
     );
 
-    await screen.findByText("Online-Laptop");
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("Online-Laptop")).toBeInTheDocument();
 
     // 状态列存在且在线/离线文案正确
-    expect(screen.getByRole("columnheader", { name: "状态" })).toBeInTheDocument();
-    expect(screen.getByText("在线")).toBeInTheDocument();
-    expect(screen.getByText("离线")).toBeInTheDocument();
+    expect(
+      within(table).getByRole("columnheader", { name: "状态" }),
+    ).toBeInTheDocument();
+    expect(within(table).getByText("在线")).toBeInTheDocument();
+    expect(within(table).getByText("离线")).toBeInTheDocument();
 
     // 备注列全空时自动隐藏；关联订阅列保留
     expect(
-      screen.queryByRole("columnheader", { name: "备注" }),
+      within(table).queryByRole("columnheader", { name: "备注" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("columnheader", { name: "关联订阅" }),
+      within(table).getByRole("columnheader", { name: "关联订阅" }),
     ).toBeInTheDocument();
 
     // 随机 MAC 表格 badge 去警告化（无 amber）
-    const randBadge = screen.getByText("随机 MAC");
+    const randBadge = within(table).getByText("随机 MAC");
     expect(randBadge).not.toHaveClass("border-amber-500");
     expect(randBadge).not.toHaveClass("text-amber-600");
     expect(randBadge).toHaveClass("text-muted-foreground");
@@ -399,7 +405,7 @@ describe("DevicesPage linked subscriptions", () => {
       screen.queryByRole("button", { name: "删除设备" }),
     ).not.toBeInTheDocument();
 
-    const onlineRow = screen.getByText("Online-Laptop").closest("tr")!;
+    const onlineRow = within(table).getByText("Online-Laptop").closest("tr")!;
     const detailBtn = within(onlineRow).getByRole("button", { name: "详情" });
     expect(detailBtn).toHaveClass("text-brand-700");
 
@@ -467,9 +473,12 @@ describe("DevicesPage linked subscriptions", () => {
       </QueryClientProvider>,
     );
 
-    await screen.findByText("Viewer-Device");
-    expect(screen.getByRole("columnheader", { name: "备注" })).toBeInTheDocument();
-    const row = screen.getByText("Viewer-Device").closest("tr")!;
+    const viewerTable = await screen.findByRole("table");
+    expect(within(viewerTable).getByText("Viewer-Device")).toBeInTheDocument();
+    expect(
+      within(viewerTable).getByRole("columnheader", { name: "备注" }),
+    ).toBeInTheDocument();
+    const row = within(viewerTable).getByText("Viewer-Device").closest("tr")!;
     expect(
       within(row).queryByRole("button", { name: "操作" }),
     ).not.toBeInTheDocument();
@@ -536,5 +545,237 @@ describe("DevicesPage linked subscriptions", () => {
     const banner = hintText.closest("div")!;
     expect(banner).toHaveClass("bg-info-soft", "text-info");
     expect(banner).not.toHaveClass("bg-amber-500/10");
+  });
+
+  it("renders responsive card list below lg with matching confirmed admin/viewer actions and status details", async () => {
+    const user = userEvent.setup();
+    const recent = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [
+        {
+          id: "dev-card-1",
+          name: "Mobile-Phone",
+          kind: "client",
+          vendor: "Example Mobile",
+          ips: ["192.168.1.61"],
+          discovered_ips: [
+            {
+              ip: "2001:db8::61",
+              family: 6,
+              last_seen: recent,
+              sources: ["neighbor"],
+            },
+          ],
+          mac: "02:00:00:00:00:61",
+          mac_randomized: true,
+          confirmed: true,
+          last_seen: recent,
+          notes: "主力手机备注",
+          created: recent,
+          updated: recent,
+        },
+        {
+          id: "dev-card-2",
+          name: "Silent-Box",
+          kind: "host",
+          ips: ["192.168.1.62"],
+          mac: "02:00:00:00:00:62",
+          confirmed: true,
+          last_seen: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+          notes: "",
+          created: recent,
+          updated: recent,
+        },
+      ],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("table");
+    const tableWrapper = screen.getByTestId("device-table-wrapper");
+    expect(tableWrapper).toHaveClass("hidden", "lg:block");
+
+    const cardList = screen.getByTestId("device-card-list");
+    expect(cardList).toHaveClass("lg:hidden");
+
+    expect(within(cardList).getByText("Mobile-Phone")).toBeInTheDocument();
+    expect(within(cardList).getByText("Silent-Box")).toBeInTheDocument();
+    expect(within(cardList).getByText("在线")).toBeInTheDocument();
+    expect(within(cardList).getByText("离线")).toBeInTheDocument();
+    expect(within(cardList).getByText("02:00:00:00:00:61")).toBeInTheDocument();
+    expect(within(cardList).getByText("192.168.1.61")).toBeInTheDocument();
+    expect(within(cardList).getByText("2001:db8::61")).toBeInTheDocument();
+    expect(within(cardList).getByText("主力手机备注")).toBeInTheDocument();
+
+    const randBadge = within(cardList).getByText("随机 MAC");
+    expect(randBadge).toHaveClass("text-muted-foreground");
+    expect(randBadge).not.toHaveClass("border-amber-500");
+
+    // 卡片中复用关联订阅
+    const subLinks = await within(cardList).findAllByRole("link", {
+      name: /Phone-A-Sub/,
+    });
+    expect(subLinks.length).toBeGreaterThan(0);
+
+    // 第一张卡：品牌橙「详情」+ ⋯ 菜单（流量/编辑/删除）
+    const firstCard = cardList.firstElementChild as HTMLElement;
+    const detailBtn = within(firstCard).getByRole("button", { name: "详情" });
+    expect(detailBtn).toHaveClass("text-brand-700", "h-9");
+
+    const moreBtn = within(firstCard).getByRole("button", { name: "操作" });
+    expect(moreBtn).toHaveClass("h-9", "w-9");
+    await user.click(moreBtn);
+
+    const trafficItem = await screen.findByRole("menuitem", {
+      name: /查看流量/,
+    });
+    expect(trafficItem).toHaveAttribute(
+      "href",
+      "/traffic/devices?ip=192.168.1.61",
+    );
+    expect(
+      screen.getByRole("menuitem", { name: /编辑设备/ }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: /删除设备/ }));
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+    unmount();
+
+    // 非管理员 viewer：卡片直接展示「查看流量」，无 ⋯ 菜单
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u-viewer",
+        email: "viewer@example.com",
+        name: "Viewer",
+        role: "viewer",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    const qcViewer = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qcViewer}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const viewerCards = await screen.findByTestId("device-card-list");
+    const viewerFirstCard = viewerCards.firstElementChild as HTMLElement;
+    expect(
+      within(viewerFirstCard).queryByRole("button", { name: "操作" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(viewerFirstCard).getByRole("link", { name: /查看流量/ }),
+    ).toHaveAttribute("href", "/traffic/devices?ip=192.168.1.61");
+  });
+
+  it("renders wrapped pending workflow buttons in narrow card list and invokes confirm/merge/ignore actions", async () => {
+    const user = userEvent.setup();
+    const recent = new Date(Date.now() - 60 * 1000).toISOString();
+    const confirmSpy = vi.spyOn(deviceApi, "confirmDevice").mockResolvedValue({
+      id: "dev-pend-1",
+      name: "New-Guest-Phone",
+      kind: "client",
+      ips: ["192.168.1.99"],
+      mac: "02:00:00:00:00:99",
+      confirmed: true,
+      notes: "",
+      created: recent,
+      updated: recent,
+    });
+
+    vi.spyOn(trafficApi, "listManagedDevices").mockResolvedValue({
+      items: [
+        {
+          id: "dev-conf-1",
+          name: "Existing-NAS",
+          kind: "host",
+          ips: ["192.168.1.10"],
+          mac: "02:00:00:00:00:10",
+          confirmed: true,
+          last_seen: recent,
+          notes: "",
+          created: recent,
+          updated: recent,
+        },
+        {
+          id: "dev-pend-1",
+          name: "New-Guest-Phone",
+          kind: "client",
+          ips: ["192.168.1.99"],
+          mac: "02:00:00:00:00:99",
+          mac_randomized: true,
+          confirmed: false,
+          last_seen: recent,
+          notes: "",
+          created: recent,
+          updated: recent,
+        },
+      ],
+      allowed_kinds: ["ont", "router", "switch", "host", "client"],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: /待确认/ }));
+
+    const cardList = await screen.findByTestId("device-card-list");
+    const pendingCard = cardList.firstElementChild as HTMLElement;
+    expect(within(pendingCard).getByText("New-Guest-Phone")).toBeInTheDocument();
+
+    const confirmBtn = within(pendingCard).getByRole("button", { name: "确认" });
+    const actionsRow = confirmBtn.parentElement;
+    expect(actionsRow).toHaveClass("flex-wrap");
+    expect(confirmBtn).toHaveClass("h-9");
+    expect(
+      within(pendingCard).getByRole("button", { name: "详情" }),
+    ).toBeInTheDocument();
+    expect(
+      within(pendingCard).getByRole("button", { name: "编辑设备" }),
+    ).toBeInTheDocument();
+    expect(
+      within(pendingCard).getByRole("button", { name: "合并" }),
+    ).toBeInTheDocument();
+    expect(
+      within(pendingCard).getByRole("button", { name: "忽略" }),
+    ).toBeInTheDocument();
+
+    await user.click(confirmBtn);
+    expect(confirmSpy).toHaveBeenCalledWith("dev-pend-1");
+
+    await user.click(within(pendingCard).getByRole("button", { name: "合并" }));
+    expect(await screen.findByRole("button", { name: "确认合并" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+
+    await user.click(within(pendingCard).getByRole("button", { name: "忽略" }));
+    expect(await screen.findByRole("button", { name: "确认忽略" })).toBeInTheDocument();
   });
 });
