@@ -1664,7 +1664,10 @@
     "description": "根据光猫只读状态、网络诊断画像与设备清单推理展示「光猫 → 路由器 → 局域网 → 设备」逻辑拓扑。",
     "backToDevices": "返回设备清单",
     "graphTitle": "逻辑拓扑视图",
-    "graphHint": "点击任意节点查看详情；虚线表示待确认设备或推测上游，灰色表示超过 TTL 离线。",
+    "graphHint": "悬停节点高亮链路，点击查看详情；虚线表示待确认设备或推测上游，灰色表示超过 TTL 离线。",
+    "motionOn": "动效已开",
+    "motionOff": "动效已关",
+    "subnetDevices": "{{count}} 台设备",
     "pendingBadge": "待确认",
     "offlineBadge": "离线",
     "summary": {

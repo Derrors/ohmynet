@@ -328,3 +328,104 @@
 .animate-progress-indeterminate {
   animation: progress-indeterminate 1.5s ease-in-out infinite;
 }
+
+/* Logical topology SVG animations */
+@keyframes topo-edge-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes topo-edge-dashed-flow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes topo-dot-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+@keyframes topo-node-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.topo-edge-flow {
+  animation: topo-edge-flow 2.2s linear infinite;
+}
+
+.topo-edge-flow-fast {
+  animation: topo-edge-flow 1.15s linear infinite;
+}
+
+.topo-edge-dashed-flow {
+  animation: topo-edge-dashed-flow 1.8s linear infinite;
+}
+
+.topo-dot-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: topo-dot-pulse 2.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.topo-node-enter {
+  animation: topo-node-enter 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.topo-edge-group {
+  transition: opacity 0.2s ease;
+}
+
+.topo-node-card {
+  transition:
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.2s ease;
+}
+
+.topo-node-group:focus-visible {
+  outline: none;
+}
+
+.topo-animated .topo-node-group:hover .topo-node-card,
+.topo-animated .topo-node-group:focus-visible .topo-node-card {
+  transform: translateY(-2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topo-edge-flow,
+  .topo-edge-flow-fast,
+  .topo-edge-dashed-flow,
+  .topo-dot-pulse,
+  .topo-node-enter {
+    animation: none;
+  }
+
+  .topo-animated .topo-node-group:hover .topo-node-card,
+  .topo-animated .topo-node-group:focus-visible .topo-node-card {
+    transform: none;
+  }
+}
