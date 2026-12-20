@@ -6,6 +6,21 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-20
+
+Patch release fixing long-dialog reachability and refreshing the brand identity.
+
+### UI / UX
+- **Long dialogs stay reachable:** the shared `DialogContent` and `AlertDialogContent` are capped at `90vh` and scroll internally, so tall forms no longer clip their top/bottom fields or actions on short and mobile viewports. This fixes the mihomo instance editor and covers the other dialogs that lacked a height guard.
+- **mihomo instance dialog redesign:** bounded to `100dvh-2rem` with a fixed header, independently scrolling body and a pinned Cancel/Save footer; widened and grouped into Connection / Config files / Managed writes / Runtime & collection, with a two-column grid on wide screens and a single column on mobile.
+- **New brand identity:** applied the new double-dove `ohmynet` mark and favicon across the web UI, login page and sidebar.
+
+### Documentation
+- Added a bilingual (zh/en) neo-brutalist product landing page under `site/`, auto-deployed to GitHub Pages at `https://derrors.github.io/ohmynet/`.
+
+### CI / Packaging
+- Parallelized CI jobs and optimized Dockerfile layer caching with BuildKit cache mounts.
+
 ## [0.1.4] - 2026-12-20
 
 Fixes the `ohmynet-agent` Docker image build so multi-arch container images and signed binary releases are fully aligned:
