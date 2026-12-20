@@ -250,7 +250,9 @@ func applyMergedSourceFields(
 	}
 	dstRec.Set("alias_macs", finalAliases)
 	dstRec.Set("discovered_ips", dstDips)
-	if strings.TrimSpace(dstRec.GetString("hostname")) == "" && strings.TrimSpace(srcRec.GetString("hostname")) != "" {
+	if strings.TrimSpace(dstRec.GetString("hostname")) == "" &&
+		strings.TrimSpace(dstRec.GetString("hostname_source")) != HostnameSourceManual &&
+		strings.TrimSpace(srcRec.GetString("hostname")) != "" {
 		dstRec.Set("hostname", srcRec.GetString("hostname"))
 		dstRec.Set("hostname_source", srcRec.GetString("hostname_source"))
 	}

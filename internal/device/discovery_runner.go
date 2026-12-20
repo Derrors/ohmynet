@@ -19,7 +19,9 @@ import (
 const (
 	// activeQueryMinInterval 强制执行主动查询频率上限：mDNS 与 SSDP 主动查询合计每分钟最多 1 次。
 	activeQueryMinInterval = 60 * time.Second
-	defaultTrafficWindow   = 10 * time.Minute
+	// subnetScanManualMinInterval 强制执行手动触发子网主动探测的最小冷却间隔（5 分钟）。
+	subnetScanManualMinInterval = 300 * time.Second
+	defaultTrafficWindow        = 10 * time.Minute
 )
 
 // ErrDiscoveryDisabled 表示设备发现总开关处于关闭状态。
@@ -38,11 +40,13 @@ type SourceRunStats struct {
 
 // DiscoveryRunnerDeps 注入各发现来源实现，保持 device 包不反向依赖 discovery/traffic 子包。
 type DiscoveryRunnerDeps struct {
-	Neighbors func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
-	MDNS      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
-	SSDP      func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
-	PTR       func(ctx context.Context, ifaceName string, ips []string, now time.Time) ([]ObservationInput, SourceRunStats, error)
-	Traffic   func(ctx context.Context, window time.Duration, now time.Time) ([]ObservationInput, error)
+	SubnetScan func(ctx context.Context, ifaceName string, now time.Time) (SourceRunStats, error)
+	Neighbors  func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	LocalHost  func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, error)
+	MDNS       func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	SSDP       func(ctx context.Context, ifaceName string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	PTR        func(ctx context.Context, ifaceName string, ips []string, now time.Time) ([]ObservationInput, SourceRunStats, error)
+	Traffic    func(ctx context.Context, window time.Duration, now time.Time) ([]ObservationInput, error)
 }
 
 // DiscoveryRunSummary 记录单轮发现的脱敏汇总统计（不含任何 MAC 或 IP 明细）。
@@ -51,6 +55,9 @@ type DiscoveryRunSummary struct {
 	DurationMS              int64          `json:"duration_ms"`
 	ActiveQueried           bool           `json:"active_queried"`
 	ActiveRateLimited       bool           `json:"active_rate_limited"`
+	SubnetScanned           bool           `json:"subnet_scanned"`
+	SubnetScanRateLimited   bool           `json:"subnet_scan_rate_limited"`
+	SubnetScanStats         SourceRunStats `json:"subnet_scan_stats"`
 	NeighborStats           SourceRunStats `json:"neighbor_stats"`
 	MDNSStats               SourceRunStats `json:"mdns_stats"`
 	SSDPStats               SourceRunStats `json:"ssdp_stats"`
@@ -72,22 +79,26 @@ type DiscoveryStatusDTO struct {
 	Running                bool                 `json:"running"`
 	LastRun                *DiscoveryRunSummary `json:"last_run,omitempty"`
 	LastActiveQueryAt      string               `json:"last_active_query_at,omitempty"`
+	LastSubnetScanAt       string               `json:"last_subnet_scan_at,omitempty"`
 	TotalRejectedSSDP      int64                `json:"total_rejected_ssdp_locations"`
 	TotalRuns              int64                `json:"total_runs"`
 	TotalActiveRounds      int64                `json:"total_active_rounds"`
+	TotalSubnetScanRounds  int64                `json:"total_subnet_scan_rounds"`
 	AvailableInterfaces    []string             `json:"available_interfaces"`
 	DefaultEgressInterface string               `json:"default_egress_interface,omitempty"`
 }
 
 type discoveryState struct {
-	mu                sync.Mutex
-	running           bool
-	lastActiveQueryAt time.Time
-	lastPruneAt       time.Time
-	lastRun           *DiscoveryRunSummary
-	totalRejectedSSDP int64
-	totalRuns         int64
-	totalActiveRounds int64
+	mu                    sync.Mutex
+	running               bool
+	lastActiveQueryAt     time.Time
+	lastSubnetScanAt      time.Time
+	lastPruneAt           time.Time
+	lastRun               *DiscoveryRunSummary
+	totalRejectedSSDP     int64
+	totalRuns             int64
+	totalActiveRounds     int64
+	totalSubnetScanRounds int64
 }
 
 // SetDiscoveryDeps 注入发现来源实现（通常在 server 启动时调用）。
@@ -195,10 +206,12 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, actor, ip string) (*Disco
 		Result: audit.ResultOK,
 		IP:     ip,
 		Detail: map[string]any{
-			"active_queried":      sum.ActiveQueried,
-			"active_rate_limited": sum.ActiveRateLimited,
-			"created_devices":     sum.CreatedDevices,
-			"updated_devices":     sum.UpdatedDevices,
+			"active_queried":           sum.ActiveQueried,
+			"active_rate_limited":      sum.ActiveRateLimited,
+			"subnet_scanned":           sum.SubnetScanned,
+			"subnet_scan_rate_limited": sum.SubnetScanRateLimited,
+			"created_devices":          sum.CreatedDevices,
+			"updated_devices":          sum.UpdatedDevices,
 		},
 	})
 	return sum, nil
@@ -216,7 +229,7 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	}
 
 	now := s.now().UTC()
-	runActive, activeRateLimited, needPrune, err := s.acquireDiscoveryTickSlot(st, now, manual)
+	slot, err := s.acquireDiscoveryTickSlot(st, now, manual)
 	if err != nil {
 		return nil, err
 	}
@@ -228,11 +241,13 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 
 	start := time.Now()
 	sum := &DiscoveryRunSummary{
-		RunAt:             now.Format(time.RFC3339),
-		ActiveQueried:     runActive,
-		ActiveRateLimited: activeRateLimited,
+		RunAt:                 now.Format(time.RFC3339),
+		ActiveQueried:         slot.runActive,
+		ActiveRateLimited:     slot.activeRateLimited,
+		SubnetScanned:         slot.runSubnetScan,
+		SubnetScanRateLimited: slot.subnetScanRateLimited,
 	}
-	allObs := s.collectDiscoveryObservations(ctx, st, now, runActive, sum)
+	allObs := s.collectDiscoveryObservations(ctx, st, now, slot.runActive, slot.runSubnetScan, sum)
 	gatewayIPs := s.resolveDiscoveryGatewayIPs(st.Interface)
 
 	mergeRes, err := s.ApplyObservations(ctx, allObs, MergeOptions{
@@ -245,7 +260,7 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 		return nil, err
 	}
 
-	if needPrune {
+	if slot.needPrune {
 		if _, pErr := s.PruneOldObservations(ctx, DefaultObservationRetentionDays); pErr != nil {
 			sum.SourceErrors = append(sum.SourceErrors, "prune: "+pErr.Error())
 		}
@@ -260,19 +275,28 @@ func (s *Service) RunDiscoveryTick(ctx context.Context, manual bool) (*Discovery
 	sum.ConflictCount = len(mergeRes.Conflicts)
 	sum.UnmatchedTrafficIPCount = len(mergeRes.UnmatchedTrafficIPs)
 
-	s.recordDiscoveryRunStats(sum, runActive)
+	s.recordDiscoveryRunStats(sum, slot.runActive, slot.runSubnetScan)
 	return sum, nil
 }
 
-func (s *Service) acquireDiscoveryTickSlot(st DiscoverySettings, now time.Time, manual bool) (runActive, activeRateLimited, needPrune bool, err error) {
+type discoveryTickSlot struct {
+	runActive             bool
+	activeRateLimited     bool
+	runSubnetScan         bool
+	subnetScanRateLimited bool
+	needPrune             bool
+}
+
+func (s *Service) acquireDiscoveryTickSlot(st DiscoverySettings, now time.Time, manual bool) (discoveryTickSlot, error) {
 	s.discState.mu.Lock()
 	defer s.discState.mu.Unlock()
 
 	if s.discState.running {
-		return false, false, false, fmt.Errorf("%w: discovery run already in progress", ErrConflict)
+		return discoveryTickSlot{}, fmt.Errorf("%w: discovery run already in progress", ErrConflict)
 	}
 	s.discState.running = true
 
+	var slot discoveryTickSlot
 	// 判断本轮是否允许发起主动查询（mDNS / SSDP / PTR）
 	wantActive := st.MDNSEnabled || st.SSDPEnabled || st.PTREnabled
 	if wantActive {
@@ -284,22 +308,51 @@ func (s *Service) acquireDiscoveryTickSlot(st DiscoverySettings, now time.Time, 
 			}
 		}
 		if s.discState.lastActiveQueryAt.IsZero() || now.Sub(s.discState.lastActiveQueryAt) >= minGap {
-			runActive = true
+			slot.runActive = true
 			s.discState.lastActiveQueryAt = now
 		} else if manual {
-			activeRateLimited = true
+			slot.activeRateLimited = true
 		}
 	}
-	needPrune = s.discState.lastPruneAt.IsZero() || now.Sub(s.discState.lastPruneAt) >= 6*time.Hour
-	if needPrune {
+
+	// 判断本轮是否允许发起受控低频同网段主动探测（手动最小冷却 5 分钟，后台最小 10 分钟/按配置周期）
+	if st.SubnetScanEnabled {
+		minGap := subnetScanManualMinInterval
+		if !manual {
+			cfgGap := time.Duration(st.SubnetScanIntervalSec) * time.Second
+			minBg := time.Duration(MinSubnetScanIntervalSec) * time.Second
+			if cfgGap < minBg {
+				cfgGap = minBg
+			}
+			minGap = cfgGap
+		}
+		if s.discState.lastSubnetScanAt.IsZero() || now.Sub(s.discState.lastSubnetScanAt) >= minGap {
+			slot.runSubnetScan = true
+			s.discState.lastSubnetScanAt = now
+		} else if manual {
+			slot.subnetScanRateLimited = true
+		}
+	}
+
+	slot.needPrune = s.discState.lastPruneAt.IsZero() || now.Sub(s.discState.lastPruneAt) >= 6*time.Hour
+	if slot.needPrune {
 		s.discState.lastPruneAt = now
 	}
-	return runActive, activeRateLimited, needPrune, nil
+	return slot, nil
 }
 
-func (s *Service) collectDiscoveryObservations(ctx context.Context, st DiscoverySettings, now time.Time, runActive bool, sum *DiscoveryRunSummary) []ObservationInput {
+func (s *Service) collectDiscoveryObservations(ctx context.Context, st DiscoverySettings, now time.Time, runActive, runSubnetScan bool, sum *DiscoveryRunSummary) []ObservationInput {
 	deps := s.getDiscoveryDeps()
 	allObs := make([]ObservationInput, 0, 32)
+
+	// 若开启受控子网主动探测且本轮命中周期：先触发内核 ARP 解析，再立即读取邻居表以在同一轮收敛新发现设备。
+	if runSubnetScan && st.SubnetScanEnabled && deps.SubnetScan != nil {
+		sst, err := deps.SubnetScan(ctx, st.Interface, now)
+		sum.SubnetScanStats = sst
+		if err != nil {
+			sum.SourceErrors = append(sum.SourceErrors, "subnet_scan: "+err.Error())
+		}
+	}
 
 	if st.NeighborEnabled && deps.Neighbors != nil {
 		obs, nst, err := deps.Neighbors(ctx, st.Interface, now)
@@ -307,6 +360,11 @@ func (s *Service) collectDiscoveryObservations(ctx context.Context, st Discovery
 		if err != nil {
 			sum.SourceErrors = append(sum.SourceErrors, "neighbor: "+err.Error())
 		} else {
+			allObs = append(allObs, obs...)
+		}
+	}
+	if st.NeighborEnabled && deps.LocalHost != nil {
+		if obs, err := deps.LocalHost(ctx, st.Interface, now); err == nil && len(obs) > 0 {
 			allObs = append(allObs, obs...)
 		}
 	}
@@ -368,13 +426,16 @@ func (s *Service) resolveDiscoveryGatewayIPs(iface string) []string {
 	return gatewayIPs
 }
 
-func (s *Service) recordDiscoveryRunStats(sum *DiscoveryRunSummary, runActive bool) {
+func (s *Service) recordDiscoveryRunStats(sum *DiscoveryRunSummary, runActive, runSubnetScan bool) {
 	s.discState.mu.Lock()
 	copySum := *sum
 	s.discState.lastRun = &copySum
 	s.discState.totalRuns++
 	if runActive {
 		s.discState.totalActiveRounds++
+	}
+	if runSubnetScan {
+		s.discState.totalSubnetScanRounds++
 	}
 	s.discState.totalRejectedSSDP += int64(sum.SSDPStats.RejectedLocations)
 	s.discState.mu.Unlock()
@@ -383,6 +444,8 @@ func (s *Service) recordDiscoveryRunStats(sum *DiscoveryRunSummary, runActive bo
 	s.logger.Debug("device discovery round completed",
 		"duration_ms", sum.DurationMS,
 		"active_queried", sum.ActiveQueried,
+		"subnet_scanned", sum.SubnetScanned,
+		"subnet_scan_probes", sum.SubnetScanStats.QueriesSent,
 		"neighbor_accepted", sum.NeighborStats.AcceptedRows,
 		"mdns_accepted", sum.MDNSStats.AcceptedRows,
 		"ssdp_accepted", sum.SSDPStats.AcceptedRows,
@@ -486,13 +549,16 @@ func shouldExcludeDeviceFromPTR(rec *core.Record) bool {
 	if rec == nil {
 		return false
 	}
-	// 用户已命名（含手动创建、已确认或手动改名）的设备无需 PTR 反查。
+	// 用户已命名（含手动创建、已确认或手动改名）或已手动维护主机名的设备无需 PTR 反查。
 	if strings.TrimSpace(rec.GetString("name_source")) == NameSourceManual || rec.GetBool("confirmed") {
+		return true
+	}
+	hs := strings.ToLower(strings.TrimSpace(rec.GetString("hostname_source")))
+	if hs == HostnameSourceManual {
 		return true
 	}
 	// 数据库中已有 mDNS 或 SSDP 更高优先级主机名的设备无需 PTR 反查。
 	if sanitizeHostname(rec.GetString("hostname")) != "" {
-		hs := strings.ToLower(strings.TrimSpace(rec.GetString("hostname_source")))
 		if hs == HostnameSourceMDNS || hs == HostnameSourceSSDP {
 			return true
 		}
@@ -515,9 +581,14 @@ func (s *Service) GetDiscoveryStatus() DiscoveryStatusDTO {
 	if !s.discState.lastActiveQueryAt.IsZero() {
 		lastActive = s.discState.lastActiveQueryAt.UTC().Format(time.RFC3339)
 	}
+	lastSubnetScan := ""
+	if !s.discState.lastSubnetScanAt.IsZero() {
+		lastSubnetScan = s.discState.lastSubnetScanAt.UTC().Format(time.RFC3339)
+	}
 	totalRejected := s.discState.totalRejectedSSDP
 	totalRuns := s.discState.totalRuns
 	totalActive := s.discState.totalActiveRounds
+	totalSubnetScans := s.discState.totalSubnetScanRounds
 	s.discState.mu.Unlock()
 
 	ifaces := []string{}
@@ -538,9 +609,11 @@ func (s *Service) GetDiscoveryStatus() DiscoveryStatusDTO {
 		Running:                running,
 		LastRun:                lastRun,
 		LastActiveQueryAt:      lastActive,
+		LastSubnetScanAt:       lastSubnetScan,
 		TotalRejectedSSDP:      totalRejected,
 		TotalRuns:              totalRuns,
 		TotalActiveRounds:      totalActive,
+		TotalSubnetScanRounds:  totalSubnetScans,
 		AvailableInterfaces:    ifaces,
 		DefaultEgressInterface: defaultIface,
 	}

@@ -23,6 +23,11 @@ const (
 	maxActiveIntervalSec = 86400
 	defaultActiveIntSec  = 300 // 默认 5 分钟
 
+	// MinSubnetScanIntervalSec 为受控低频同网段主动探测的后台周期硬下限（10 分钟）。
+	MinSubnetScanIntervalSec = 600
+	maxSubnetScanIntervalSec = 86400
+	defaultSubnetScanIntSec  = 1800 // 默认 30 分钟
+
 	minIPv4TTLHours     = 1
 	maxIPv4TTLHours     = 720
 	defaultIPv4TTLHours = 24
@@ -33,39 +38,43 @@ const (
 )
 
 // DiscoverySettings 描述设备发现全局配置。
-// Enabled 默认关闭，仅在用户显式开启后才会执行后台轮询与主动查询。
+// Enabled、PTREnabled 与 SubnetScanEnabled 均默认关闭，仅在用户显式开启后才会执行后台轮询与主动探测。
 type DiscoverySettings struct {
-	Enabled             bool   `json:"enabled"`
-	NeighborEnabled     bool   `json:"neighbor_enabled"`
-	MDNSEnabled         bool   `json:"mdns_enabled"`
-	SSDPEnabled         bool   `json:"ssdp_enabled"`
-	PTREnabled          bool   `json:"ptr_enabled"`
-	TrafficEnabled      bool   `json:"traffic_enabled"`
-	NeighborIntervalSec int    `json:"neighbor_interval_sec"`
-	ActiveIntervalSec   int    `json:"active_interval_sec"`
-	IPv4TTLHours        int    `json:"ipv4_ttl_hours"`
-	IPv6TTLHours        int    `json:"ipv6_ttl_hours"`
-	Interface           string `json:"interface"`
+	Enabled               bool   `json:"enabled"`
+	NeighborEnabled       bool   `json:"neighbor_enabled"`
+	SubnetScanEnabled     bool   `json:"subnet_scan_enabled"`
+	MDNSEnabled           bool   `json:"mdns_enabled"`
+	SSDPEnabled           bool   `json:"ssdp_enabled"`
+	PTREnabled            bool   `json:"ptr_enabled"`
+	TrafficEnabled        bool   `json:"traffic_enabled"`
+	NeighborIntervalSec   int    `json:"neighbor_interval_sec"`
+	ActiveIntervalSec     int    `json:"active_interval_sec"`
+	SubnetScanIntervalSec int    `json:"subnet_scan_interval_sec"`
+	IPv4TTLHours          int    `json:"ipv4_ttl_hours"`
+	IPv6TTLHours          int    `json:"ipv6_ttl_hours"`
+	Interface             string `json:"interface"`
 }
 
-// DefaultDiscoverySettings 返回默认设备发现设置（总开关与 PTR 反查默认关闭）。
+// DefaultDiscoverySettings 返回默认设备发现设置（总开关、PTR 反查与子网主动探测均默认关闭）。
 func DefaultDiscoverySettings() DiscoverySettings {
 	return DiscoverySettings{
-		Enabled:             false,
-		NeighborEnabled:     true,
-		MDNSEnabled:         true,
-		SSDPEnabled:         true,
-		PTREnabled:          false,
-		TrafficEnabled:      true,
-		NeighborIntervalSec: defaultNeighborIntSec,
-		ActiveIntervalSec:   defaultActiveIntSec,
-		IPv4TTLHours:        defaultIPv4TTLHours,
-		IPv6TTLHours:        defaultIPv6TTLHours,
-		Interface:           "",
+		Enabled:               false,
+		NeighborEnabled:       true,
+		SubnetScanEnabled:     false,
+		MDNSEnabled:           true,
+		SSDPEnabled:           true,
+		PTREnabled:            false,
+		TrafficEnabled:        true,
+		NeighborIntervalSec:   defaultNeighborIntSec,
+		ActiveIntervalSec:     defaultActiveIntSec,
+		SubnetScanIntervalSec: defaultSubnetScanIntSec,
+		IPv4TTLHours:          defaultIPv4TTLHours,
+		IPv6TTLHours:          defaultIPv6TTLHours,
+		Interface:             "",
 	}
 }
 
-// ValidateDiscoverySettings 校验并规范化发现配置，强制执行主动查询频率下限。
+// ValidateDiscoverySettings 校验并规范化发现配置，强制执行主动查询与子网探测频率下限。
 func ValidateDiscoverySettings(in DiscoverySettings) (DiscoverySettings, error) {
 	out := in
 	out.Interface = strings.TrimSpace(out.Interface)
@@ -83,6 +92,12 @@ func ValidateDiscoverySettings(in DiscoverySettings) (DiscoverySettings, error) 
 	}
 	if out.ActiveIntervalSec < MinActiveIntervalSec || out.ActiveIntervalSec > maxActiveIntervalSec {
 		return out, fmt.Errorf("%w: active_interval_sec must be between %d and %d", ErrInvalidInput, MinActiveIntervalSec, maxActiveIntervalSec)
+	}
+	if out.SubnetScanIntervalSec == 0 {
+		out.SubnetScanIntervalSec = defaultSubnetScanIntSec
+	}
+	if out.SubnetScanIntervalSec < MinSubnetScanIntervalSec || out.SubnetScanIntervalSec > maxSubnetScanIntervalSec {
+		return out, fmt.Errorf("%w: subnet_scan_interval_sec must be between %d and %d", ErrInvalidInput, MinSubnetScanIntervalSec, maxSubnetScanIntervalSec)
 	}
 	if out.IPv4TTLHours == 0 {
 		out.IPv4TTLHours = defaultIPv4TTLHours
@@ -128,17 +143,19 @@ func (s *Service) UpdateDiscoverySettings(ctx context.Context, actor, ip string,
 		Result: audit.ResultOK,
 		IP:     ip,
 		Detail: map[string]any{
-			"enabled":               norm.Enabled,
-			"neighbor_enabled":      norm.NeighborEnabled,
-			"mdns_enabled":          norm.MDNSEnabled,
-			"ssdp_enabled":          norm.SSDPEnabled,
-			"ptr_enabled":           norm.PTREnabled,
-			"traffic_enabled":       norm.TrafficEnabled,
-			"neighbor_interval_sec": norm.NeighborIntervalSec,
-			"active_interval_sec":   norm.ActiveIntervalSec,
-			"ipv4_ttl_hours":        norm.IPv4TTLHours,
-			"ipv6_ttl_hours":        norm.IPv6TTLHours,
-			"interface":             norm.Interface,
+			"enabled":                  norm.Enabled,
+			"neighbor_enabled":         norm.NeighborEnabled,
+			"subnet_scan_enabled":      norm.SubnetScanEnabled,
+			"mdns_enabled":             norm.MDNSEnabled,
+			"ssdp_enabled":             norm.SSDPEnabled,
+			"ptr_enabled":              norm.PTREnabled,
+			"traffic_enabled":          norm.TrafficEnabled,
+			"neighbor_interval_sec":    norm.NeighborIntervalSec,
+			"active_interval_sec":      norm.ActiveIntervalSec,
+			"subnet_scan_interval_sec": norm.SubnetScanIntervalSec,
+			"ipv4_ttl_hours":           norm.IPv4TTLHours,
+			"ipv6_ttl_hours":           norm.IPv6TTLHours,
+			"interface":                norm.Interface,
 		},
 	})
 	s.signalSchedulerReset()

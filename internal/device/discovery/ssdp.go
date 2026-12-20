@@ -501,18 +501,14 @@ func buildSSDPModel(modelName, modelNumber string) string {
 	return redact.SanitizeDisplayString(mn+" "+num, 128)
 }
 
-func chooseSSDPHostname(desc *SSDPDeviceDesc, model string) string {
+func chooseSSDPHostname(desc *SSDPDeviceDesc, _ string) string {
 	if desc == nil {
 		return ""
 	}
 	if desc.FriendlyName != "" && !isGenericSSDPName(desc.FriendlyName) {
 		return desc.FriendlyName
 	}
-	if model != "" {
-		if isGenericSSDPName(model) && desc.Manufacturer != "" {
-			return redact.SanitizeDisplayString(desc.Manufacturer+" "+model, 128)
-		}
-		return model
-	}
-	return desc.FriendlyName
+	// FriendlyName 为空或为 UPnP 通用占位名时，不再把硬件型号（model）混写入 hostname：
+	// 型号已单独写入 detail["model"] 并归并到 model 字段，避免用户手动改型号后副标题残留旧型号。
+	return ""
 }

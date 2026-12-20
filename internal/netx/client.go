@@ -738,6 +738,36 @@ func (m *Manager) PhysicalEgressFor(ifaceName string) (*EgressInfo, error) {
 	return SelectPhysicalEgressForInterface(m.sys, ifaceName)
 }
 
+// ListenUnicastUDP4 创建绑定物理 IPv4 源地址与临时端口（:0）的单播 UDP4 socket（供受控子网 ARP 触发探测使用）。
+// 绝不使用 SO_BINDTODEVICE，不依赖 CAP_NET_RAW 或特权套接字。
+func (m *Manager) ListenUnicastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {
+	if !srcIP.IsValid() {
+		v4, _ := m.currentSourceIPs()
+		srcIP = v4
+	}
+	srcIP = srcIP.Unmap()
+	if !srcIP.IsValid() || !srcIP.Is4() {
+		return nil, errors.New("valid physical IPv4 source address is required for unicast UDP")
+	}
+
+	bindAddr := net.JoinHostPort(srcIP.String(), "0")
+	if err := checkOutboundDialGuard("udp4-unicast", bindAddr); err != nil {
+		return nil, err
+	}
+
+	lc := net.ListenConfig{}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", bindAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen unicast udp4 on %s: %w", srcIP, err)
+	}
+	udpConn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("unexpected packet conn type")
+	}
+	return udpConn, nil
+}
+
 // ListenMulticastUDP4 创建绑定物理 IPv4 源地址并设置 IP_MULTICAST_IF 的 UDP4 socket（供 SSDP 发现使用）。
 // 绝不使用 SO_BINDTODEVICE，且仅绑定临时端口（:0）。
 func (m *Manager) ListenMulticastUDP4(srcIP netip.Addr) (*net.UDPConn, error) {

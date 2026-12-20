@@ -342,3 +342,71 @@ func TestUserClearedVendorNotRefilledByOUI(t *testing.T) {
 		t.Fatalf("user-cleared vendor overwritten by OUI: vendor=%q vendor_source=%q", got.Vendor, got.VendorSource)
 	}
 }
+
+// TestManualHostnameEditClearProtectAndResetAuto 验证：
+// 1. 新建与更新支持维护 hostname，显式设置或清空时 hostname_source 记为 manual；
+// 2. 手动设置或清空后的 hostname 不会被后续 mDNS/SSDP/PTR 发现覆盖；
+// 3. 传入 reset_hostname_auto=true 时按 mDNS > SSDP > PTR 优先级从已有观测恢复主机名。
+func TestManualHostnameEditClearProtectAndResetAuto(t *testing.T) {
+	t.Parallel()
+	env := setupDeviceTestEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	created, err := env.svc.Create(ctx, "admin1", "192.0.2.1", device.CreateInput{
+		Name:     "Workstation",
+		MAC:      "00:00:5e:00:53:77",
+		Hostname: "desk.local",
+	})
+	if err != nil {
+		t.Fatalf("create device with hostname: %v", err)
+	}
+	if created.Hostname != "desk" || created.HostnameSource != device.HostnameSourceManual {
+		t.Fatalf("expected hostname=desk source=manual, got %q/%q", created.Hostname, created.HostnameSource)
+	}
+
+	// 投递多条观测（PTR、SSDP、mDNS），均不得覆盖手动主机名。
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{MAC: "00:00:5e:00:53:77", IP: "192.168.1.77", Source: device.ObsSourceNeighbor, ObservedAt: t0},
+		{MAC: "00:00:5e:00:53:77", IP: "192.168.1.77", Source: device.ObsSourcePTR, Hostname: "ptr-host", ObservedAt: t0},
+		{MAC: "00:00:5e:00:53:77", IP: "192.168.1.77", Source: device.ObsSourceSSDP, Hostname: "ssdp-host", ObservedAt: t0},
+		{MAC: "00:00:5e:00:53:77", IP: "192.168.1.77", Source: device.ObsSourceMDNS, Hostname: "mdns-host.local", ObservedAt: t0},
+	}, device.MergeOptions{Now: t0})
+	if err != nil {
+		t.Fatalf("ApplyObservations: %v", err)
+	}
+	got, _ := env.svc.Get(ctx, created.ID)
+	if got.Hostname != "desk" || got.HostnameSource != device.HostnameSourceManual {
+		t.Fatalf("manual hostname overwritten by discovery: %q/%q", got.Hostname, got.HostnameSource)
+	}
+
+	// 手动清空 hostname 后同样受保护，不被后续 mDNS 覆盖。
+	empty := ""
+	cleared, err := env.svc.Update(ctx, "admin1", "192.0.2.1", created.ID, device.UpdateInput{Hostname: &empty})
+	if err != nil {
+		t.Fatalf("clear hostname: %v", err)
+	}
+	if cleared.Hostname != "" || cleared.HostnameSource != device.HostnameSourceManual {
+		t.Fatalf("expected cleared manual hostname, got %q/%q", cleared.Hostname, cleared.HostnameSource)
+	}
+	_, err = env.svc.ApplyObservations(ctx, []device.ObservationInput{
+		{MAC: "00:00:5e:00:53:77", IP: "192.168.1.77", Source: device.ObsSourceMDNS, Hostname: "mdns-host-2.local", ObservedAt: t0.Add(time.Minute)},
+	}, device.MergeOptions{Now: t0.Add(time.Minute)})
+	if err != nil {
+		t.Fatalf("ApplyObservations 2: %v", err)
+	}
+	got, _ = env.svc.Get(ctx, created.ID)
+	if got.Hostname != "" || got.HostnameSource != device.HostnameSourceManual {
+		t.Fatalf("cleared manual hostname refilled by discovery: %q/%q", got.Hostname, got.HostnameSource)
+	}
+
+	// 恢复自动识别：按 mDNS > SSDP > PTR 优先选回 mDNS 观测值。
+	reset := true
+	restored, err := env.svc.Update(ctx, "admin1", "192.0.2.1", created.ID, device.UpdateInput{ResetHostnameAuto: &reset})
+	if err != nil {
+		t.Fatalf("reset hostname auto: %v", err)
+	}
+	if restored.Hostname != "mdns-host-2" || restored.HostnameSource != device.HostnameSourceMDNS {
+		t.Fatalf("expected restored mdns hostname, got %q/%q", restored.Hostname, restored.HostnameSource)
+	}
+}

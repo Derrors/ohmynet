@@ -47,9 +47,10 @@ const (
 	ModelSourceMDNS   = "mdns"
 	ModelSourceSSDP   = "ssdp"
 
-	HostnameSourceMDNS = "mdns"
-	HostnameSourceSSDP = "ssdp"
-	HostnameSourcePTR  = "ptr"
+	HostnameSourceManual = "manual"
+	HostnameSourceMDNS   = "mdns"
+	HostnameSourceSSDP   = "ssdp"
+	HostnameSourcePTR    = "ptr"
 
 	ActionDeviceCreate      = "device.create"
 	ActionDeviceUpdate      = "device.update"
@@ -181,61 +182,65 @@ type AdapterStatus struct {
 
 // DeviceDTO 表示对外返回的设备记录。
 type DeviceDTO struct {
-	ID            string             `json:"id"`
-	Name          string             `json:"name"`
-	NameSource    string             `json:"name_source,omitempty"`
-	Kind          string             `json:"kind"`
-	KindSource    string             `json:"kind_source,omitempty"`
-	MAC           string             `json:"mac"`
-	AliasMACs     []string           `json:"alias_macs"`
-	IPs           []string           `json:"ips"`
-	DiscoveredIPs []DiscoveredIP     `json:"discovered_ips"`
-	Source        string             `json:"source"`
-	Confirmed     bool               `json:"confirmed"`
-	Hostname      string             `json:"hostname,omitempty"`
-	MACRandomized bool               `json:"mac_randomized"`
-	Vendor        string             `json:"vendor,omitempty"`
-	VendorSource  string             `json:"vendor_source,omitempty"`
-	Model         string             `json:"model,omitempty"`
-	ModelSource   string             `json:"model_source,omitempty"`
-	Adapter       string             `json:"adapter,omitempty"`
-	AdapterConfig *AdapterConfigView `json:"adapter_config,omitempty"`
-	AdapterStatus *AdapterStatus     `json:"adapter_status,omitempty"`
-	Capabilities  []string           `json:"capabilities,omitempty"`
-	FirstSeen     string             `json:"first_seen,omitempty"`
-	LastSeen      string             `json:"last_seen,omitempty"`
-	IPConflicts   []IPConflict       `json:"ip_conflicts,omitempty"`
-	Notes         string             `json:"notes"`
-	Site          string             `json:"site,omitempty"`
-	Created       string             `json:"created"`
-	Updated       string             `json:"updated"`
+	ID             string             `json:"id"`
+	Name           string             `json:"name"`
+	NameSource     string             `json:"name_source,omitempty"`
+	Kind           string             `json:"kind"`
+	KindSource     string             `json:"kind_source,omitempty"`
+	MAC            string             `json:"mac"`
+	AliasMACs      []string           `json:"alias_macs"`
+	IPs            []string           `json:"ips"`
+	DiscoveredIPs  []DiscoveredIP     `json:"discovered_ips"`
+	Source         string             `json:"source"`
+	Confirmed      bool               `json:"confirmed"`
+	Hostname       string             `json:"hostname,omitempty"`
+	HostnameSource string             `json:"hostname_source,omitempty"`
+	MACRandomized  bool               `json:"mac_randomized"`
+	Vendor         string             `json:"vendor,omitempty"`
+	VendorSource   string             `json:"vendor_source,omitempty"`
+	Model          string             `json:"model,omitempty"`
+	ModelSource    string             `json:"model_source,omitempty"`
+	Adapter        string             `json:"adapter,omitempty"`
+	AdapterConfig  *AdapterConfigView `json:"adapter_config,omitempty"`
+	AdapterStatus  *AdapterStatus     `json:"adapter_status,omitempty"`
+	Capabilities   []string           `json:"capabilities,omitempty"`
+	FirstSeen      string             `json:"first_seen,omitempty"`
+	LastSeen       string             `json:"last_seen,omitempty"`
+	IPConflicts    []IPConflict       `json:"ip_conflicts,omitempty"`
+	Notes          string             `json:"notes"`
+	Site           string             `json:"site,omitempty"`
+	Created        string             `json:"created"`
+	Updated        string             `json:"updated"`
 }
 
 // CreateInput 定义新建设备的请求参数。
 type CreateInput struct {
-	Name   string   `json:"name"`
-	Kind   string   `json:"kind,omitempty"`
-	MAC    string   `json:"mac,omitempty"`
-	IPs    []string `json:"ips,omitempty"`
-	Vendor string   `json:"vendor,omitempty"`
-	Model  string   `json:"model,omitempty"`
-	Notes  string   `json:"notes,omitempty"`
-	Site   string   `json:"site,omitempty"`
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind,omitempty"`
+	MAC      string   `json:"mac,omitempty"`
+	IPs      []string `json:"ips,omitempty"`
+	Hostname string   `json:"hostname,omitempty"`
+	Vendor   string   `json:"vendor,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Notes    string   `json:"notes,omitempty"`
+	Site     string   `json:"site,omitempty"`
 }
 
 // UpdateInput 定义更新设备的请求参数（指针字段支持部分更新 PATCH 与全量 PUT）。
 type UpdateInput struct {
-	Name            *string   `json:"name,omitempty"`
-	Kind            *string   `json:"kind,omitempty"`
-	MAC             *string   `json:"mac,omitempty"`
-	AliasMACs       *[]string `json:"alias_macs,omitempty"`
-	IPs             *[]string `json:"ips,omitempty"`
-	Vendor          *string   `json:"vendor,omitempty"`
-	ResetVendorAuto *bool     `json:"reset_vendor_auto,omitempty"`
-	Model           *string   `json:"model,omitempty"`
-	ResetModelAuto  *bool     `json:"reset_model_auto,omitempty"`
-	Notes           *string   `json:"notes,omitempty"`
-	Site            *string   `json:"site,omitempty"`
+	Name              *string   `json:"name,omitempty"`
+	Kind              *string   `json:"kind,omitempty"`
+	MAC               *string   `json:"mac,omitempty"`
+	AliasMACs         *[]string `json:"alias_macs,omitempty"`
+	IPs               *[]string `json:"ips,omitempty"`
+	Hostname          *string   `json:"hostname,omitempty"`
+	ResetHostnameAuto *bool     `json:"reset_hostname_auto,omitempty"`
+	Vendor            *string   `json:"vendor,omitempty"`
+	ResetVendorAuto   *bool     `json:"reset_vendor_auto,omitempty"`
+	Model             *string   `json:"model,omitempty"`
+	ResetModelAuto    *bool     `json:"reset_model_auto,omitempty"`
+	Notes             *string   `json:"notes,omitempty"`
+	Site              *string   `json:"site,omitempty"`
 }
 
 // ConfirmInput 定义确认待确认设备时的可选参数。

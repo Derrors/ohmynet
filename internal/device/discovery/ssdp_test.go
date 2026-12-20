@@ -299,8 +299,8 @@ func TestSSDPGenericFriendlyNameFallsBackToModel(t *testing.T) {
 	if len(obs) != 1 {
 		t.Fatalf("expected 1 SSDP observation, got %+v", obs)
 	}
-	if obs[0].Hostname != "ZXSLC SR7310" {
-		t.Fatalf("expected generic 'UPNP IGD' replaced with model 'ZXSLC SR7310', got %q", obs[0].Hostname)
+	if obs[0].Hostname != "" {
+		t.Fatalf("expected generic 'UPNP IGD' not to copy model into hostname, got %q", obs[0].Hostname)
 	}
 	if obs[0].Detail["model"] != "ZXSLC SR7310" || obs[0].Detail["manufacturer"] != "Example Router Corp" {
 		t.Fatalf("unexpected SSDP detail: %+v", obs[0].Detail)

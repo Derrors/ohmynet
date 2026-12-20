@@ -4,6 +4,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -147,6 +148,58 @@ func DiscoverNeighbors(sys netx.SysNet, ifaceName string, now time.Time) ([]devi
 	}
 
 	return out, stats, nil
+}
+
+// DiscoverLocalHost 采集当前运行 ohmynet 的宿主机物理出口网卡 MAC 与本机 IPv4/IPv6 地址，
+// 弥补 Linux 内核 ARP/NDP 邻居表不包含本机网卡地址的盲区（避免本机流量长期滞留在未匹配 IP 提示中）。
+// 仅当物理出口具备有效非虚拟硬件 MAC 时产出观测，detail 标记 local_host=true 便于自动推断为服务器/NAS。
+func DiscoverLocalHost(netMgr *netx.Manager, ifaceName string, now time.Time) ([]device.ObservationInput, error) {
+	if netMgr == nil {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	egress, err := netMgr.PhysicalEgressFor(ifaceName)
+	if err != nil || egress == nil {
+		return nil, nil
+	}
+	if device.IsInvalidDiscoveryMAC(egress.HardwareMAC) {
+		return nil, nil
+	}
+	mac, err := device.NormalizeMAC(egress.HardwareMAC)
+	if err != nil || mac == "" {
+		return nil, nil
+	}
+
+	hostName, _ := os.Hostname()
+	hostName = strings.TrimSpace(hostName)
+
+	candidates := make([]string, 0, 2)
+	if egress.IPv4.IsValid() {
+		candidates = append(candidates, egress.IPv4.Unmap().String())
+	}
+	if egress.IPv6.IsValid() {
+		candidates = append(candidates, egress.IPv6.Unmap().String())
+	}
+
+	out := make([]device.ObservationInput, 0, len(candidates))
+	for _, rawIP := range candidates {
+		ipNorm, _, isLL, ok := device.NormalizeDiscoveryIP(rawIP)
+		if !ok || isLL {
+			continue
+		}
+		out = append(out, device.ObservationInput{
+			MAC:        mac,
+			IP:         ipNorm,
+			Source:     device.ObsSourceNeighbor,
+			Hostname:   hostName,
+			Detail:     map[string]any{"local_host": true},
+			Interface:  egress.Interface,
+			ObservedAt: now,
+		})
+	}
+	return out, nil
 }
 
 // CollectTrafficSourceObservations 通过最小只读接口拉取最近 window 内的 mihomo 连接源 IP（默认 10 分钟）。
