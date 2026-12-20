@@ -32,13 +32,8 @@ import { tunnelServersQueryOptions } from "@/lib/queries/tunnel-queries";
 import { useManagedDevices } from "@/lib/hooks/use-devices";
 import { useRollingTimeRange } from "@/lib/hooks/use-stable-time-range";
 import { getSummaryQueryKey } from "@/lib/queries/stats-query-keys";
-import type { DeviceDTO } from "@/lib/api/traffic-types";
-import {
-  formatBytes,
-  formatNumber,
-  formatTimestamp,
-  parseApiTimestamp,
-} from "@/lib/utils";
+import { isDeviceOnline } from "@/lib/device-status";
+import { formatBytes, formatNumber, formatTimestamp } from "@/lib/utils";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -49,16 +44,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-
-// 15 分钟内观测到活动或路由器适配器上报在线的设备视为在线
-const DEVICE_ONLINE_WINDOW_MS = 15 * 60 * 1000;
-
-function isDeviceOnline(device: DeviceDTO, nowMs: number): boolean {
-  if (device.adapter_status?.state === "ok") return true;
-  if (!device.last_seen) return false;
-  const ts = parseApiTimestamp(device.last_seen).getTime();
-  return !Number.isNaN(ts) && nowMs - ts <= DEVICE_ONLINE_WINDOW_MS;
-}
 
 export function OverviewPage() {
   const { t, i18n } = useTranslation();

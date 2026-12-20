@@ -104,6 +104,14 @@ describe("design tokens contract (web/src/index.css)", () => {
     expect(darkVars["--primary-foreground"]?.toLowerCase()).toBe("#1c1009");
   });
 
+  it("defines --faint in light/dark themes and maps --color-faint in @theme", () => {
+    const themeBlock = extractBlock(css, "@theme inline");
+    const themeVars = parseVars(themeBlock);
+    expect(lightVars["--faint"]?.toLowerCase()).toBe("#98a2b3");
+    expect(darkVars["--faint"]?.toLowerCase()).toBe("#6b7589");
+    expect(themeVars["--color-faint"]).toBe("var(--faint)");
+  });
+
   it("uses 8px radius baseline", () => {
     expect(parsePx(lightVars["--radius"])).toBe(8);
   });
