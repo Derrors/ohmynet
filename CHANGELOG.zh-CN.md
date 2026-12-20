@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-20
+
+修复 `ohmynet-agent` Docker 镜像构建遗漏，使多架构容器镜像与签名二进制发布完全一致：
+
+### 打包与 CI
+- **VPS Agent 容器镜像（`Dockerfile.agent`）**：补充 `internal/agentd` 所依赖的 `COPY internal/netx/ipclass ./internal/netx/ipclass` 构建步骤，修复 `ghcr.io/derrors/ohmynet-agent`（`linux/amd64`、`linux/arm64`）多架构镜像构建。
+- **离线 Dockerfile 构建上下文守卫（`internal/testutil`）**：新增离线 Go AST 守卫测试，校验 `Dockerfile` 与 `Dockerfile.agent` 完整拷贝 `go.mod`、`go.sum` 以及 `./cmd/ohmynet` 与 `./cmd/ohmynet-agent` 的全部传递内部依赖包，且未被 `.dockerignore` 误排除。
+
 ## [0.1.3] - 2026-12-20
 
 控制面安全与可靠性加固、模块边界治理、流量与前端性能优化、依赖升级及全套文档对齐：

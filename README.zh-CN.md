@@ -74,7 +74,7 @@
 ## 快速开始
 
 > [!NOTE]
-> **已发布版本与 `main` 文档范围说明**：下方「快速开始」默认安装最新已发布的稳定版本（当前为 `v0.1.3`），`main` 分支下的 `docs/` 文档与 [SECURITY.md](SECURITY.md) 同步反映当前主干实现。各版本具体变更请参见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)，或切换至对应发行标签查看同版本文档（如 `https://github.com/Derrors/ohmynet/tree/v0.1.3`）。
+> **已发布版本与 `main` 文档范围说明**：下方「快速开始」默认安装最新已发布的稳定版本（当前为 `v0.1.4`），`main` 分支下的 `docs/` 文档与 [SECURITY.md](SECURITY.md) 同步反映当前主干实现。各版本具体变更请参见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)，或切换至对应发行标签查看同版本文档（如 `https://github.com/Derrors/ohmynet/tree/v0.1.4`）。
 
 准备一台 Linux 主机或 NAS（`amd64` 或 `arm64`），控制面默认仅监听 `127.0.0.1:8787`。如需让局域网设备拉取按设备订阅 `/sub/{token}`，必须将控制面监听绑定到局域网地址（原生安装通过 `install.sh --listen 192.168.1.10:8787`，直接运行二进制或 Docker Compose 通过 `ohmynet serve --http 192.168.1.10:8787`）；默认仅监听 `127.0.0.1` 时 `/sub` 不可用。
 

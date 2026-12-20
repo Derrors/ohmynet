@@ -6,6 +6,14 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-20
+
+Fixes the `ohmynet-agent` Docker image build so multi-arch container images and signed binary releases are fully aligned:
+
+### Packaging & CI
+- **VPS Agent Docker image (`Dockerfile.agent`):** Added the missing `COPY internal/netx/ipclass ./internal/netx/ipclass` step required by `internal/agentd` so multi-arch `ghcr.io/derrors/ohmynet-agent` images (`linux/amd64`, `linux/arm64`) build cleanly.
+- **Offline Dockerfile build-context guard (`internal/testutil`):** Added an offline Go AST test verifying that both `Dockerfile` and `Dockerfile.agent` copy `go.mod`, `go.sum`, and every transitive internal Go package required by `./cmd/ohmynet` and `./cmd/ohmynet-agent` without `.dockerignore` exclusion.
+
 ## [0.1.3] - 2026-12-20
 
 Control-plane hardening, architecture boundary enforcement, traffic/frontend performance improvements, dependency updates, and documentation alignment:

@@ -368,7 +368,7 @@ chmod 600 /tmp/ohmynet-test-release.pem
 
 # 构建本地签名发布物到临时目录
 CGO_ENABLED=0 go run ./tools/release \
-  --version v0.1.3 \
+  --version v0.1.4 \
   --key /tmp/ohmynet-test-release.pem \
   --out /tmp/ohmynet-release-out
 ```
@@ -382,7 +382,7 @@ CGO_ENABLED=0 go run ./tools/release \
 
 | 参数 | 必填 / 默认值 | 说明 |
 |---|---|---|
-| `--version` | **必填** | 带 `v` 前缀的 SemVer 发布标签（如 `v0.1.3`） |
+| `--version` | **必填** | 带 `v` 前缀的 SemVer 发布标签（如 `v0.1.4`） |
 | `--key` | **必填** | Ed25519 私钥文件路径（仅存本地临时或 CI Secret，绝不提交进仓库） |
 | `--out` | **必填** | 发布产物输出目录（存放归档、清单、`.sig`、`install.sh` 与 `SHA256SUMS`） |
 | `--publisher` | 可选，默认 `Derrors/ohmynet` | 写入清单与 `install.sh` 的发布者 `owner/repo` 标识 |
