@@ -4,9 +4,10 @@
  * Original file: apps/web/app/[locale]/dashboard/components/header/index.tsx
  */
 
-import { useLocation } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
+  ChevronRight,
   MoreVertical,
   Sun,
   Moon,
@@ -28,7 +29,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NAV_ITEMS, type HealthStatus } from "./nav-items";
+import { buildBreadcrumb } from "./breadcrumb";
+import type { HealthStatus } from "./nav-items";
 import { cn } from "@/lib/utils";
 
 interface HeaderProps {
@@ -51,13 +53,7 @@ export function Header({
     i18n.language?.startsWith("en") ? "en" : "zh"
   ) as SupportedLanguage;
 
-  const currentNav =
-    NAV_ITEMS.find((item) =>
-      item.end
-        ? location.pathname === item.to
-        : location.pathname === item.to ||
-          location.pathname.startsWith(`${item.to}/`),
-    ) ?? NAV_ITEMS[0];
+  const crumbs = buildBreadcrumb(location.pathname);
 
   const statusDotClass =
     healthStatus === "healthy"
@@ -69,7 +65,7 @@ export function Header({
   return (
     <header className="sticky top-0 z-40 border-b border-border/40 bg-background/80 backdrop-blur-md">
       <div className="flex items-center justify-between h-14 px-4 lg:px-6">
-        {/* Left: Mobile Brand + Current Page Title */}
+        {/* Left: Mobile Brand + Desktop Breadcrumb */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 lg:hidden">
             <div className="w-8 h-8 rounded-[22.66%] flex items-center justify-center overflow-hidden shrink-0 dark:ring-1 dark:ring-white/10">
@@ -87,9 +83,43 @@ export function Header({
               aria-hidden="true"
             />
           </div>
-          <h2 className="hidden lg:block text-base font-semibold tracking-tight truncate">
-            {t(`nav.${currentNav.id}`)}
-          </h2>
+          <nav
+            aria-label="breadcrumb"
+            className="hidden lg:flex items-center gap-1.5 text-sm min-w-0"
+          >
+            {crumbs.map((c, i) => {
+              const label = c.labelKey.startsWith("settings.tabs.")
+                ? t(
+                    `settings.tabs.${c.labelKey.slice("settings.tabs.".length)}`,
+                  )
+                : t(`nav.${c.labelKey.replace(/^nav\./, "")}`);
+              return (
+                <span
+                  key={c.labelKey}
+                  className="flex items-center gap-1.5 min-w-0"
+                >
+                  {i > 0 && (
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="w-3.5 h-3.5 text-muted-foreground/60 shrink-0"
+                    />
+                  )}
+                  {c.to && i < crumbs.length - 1 ? (
+                    <Link
+                      to={c.to}
+                      className="text-muted-foreground hover:text-foreground truncate"
+                    >
+                      {label}
+                    </Link>
+                  ) : (
+                    <span className="text-foreground font-medium truncate">
+                      {label}
+                    </span>
+                  )}
+                </span>
+              );
+            })}
+          </nav>
         </div>
 
         {/* Right: Desktop Controls + Mobile Overflow Menu */}

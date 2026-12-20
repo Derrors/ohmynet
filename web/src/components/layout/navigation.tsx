@@ -145,12 +145,19 @@ export function Navigation({
                     to={item.to}
                     end={item.end}
                     className={cn(
-                      "flex-1 min-w-0 flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all",
+                      "relative flex-1 min-w-0 flex items-center gap-3 px-4 py-3 rounded-xl text-sm transition-all",
                       active
-                        ? "bg-primary text-primary-foreground shadow-sm"
-                        : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                        ? "bg-brand-soft text-brand-700 dark:text-brand-400 font-semibold"
+                        : "font-medium text-muted-foreground hover:bg-secondary hover:text-foreground",
                     )}
                   >
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        data-slot="nav-active-indicator"
+                        className="pointer-events-none absolute -left-4 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-500"
+                      />
+                    )}
                     <Icon className="w-5 h-5 shrink-0" />
                     <span className="truncate">{t(`nav.${item.id}`)}</span>
                   </NavLink>
@@ -168,7 +175,7 @@ export function Navigation({
                       className={cn(
                         "p-2 rounded-lg transition-colors cursor-pointer",
                         active
-                          ? "text-primary hover:bg-primary/10"
+                          ? "text-brand-700 dark:text-brand-400 hover:bg-brand-soft"
                           : "text-muted-foreground hover:bg-secondary hover:text-foreground",
                       )}
                     >
@@ -193,10 +200,10 @@ export function Navigation({
                           end={child.end}
                           className={({ isActive }) =>
                             cn(
-                              "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all",
+                              "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs transition-all",
                               isActive
-                                ? "bg-secondary text-foreground shadow-2xs"
-                                : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
+                                ? "bg-secondary text-foreground font-semibold"
+                                : "font-medium text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
                             )
                           }
                         >
