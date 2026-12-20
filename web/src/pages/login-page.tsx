@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Eye, EyeOff, Loader2, Lock } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { formatApiError } from "@/lib/format-api-error";
@@ -11,7 +11,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -48,34 +47,42 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-background">
-      <div className="flex items-center justify-end gap-1 p-4">
+    <div className="relative min-h-screen flex flex-col overflow-hidden bg-background">
+      <div
+        aria-hidden="true"
+        data-slot="login-brand-glow"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(60%_50%_at_50%_0%,rgba(255,75,31,0.08),transparent_70%)] dark:bg-[radial-gradient(60%_50%_at_50%_0%,rgba(255,90,51,0.10),transparent_70%)]"
+      />
+
+      <div className="relative flex items-center justify-end gap-1 p-4">
         <LanguageSwitcher />
         <ThemeToggle />
       </div>
 
-      <div className="flex-1 flex items-center justify-center px-4 pb-12">
-        <Card className="w-full max-w-md shadow-lg border-border/60">
-          <CardHeader className="space-y-3 text-center">
-            <div className="mx-auto w-14 h-14 rounded-[22.66%] overflow-hidden shadow-md dark:ring-1 dark:ring-white/10">
-              <img
-                src="/favicon.svg"
-                alt={t("app.name")}
-                className="w-full h-full object-cover"
-              />
+      <div className="relative flex-1 flex items-center justify-center px-4 pb-12">
+        <Card className="w-full max-w-md gap-5 py-6 shadow-sm">
+          <CardHeader className="space-y-4 px-6 text-center">
+            <div className="flex flex-col items-center gap-2.5">
+              <div className="h-14 w-14 rounded-[22.66%] overflow-hidden shadow-sm dark:ring-1 dark:ring-white/10">
+                <img
+                  src="/favicon.svg"
+                  alt={t("app.name")}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+              <span className="text-[26px] leading-none font-extrabold tracking-tight text-foreground">
+                {t("app.name")}
+              </span>
             </div>
-            <div>
-              <CardTitle className="text-2xl font-bold tracking-tight flex items-center justify-center gap-2">
-                <Lock className="w-5 h-5 text-primary" />
+            <div className="space-y-1">
+              <h1 className="text-xl font-bold tracking-tight text-foreground">
                 {t("auth.loginTitle")}
-              </CardTitle>
-              <CardDescription className="mt-1.5">
-                {t("auth.loginDescription")}
-              </CardDescription>
+              </h1>
+              <CardDescription>{t("auth.loginDescription")}</CardDescription>
             </div>
           </CardHeader>
 
-          <CardContent>
+          <CardContent className="px-6">
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="login-email">{t("auth.email")}</Label>
