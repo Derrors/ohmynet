@@ -2,7 +2,7 @@
 
 本文档定义 ohmynet 流量后端（`/api/traffic/*`、`/api/traffic/inbound/*`、`/api/mihomo/*`）、设备清单与发现接口（`/api/devices*`、`/api/device/port-*`）、WebSocket 协议、参数校验、响应结构以及与基准版本 `foru17/neko-master@a45e01de4f78` 的全部后端与前端 UI 差异。
 
-> **版本范围说明**：本文档对应当前 `main` 分支实现（与 `v0.1.3` 对齐）。若你运行的是更早的发行版本（例如 `v0.1.2` 及之前，尚未包含仅子协议传票的 WebSocket 鉴权或 WS 订阅归属回显字段），请参见 [CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md) 或对应 Git 标签下的文档。
+> **版本范围说明**：本文档对应当前 `main` 分支实现（与 `v0.1.4` 对齐）。若你运行的是更早的发行版本（例如 `v0.1.2` 及之前，尚未包含仅子协议传票的 WebSocket 鉴权或 WS 订阅归属回显字段），请参见 [CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md) 或对应 Git 标签下的文档。
 
 ---
 

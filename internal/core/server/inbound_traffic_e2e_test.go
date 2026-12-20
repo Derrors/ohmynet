@@ -181,8 +181,8 @@ func TestInboundTrafficFullIsolatedE2EAndPrivacy(t *testing.T) {
 	tmpDir := t.TempDir()
 	app := pbtest.NewAppAt(t, filepath.Join(tmpDir, "pb_data"))
 
-	var svcLogBuf bytes.Buffer
-	svcLogger := slog.New(slog.NewJSONHandler(&svcLogBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	svcLogBuf := &syncLogBuffer{}
+	svcLogger := slog.New(slog.NewJSONHandler(svcLogBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	mk, err := secret.LoadMasterKeyForApp(app, secret.KeyConfig{DataRootDir: tmpDir, Logger: svcLogger})
 	if err != nil {
 		t.Fatal(err)

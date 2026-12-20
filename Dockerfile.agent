@@ -10,6 +10,7 @@ COPY cmd/ohmynet-agent ./cmd/ohmynet-agent
 COPY internal/agentd ./internal/agentd
 COPY internal/agentproto ./internal/agentproto
 COPY internal/core/version ./internal/core/version
+COPY internal/netx/ipclass ./internal/netx/ipclass
 
 ARG TARGETOS
 ARG TARGETARCH

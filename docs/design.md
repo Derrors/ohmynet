@@ -1,6 +1,6 @@
 # ohmynet 设计文档
 
-> 文档基线：2026-12-20。本文描述主分支的设计；最近发布版是 v0.1.3，包含 M10 控制面与工程整改。各版本的交付范围见[更新日志](../CHANGELOG.zh-CN.md)。
+> 文档基线：2026-12-20。本文描述主分支的设计；最近发布版是 v0.1.4，包含 M10 控制面与工程整改。各版本的交付范围见[更新日志](../CHANGELOG.zh-CN.md)。
 
 ## 1. 定位
 
@@ -619,7 +619,7 @@ ohmynet/
 | **M9 架构治理与工程深化** | 抽取中性核心包（`planstore`/`schedule`/`tlsutil`/`managedspec`/`upnp`）与 `server/` 职责拆分、Reconciler 拆出 `StepApplier`、线性空间 Myers diff；`netx` 出口缓存与池化 Transport、`mihomo/managed` O(N log N) AST 索引、`proxy` `/sub/{token}` 缓存、`traffic` 有界 GeoIP 工作池与 `PRAGMA auto_vacuum = INCREMENTAL` / 保留索引 / WS 广播去重；`RestoreSnapshot` 两阶段原子化、`--restore-snapshot` 防裁剪、孤儿 `.draining-*` 审计恢复、`Dockerfile.agent` 与签名 Agent 发布加固；前端移除 `framer-motion`、懒加载 `zh.json`/`AppShell`/链路图表、统一 `http-client.ts` 与 `ErrorBoundary`、运维概览仪表盘及全套文档更新（含 `docs/mcp.md`） | 全部 Go / 前端测试、AST 边界守卫、bundle 体积预算、i18n 键对齐与 `tools/check-fixtures` 隐私扫描全部通过 |
 | **M10 控制面与工程整改** | 可靠性与权限边界；模块与持久化职责；采集、缓存及保留期；后端结构拆分；前端共享实时连接、交互、依赖与文档对齐 | 以隔离环境下的行为回归、全仓 Go 测试与 race、静态检查、前端及隐私门禁核验。分支合入不等于发布版本或完成生产部署。 |
 
-发布与里程碑是两套编号。v0.1.1 更新了依赖与兼容性，v0.1.2 改进了设备识别与前端交互，v0.1.3 交付了 M10 控制面与工程整改以及依赖升级。
+发布与里程碑是两套编号。v0.1.1 更新了依赖与兼容性，v0.1.2 改进了设备识别与前端交互，v0.1.3 交付了 M10 控制面与工程整改以及依赖升级，v0.1.4 修复了 `ohmynet-agent` 容器镜像构建并补充离线构建上下文守卫。
 
 ## 11. 待定问题
 
