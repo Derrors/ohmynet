@@ -5,7 +5,7 @@
  * Adapted: React Router navigation, ohmynet IA (docs/design.md §6), no PWA.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, LogOut } from "lucide-react";
@@ -36,6 +36,18 @@ export function Navigation({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
     {},
   );
+  const mobileBarRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const active = mobileBarRef.current?.querySelector<HTMLElement>(
+      "[aria-current='page']",
+    );
+    active?.scrollIntoView?.({
+      behavior: "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [location.pathname]);
 
   const statusClass =
     healthStatus === "healthy"
@@ -239,10 +251,13 @@ export function Navigation({
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-50 border-t border-border/40 bg-background/85 backdrop-blur-md"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-50 border-t border-border/40 bg-background/85 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
         aria-label={t("nav.mobileNavigation")}
       >
-        <div className="h-16 overflow-x-auto overscroll-x-contain [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+        <div
+          ref={mobileBarRef}
+          className="h-16 overflow-x-auto overscroll-x-contain scroll-smooth [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+        >
           <div className="flex items-center h-full min-w-full px-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;

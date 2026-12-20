@@ -1,8 +1,12 @@
-import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import * as authModule from "@/lib/auth";
+import { systemApi } from "@/lib/api/system-api";
 import { ThemeProvider } from "@/components/providers/theme-provider";
+import { AppShell } from "./app-shell";
 import { Header } from "./header";
 import { Navigation } from "./navigation";
 
@@ -22,6 +26,11 @@ function renderNavigation(initialPath: string, isAdmin = true) {
 describe("Navigation sidebar active states and RBAC", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh");
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
   });
 
   it("uses soft brand tint + left indicator bar on active parent item without solid primary pill", () => {
@@ -103,5 +112,118 @@ describe("Navigation sidebar active states and RBAC", () => {
       within(settingsCrumb).getByRole("link", { name: "设置" }),
     ).toHaveAttribute("href", "/settings");
     expect(within(settingsCrumb).getByText("mihomo 实例")).toBeInTheDocument();
+  });
+
+  it("applies safe-area bottom padding and scrolls active mobile nav item into center", () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoViewMock = vi.fn();
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewMock,
+    });
+
+    try {
+      renderNavigation("/settings");
+      const mobileNav = screen.getByRole("navigation", { name: "移动端导航" });
+      expect(mobileNav).toHaveClass("pb-[env(safe-area-inset-bottom)]");
+
+      const scrollBar = mobileNav.firstElementChild;
+      expect(scrollBar).toHaveClass("h-16", "scroll-smooth");
+
+      const activeLink = within(mobileNav).getByRole("link", { name: "设置" });
+      expect(activeLink).toHaveAttribute("aria-current", "page");
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollIntoViewMock.mock.instances[0]).toBe(activeLink);
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({
+        behavior: "smooth",
+        inline: "center",
+        block: "nearest",
+      });
+    } finally {
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        writable: true,
+        value: originalScrollIntoView,
+      });
+    }
+  });
+
+  it("handles missing scrollIntoView in jsdom without throwing", () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    try {
+      expect(() => renderNavigation("/settings/mihomo")).not.toThrow();
+      const mobileNav = screen.getByRole("navigation", { name: "移动端导航" });
+      expect(
+        within(mobileNav).getByRole("link", { name: "设置" }),
+      ).toHaveAttribute("aria-current", "page");
+    } finally {
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        writable: true,
+        value: originalScrollIntoView,
+      });
+    }
+  });
+
+  it("reserves safe-area bottom clearance in AppShell content container", () => {
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      initialized: true,
+      user: {
+        id: "u-admin",
+        email: "admin@example.com",
+        name: "Admin",
+        role: "admin",
+      },
+      loading: false,
+      login: vi.fn(),
+      setup: vi.fn(),
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    });
+    vi.spyOn(systemApi, "health").mockResolvedValue({
+      code: 0,
+      message: "ok",
+      data: {
+        version: "0.1.7",
+        commit: "abcdef0",
+        build_time: "2026-12-20T00:00:00Z",
+      },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <MemoryRouter initialEntries={["/"]}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route
+                  path="/"
+                  element={<div data-testid="shell-outlet">content</div>}
+                />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    const outlet = screen.getByTestId("shell-outlet");
+    const contentWrapper = outlet.parentElement;
+    expect(contentWrapper).toHaveClass(
+      "pb-[calc(5.25rem+env(safe-area-inset-bottom))]",
+      "lg:pb-6",
+    );
+    expect(contentWrapper).not.toHaveClass("pb-24");
   });
 });
