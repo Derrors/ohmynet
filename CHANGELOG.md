@@ -6,6 +6,19 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-20
+
+Adds explicit trusted-proxy support for HTTPS realtime streams, completes device editing fields, and introduces optional low-frequency active LAN subnet discovery.
+
+### Realtime Streams & Reverse Proxy
+- **Explicit `--trusted-proxies` / `OHMYNET_TRUSTED_PROXIES`:** Opt-in IP/CIDR allowlist (empty by default; rejects `0.0.0.0/0` and `::/0`) so traffic WebSocket, console live-log WebSocket, tunnel log SSE, and frontend CSP derive the external scheme behind an HTTPS reverse proxy without weakening `/sub/{token}` direct-LAN enforcement.
+- **WebSocket origin & diagnostics:** Skipped duplicate `coder/websocket` Origin string checks after `streamguard.VerifySameOrigin` succeeds (preventing default-port `:80`/`:443` rejections), added redacted server warnings on handshake rejection, and added an HTTPS reverse-proxy troubleshooting hint in the proxy console live-log panel.
+
+### Device Inventory & Discovery
+- **Manual hostname editing & SSDP cleanup:** Added `hostname` and `reset_hostname_auto` support (`hostname_source = "manual"` protects manual edits and clears across discovery, PTR lookup, and merge), stopped SSDP fallback from copying hardware models into `hostname`, and upgraded `DeviceFormDialog`, `DeviceNameQuickEditCell`, and `DeviceDetailDialog` with hostname editing, `alias_macs` management, `discovered_ips` pinning, field source badges, and restore-auto controls.
+- **Controlled low-frequency active subnet discovery:** Added default-off `subnet_scan_enabled` (`subnet_scan_interval_sec >= 600s`, 5-minute manual cooldown) using unprivileged physical-IPv4-bound UDP/9 probes clamped to `/24` (max 254 RFC 1918 hosts) via `netx.Manager.ListenUnicastUDP4` to trigger kernel ARP resolution for silent LAN devices and managed switches.
+- **Local host self-discovery & ONT/switch guidance:** Added automatic local physical NIC observation (`kind = "host"`), high-confidence managed switch inference (excluding Nintendo Switch), and a Quick Add ONT workflow (with double-NAT upstream IP prefill) on the Devices page.
+
 ## [0.1.5] - 2026-12-20
 
 Patch release fixing long-dialog reachability and refreshing the brand identity.

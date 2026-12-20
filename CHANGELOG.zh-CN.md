@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-20
+
+新增外部 HTTPS 反向代理实时流显式信任支持、补全设备编辑字段并引入可选的低频主动局域网子网发现。
+
+### 实时流与反向代理
+- **显式受信任反代白名单（`--trusted-proxies` / `OHMYNET_TRUSTED_PROXIES`）：** 默认不信任任何外部代理；配置精确 IP/CIDR（拒绝 `0.0.0.0/0` 与 `::/0`）后，仅对命中白名单的直连反代采信 `X-Forwarded-Proto` 用于流量 WebSocket、控制台实时日志 WebSocket、隧道日志 SSE 同源校验与前端 CSP，**不影响 `/sub/{token}` 的局域网直连边界**。
+- **WebSocket 同源与排障体验：** 在 `streamguard.VerifySameOrigin` 通过后跳过 `coder/websocket` 的二次字符串比对（消除默认端口 `:80`/`:443` 误拒），补充脱敏服务端拒绝告警日志，并在控制台实时日志面板增加 HTTPS 反代排障提示。
+
+### 设备清单与自动发现
+- **主机名手动维护与 SSDP 修正：** 支持手动编辑/清空主机名（`hostname_source = "manual"` 阻止发现、PTR 与合并覆写）及按历史观测 `mDNS → SSDP → PTR` 恢复自动识别（`reset_hostname_auto`）；修正 SSDP 在 `<friendlyName>` 缺失或泛化时不再把硬件型号回填到 `hostname`；设备完整编辑弹窗、行内快速编辑与详情弹窗补全 `hostname`、`alias_macs`、`discovered_ips` 一键固定及来源徽章/恢复自动操作。
+- **受控低频主动子网发现（默认关闭）：** 新增 `subnet_scan_enabled` 与 `subnet_scan_interval_sec`（≥ 600 秒，手动触发冷却 5 分钟），绑定物理出口 IPv4 以非特权 UDP/9 分批限速探测当前私网 IPv4 在链网段（上限 `/24`、最多 254 主机）触发内核 ARP 解析，补全静默局域网设备与网管交换机。
+- **本机网卡自发现与光猫/交换机引导：** 自动采集本机物理网卡观测（识别为 `host`），新增高置信网管交换机类型推断（排除 Nintendo Switch），并在设备清单页提供跨网段光猫/非网管交换机说明与双重 NAT 自动预填 IP 的「快速添加光猫」入口。
+
 ## [0.1.5] - 2026-12-20
 
 修复超长弹窗不可达并更新品牌形象的补丁版本。
