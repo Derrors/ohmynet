@@ -49,7 +49,10 @@ describe("Settings & Devices RBAC + Privacy Controls", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByText(/外观|Appearance/)).toBeInTheDocument();
+    // 桌面分组左导航与移动端横向 pill 条均在 DOM 中按断点显隐
+    expect(screen.getAllByText(/外观|Appearance/).length).toBeGreaterThanOrEqual(
+      2,
+    );
     expect(screen.queryByText(/mihomo 实例|mihomo Instances/)).toBeNull();
     expect(screen.queryByText(/流量与 GeoIP|Traffic & GeoIP/)).toBeNull();
   });

@@ -214,6 +214,12 @@
   "settings": {
     "title": "设置",
     "description": "管理密钥库、mihomo 实例、VPS Agent、ACME、设备发现、MCP、审计日志与系统更新",
+    "groups": {
+      "connect": "连接与代理",
+      "security": "安全与证书",
+      "observability": "观测与自动化",
+      "system": "系统"
+    },
     "tabs": {
       "secrets": "密钥库",
       "mihomo": "mihomo 实例",

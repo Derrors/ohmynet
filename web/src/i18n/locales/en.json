@@ -214,6 +214,12 @@
   "settings": {
     "title": "Settings",
     "description": "Manage secrets, mihomo instances, VPS agents, ACME, discovery, MCP, audit logs, and system updates",
+    "groups": {
+      "connect": "Connections & Proxy",
+      "security": "Security & Certificates",
+      "observability": "Observability & Automation",
+      "system": "System"
+    },
     "tabs": {
       "secrets": "Secrets",
       "mihomo": "mihomo Instances",
