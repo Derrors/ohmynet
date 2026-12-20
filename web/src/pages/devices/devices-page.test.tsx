@@ -567,7 +567,7 @@ describe("DevicesPage linked subscriptions", () => {
               sources: ["neighbor"],
             },
           ],
-          mac: "0a:00:00:00:00:61",
+          mac: "02:00:00:00:00:61",
           mac_randomized: true,
           confirmed: true,
           last_seen: recent,
@@ -613,7 +613,7 @@ describe("DevicesPage linked subscriptions", () => {
     expect(within(cardList).getByText("Silent-Box")).toBeInTheDocument();
     expect(within(cardList).getByText("在线")).toBeInTheDocument();
     expect(within(cardList).getByText("离线")).toBeInTheDocument();
-    expect(within(cardList).getByText("0a:00:00:00:00:61")).toBeInTheDocument();
+    expect(within(cardList).getByText("02:00:00:00:00:61")).toBeInTheDocument();
     expect(within(cardList).getByText("192.168.1.61")).toBeInTheDocument();
     expect(within(cardList).getByText("2001:db8::61")).toBeInTheDocument();
     expect(within(cardList).getByText("主力手机备注")).toBeInTheDocument();
@@ -695,7 +695,7 @@ describe("DevicesPage linked subscriptions", () => {
       name: "New-Guest-Phone",
       kind: "client",
       ips: ["192.168.1.99"],
-      mac: "0a:00:00:00:00:99",
+      mac: "02:00:00:00:00:99",
       confirmed: true,
       notes: "",
       created: recent,
@@ -721,7 +721,7 @@ describe("DevicesPage linked subscriptions", () => {
           name: "New-Guest-Phone",
           kind: "client",
           ips: ["192.168.1.99"],
-          mac: "0a:00:00:00:00:99",
+          mac: "02:00:00:00:00:99",
           mac_randomized: true,
           confirmed: false,
           last_seen: recent,
