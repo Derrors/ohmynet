@@ -68,6 +68,14 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/lint/go.sum
+
+      - name: Download Go modules (root & tools/lint)
+        run: |
+          CGO_ENABLED=0 go mod download
+          CGO_ENABLED=0 go -C tools/lint mod download
 
       - name: Test ns-run.sh (isolated runner self-tests & race)
         env:
@@ -92,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core-traffic, network-proxy, rest]
+        shard: [traffic, core, network-proxy, devices-net, migrations-tools]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -101,6 +109,14 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/lint/go.sum
+
+      - name: Download Go modules (root & tools/lint)
+        run: |
+          CGO_ENABLED=0 go mod download
+          CGO_ENABLED=0 go -C tools/lint mod download
 
       - name: Race tests (isolated network namespace)
         env:
@@ -109,21 +125,35 @@ jobs:
         run: |
           set -euo pipefail
           all_pkgs="$(CGO_ENABLED=0 go list ./... | grep -vx 'github.com/Derrors/ohmynet/tools' | sort)"
-          shard_core_traffic="$(printf '%s\n' "$all_pkgs" | grep -E '^github\.com/Derrors/ohmynet/(internal/core(/|$)|internal/traffic(/|$)|internal/geoip(/|$))' || true)"
-          shard_network_proxy="$(printf '%s\n' "$all_pkgs" | grep -E '^github\.com/Derrors/ohmynet/(internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))' || true)"
-          shard_rest="$(printf '%s\n' "$all_pkgs" | grep -Ev '^github\.com/Derrors/ohmynet/(internal/core(/|$)|internal/traffic(/|$)|internal/geoip(/|$)|internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))' || true)"
 
-          union="$(printf '%s\n%s\n%s\n' "$shard_core_traffic" "$shard_network_proxy" "$shard_rest" | sed '/^$/d' | sort)"
-          dup_count="$(printf '%s\n%s\n%s\n' "$shard_core_traffic" "$shard_network_proxy" "$shard_rest" | sed '/^$/d' | sort | uniq -d | wc -l)"
+          re_traffic='^github\.com/Derrors/ohmynet/(internal/traffic(/|$)|internal/geoip(/|$))'
+          re_core='^github\.com/Derrors/ohmynet/internal/core(/|$)'
+          re_network_proxy='^github\.com/Derrors/ohmynet/(internal/exposure(/|$)|internal/proxy(/|$)|internal/tunnel(/|$)|internal/mihomo(/|$)|internal/ingress(/|$))'
+          re_devices_net='^github\.com/Derrors/ohmynet/(internal/device(/|$)|internal/ddns(/|$)|internal/netdiag(/|$)|internal/netx(/|$)|internal/acme(/|$)|internal/agent(/|$)|internal/agentd(/|$)|internal/agentproto(/|$)|internal/mcp(/|$)|internal/upnp(/|$))'
+
+          shard_traffic="$(printf '%s\n' "$all_pkgs" | grep -E "$re_traffic" || true)"
+          shard_core="$(printf '%s\n' "$all_pkgs" | grep -E "$re_core" || true)"
+          shard_network_proxy="$(printf '%s\n' "$all_pkgs" | grep -E "$re_network_proxy" || true)"
+          shard_devices_net="$(printf '%s\n' "$all_pkgs" | grep -E "$re_devices_net" || true)"
+          shard_migrations_tools="$(printf '%s\n' "$all_pkgs" | grep -Ev "($re_traffic|$re_core|$re_network_proxy|$re_devices_net)" || true)"
+
+          union="$(printf '%s\n%s\n%s\n%s\n%s\n' \
+            "$shard_traffic" "$shard_core" "$shard_network_proxy" "$shard_devices_net" "$shard_migrations_tools" \
+            | sed '/^$/d' | sort)"
+          dup_count="$(printf '%s\n%s\n%s\n%s\n%s\n' \
+            "$shard_traffic" "$shard_core" "$shard_network_proxy" "$shard_devices_net" "$shard_migrations_tools" \
+            | sed '/^$/d' | sort | uniq -d | wc -l)"
           if [ "$dup_count" -ne 0 ] || ! diff -u <(printf '%s\n' "$all_pkgs") <(printf '%s\n' "$union"); then
             echo "Race shard partition does not form an exact disjoint cover of non-tools packages" >&2
             exit 1
           fi
 
           case "$SHARD" in
-            core-traffic) selected="$shard_core_traffic" ;;
+            traffic) selected="$shard_traffic" ;;
+            core) selected="$shard_core" ;;
             network-proxy) selected="$shard_network_proxy" ;;
-            rest) selected="$shard_rest" ;;
+            devices-net) selected="$shard_devices_net" ;;
+            migrations-tools) selected="$shard_migrations_tools" ;;
             *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
           esac
 
