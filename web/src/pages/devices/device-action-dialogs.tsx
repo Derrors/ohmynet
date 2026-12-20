@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { X } from "lucide-react";
+import { Pin, RotateCcw, X } from "lucide-react";
 import { isValidIP, normalizeIP } from "@/lib/device-ip";
 import type {
   DeviceCreateInput,
@@ -38,10 +38,33 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
+export interface DeviceFormInitialDraft {
+  name?: string;
+  kind?: DeviceKind;
+  ips?: string[];
+}
+
+const MAC_ADDR_RE = /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i;
+
+function normalizeMACInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!MAC_ADDR_RE.test(trimmed)) return null;
+  return trimmed.replace(/-/g, ":").toLowerCase();
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 interface DeviceFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: DeviceDTO | null;
+  initialDraft?: DeviceFormInitialDraft | null;
   allowedKinds: string[];
   isSaving: boolean;
   submitError: string;
@@ -54,6 +77,7 @@ export function DeviceFormDialog({
   open,
   onOpenChange,
   editing,
+  initialDraft,
   allowedKinds,
   isSaving,
   submitError,
@@ -66,8 +90,14 @@ export function DeviceFormDialog({
   const [name, setName] = React.useState("");
   const [kind, setKind] = React.useState<DeviceKind>("client");
   const [mac, setMac] = React.useState("");
+  const [aliasMacs, setAliasMacs] = React.useState<string[]>([]);
+  const [aliasMacDraft, setAliasMacDraft] = React.useState("");
+  const [hostname, setHostname] = React.useState("");
   const [vendor, setVendor] = React.useState("");
   const [model, setModel] = React.useState("");
+  const [resetHostnameAuto, setResetHostnameAuto] = React.useState(false);
+  const [resetVendorAuto, setResetVendorAuto] = React.useState(false);
+  const [resetModelAuto, setResetModelAuto] = React.useState(false);
   const [ips, setIps] = React.useState<string[]>([]);
   const [ipDraft, setIpDraft] = React.useState("");
   const [notes, setNotes] = React.useState("");
@@ -76,6 +106,8 @@ export function DeviceFormDialog({
   const editingId = editing?.id ?? null;
   const editingRef = React.useRef(editing);
   editingRef.current = editing;
+  const initialDraftRef = React.useRef(initialDraft);
+  initialDraftRef.current = initialDraft;
   const wasOpenRef = React.useRef(false);
   const prevEditingIdRef = React.useRef<string | null>(null);
 
@@ -91,24 +123,36 @@ export function DeviceFormDialog({
     wasOpenRef.current = true;
     prevEditingIdRef.current = editingId;
     const currentEditing = editingRef.current;
+    const draft = initialDraftRef.current;
     setLocalError("");
+    setResetHostnameAuto(false);
+    setResetVendorAuto(false);
+    setResetModelAuto(false);
+    setAliasMacDraft("");
+    setIpDraft("");
     if (currentEditing) {
       setName(currentEditing.name);
       setKind(currentEditing.kind || "client");
       setMac(currentEditing.mac || "");
+      setAliasMacs(
+        Array.isArray(currentEditing.alias_macs)
+          ? [...currentEditing.alias_macs]
+          : [],
+      );
+      setHostname(currentEditing.hostname || "");
       setVendor(currentEditing.vendor || "");
       setModel(currentEditing.model || "");
       setIps(Array.isArray(currentEditing.ips) ? [...currentEditing.ips] : []);
-      setIpDraft("");
       setNotes(currentEditing.notes || "");
     } else {
-      setName("");
-      setKind("client");
+      setName(draft?.name ?? "");
+      setKind(draft?.kind ?? "client");
       setMac("");
+      setAliasMacs([]);
+      setHostname("");
       setVendor("");
       setModel("");
-      setIps([]);
-      setIpDraft("");
+      setIps(Array.isArray(draft?.ips) ? [...draft.ips] : []);
       setNotes("");
     }
   }, [open, editingId]);
@@ -134,6 +178,38 @@ export function DeviceFormDialog({
     setIps((prev) => prev.filter((item) => item !== target));
   };
 
+  const handlePinDiscoveredIp = (rawIp: string) => {
+    const normalized = normalizeIP(rawIp);
+    if (!normalized) return;
+    if (ips.some((existing) => normalizeIP(existing) === normalized)) return;
+    setIps((prev) => [...prev, normalized]);
+  };
+
+  const handleAddAliasMac = () => {
+    const raw = aliasMacDraft.trim();
+    if (!raw) return;
+    const normalized = normalizeMACInput(raw);
+    if (!normalized) {
+      setLocalError(t("devicesPage.invalidMac"));
+      return;
+    }
+    const primaryNorm = normalizeMACInput(mac);
+    if (
+      normalized === primaryNorm ||
+      aliasMacs.some((existing) => existing.toLowerCase() === normalized)
+    ) {
+      setLocalError(t("devicesPage.duplicateAliasMac"));
+      return;
+    }
+    setAliasMacs((prev) => [...prev, normalized]);
+    setAliasMacDraft("");
+    setLocalError("");
+  };
+
+  const handleRemoveAliasMac = (target: string) => {
+    setAliasMacs((prev) => prev.filter((item) => item !== target));
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedName = name.trim();
@@ -155,8 +231,26 @@ export function DeviceFormDialog({
       }
     }
 
+    const finalAliasMacs = [...aliasMacs];
+    const pendingAliasMac = aliasMacDraft.trim();
+    if (editing && pendingAliasMac) {
+      const normMac = normalizeMACInput(pendingAliasMac);
+      if (!normMac) {
+        setLocalError(t("devicesPage.invalidMac"));
+        return;
+      }
+      const primaryNorm = normalizeMACInput(mac);
+      if (
+        normMac !== primaryNorm &&
+        !finalAliasMacs.some((existing) => existing.toLowerCase() === normMac)
+      ) {
+        finalAliasMacs.push(normMac);
+      }
+    }
+
     setLocalError("");
     onClearSubmitError();
+    const trimmedHostname = hostname.trim();
     const trimmedVendor = vendor.trim();
     const trimmedModel = model.trim();
 
@@ -172,11 +266,26 @@ export function DeviceFormDialog({
       if (kind !== editing.kind) {
         updateBody.kind = kind;
       }
-      if (trimmedVendor !== (editing.vendor || "").trim()) {
+      if (resetHostnameAuto) {
+        updateBody.reset_hostname_auto = true;
+      } else if (trimmedHostname !== (editing.hostname || "").trim()) {
+        updateBody.hostname = trimmedHostname;
+      }
+      if (resetVendorAuto) {
+        updateBody.reset_vendor_auto = true;
+      } else if (trimmedVendor !== (editing.vendor || "").trim()) {
         updateBody.vendor = trimmedVendor;
       }
-      if (trimmedModel !== (editing.model || "").trim()) {
+      if (resetModelAuto) {
+        updateBody.reset_model_auto = true;
+      } else if (trimmedModel !== (editing.model || "").trim()) {
         updateBody.model = trimmedModel;
+      }
+      const origAliasMacs = Array.isArray(editing.alias_macs)
+        ? editing.alias_macs
+        : [];
+      if (!sameStringList(finalAliasMacs, origAliasMacs)) {
+        updateBody.alias_macs = finalAliasMacs;
       }
       onUpdate(editing.id, updateBody);
     } else {
@@ -186,6 +295,7 @@ export function DeviceFormDialog({
         mac: mac.trim(),
         ips: finalIps,
         notes: notes.trim(),
+        hostname: trimmedHostname,
         vendor: trimmedVendor,
         model: trimmedModel,
       });
@@ -193,10 +303,22 @@ export function DeviceFormDialog({
   };
 
   const displayError = localError || submitError;
+  const discoveredIPs = editing?.discovered_ips ?? [];
+  const renderSourceBadge = (src?: string) => {
+    if (!editing || !src) return null;
+    return (
+      <Badge
+        variant="outline"
+        className="text-[10px] font-normal px-1.5 py-0 h-4"
+      >
+        {t(`devicesPage.fieldSources.${src}`, { defaultValue: src })}
+      </Badge>
+    );
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-xl">
         <form onSubmit={handleSubmit}>
           <DialogHeader>
             <DialogTitle>
@@ -255,25 +377,164 @@ export function DeviceFormDialog({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label htmlFor="device-vendor">{t("devicesPage.vendor")}</Label>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="device-vendor">
+                      {t("devicesPage.vendor")}
+                    </Label>
+                    {renderSourceBadge(editing?.vendor_source)}
+                  </div>
+                  {editing?.vendor_source === "manual" && (
+                    <button
+                      type="button"
+                      onClick={() => setResetVendorAuto((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      {resetVendorAuto
+                        ? t("devicesPage.cancelResetAuto")
+                        : t("devicesPage.restoreAutoShort")}
+                    </button>
+                  )}
+                </div>
                 <Input
                   id="device-vendor"
                   value={vendor}
                   onChange={(e) => setVendor(e.target.value)}
-                  placeholder={t("devicesPage.vendorPlaceholder")}
+                  disabled={resetVendorAuto}
+                  placeholder={
+                    resetVendorAuto
+                      ? t("devicesPage.willRestoreAutoHint")
+                      : t("devicesPage.vendorPlaceholder")
+                  }
                 />
               </div>
 
               <div className="space-y-1.5">
-                <Label htmlFor="device-model">{t("devicesPage.model")}</Label>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="device-model">
+                      {t("devicesPage.model")}
+                    </Label>
+                    {renderSourceBadge(editing?.model_source)}
+                  </div>
+                  {editing?.model_source === "manual" && (
+                    <button
+                      type="button"
+                      onClick={() => setResetModelAuto((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      {resetModelAuto
+                        ? t("devicesPage.cancelResetAuto")
+                        : t("devicesPage.restoreAutoShort")}
+                    </button>
+                  )}
+                </div>
                 <Input
                   id="device-model"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  placeholder={t("devicesPage.modelPlaceholder")}
+                  disabled={resetModelAuto}
+                  placeholder={
+                    resetModelAuto
+                      ? t("devicesPage.willRestoreAutoHint")
+                      : t("devicesPage.modelPlaceholder")
+                  }
                 />
               </div>
             </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="device-hostname">
+                    {t("devicesPage.hostname")}
+                  </Label>
+                  {renderSourceBadge(editing?.hostname_source)}
+                </div>
+                {editing?.hostname_source === "manual" && (
+                  <button
+                    type="button"
+                    onClick={() => setResetHostnameAuto((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {resetHostnameAuto
+                      ? t("devicesPage.cancelResetAuto")
+                      : t("devicesPage.restoreAutoShort")}
+                  </button>
+                )}
+              </div>
+              <Input
+                id="device-hostname"
+                value={hostname}
+                onChange={(e) => setHostname(e.target.value)}
+                disabled={resetHostnameAuto}
+                placeholder={
+                  resetHostnameAuto
+                    ? t("devicesPage.willRestoreAutoHint")
+                    : t("devicesPage.hostnamePlaceholder")
+                }
+                className="font-mono text-sm"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("devicesPage.hostnameHint")}
+              </p>
+            </div>
+
+            {editing && (
+              <div className="space-y-1.5">
+                <Label htmlFor="device-alias-mac-input">
+                  {t("devicesPage.aliasMacs")}
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="device-alias-mac-input"
+                    value={aliasMacDraft}
+                    onChange={(e) => setAliasMacDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddAliasMac();
+                      }
+                    }}
+                    placeholder={t("devicesPage.aliasMacsPlaceholder")}
+                    className="font-mono text-sm"
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={handleAddAliasMac}
+                  >
+                    {t("devicesPage.addAliasMac")}
+                  </Button>
+                </div>
+                {aliasMacs.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {aliasMacs.map((amac) => (
+                      <Badge
+                        key={amac}
+                        variant="secondary"
+                        className="font-mono text-xs gap-1 pr-1"
+                      >
+                        {amac}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAliasMac(amac)}
+                          className="rounded-full p-0.5 hover:bg-muted-foreground/20 cursor-pointer"
+                          aria-label={t("devicesPage.detail.removeAliasMac", {
+                            mac: amac,
+                          })}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <Label htmlFor="device-ip-input">{t("devicesPage.ips")}</Label>
@@ -321,6 +582,50 @@ export function DeviceFormDialog({
                 </div>
               )}
             </div>
+
+            {editing && discoveredIPs.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/30 p-3">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {t("devicesPage.detail.discoveredIps")}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {discoveredIPs.map((dip) => {
+                    const norm = normalizeIP(dip.ip);
+                    const pinned = ips.some(
+                      (existing) => normalizeIP(existing) === norm,
+                    );
+                    return (
+                      <div
+                        key={dip.ip}
+                        className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background px-2 py-0.5 text-xs"
+                      >
+                        <span className="font-mono">{dip.ip}</span>
+                        {dip.sources.length > 0 && (
+                          <span className="text-[10px] text-muted-foreground">
+                            ({dip.sources.join(", ")})
+                          </span>
+                        )}
+                        {pinned ? (
+                          <span className="text-[10px] text-muted-foreground ml-0.5">
+                            {t("devicesPage.pinnedIpBadge")}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handlePinDiscoveredIp(dip.ip)}
+                            className="inline-flex items-center gap-0.5 text-[10px] text-primary hover:underline ml-0.5 cursor-pointer"
+                            title={t("devicesPage.pinDiscoveredIpTitle")}
+                          >
+                            <Pin className="w-2.5 h-2.5" />
+                            {t("devicesPage.pinDiscoveredIp")}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <Label htmlFor="device-notes">{t("devicesPage.notes")}</Label>

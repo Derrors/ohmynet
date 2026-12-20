@@ -18,6 +18,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/datalock"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/core/update"
 	"github.com/Derrors/ohmynet/internal/core/version"
 	"github.com/Derrors/ohmynet/internal/mcp/stdio"
@@ -45,6 +46,8 @@ const (
 	EnvFakeChalltestsrvURL = "OHMYNET_FAKE_DNS_CHALLTESTSRV_URL"
 	// EnvACMEAuthDNS 为 ACME DNS-01 传播检查的权威 DNS 覆盖地址（IP:port，仅隔离 Pebble/challtestsrv 测试使用）。
 	EnvACMEAuthDNS = "OHMYNET_ACME_AUTH_DNS"
+	// EnvTrustedProxies 为可信外部反向代理的 IP/CIDR 列表（逗号分隔），仅命中该白名单的直连对端可采信 X-Forwarded-Proto。
+	EnvTrustedProxies = "OHMYNET_TRUSTED_PROXIES"
 )
 
 // Runtime 封装 ohmynet 应用实例与命令行入口。
@@ -221,6 +224,7 @@ func (rt *Runtime) Execute(args []string) error {
 func (rt *Runtime) newServeCommand() *cobra.Command {
 	var (
 		allowedOrigins []string
+		trustedProxies []string
 		httpAddr       string
 	)
 
@@ -232,6 +236,17 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if httpAddr == "" {
 				httpAddr = DefaultHTTPAddr
+			}
+
+			var trustedProxyRaw []string
+			if cmd.Flags().Changed("trusted-proxies") {
+				trustedProxyRaw = trustedProxies
+			} else if envVal := strings.TrimSpace(os.Getenv(EnvTrustedProxies)); envVal != "" {
+				trustedProxyRaw = []string{envVal}
+			}
+			parsedTrustedProxies, err := streamguard.ParseTrustedProxies(trustedProxyRaw)
+			if err != nil {
+				return fmt.Errorf("parse trusted proxies: %w", err)
 			}
 
 			// 获取数据根目录进程锁，与 traffic import-neko、update apply 及独立快照恢复互斥。
@@ -306,6 +321,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
 				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
 					AllowedOrigins: allowedOrigins,
+					TrustedProxies: parsedTrustedProxies,
 				})
 				if err := svcs.Start(schedCtx); err != nil {
 					return fmt.Errorf("start services: %w", err)
@@ -315,6 +331,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"data_dir", rt.DataRootDir,
 					"pb_data", rt.App.DataDir(),
 					"cors_enabled", len(cleanOrigins(allowedOrigins)) > 0,
+					"trusted_proxies_count", len(parsedTrustedProxies),
 					"fake_dns_enabled", enableFakeDNS,
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
@@ -356,6 +373,12 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 		"origins",
 		nil,
 		"explicitly enable CORS for the listed origins (disabled by default)",
+	)
+	cmd.Flags().StringSliceVar(
+		&trustedProxies,
+		"trusted-proxies",
+		nil,
+		"trusted reverse proxy IPs/CIDRs allowed to supply X-Forwarded-Proto for stream same-origin checks (or set OHMYNET_TRUSTED_PROXIES)",
 	)
 	cmd.Flags().StringVar(
 		&httpAddr,

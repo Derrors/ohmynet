@@ -225,6 +225,11 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 1. 先执行服务端协议同源校验，避免跨站攻击探测或消耗一次性票据。
 	if !s.guard.VerifySameOrigin(r) {
+		if s.svc != nil && s.svc.logger != nil {
+			s.svc.logger.Warn("traffic websocket rejected by same-origin check",
+				"reason", s.guard.SameOriginMismatchReason(r),
+			)
+		}
 		http.Error(w, "cross-origin WebSocket connection rejected", http.StatusForbidden)
 		return
 	}
@@ -243,12 +248,19 @@ func (s *WSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resv.Release()
 
-	acceptOpts := &websocket.AcceptOptions{}
+	acceptOpts := &websocket.AcceptOptions{
+		// 同源与协议一致性已由上方 streamguard.VerifySameOrigin 严格校验；跳过 coder/websocket
+		// 的二次字符串比对，避免默认端口（:80/:443）等合法同源请求被误拒。
+		InsecureSkipVerify: true,
+	}
 	if matchedProto != "" {
 		acceptOpts.Subprotocols = []string{matchedProto}
 	}
 	conn, rawConn, err := streamguard.AcceptWS(w, r, acceptOpts)
 	if err != nil {
+		if s.svc != nil && s.svc.logger != nil {
+			s.svc.logger.Warn("traffic websocket accept failed", "error", err)
+		}
 		return
 	}
 	conn.SetReadLimit(wsReadLimitBytes)

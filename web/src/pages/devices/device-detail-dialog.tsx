@@ -177,6 +177,18 @@ export function DeviceDetailDialog({
     },
   });
 
+  const restoreHostnameAutoMutation = useMutation({
+    mutationFn: (id: string) =>
+      trafficApi.updateManagedDevice(id, { reset_hostname_auto: true }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: MANAGED_DEVICES_QUERY_KEY });
+      toast.success(t("devicesPage.detail.hostnameAutoRestoredToast"));
+    },
+    onError: (err) => {
+      toast.error(formatApiError(t, err));
+    },
+  });
+
   const saveOntMutation = useMutation({
     mutationFn: ({ id, body }: { id: string; body: ONTAdapterConfigInput }) =>
       deviceApi.configureONTAdapter(id, body),
@@ -404,6 +416,31 @@ export function DeviceDetailDialog({
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 {t("devicesPage.detail.restoreModelAuto")}
+              </Button>
+            </div>
+          )}
+
+          {/* 手动维护主机名（含手动清空）时提供「恢复自动识别主机名」操作 */}
+          {isAdmin && device.hostname_source === "manual" && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Badge variant="outline" className="text-[10px]">
+                  {t("devicesPage.detail.hostnameManualBadge")}
+                </Badge>
+                <span className="font-mono text-muted-foreground">
+                  {device.hostname || "—"}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs gap-1"
+                disabled={restoreHostnameAutoMutation.isPending}
+                onClick={() => restoreHostnameAutoMutation.mutate(device.id)}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {t("devicesPage.detail.restoreHostnameAuto")}
               </Button>
             </div>
           )}

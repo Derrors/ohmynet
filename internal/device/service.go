@@ -255,6 +255,11 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if err != nil {
 		return nil, err
 	}
+	hostname := strings.TrimSpace(in.Hostname)
+	if utf8.RuneCountInString(hostname) > maxHostnameLength {
+		return nil, fmt.Errorf("%w: hostname exceeds %d characters", ErrInvalidInput, maxHostnameLength)
+	}
+	hostname = sanitizeHostname(hostname)
 	vendor := strings.TrimSpace(in.Vendor)
 	if utf8.RuneCountInString(vendor) > maxVendorLength {
 		return nil, fmt.Errorf("%w: vendor exceeds %d characters", ErrInvalidInput, maxVendorLength)
@@ -297,6 +302,10 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	if model != "" {
 		modelSource = ModelSourceManual
 	}
+	hostnameSource := ""
+	if hostname != "" {
+		hostnameSource = HostnameSourceManual
+	}
 
 	rec := core.NewRecord(col)
 	rec.Set("name", name)
@@ -309,6 +318,8 @@ func (s *Service) Create(ctx context.Context, actor, ip string, in CreateInput) 
 	rec.Set("discovered_ips", []DiscoveredIP{})
 	rec.Set("source", SourceManual)
 	rec.Set("confirmed", true)
+	rec.Set("hostname", hostname)
+	rec.Set("hostname_source", hostnameSource)
 	rec.Set("mac_randomized", randomized)
 	rec.Set("vendor", vendor)
 	rec.Set("vendor_source", vendorSource)
@@ -404,36 +415,40 @@ func (s *Service) Update(ctx context.Context, actor, ip, id string, in UpdateInp
 }
 
 type updatedDeviceFields struct {
-	name         string
-	nameSource   string
-	kind         string
-	kindSource   string
-	mac          string
-	aliasMACs    []string
-	ips          []string
-	vendor       string
-	vendorSource string
-	model        string
-	modelSource  string
-	notes        string
-	site         string
+	name           string
+	nameSource     string
+	kind           string
+	kindSource     string
+	mac            string
+	aliasMACs      []string
+	ips            []string
+	hostname       string
+	hostnameSource string
+	vendor         string
+	vendorSource   string
+	model          string
+	modelSource    string
+	notes          string
+	site           string
 }
 
 func (s *Service) buildUpdatedDeviceFieldsLocked(rec *core.Record, cur DeviceDTO, in UpdateInput) (updatedDeviceFields, error) {
 	f := updatedDeviceFields{
-		name:         cur.Name,
-		nameSource:   cur.NameSource,
-		kind:         cur.Kind,
-		kindSource:   cur.KindSource,
-		mac:          cur.MAC,
-		aliasMACs:    append([]string(nil), cur.AliasMACs...),
-		ips:          cur.IPs,
-		vendor:       cur.Vendor,
-		vendorSource: cur.VendorSource,
-		model:        cur.Model,
-		modelSource:  cur.ModelSource,
-		notes:        cur.Notes,
-		site:         cur.Site,
+		name:           cur.Name,
+		nameSource:     cur.NameSource,
+		kind:           cur.Kind,
+		kindSource:     cur.KindSource,
+		mac:            cur.MAC,
+		aliasMACs:      append([]string(nil), cur.AliasMACs...),
+		ips:            cur.IPs,
+		hostname:       cur.Hostname,
+		hostnameSource: cur.HostnameSource,
+		vendor:         cur.Vendor,
+		vendorSource:   cur.VendorSource,
+		model:          cur.Model,
+		modelSource:    cur.ModelSource,
+		notes:          cur.Notes,
+		site:           cur.Site,
 	}
 
 	if in.Name != nil {
@@ -515,6 +530,17 @@ func (s *Service) buildUpdatedDeviceFieldsLocked(rec *core.Record, cur DeviceDTO
 		f.model = m
 		f.modelSource = ModelSourceManual
 	}
+	if in.ResetHostnameAuto != nil && *in.ResetHostnameAuto {
+		f.hostname, f.hostnameSource = s.lookupObservedHostnameLocked(rec, f.mac, f.aliasMACs, f.ips)
+	} else if in.Hostname != nil {
+		rawHost := strings.TrimSpace(*in.Hostname)
+		if utf8.RuneCountInString(rawHost) > maxHostnameLength {
+			return updatedDeviceFields{}, fmt.Errorf("%w: hostname exceeds %d characters", ErrInvalidInput, maxHostnameLength)
+		}
+		// 用户清空 hostname 也视为手动编辑，hostname_source 保持 manual，发现流程不再回填。
+		f.hostname = sanitizeHostname(rawHost)
+		f.hostnameSource = HostnameSourceManual
+	}
 	if in.Notes != nil {
 		f.notes = strings.TrimSpace(*in.Notes)
 		if utf8.RuneCountInString(f.notes) > maxNotesLength {
@@ -539,6 +565,8 @@ func applyUpdatedDeviceFields(rec *core.Record, f updatedDeviceFields) {
 	rec.Set("alias_macs", f.aliasMACs)
 	rec.Set("mac_randomized", IsRandomizedMAC(f.mac))
 	rec.Set("ips", f.ips)
+	rec.Set("hostname", f.hostname)
+	rec.Set("hostname_source", f.hostnameSource)
 	rec.Set("vendor", f.vendor)
 	rec.Set("vendor_source", f.vendorSource)
 	rec.Set("model", f.model)
@@ -773,33 +801,34 @@ func recordToDTO(r *core.Record) DeviceDTO {
 	}
 
 	return DeviceDTO{
-		ID:            r.Id,
-		Name:          r.GetString("name"),
-		NameSource:    r.GetString("name_source"),
-		Kind:          kind,
-		KindSource:    r.GetString("kind_source"),
-		MAC:           r.GetString("mac"),
-		AliasMACs:     aliasMACs,
-		IPs:           ips,
-		DiscoveredIPs: discoveredIPs,
-		Source:        source,
-		Confirmed:     confirmed,
-		Hostname:      r.GetString("hostname"),
-		MACRandomized: r.GetBool("mac_randomized"),
-		Vendor:        r.GetString("vendor"),
-		VendorSource:  r.GetString("vendor_source"),
-		Model:         r.GetString("model"),
-		ModelSource:   r.GetString("model_source"),
-		Adapter:       r.GetString("adapter"),
-		AdapterConfig: adapterCfgView,
-		AdapterStatus: decodeAdapterStatus(r),
-		Capabilities:  caps,
-		FirstSeen:     firstSeen,
-		LastSeen:      lastSeen,
-		Notes:         r.GetString("notes"),
-		Site:          r.GetString("site"),
-		Created:       r.GetDateTime("created").String(),
-		Updated:       r.GetDateTime("updated").String(),
+		ID:             r.Id,
+		Name:           r.GetString("name"),
+		NameSource:     r.GetString("name_source"),
+		Kind:           kind,
+		KindSource:     r.GetString("kind_source"),
+		MAC:            r.GetString("mac"),
+		AliasMACs:      aliasMACs,
+		IPs:            ips,
+		DiscoveredIPs:  discoveredIPs,
+		Source:         source,
+		Confirmed:      confirmed,
+		Hostname:       r.GetString("hostname"),
+		HostnameSource: r.GetString("hostname_source"),
+		MACRandomized:  r.GetBool("mac_randomized"),
+		Vendor:         r.GetString("vendor"),
+		VendorSource:   r.GetString("vendor_source"),
+		Model:          r.GetString("model"),
+		ModelSource:    r.GetString("model_source"),
+		Adapter:        r.GetString("adapter"),
+		AdapterConfig:  adapterCfgView,
+		AdapterStatus:  decodeAdapterStatus(r),
+		Capabilities:   caps,
+		FirstSeen:      firstSeen,
+		LastSeen:       lastSeen,
+		Notes:          r.GetString("notes"),
+		Site:           r.GetString("site"),
+		Created:        r.GetDateTime("created").String(),
+		Updated:        r.GetDateTime("updated").String(),
 	}
 }
 

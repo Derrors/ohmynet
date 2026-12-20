@@ -81,12 +81,19 @@ func (s *Service) ServeConsoleLogsWS(w http.ResponseWriter, r *http.Request, ins
 	}
 	defer resv.Release()
 
-	acceptOpts := &websocket.AcceptOptions{}
+	acceptOpts := &websocket.AcceptOptions{
+		// 同源与协议一致性已由上方 streamguard.VerifySameOrigin 严格校验；跳过 coder/websocket
+		// 的二次字符串比对，避免默认端口（:80/:443）等合法同源请求被误拒。
+		InsecureSkipVerify: true,
+	}
 	if matchedProto != "" {
 		acceptOpts.Subprotocols = []string{matchedProto}
 	}
 	conn, rawConn, err := streamguard.AcceptWS(w, r, acceptOpts)
 	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("console log websocket accept failed", "error", err)
+		}
 		return
 	}
 	conn.SetReadLimit(consoleLogWSReadLimitBytes)
@@ -130,6 +137,11 @@ func (s *Service) prepareConsoleLogsWSUpgrade(
 
 	// 1. 强制服务端协议同源校验（防 CSWSH，拒绝时不消耗票据）。
 	if !s.console.logGuard.VerifySameOrigin(r) {
+		if s.logger != nil {
+			s.logger.Warn("console log websocket rejected by same-origin check",
+				"reason", s.console.logGuard.SameOriginMismatchReason(r),
+			)
+		}
 		http.Error(w, "cross-origin WebSocket connection rejected", http.StatusForbidden)
 		return "", "", "", nil, false
 	}

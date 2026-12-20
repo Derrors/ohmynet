@@ -480,6 +480,7 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 		fnDialResolved     = "client.go::(*Manager).dialResolved"
 		fnSystemHTTPClient = "client.go::(*Manager).NewSystemHTTPClient"
 		fnDialViaProxy     = "proxy.go::(*Manager).DialViaProxy"
+		fnUnicastUDP4      = "client.go::(*Manager).ListenUnicastUDP4"
 		fnMulticastUDP4    = "client.go::(*Manager).ListenMulticastUDP4WithTTL"
 		fnMulticastUDP6    = "client.go::(*Manager).ListenMulticastUDP6"
 		fnCheckICMP        = "icmp_linux.go::CheckUnprivilegedICMP"
@@ -560,7 +561,7 @@ func checkNetxDialAndDNSFile(fset *token.FileSet, file *ast.File, relName string
 							violations = append(violations, fmt.Sprintf("%s:%d: dns.Conn construction is only allowed with bound Conn inside %s (found in %s)", pos.Filename, pos.Line, fnExchangeProto, fnKey))
 						}
 					case pkgPath == "net" && typeName == "ListenConfig":
-						if fnKey != fnMulticastUDP4 && fnKey != fnMulticastUDP6 {
+						if fnKey != fnUnicastUDP4 && fnKey != fnMulticastUDP4 && fnKey != fnMulticastUDP6 {
 							violations = append(violations, fmt.Sprintf("%s:%d: net.ListenConfig construction is forbidden in %s", pos.Filename, pos.Line, fnKey))
 						}
 					case pkgPath == "net/http" && typeName == "Transport":

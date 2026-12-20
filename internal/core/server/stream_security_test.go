@@ -24,12 +24,16 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/secret"
+	"github.com/Derrors/ohmynet/internal/core/server"
 	"github.com/Derrors/ohmynet/internal/core/streamguard"
 	"github.com/Derrors/ohmynet/internal/ingress"
+	"github.com/Derrors/ohmynet/internal/testutil/pbtest"
 	"github.com/Derrors/ohmynet/internal/tunnel/frpengine"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/coder/websocket"
+	"testing/fstest"
 )
 
 func createStreamTestUserWithToken(t *testing.T, app core.App, email, role string) (*core.Record, string) {
@@ -518,5 +522,147 @@ func TestTunnelSSERevocationAndLogsRedaction(t *testing.T) {
 		if strings.Contains(logsDump, secretTicket) {
 			t.Fatalf("LEAK: SSE ticket %q appeared in PocketBase _logs table", secretTicket)
 		}
+	}
+}
+
+// TestConsoleLogsWSAndTrafficWSWithTrustedProxyHTTPS 验证配置可信反向代理（TrustedProxies）后：
+// 1. 来自可信反代且携带 X-Forwarded-Proto: https 的控制台日志 WS（含 :443 规范化）与流量 WS 均可正常握手；
+// 2. 降级 Origin（http://）与跨站 Origin 仍被 403 拒绝；
+// 3. HTML 响应的 CSP connect-src 正确随可信反代协议收紧为 wss://<host>。
+func TestConsoleLogsWSAndTrafficWSWithTrustedProxyHTTPS(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rootDir := t.TempDir()
+	app := pbtest.NewAppAt(t, filepath.Join(rootDir, "pb_data"))
+	mk, err := secret.LoadOrGenerateMasterKey(secret.KeyConfig{
+		DataRootDir:    rootDir,
+		UseExplicitEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("load key: %v", err)
+	}
+	svcs, err := server.NewServicesWithOptions(app, mk, nil, server.ServiceOptions{
+		SysNet: staticMCPTestSysNet{},
+	})
+	if err != nil {
+		t.Fatalf("new services: %v", err)
+	}
+	t.Cleanup(svcs.Stop)
+	server.RegisterHooks(svcs)
+
+	trusted, err := streamguard.ParseTrustedProxies([]string{"127.0.0.1/32", "::1/128"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	pbRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	webFS := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><div id=\"root\">ok</div>")},
+	}
+	se := &core.ServeEvent{App: app, Router: pbRouter}
+	server.RegisterRoutesWithOptions(se, svcs, webFS, server.RouteOptions{
+		TrustedProxies: trusted,
+	})
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatalf("build mux: %v", err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	_, tok := createStreamTestUserWithToken(t, app, "proxy-ws@example.com", "admin")
+
+	instCol, err := app.FindCollectionByNameOrId(collections.CollectionMihomoInstances)
+	if err != nil {
+		t.Fatalf("find mihomo_instances: %v", err)
+	}
+	inst := core.NewRecord(instCol)
+	inst.Set("name", "proxy-ws-inst")
+	inst.Set("controller_url", "http://127.0.0.1:9090")
+	inst.Set("enabled", true)
+	if err := app.Save(inst); err != nil {
+		t.Fatalf("save mihomo instance: %v", err)
+	}
+
+	// 1. 验证可信反代携带 X-Forwarded-Proto: https 时 CSP connect-src 使用 wss://。
+	htmlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/", nil)
+	htmlReq.Host = "panel.example.com"
+	htmlReq.Header.Set("X-Forwarded-Proto", "https")
+	htmlResp, err := srv.Client().Do(htmlReq)
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	_ = htmlResp.Body.Close()
+	if csp := htmlResp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://panel.example.com;") {
+		t.Fatalf("expected wss-only connect-src under trusted https proxy, got CSP=%q", csp)
+	}
+
+	issueLogTicket := func() string {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/proxy/instances/"+inst.Id+"/console/logs/ticket", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("issue console log ticket: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("issue console log ticket status=%d", resp.StatusCode)
+		}
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode console log ticket: %v", err)
+		}
+		return out.Ticket
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+	logsWSURL := wsBase + "/api/proxy/instances/" + inst.Id + "/console/logs/ws?level=info"
+
+	// 2. 降级 Origin（http://）与跨站 Origin 仍被 403 拒绝且不消耗票据。
+	tk := issueLogTicket()
+	for _, badOrigin := range []string{"http://panel.example.com", "https://evil.example.com"} {
+		cBad, respBad, errBad := websocket.Dial(ctx, logsWSURL, &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
+			Subprotocols: []string{"ohmynet-ticket." + tk},
+			Host:         "panel.example.com:443",
+			HTTPHeader: http.Header{
+				"Origin":            []string{badOrigin},
+				"X-Forwarded-Proto": []string{"https"},
+			},
+		})
+		if cBad != nil {
+			_ = cBad.CloseNow()
+		}
+		if errBad == nil || respBad == nil || respBad.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for bad origin %q, got resp=%v err=%v", badOrigin, respBad, errBad)
+		}
+	}
+
+	// 3. 同一票据在匹配 https Origin（且 Host 显式带 :443）下应握手成功并收到初始 snapshot 帧。
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(dialCtx, logsWSURL, &websocket.DialOptions{
+		HTTPClient:   srv.Client(),
+		Subprotocols: []string{"ohmynet-ticket." + tk},
+		Host:         "panel.example.com:443",
+		HTTPHeader: http.Header{
+			"Origin":            []string{"https://panel.example.com"},
+			"X-Forwarded-Proto": []string{"https"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("console logs WS via trusted HTTPS proxy failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	_, msg, err := conn.Read(dialCtx)
+	if err != nil || !strings.Contains(string(msg), `"type":"snapshot"`) {
+		t.Fatalf("expected initial snapshot frame on console logs WS, got %q err=%v", string(msg), err)
 	}
 }

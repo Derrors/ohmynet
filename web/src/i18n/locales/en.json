@@ -1465,7 +1465,12 @@
   "devicesPage": {
     "title": "Devices",
     "description": "Manage LAN device names, types, MACs, and IP mappings. Traffic views automatically display device names for matching source IPs.",
-    "ipv6Note": "Note: IPv4 and rotating IPv6 privacy addresses are automatically grouped by MAC (ARP/NDP). User-maintained names, kinds, notes, and manual IPs are never overwritten by discovery.",
+    "ipv6Note": "Note: IPv4 and rotating IPv6 privacy addresses are automatically grouped by MAC (ARP/NDP). User-maintained names, kinds, hostnames, notes, and manual IPs are never overwritten by discovery.",
+    "discoveryCoverageNote": "Cross-subnet ONTs and unmanaged L2 switches cannot be discovered via ARP/mDNS/SSDP and should be added manually. Silent LAN devices and managed switches can be discovered by enabling low-frequency active subnet discovery.",
+    "openDiscoverySettings": "Open Discovery Settings",
+    "quickAddOnt": "Quick Add ONT",
+    "quickAddOntWithIp": "Quick Add ONT ({{ip}})",
+    "ontQuickAddDefaultName": "ONT Modem",
     "create": "Add Device",
     "createTitle": "Add Device",
     "edit": "Edit Device",
@@ -1491,9 +1496,34 @@
     "vendorPlaceholder": "Manually set vendor will not be overwritten by OUI",
     "model": "Model (Optional)",
     "modelPlaceholder": "e.g. MacBook Pro 14\" (M3 Pro) / SR7310",
+    "hostname": "Hostname (Optional)",
+    "hostnamePlaceholder": "e.g. nas.local (save blank to clear and prevent auto-overwrite)",
+    "hostnameQuickPlaceholder": "Leave blank to clear auto-detected hostname",
+    "hostnameHint": "Saving blank marks hostname as manually cleared so discovery will not refill it; click Restore Auto to re-enable auto detection.",
+    "aliasMacs": "Alias MACs (Optional)",
+    "aliasMacsPlaceholder": "Type an alias MAC (e.g. 02:00:00:00:00:aa) and press Enter",
+    "addAliasMac": "Add MAC",
+    "invalidMac": "Enter a valid MAC address (e.g. 00:00:5e:00:53:01)",
+    "duplicateAliasMac": "This MAC is already assigned as primary or alias MAC",
+    "restoreAutoShort": "Restore auto",
+    "cancelResetAuto": "Cancel restore",
+    "willRestoreAutoHint": "Will restore automatic detection on save",
+    "pinDiscoveredIp": "Pin as manual IP",
+    "pinDiscoveredIpTitle": "Copy this discovered IP into the manual IP list (never expires)",
+    "pinnedIpBadge": "Pinned",
+    "fieldSources": {
+      "manual": "Manual",
+      "oui": "OUI",
+      "mdns": "mDNS",
+      "ssdp": "SSDP",
+      "ptr": "PTR",
+      "neighbor": "Neighbor",
+      "adapter": "Adapter",
+      "traffic": "Traffic"
+    },
     "quickEdit": {
       "title": "Quick Edit Device",
-      "triggerTooltip": "Click to edit name and model",
+      "triggerTooltip": "Click to edit name, model, and hostname",
       "moreFields": "Full Edit"
     },
     "ips": "Assigned IPs (IPv4 / IPv6)",
@@ -1563,6 +1593,9 @@
       "modelManualBadge": "Manual model",
       "restoreModelAuto": "Restore auto model",
       "modelAutoRestoredToast": "Restored automatic model detection",
+      "hostnameManualBadge": "Manual hostname",
+      "restoreHostnameAuto": "Restore auto hostname",
+      "hostnameAutoRestoredToast": "Restored automatic hostname detection",
       "randomizedMacHint": "Locally administered randomized MAC detected: phones use different MACs across Wi-Fi networks; OUI lookup skipped.",
       "hostnameSuggestion": "Discovered hostname suggestion",
       "adoptHostname": "Use as name",
@@ -1664,7 +1697,7 @@
     "title": "Device Discovery Settings",
     "description": "Configure passive neighbor table reads, low-frequency one-shot mDNS/SSDP queries, and IP TTLs. Disabled by default; bound to physical NIC.",
     "runNow": "Run Discovery Now",
-    "passiveSafetyNote": "Safety: Discovery only reads kernel neighbor tables and sends low-frequency one-shot mDNS (ephemeral port, never 5353) and SSDP (private same-origin description XML only). No active ARP/ping/port scanning; combined active queries are capped at 1 per minute.",
+    "passiveSafetyNote": "Safety: By default, discovery reads kernel neighbor tables, self-discovers the local physical NIC, and sends low-frequency one-shot mDNS (ephemeral port, never 5353) and SSDP (private same-origin XML only) with no port scanning. Optional low-frequency active subnet discovery (disabled by default, max /24, paced batches, min 10 min interval) sends unprivileged UDP probes on the local private IPv4 subnet to trigger kernel ARP resolution for silent LAN devices and managed switches.",
     "switchesCardTitle": "Master Switch & Sources",
     "switchesCardDesc": "Master switch defaults to off; scheduled queries run only when enabled.",
     "masterSwitch": "Enable Device Discovery",
@@ -1672,7 +1705,7 @@
     "sources": {
       "neighbor": {
         "label": "ARP / NDP Neighbor Table",
-        "desc": "Passively read physical NIC neighbor entries and group IPv4/IPv6 privacy addresses by MAC"
+        "desc": "Passively read physical NIC neighbor entries and local physical NIC info, grouping IPv4/IPv6 privacy addresses by MAC"
       },
       "mdns": {
         "label": "One-Shot mDNS Query",
@@ -1689,27 +1722,36 @@
       "traffic": {
         "label": "mihomo Traffic Source IPs",
         "desc": "Refresh last_seen for known IPs and highlight unmatched source IPs without auto-creating devices"
+      },
+      "subnetScan": {
+        "label": "Low-Frequency Subnet Scan (ARP Trigger)",
+        "desc": "Disabled by default. Sends paced, unprivileged UDP probes across the local private IPv4 subnet (up to /24) bound to the physical NIC to trigger kernel ARP resolution for silent LAN devices and managed switches"
       }
     },
     "paramsCardTitle": "Intervals, TTL & Physical Interface",
     "neighborInterval": "Neighbor Read Interval (sec, >=15)",
     "activeInterval": "Active Query Interval (sec, >=60)",
     "activeIntervalHint": "Combined mDNS + SSDP rate limit floor is 60 seconds (default 300s).",
+    "subnetScanInterval": "Subnet Scan Interval (sec, >=600)",
+    "subnetScanIntervalHint": "Paced low-frequency sweep; background floor is 600s (default 1800s), manual run cooldown is 5 minutes.",
     "ipv4Ttl": "Discovered IPv4 TTL (hours)",
     "ipv6Ttl": "Discovered IPv6 TTL (hours)",
     "interface": "Physical Interface",
     "interfaceAuto": "Auto default physical egress (current: {{iface}})",
     "activeIntervalMinError": "Active query interval must be at least 60 seconds (max 1/min)",
     "neighborIntervalMinError": "Neighbor interval must be at least 15 seconds",
+    "subnetScanIntervalMinError": "Subnet scan interval must be at least 600 seconds (10 minutes)",
     "savedToast": "Device discovery settings saved",
     "runDoneToast": "Discovery complete: {{created}} pending created, {{updated}} updated",
     "runRateLimitedToast": "Passive discovery complete; active mDNS/SSDP skipped due to 1/min rate limit",
+    "runSubnetScanRateLimitedToast": "Discovery complete; active subnet scan skipped due to 5-minute cooldown",
     "lastRunTitle": "Latest Discovery Summary (Sanitized)",
     "stats": {
       "runs": "Total runs: {{count}}",
       "neighbor": "Neighbor hits: {{count}}",
       "mdns": "mDNS hits: {{count}}",
       "ssdp": "SSDP hits: {{count}}",
+      "subnetScan": "Subnet scan: {{probes}} probes / {{rounds}} total rounds",
       "rejectedSsdp": "Rejected SSDP LOCATIONs: {{count}}"
     }
   },
@@ -2970,6 +3012,7 @@
         "keywordPlaceholder": "Filter logs by keyword (URL credentials are redacted server-side)…",
         "empty": "No log entries yet",
         "wsError": "Log stream connection failed or closed. Click Reconnect to retry.",
+        "wsHttpsProxyHint": "If accessing through an external HTTPS reverse proxy, ensure it forwards WebSocket upgrade headers (Upgrade / Connection / X-Forwarded-Proto) and configure OHMYNET_TRUSTED_PROXIES (or --trusted-proxies) on ohmynet to trust the proxy address.",
         "status": {
           "connected": "Connected",
           "connecting": "Connecting",

@@ -15,6 +15,7 @@ import {
   Network,
   Pencil,
   Plus,
+  Radio,
   Search,
   Smartphone,
   Trash2,
@@ -22,7 +23,7 @@ import {
 import { toast } from "sonner";
 import { formatApiError } from "@/lib/format-api-error";
 import { useAuth } from "@/lib/auth";
-import { deviceApi } from "@/lib/api/device-api";
+import { deviceApi, type TopologyNodeDTO } from "@/lib/api/device-api";
 import { listDeviceLinkedSubscriptions } from "@/lib/api/proxy-subscription-api";
 import { trafficApi } from "@/lib/api/traffic-api";
 import { MANAGED_DEVICES_QUERY_KEY, useManagedDevices } from "@/lib/hooks/use-devices";
@@ -32,6 +33,7 @@ import { DeviceDetailDialog } from "./device-detail-dialog";
 import {
   DeviceDeleteAlertDialog,
   DeviceFormDialog,
+  type DeviceFormInitialDraft,
   DeviceIgnoreDialog,
   DeviceMergeDialog,
 } from "./device-action-dialogs";
@@ -129,6 +131,30 @@ function DeviceLinkedSubscriptionsCell({
 
 type DeviceTabKey = "confirmed" | "pending" | "ignored";
 
+/** 根据双重 NAT 下路由器的私网 WAN IPv4 推测上游光猫管理地址（如 192.168.1.2 -> 192.168.1.1）。 */
+function inferSuggestedOntIP(
+  natType?: string,
+  nodes?: TopologyNodeDTO[],
+): string {
+  if (natType !== "double_nat" || !nodes) return "";
+  const routerNode = nodes.find((n) => n.role === "router");
+  const rawWan =
+    typeof routerNode?.meta?.wan_ipv4 === "string"
+      ? routerNode.meta.wan_ipv4.trim()
+      : "";
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(rawWan);
+  if (!m) return "";
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return "";
+  const isRFC1918 =
+    a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  if (!isRFC1918) return "";
+  return `${a}.${b}.${c}.1`;
+}
+
 function DevicesPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -144,10 +170,33 @@ function DevicesPage() {
   const [detailId, setDetailId] = React.useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<DeviceDTO | null>(null);
+  const [initialDraft, setInitialDraft] =
+    React.useState<DeviceFormInitialDraft | null>(null);
   const [deleting, setDeleting] = React.useState<DeviceDTO | null>(null);
   const [merging, setMerging] = React.useState<DeviceDTO | null>(null);
   const [ignoring, setIgnoring] = React.useState<DeviceDTO | null>(null);
   const [formError, setFormError] = React.useState("");
+
+  const hasONT = React.useMemo(
+    () => devices.some((d) => d.kind === "ont"),
+    [devices],
+  );
+
+  const topologyQuery = useQuery({
+    queryKey: ["devices", "topology"],
+    queryFn: () => deviceApi.getTopology(),
+    enabled: isAdmin && !isLoading && !hasONT,
+    retry: false,
+  });
+
+  const suggestedOntIP = React.useMemo(
+    () =>
+      inferSuggestedOntIP(
+        topologyQuery.data?.nat_type,
+        topologyQuery.data?.nodes,
+      ),
+    [topologyQuery.data],
+  );
 
   const ignoredQuery = useQuery({
     queryKey: ["devices", "ignored-macs"],
@@ -200,12 +249,25 @@ function DevicesPage() {
 
   const openCreate = () => {
     setEditing(null);
+    setInitialDraft(null);
+    setFormError("");
+    setDialogOpen(true);
+  };
+
+  const openCreateONT = () => {
+    setEditing(null);
+    setInitialDraft({
+      name: t("devicesPage.ontQuickAddDefaultName"),
+      kind: "ont",
+      ips: suggestedOntIP ? [suggestedOntIP] : [],
+    });
     setFormError("");
     setDialogOpen(true);
   };
 
   const openEdit = (dev: DeviceDTO) => {
     setEditing(dev);
+    setInitialDraft(null);
     setFormError("");
     setDialogOpen(true);
   };
@@ -215,6 +277,9 @@ function DevicesPage() {
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: MANAGED_DEVICES_QUERY_KEY,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["devices", "topology"],
       });
       toast.success(t("devicesPage.createdToast"));
       setDialogOpen(false);
@@ -359,11 +424,38 @@ function DevicesPage() {
         </div>
       </div>
 
-      {/* IPv6 隐私地址与只读权限提示 */}
+      {/* IPv6 隐私地址、跨网段光猫/交换机说明与只读权限提示 */}
       <div className="flex items-start gap-2.5 rounded-xl border border-border/60 bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
         <Info className="w-4 h-4 shrink-0 mt-0.5 text-primary" />
-        <div className="space-y-1">
+        <div className="space-y-1.5 flex-1">
           <p>{t("devicesPage.ipv6Note")}</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p>
+              {t("devicesPage.discoveryCoverageNote")}{" "}
+              {isAdmin && (
+                <Link
+                  to="/settings/discovery"
+                  className="text-primary hover:underline font-medium"
+                >
+                  {t("devicesPage.openDiscoverySettings")}
+                </Link>
+              )}
+            </p>
+            {isAdmin && !isLoading && !hasONT && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={openCreateONT}
+                className="h-7 text-xs gap-1 shrink-0"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                {suggestedOntIP
+                  ? t("devicesPage.quickAddOntWithIp", { ip: suggestedOntIP })
+                  : t("devicesPage.quickAddOnt")}
+              </Button>
+            )}
+          </div>
           {!isAdmin && (
             <p className="text-foreground/80 font-medium">
               {t("devicesPage.readOnlyHint")}
@@ -769,6 +861,7 @@ function DevicesPage() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         editing={editing}
+        initialDraft={initialDraft}
         allowedKinds={allowedKinds}
         isSaving={isSaving}
         submitError={formError}

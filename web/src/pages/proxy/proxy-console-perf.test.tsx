@@ -59,6 +59,10 @@ class FakeLogWebSocket {
     );
   }
 
+  emitError() {
+    this.onerror?.(new Event("error"));
+  }
+
   emitClose(code: number, reason = "") {
     this.readyState = FakeLogWebSocket.CLOSED;
     this.closed = true;
@@ -823,5 +827,35 @@ describe("ProxyConsolePage pagination and batched log lifecycle", () => {
     expect(screen.getByText("snapshot-before-pause")).toBeInTheDocument();
     expect(screen.getByText("log-after-resume")).toBeInTheDocument();
     expect(screen.queryByText("ignored-while-paused")).not.toBeInTheDocument();
+  });
+
+  it("shows HTTPS reverse proxy hint when live log WebSocket fails over https", async () => {
+    vi.spyOn(proxyConsoleApi, "issueConsoleLogTicket").mockResolvedValue({
+      ticket: "https-proxy-tkt",
+      expires_in: 30,
+    });
+    const origLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("https://panel.example.com/proxy/console"),
+    });
+    try {
+      render(<ProxyConsoleLogsPanel instanceId="inst-1" locale="zh-CN" />);
+      await waitFor(() => {
+        expect(FakeLogWebSocket.instances).toHaveLength(1);
+      });
+      act(() => {
+        FakeLogWebSocket.instances[0].emitError();
+        FakeLogWebSocket.instances[0].emitClose(1006, "");
+      });
+      expect(
+        await screen.findByText(/OHMYNET_TRUSTED_PROXIES/),
+      ).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: origLocation,
+      });
+    }
   });
 });

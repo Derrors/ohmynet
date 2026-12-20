@@ -165,6 +165,26 @@ func TestInferDiscoveredKindRulesAndFalsePositiveFixes(t *testing.T) {
 			detail: map[string]any{"deviceType": "urn:schemas-upnp-org:device:InternetGatewayDevice:1"},
 			want:   KindRouter,
 		},
+		{
+			name:     "local_host_marker_is_host",
+			ip:       "192.168.1.100",
+			hostname: "my-box",
+			detail:   map[string]any{"local_host": true},
+			want:     KindHost,
+		},
+		{
+			name:     "managed_switch_model_is_switch",
+			ip:       "192.168.1.20",
+			hostname: "SE106-Pro",
+			want:     KindSwitch,
+		},
+		{
+			name:     "nintendo_switch_must_not_be_network_switch",
+			ip:       "192.168.1.21",
+			hostname: "Nintendo-Switch",
+			model:    "Nintendo Switch",
+			want:     "",
+		},
 	}
 
 	for _, tc := range cases {

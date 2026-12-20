@@ -152,9 +152,12 @@ func hostnameSourceRank(src string) int {
 	}
 }
 
-// shouldReplaceHostname 落实优先级：mDNS > SSDP > PTR。
+// shouldReplaceHostname 落实优先级：mDNS > SSDP > PTR；永不覆盖手动维护（含手动清空）的主机名。
 func shouldReplaceHostname(curHost, curSrc, newHost, obsSource string) bool {
 	if newHost == "" {
+		return false
+	}
+	if strings.TrimSpace(curSrc) == HostnameSourceManual {
 		return false
 	}
 	newSrc := hostnameSourceForObs(obsSource)
@@ -262,10 +265,10 @@ func extractManufacturerFromDetail(detail map[string]any) string {
 	return ""
 }
 
-func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
+func (s *Service) queryRecentObservationsLocked(rec *core.Record, mac string, aliasMACs, ips []string) []*core.Record {
 	obsCol, err := s.app.FindCollectionByNameOrId(collections.CollectionDeviceObservations)
 	if err != nil {
-		return "", ""
+		return nil
 	}
 	macs := make([]any, 0, 1+len(aliasMACs))
 	if m, mErr := NormalizeMAC(mac); mErr == nil && m != "" {
@@ -284,41 +287,46 @@ func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasM
 			OrderBy("last_seen DESC", "id DESC").
 			Limit(50).
 			All(&recs); err != nil {
-			return "", ""
+			return nil
 		}
-	} else {
-		allIPs := make([]any, 0, len(ips)+4)
-		seenIP := make(map[string]struct{})
-		for _, ip := range ips {
-			if norm, nErr := NormalizeIP(ip); nErr == nil && norm != "" {
-				if _, dup := seenIP[norm]; !dup {
-					seenIP[norm] = struct{}{}
-					allIPs = append(allIPs, norm)
-				}
-			}
-		}
-		if rec != nil {
-			for _, dip := range decodeDiscoveredIPsField(rec) {
-				if dip.IP != "" {
-					if _, dup := seenIP[dip.IP]; !dup {
-						seenIP[dip.IP] = struct{}{}
-						allIPs = append(allIPs, dip.IP)
-					}
-				}
-			}
-		}
-		if len(allIPs) == 0 {
-			return "", ""
-		}
-		if err := s.app.RecordQuery(obsCol).
-			Where(dbx.In("ip", allIPs...)).
-			OrderBy("last_seen DESC", "id DESC").
-			Limit(50).
-			All(&recs); err != nil {
-			return "", ""
-		}
+		return recs
 	}
 
+	allIPs := make([]any, 0, len(ips)+4)
+	seenIP := make(map[string]struct{})
+	for _, ip := range ips {
+		if norm, nErr := NormalizeIP(ip); nErr == nil && norm != "" {
+			if _, dup := seenIP[norm]; !dup {
+				seenIP[norm] = struct{}{}
+				allIPs = append(allIPs, norm)
+			}
+		}
+	}
+	if rec != nil {
+		for _, dip := range decodeDiscoveredIPsField(rec) {
+			if dip.IP != "" {
+				if _, dup := seenIP[dip.IP]; !dup {
+					seenIP[dip.IP] = struct{}{}
+					allIPs = append(allIPs, dip.IP)
+				}
+			}
+		}
+	}
+	if len(allIPs) == 0 {
+		return nil
+	}
+	if err := s.app.RecordQuery(obsCol).
+		Where(dbx.In("ip", allIPs...)).
+		OrderBy("last_seen DESC", "id DESC").
+		Limit(50).
+		All(&recs); err != nil {
+		return nil
+	}
+	return recs
+}
+
+func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
+	recs := s.queryRecentObservationsLocked(rec, mac, aliasMACs, ips)
 	bestModel := ""
 	bestSource := ""
 	bestRank := 0
@@ -341,6 +349,32 @@ func (s *Service) lookupObservedModelLocked(rec *core.Record, mac string, aliasM
 		}
 	}
 	return bestModel, bestSource
+}
+
+func (s *Service) lookupObservedHostnameLocked(rec *core.Record, mac string, aliasMACs, ips []string) (string, string) {
+	recs := s.queryRecentObservationsLocked(rec, mac, aliasMACs, ips)
+	bestHost := ""
+	bestSource := ""
+	bestRank := 0
+	for _, r := range recs {
+		src := normalizeObsSource(r.GetString("source"))
+		hs := hostnameSourceForObs(src)
+		rank := hostnameSourceRank(hs)
+		if rank == 0 || rank <= bestRank {
+			continue
+		}
+		h := sanitizeHostname(r.GetString("hostname"))
+		if h == "" {
+			continue
+		}
+		bestHost = h
+		bestSource = hs
+		bestRank = rank
+		if bestRank >= 3 {
+			break
+		}
+	}
+	return bestHost, bestSource
 }
 
 func defaultDiscoveredName(hostname, mac string) string {
@@ -438,7 +472,14 @@ func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, 
 		}
 	}
 
-	// 2. 服务器 / NAS 高置信度信号（排除常见个人终端设备以免 MacBook/iPhone 等误判）
+	// 2. 本机控制面宿主机（自发现标记）直接识别为服务器 / NAS
+	if rawLocal, ok := detail["local_host"]; ok {
+		if isLocal, isBool := rawLocal.(bool); isBool && isLocal {
+			return KindHost
+		}
+	}
+
+	// 3. 服务器 / NAS 高置信度信号（排除常见个人终端设备以免 MacBook/iPhone 等误判）
 	if looksLikeClientDevice(hostname, model) {
 		return ""
 	}
@@ -448,7 +489,32 @@ func inferDiscoveredKind(ipNorm, hostname, model string, detail map[string]any, 
 	) {
 		return KindHost
 	}
+	// 4. 网管/轻管理交换机高置信度信号（排除任天堂 Nintendo Switch 游戏机误判）
+	if looksLikeNetworkSwitch(hostname, model) {
+		return KindSwitch
+	}
 	return ""
+}
+
+func looksLikeNetworkSwitch(hostname, model string) bool {
+	combined := strings.ToLower(hostname + " " + model)
+	if strings.Contains(combined, "nintendo") {
+		return false
+	}
+	tokens := splitAlnumTokens(combined)
+	for _, tok := range tokens {
+		switch tok {
+		case "usw", "se106", "se109", "sg105", "sg108", "sg116", "sg2008", "sg2210", "sg3210":
+			return true
+		}
+		if strings.HasPrefix(tok, "usw") && len(tok) > 3 && isAllASCIIZeroToNine(tok[3:]) {
+			return true
+		}
+		if (strings.HasPrefix(tok, "crs") || strings.HasPrefix(tok, "css")) && len(tok) >= 6 && isAllASCIIZeroToNine(tok[3:6]) {
+			return true
+		}
+	}
+	return false
 }
 
 var clientSingleWordMarkers = map[string]struct{}{

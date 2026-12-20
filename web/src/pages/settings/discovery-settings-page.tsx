@@ -60,8 +60,10 @@ const DEFAULT_SETTINGS: DiscoverySettingsDTO = {
   ssdp_enabled: true,
   ptr_enabled: false,
   traffic_enabled: true,
+  subnet_scan_enabled: false,
   neighbor_interval_sec: 60,
   active_interval_sec: 300,
+  subnet_scan_interval_sec: 1800,
   ipv4_ttl_hours: 24,
   ipv6_ttl_hours: 2,
   interface: "",
@@ -159,7 +161,10 @@ function DiscoverySettingsPage() {
 
   React.useEffect(() => {
     if (statusQuery.data?.settings) {
-      setForm(statusQuery.data.settings);
+      setForm({
+        ...DEFAULT_SETTINGS,
+        ...statusQuery.data.settings,
+      });
     }
   }, [statusQuery.data?.settings]);
 
@@ -167,7 +172,10 @@ function DiscoverySettingsPage() {
     mutationFn: (body: DiscoverySettingsDTO) =>
       deviceApi.updateDiscoverySettings(body),
     onSuccess: (saved) => {
-      setForm(saved);
+      setForm({
+        ...DEFAULT_SETTINGS,
+        ...saved,
+      });
       setFormError("");
       void queryClient.invalidateQueries({
         queryKey: ["devices", "discovery", "status"],
@@ -190,6 +198,8 @@ function DiscoverySettingsPage() {
       });
       if (summary.active_rate_limited) {
         toast.info(t("discoverySettings.runRateLimitedToast"));
+      } else if (summary.subnet_scan_rate_limited) {
+        toast.info(t("discoverySettings.runSubnetScanRateLimitedToast"));
       } else {
         toast.success(
           t("discoverySettings.runDoneToast", {
@@ -216,6 +226,10 @@ function DiscoverySettingsPage() {
     }
     if (form.neighbor_interval_sec < 15) {
       setFormError(t("discoverySettings.neighborIntervalMinError"));
+      return;
+    }
+    if ((form.subnet_scan_interval_sec ?? 1800) < 600) {
+      setFormError(t("discoverySettings.subnetScanIntervalMinError"));
       return;
     }
     setFormError("");
@@ -302,6 +316,7 @@ function DiscoverySettingsPage() {
                     ["ssdp_enabled", "ssdp"],
                     ["ptr_enabled", "ptr"],
                     ["traffic_enabled", "traffic"],
+                    ["subnet_scan_enabled", "subnetScan"],
                   ] as const
                 ).map(([field, key]) => (
                   <div
@@ -375,6 +390,28 @@ function DiscoverySettingsPage() {
                   />
                   <p className="text-xs text-muted-foreground">
                     {t("discoverySettings.activeIntervalHint")}
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="disc-subnet-scan-int">
+                    {t("discoverySettings.subnetScanInterval")}
+                  </Label>
+                  <Input
+                    id="disc-subnet-scan-int"
+                    type="number"
+                    min={600}
+                    max={86400}
+                    value={form.subnet_scan_interval_sec ?? 1800}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        subnet_scan_interval_sec: Number(e.target.value) || 0,
+                      }))
+                    }
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {t("discoverySettings.subnetScanIntervalHint")}
                   </p>
                 </div>
 
@@ -498,6 +535,16 @@ function DiscoverySettingsPage() {
                     count: status.last_run.ssdp_stats.accepted_rows ?? 0,
                   })}
                 </Badge>
+                {(status.last_run.subnet_scanned ||
+                  (status.total_subnet_scan_rounds ?? 0) > 0) && (
+                  <Badge variant="secondary">
+                    {t("discoverySettings.stats.subnetScan", {
+                      probes:
+                        status.last_run.subnet_scan_stats?.queries_sent ?? 0,
+                      rounds: status.total_subnet_scan_rounds ?? 0,
+                    })}
+                  </Badge>
+                )}
                 <Badge variant="outline">
                   {t("discoverySettings.stats.rejectedSsdp", {
                     count: status.total_rejected_ssdp_locations,

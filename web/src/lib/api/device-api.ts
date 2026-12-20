@@ -31,8 +31,10 @@ export interface DiscoverySettingsDTO {
   ssdp_enabled: boolean;
   ptr_enabled?: boolean;
   traffic_enabled: boolean;
+  subnet_scan_enabled?: boolean;
   neighbor_interval_sec: number;
   active_interval_sec: number;
+  subnet_scan_interval_sec?: number;
   ipv4_ttl_hours: number;
   ipv6_ttl_hours: number;
   interface: string;
@@ -53,10 +55,13 @@ interface DiscoveryRunSummaryDTO {
   duration_ms: number;
   active_queried: boolean;
   active_rate_limited: boolean;
+  subnet_scanned?: boolean;
+  subnet_scan_rate_limited?: boolean;
   neighbor_stats: SourceRunStatsDTO;
   mdns_stats: SourceRunStatsDTO;
   ssdp_stats: SourceRunStatsDTO;
   ptr_stats?: SourceRunStatsDTO;
+  subnet_scan_stats?: SourceRunStatsDTO;
   traffic_rows: number;
   created_devices: number;
   updated_devices: number;
@@ -73,9 +78,11 @@ interface DiscoveryStatusDTO {
   running: boolean;
   last_run?: DiscoveryRunSummaryDTO;
   last_active_query_at?: string;
+  last_subnet_scan_at?: string;
   total_rejected_ssdp_locations: number;
   total_runs: number;
   total_active_rounds: number;
+  total_subnet_scan_rounds?: number;
   available_interfaces: string[];
   default_egress_interface?: string;
 }

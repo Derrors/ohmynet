@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 
@@ -16,9 +17,10 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
 
-// RouteOptions 控制路由注册时的可选行为（如显式开启 CORS）。
+// RouteOptions 控制路由注册时的可选行为（如显式开启 CORS、配置可信反向代理）。
 type RouteOptions struct {
 	AllowedOrigins []string
+	TrustedProxies []netip.Prefix
 }
 
 // RegisterRoutesWithOptions 注册路由并根据选项配置 CORS：
@@ -39,7 +41,7 @@ func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS,
 		}))
 	}
 
-	se.Router.Bind(ingressProtoMiddleware(svcs.IngressProtoToken))
+	se.Router.Bind(ingressProtoMiddleware(svcs.IngressProtoToken, opts.TrustedProxies))
 	se.Router.Bind(proxy.SubLogsScrubMiddleware())
 	se.Router.Bind(healthEnrichMiddleware(svcs.Secret.KeyMismatch))
 
@@ -136,13 +138,13 @@ func servesHTML(webFS fs.FS, rawPath string) bool {
 	return false
 }
 
-func ingressProtoMiddleware(expectedToken string) *hook.Handler[*core.RequestEvent] {
+func ingressProtoMiddleware(expectedToken string, trustedProxies []netip.Prefix) *hook.Handler[*core.RequestEvent] {
 	return &hook.Handler[*core.RequestEvent]{
 		Id:       "ohmynetIngressProto",
 		Priority: apis.DefaultActivityLoggerMiddlewarePriority + 2,
 		Func: func(e *core.RequestEvent) error {
 			if e.Request != nil {
-				e.Request = streamguard.StripAndVerifyIngressProto(e.Request, expectedToken)
+				e.Request = streamguard.StripAndVerifyRequestScheme(e.Request, expectedToken, trustedProxies)
 			}
 			return e.Next()
 		},

@@ -183,3 +183,156 @@ func TestDiscoverySettingsHTTPRBAC(t *testing.T) {
 		t.Fatalf("admin GET discovery status expected 200, got %d", r.Code)
 	}
 }
+
+// TestSubnetScanOrderCooldownAndLocalHostDiscovery 验证：
+//  1. 子网主动探测默认关闭，subnet_scan_interval_sec < 600 被拒绝；
+//  2. 开启后同轮内严格先执行 SubnetScan 再执行 Neighbors，使刚触发 ARP 解析的设备在同轮收敛；
+//  3. 手动触发强制 5 分钟冷却、后台轮询按配置间隔限流；
+//  4. 本机物理网卡自发现（LocalHost）自动推断为 KindHost（服务器/NAS）。
+func TestSubnetScanOrderCooldownAndLocalHostDiscovery(t *testing.T) {
+	t.Parallel()
+	app := pbtest.NewApp(t)
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var (
+		orderMu    sync.Mutex
+		callOrder  []string
+		scanCalls  atomic.Int32
+		scannedNow atomic.Bool
+	)
+
+	svc, err := device.NewService(device.ServiceConfig{
+		App:   app,
+		Clock: nowFn,
+		DiscoveryDeps: device.DiscoveryRunnerDeps{
+			SubnetScan: func(_ context.Context, _ string, _ time.Time) (device.SourceRunStats, error) {
+				scanCalls.Add(1)
+				scannedNow.Store(true)
+				orderMu.Lock()
+				callOrder = append(callOrder, "subnet_scan")
+				orderMu.Unlock()
+				return device.SourceRunStats{TotalRows: 253, QueriesSent: 253}, nil
+			},
+			Neighbors: func(_ context.Context, _ string, ts time.Time) ([]device.ObservationInput, device.SourceRunStats, error) {
+				orderMu.Lock()
+				callOrder = append(callOrder, "neighbors")
+				orderMu.Unlock()
+				if scannedNow.Load() {
+					return []device.ObservationInput{
+						{MAC: "00:00:5e:00:53:20", IP: "192.168.1.20", Source: device.ObsSourceNeighbor, ObservedAt: ts},
+					}, device.SourceRunStats{TotalRows: 1, AcceptedRows: 1}, nil
+				}
+				return nil, device.SourceRunStats{}, nil
+			},
+			LocalHost: func(_ context.Context, _ string, ts time.Time) ([]device.ObservationInput, error) {
+				return []device.ObservationInput{
+					{
+						MAC:        "00:00:5e:00:53:01",
+						IP:         "192.168.1.100",
+						Source:     device.ObsSourceNeighbor,
+						Hostname:   "lab-box",
+						Detail:     map[string]any{"local_host": true},
+						ObservedAt: ts,
+					},
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st := svc.GetDiscoverySettings()
+	if st.SubnetScanEnabled {
+		t.Fatalf("subnet_scan_enabled must default to false")
+	}
+
+	// 周期小于 600 秒必须被拒绝
+	badSt := st
+	badSt.Enabled = true
+	badSt.SubnetScanEnabled = true
+	badSt.SubnetScanIntervalSec = 300
+	if _, err := svc.UpdateDiscoverySettings(ctx, "admin1", "192.0.2.1", badSt); !errors.Is(err, device.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for subnet_scan_interval_sec=300, got %v", err)
+	}
+
+	goodSt := st
+	goodSt.Enabled = true
+	goodSt.SubnetScanEnabled = true
+	goodSt.SubnetScanIntervalSec = 1800
+	if _, err := svc.UpdateDiscoverySettings(ctx, "admin1", "192.0.2.1", goodSt); err != nil {
+		t.Fatalf("enable subnet scan: %v", err)
+	}
+
+	// 第 1 轮手动触发：SubnetScan 必须早于 Neighbors，且同轮创建出静默设备 + 本机 NAS（kind=host）。
+	sum1, err := svc.RunDiscoveryTick(ctx, true)
+	if err != nil {
+		t.Fatalf("RunDiscoveryTick 1: %v", err)
+	}
+	if !sum1.SubnetScanned || sum1.SubnetScanRateLimited || sum1.SubnetScanStats.QueriesSent != 253 {
+		t.Fatalf("unexpected first subnet scan summary: %+v", sum1)
+	}
+	if len(callOrder) < 2 || callOrder[0] != "subnet_scan" || callOrder[1] != "neighbors" {
+		t.Fatalf("expected subnet_scan before neighbors, got order %v", callOrder)
+	}
+	devs, err := svc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundSilent, foundLocalHost bool
+	for _, d := range devs {
+		if d.MAC == "00:00:5e:00:53:20" {
+			foundSilent = true
+		}
+		if d.MAC == "00:00:5e:00:53:01" && d.Kind == device.KindHost {
+			foundLocalHost = true
+		}
+	}
+	if !foundSilent || !foundLocalHost {
+		t.Fatalf("expected both silent neighbor and local host (kind=host), got %+v", devs)
+	}
+
+	// 2 分钟后再次手动触发：应受 5 分钟冷却限流。
+	advance(2 * time.Minute)
+	sum2, err := svc.RunDiscoveryTick(ctx, true)
+	if err != nil {
+		t.Fatalf("RunDiscoveryTick 2: %v", err)
+	}
+	if sum2.SubnetScanned || !sum2.SubnetScanRateLimited || scanCalls.Load() != 1 {
+		t.Fatalf("expected manual subnet scan rate-limited at 2m, sum=%+v calls=%d", sum2, scanCalls.Load())
+	}
+
+	// 再过 4 分钟（累计 6 分钟）：手动触发放行；但后台轮询（1800s）尚未到期不会重复扫。
+	advance(4 * time.Minute)
+	sum3, err := svc.RunDiscoveryTick(ctx, true)
+	if err != nil {
+		t.Fatalf("RunDiscoveryTick 3: %v", err)
+	}
+	if !sum3.SubnetScanned || scanCalls.Load() != 2 {
+		t.Fatalf("expected manual subnet scan allowed at 6m, sum=%+v calls=%d", sum3, scanCalls.Load())
+	}
+
+	advance(10 * time.Minute)
+	sum4, err := svc.RunDiscoveryTick(ctx, false)
+	if err != nil {
+		t.Fatalf("RunDiscoveryTick 4 (bg): %v", err)
+	}
+	if sum4.SubnetScanned || scanCalls.Load() != 2 {
+		t.Fatalf("expected bg subnet scan skipped before 30m interval, sum=%+v calls=%d", sum4, scanCalls.Load())
+	}
+}

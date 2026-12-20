@@ -460,14 +460,15 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 
 #### 数据校验、型号来源与自动发现语义
 
-- **IP 与字段校验**：表单与后端写入校验（`isValidIP` / Go `NormalizeIP`）严格拒绝包含 `%zone` 标识的 IPv6 地址；前端流量查找归一化（`normalizeIP`）会剥离流量记录中可能出现的 `%zone` 后缀以便匹配设备名。若设备清单中存在相同规范化 IP 的重复项，前端映射表以先出现的设备为准并在控制台输出警告。字段长度按 Unicode 字符数（rune）计算（`name` / `vendor` / `model` ≤ 128、`notes` ≤ 2000、`site` ≤ 64），单台设备静态 IP 上限 128 条（解析前校验）、`alias_macs` 上限 16 条、`discovered_ips` 上限 64 条。
-- **`model` 与 `model_source` 规则**：`model_source` 由服务端自动记录，已设置时取值为 `manual`、`mdns` 或 `ssdp`；在 `DeviceDTO` 中标注 `omitempty`，未设置时 JSON 省略该字段（客户端应将缺省与空值视为未设置，**不是**可由客户端自由写入的枚举字段）。
-  - 在 `PUT` / `PATCH /api/devices/{id}` 中显式提交 `model`（包括显式清空为 `""`）时，服务端均将 `model_source` 标记为 `manual`，后续自动发现不会覆盖用户手动清空或修改的型号。
-  - 提交 `reset_model_auto: true` 时，服务端仅从已持久化的 `device_observations` 中按 **`mDNS → SSDP`** 优先级查找最近观测到的型号并回填（无可用观测时清空，JSON 中省略 `model` / `model_source`），**不会**触发主动网络探测。类似地，`reset_vendor_auto: true` 将 `vendor_source` 恢复为 `oui` 并仅按当前非随机 MAC 查本地 OUI 表。
+- **IP 与字段校验**：表单与后端写入校验（`isValidIP` / Go `NormalizeIP`）严格拒绝包含 `%zone` 标识的 IPv6 地址；前端流量查找归一化（`normalizeIP`）会剥离流量记录中可能出现的 `%zone` 后缀以便匹配设备名。若设备清单中存在相同规范化 IP 的重复项，前端映射表以先出现的设备为准并在控制台输出警告。字段长度按 Unicode 字符数（rune）计算（`name` / `vendor` / `model` ≤ 128、`hostname` ≤ 255、`notes` ≤ 2000、`site` ≤ 64），单台设备静态 IP 上限 128 条（解析前校验）、`alias_macs` 上限 16 条、`discovered_ips` 上限 64 条。
+- **`model` / `hostname` 与来源标记规则**：`model_source`（`manual` / `mdns` / `ssdp`）与 `hostname_source`（`manual` / `mdns` / `ssdp` / `ptr`）均由服务端自动记录，在 `DeviceDTO` 中标注 `omitempty`，未设置时 JSON 省略该字段（**不是**可由客户端自由写入的枚举字段）。
+  - 在 `PUT` / `PATCH /api/devices/{id}` 中显式提交 `model` 或 `hostname`（包括显式清空为 `""`）时，服务端分别将 `model_source` / `hostname_source` 标记为 `manual`，后续自动发现不会覆盖用户手动清空或修改的值。
+  - 提交 `reset_model_auto: true` / `reset_hostname_auto: true` 时，服务端仅从已持久化的 `device_observations` 中按优先级（型号 `mDNS → SSDP`、主机名 `mDNS → SSDP → PTR`）查找最近观测值并回填（无可用观测时清空，JSON 中省略对应字段），**不会**触发主动网络探测。类似地，`reset_vendor_auto: true` 将 `vendor_source` 恢复为 `oui` 并仅按当前非随机 MAC 查本地 OUI 表。
 - **自动发现与主动查询边界**：
-  - `DiscoverySettings` 默认关闭总开关（`enabled: false`）与反向 DNS 查询（`ptr_enabled: false`）。
+  - `DiscoverySettings` 默认关闭总开关（`enabled: false`）、反向 DNS 查询（`ptr_enabled: false`）与低频主动子网发现（`subnet_scan_enabled: false`，间隔 `subnet_scan_interval_sec` 默认 `1800` 秒、硬下限 `600` 秒、上限 `86400` 秒）。
   - 仅在管理员显式启用 `ptr_enabled: true` 时，才通过 `netx` 物理出口向本地默认网关 `:53` 发起受限只读 UDP PTR 反向查询；**PTR 仅补充主机名（`hostname`），绝不提供设备型号**。
-  - mDNS 一次性查询（`internal/device/discovery/mdns.go` 的 `DefaultMDNSServiceTypes`，含 `_services._dns-sd._udp.local.`、`_device-info._tcp.local.`、`_apple-mobdev2._tcp.local.` 等 15 项常见服务类型）仅按白名单提取非敏感 TXT 键：型号按 `model > rpmd > am > md > ty > product` 优先级提取，厂商按 `manufacturer` / `mfg`，友好名按 `fn`，其余未知或潜在敏感 TXT 键一律丢弃；SSDP 设备描述 XML 从 `<modelName>` / `<modelNumber>` 提取型号。
+  - 仅在管理员显式启用 `subnet_scan_enabled: true` 时，才绑定物理出口 IPv4 以非特权 UDP/9 分批限速探测当前私网 IPv4 在链网段（掩码上限钳制到 `/24`、最多 254 个主机，排除本机/网络/广播与 fake-ip），借由内核 ARP 解析填充邻居表，并在同一轮邻居表读取中纳入发现；手动触发冷却 5 分钟。同时每轮邻居表采集会附带本机物理网卡自身观测（识别为 `host`）。
+  - mDNS 一次性查询（`internal/device/discovery/mdns.go` 的 `DefaultMDNSServiceTypes`，含 `_services._dns-sd._udp.local.`、`_device-info._tcp.local.`、`_apple-mobdev2._tcp.local.` 等 15 项常见服务类型）仅按白名单提取非敏感 TXT 键：型号按 `model > rpmd > am > md > ty > product` 优先级提取，厂商按 `manufacturer` / `mfg`，友好名按 `fn`，其余未知或潜在敏感 TXT 键一律丢弃；SSDP 设备描述 XML 从 `<modelName>` / `<modelNumber>` 提取型号，且当 `<friendlyName>` 缺失或为泛化占位时不再把硬件型号回填到 `hostname`。
 - **权限与脱敏边界**：`viewer` 在 `GET /api/devices` 与 `GET /api/devices/{id}` 中可以查看设备基础信息与只读状态摘要，但 `adapter_config` 中的 `address`、`username`、`account_type` 均被服务端脱敏置空（`redactAdapterConfigForViewer`）；适配器密码仅保存在密钥库（`kind=device`），永不通过 API 回传，仅返回 `password_set` 布尔标记。
 
 #### 受管设备与自动发现路由（`/api/devices*`，共 21 条注册路由：5 条已登录 + 16 条管理员）
@@ -488,7 +489,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | 路径 | 权限 | 说明 |
 |---|---|---|
 | `POST /api/devices` | admin | 新建设备，返回 `201 Created` `DeviceDTO`（`name` 必填，`kind` 默认 `client`，`mac` 可选规范化小写冒号格式且非空唯一，`ips` 按 `netip` 规范化且跨设备唯一，冲突返回 `409 Conflict`），写入 `device.create` 审计日志 |
-| `PUT /api/devices/{id}` / `PATCH /api/devices/{id}` | admin | 更新设备字段（支持 `alias_macs`、`model`、`reset_vendor_auto`、`reset_model_auto` 等；`PUT` 与 `PATCH` 均为已注册方法），返回 `200 OK` 更新后的 `DeviceDTO`，写入 `device.update` 审计日志 |
+| `PUT /api/devices/{id}` / `PATCH /api/devices/{id}` | admin | 更新设备字段（支持 `alias_macs`、`hostname`、`model`、`reset_hostname_auto`、`reset_vendor_auto`、`reset_model_auto` 等；`PUT` 与 `PATCH` 均为已注册方法），返回 `200 OK` 更新后的 `DeviceDTO`，写入 `device.update` 审计日志 |
 | `DELETE /api/devices/{id}` | admin | 删除设备，返回 `204 No Content`，写入 `device.delete` 审计日志 |
 
 ##### 3) 待确认设备处理
@@ -512,7 +513,7 @@ ohmynet 在采集语义与查询结构上与 `neko-master@a45e01de4f78` 保持�
 | 路径 | 权限 | 说明 |
 |---|---|---|
 | `GET /api/devices/discovery/settings` | admin | 获取当前设备发现全局配置，返回 `200 OK` `DiscoverySettings` |
-| `PUT /api/devices/discovery/settings` | admin | 更新设备发现配置（强制校验主动查询周期下限 ≥ `60` 秒），返回 `200 OK` 保存后的 `DiscoverySettings`，写入 `device.discovery.settings` 审计日志 |
+| `PUT /api/devices/discovery/settings` | admin | 更新设备发现配置（强制校验主动查询周期下限 ≥ `60` 秒、主动子网扫描周期下限 ≥ `600` 秒），返回 `200 OK` 保存后的 `DiscoverySettings`，写入 `device.discovery.settings` 审计日志 |
 | `GET /api/devices/discovery/status` | admin | 获取自动发现运行状态，返回 `200 OK` `DiscoveryStatusDTO`（包含 `settings`、`running`、`last_run`、`available_interfaces`、`default_egress_interface` 与源错误明细，因此收紧为管理员专用） |
 | `POST /api/devices/discovery/run` | admin | 手动触发一轮发现，返回 `200 OK` `DiscoveryRunSummary`（总开关未启用时返回 `409 Conflict`；mDNS/SSDP 主动查询受每分钟 1 次速率限制），写入 `device.discovery.run` 审计日志 |
 

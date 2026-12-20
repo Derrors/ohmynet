@@ -14,7 +14,7 @@ ohmynet 提供两种功能完全一致的部署方式：
 > - **`macvlan`/`ipvlan`**：虽然保留对端原始源 IP、不会改写源地址，但容器命名空间内看不到宿主机网卡与网桥拓扑，同网段对端仅按当前命名空间拓扑判定，且上联口 IPv4/IPv6 默认网关一律拒绝；
 > - 另外，WireGuard 等以 `/32` 地址接入并经路由到达的私网对端会按私网规则放行，如需限制请通过宿主防火墙或路由策略自行把控。
 >
-> 实时流与反代提示：ohmynet 控制面的 WebSocket / SSE 同源校验以服务端实际协议为准，不信任外部 `X-Forwarded-Proto`。**若在 ohmynet 前方套用外部 TLS 反向代理（外部终止 TLS 后以 HTTP 转发），实时流量推送、控制台日志与隧道日志流将被同源校验拒绝**；如需经 HTTPS 访问控制面，请使用内置 `ingress` 模块。
+> 实时流与反代提示：ohmynet 控制面的 WebSocket / SSE 同源校验以服务端实际协议为准，**默认不信任外部 `X-Forwarded-Proto`**。若你在 ohmynet 前方套用外部 HTTPS 反向代理（如 Nginx、Caddy、Traefik、Cloudflare Tunnel 等由外部终止 TLS 后以明文 HTTP 转发至控制面），请显式配置 `--trusted-proxies` 或环境变量 `OHMYNET_TRUSTED_PROXIES`（逗号分隔的精确 IP 或 CIDR，例如 `127.0.0.1,::1,192.168.1.2/32`，禁止通配网段 `0.0.0.0/0` / `::/0`），并确保反代正确转发 `Host`、`X-Forwarded-Proto` 与 WebSocket 升级头（`Upgrade`、`Connection`）；否则实时流量推送、控制台日志与隧道日志流将被同源校验拒绝。需注意：`--trusted-proxies` 仅用于协议推导（实时流同源校验与 CSP），**不会放宽 `/sub/{token}` 的局域网直连校验**。如不希望配置外部反代，也可直接使用内置 `ingress` 模块。
 
 ---
 
