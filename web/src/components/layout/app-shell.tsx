@@ -51,7 +51,6 @@ export function AppShell() {
       <main className="flex-1 min-w-0">
         <Header
           healthStatus={healthStatus}
-          version={healthQuery.data?.data?.version}
           userEmail={user?.email}
           onLogout={() => void handleLogout()}
         />

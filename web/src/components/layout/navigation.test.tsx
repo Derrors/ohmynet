@@ -77,7 +77,6 @@ describe("Navigation sidebar active states and RBAC", () => {
         <MemoryRouter initialEntries={["/devices/topology"]}>
           <Header
             healthStatus="healthy"
-            version="v0.1.7"
             userEmail="admin@example.com"
             onLogout={vi.fn()}
           />
@@ -98,7 +97,6 @@ describe("Navigation sidebar active states and RBAC", () => {
         <MemoryRouter initialEntries={["/settings/mihomo"]}>
           <Header
             healthStatus="healthy"
-            version="v0.1.7"
             userEmail="admin@example.com"
             onLogout={vi.fn()}
           />
@@ -264,5 +262,6 @@ describe("Navigation sidebar active states and RBAC", () => {
       "lg:pb-6",
     );
     expect(contentWrapper).not.toHaveClass("pb-24");
+    expect(screen.queryByText("0.1.7")).not.toBeInTheDocument();
   });
 });

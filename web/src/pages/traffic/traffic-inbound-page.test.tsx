@@ -703,6 +703,8 @@ describe("Inbound Traffic UI", () => {
       expect(banner).toHaveTextContent("加载入站流量失败");
       expect(banner).not.toHaveTextContent(errMsg);
     });
+    // 错误仅在顶层横幅提示一次，不在每个子卡片重复刷屏
+    expect(screen.getAllByText(/加载入站流量失败/)).toHaveLength(1);
 
     // 3) Error state + retention=3d disabling 7d on ExposuresPage & ExposureDetailDialog
     cleanup();

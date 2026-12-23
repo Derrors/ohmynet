@@ -18,7 +18,6 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import {
   Table,
@@ -61,12 +60,7 @@ export function DDNSRecordsTab({
   return (
     <Card>
       <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <CardTitle>{t("ddns.records.title")}</CardTitle>
-          <CardDescription className="mt-1">
-            {t("ddns.records.description")}
-          </CardDescription>
-        </div>
+        <CardDescription>{t("ddns.records.description")}</CardDescription>
         {isAdmin && (
           <Button
             onClick={onCreate}
@@ -130,10 +124,7 @@ export function DDNSRecordsTab({
                                   {r.name}
                                 </span>
                                 {isOwned && (
-                                  <OwnedByBadge
-                                    ownedBy={r.owned_by}
-                                    targetLabel={r.name}
-                                  />
+                                  <OwnedByBadge ownedBy={r.owned_by} />
                                 )}
                               </div>
                               <div className="text-xs text-muted-foreground">
@@ -262,12 +253,7 @@ export function DDNSRecordsTab({
                           <span className="font-mono text-sm font-semibold truncate">
                             {r.name}
                           </span>
-                          {isOwned && (
-                            <OwnedByBadge
-                              ownedBy={r.owned_by}
-                              targetLabel={r.name}
-                            />
-                          )}
+                          {isOwned && <OwnedByBadge ownedBy={r.owned_by} />}
                         </div>
                         <div className="text-xs text-muted-foreground mt-1">
                           {r.provider_name || r.provider} ·{" "}
@@ -371,12 +357,7 @@ export function DDNSSourcesTab({
   return (
     <Card>
       <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <CardTitle>{t("ddns.sources.title")}</CardTitle>
-          <CardDescription className="mt-1">
-            {t("ddns.sources.description")}
-          </CardDescription>
-        </div>
+        <CardDescription>{t("ddns.sources.description")}</CardDescription>
         {isAdmin && (
           <Button onClick={onCreate} className="w-full sm:w-auto">
             <Plus className="w-4 h-4" />
@@ -540,12 +521,7 @@ export function DDNSProvidersTab({
   return (
     <Card>
       <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <CardTitle>{t("ddns.providers.title")}</CardTitle>
-          <CardDescription className="mt-1">
-            {t("ddns.providers.description")}
-          </CardDescription>
-        </div>
+        <CardDescription>{t("ddns.providers.description")}</CardDescription>
         {isAdmin && (
           <Button onClick={onCreate} className="w-full sm:w-auto">
             <Plus className="w-4 h-4" />

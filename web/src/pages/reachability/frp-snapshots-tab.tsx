@@ -116,9 +116,9 @@ export function FRPSnapshotsTab({
                 </TableCell>
                 <TableCell className="text-xs">
                   {snap.deleted ? (
-                    <Badge variant="destructive" className="text-[10px]">
-                      {t("tunnel.snapshots.deletedMarker")}
-                    </Badge>
+                    <span className="font-mono text-muted-foreground">
+                      {snap.server_name || fallbackServerName || "—"}
+                    </span>
                   ) : (
                     <div className="space-y-0.5">
                       <div className="font-mono font-medium">
@@ -134,7 +134,10 @@ export function FRPSnapshotsTab({
                   )}
                 </TableCell>
                 <TableCell className="text-xs">
-                  <Badge variant="secondary" className="text-[10px]">
+                  <Badge
+                    variant={snap.deleted ? "destructive" : "secondary"}
+                    className="text-[10px]"
+                  >
                     {t(`tunnel.snapshots.actions.${snapAction}`, {
                       defaultValue: snapAction,
                     })}

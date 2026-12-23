@@ -251,8 +251,25 @@ function TrafficInboundPage() {
   const frpSummary = summary?.routes.by_listener?.frp;
   const unmatchedSummary = summary?.routes.unmatched;
 
-  const exposures = exposuresQuery.data?.items ?? [];
-  const routes = routesQuery.data?.items ?? [];
+  const exposures = useMemo(
+    () => exposuresQuery.data?.items ?? [],
+    [exposuresQuery.data?.items],
+  );
+  const routes = useMemo(
+    () => routesQuery.data?.items ?? [],
+    [routesQuery.data?.items],
+  );
+  // 排除已在上方 Exposure 表展示的关联路由，保留手工路由、已删除路由与未匹配桶
+  const standaloneRoutes = useMemo(() => {
+    const exposureIds = new Set(exposures.map((e) => e.exposure_id));
+    return routes.filter(
+      (r) =>
+        r.unmatched ||
+        r.deleted ||
+        !r.exposure_id ||
+        !exposureIds.has(r.exposure_id),
+    );
+  }, [routes, exposures]);
   const tunnels = tunnelsQuery.data?.items ?? [];
   const reqUnit = t("traffic.inbound.reqUnit");
   const loadFailedFallback = t("traffic.inbound.loadError");
@@ -361,12 +378,9 @@ function TrafficInboundPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {summaryQuery.isError ? (
-              <ErrorNotice
-                message={formatQueryError(
-                  summaryQuery.error,
-                  loadFailedFallback,
-                )}
-              />
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                —
+              </div>
             ) : summaryQuery.isLoading ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -469,12 +483,9 @@ function TrafficInboundPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {summaryQuery.isError ? (
-              <ErrorNotice
-                message={formatQueryError(
-                  summaryQuery.error,
-                  loadFailedFallback,
-                )}
-              />
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                —
+              </div>
             ) : summaryQuery.isLoading ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -534,11 +545,7 @@ function TrafficInboundPage() {
             end={trendQuery.data?.end}
             granularity={granularity}
             isLoading={trendQuery.isLoading}
-            errorMessage={
-              trendQuery.isError
-                ? formatQueryError(trendQuery.error, loadFailedFallback)
-                : null
-            }
+            errorMessage={null}
             emptyText={t("traffic.inbound.noTrendData")}
             labels={{
               bytesIn: t("traffic.inbound.bytesIn"),
@@ -559,12 +566,9 @@ function TrafficInboundPage() {
             </CardHeader>
             <CardContent>
               {exposuresQuery.isError ? (
-                <ErrorNotice
-                  message={formatQueryError(
-                    exposuresQuery.error,
-                    loadFailedFallback,
-                  )}
-                />
+                <div className="text-center py-8 text-xs text-muted-foreground">
+                  —
+                </div>
               ) : exposuresQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -678,17 +682,14 @@ function TrafficInboundPage() {
             </CardHeader>
             <CardContent>
               {routesQuery.isError ? (
-                <ErrorNotice
-                  message={formatQueryError(
-                    routesQuery.error,
-                    loadFailedFallback,
-                  )}
-                />
+                <div className="text-center py-8 text-xs text-muted-foreground">
+                  —
+                </div>
               ) : routesQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
                 </div>
-              ) : routes.length === 0 ? (
+              ) : standaloneRoutes.length === 0 ? (
                 <div className="text-center py-8 text-sm text-muted-foreground">
                   {t("traffic.inbound.emptyRoutes")}
                 </div>
@@ -715,7 +716,7 @@ function TrafficInboundPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {routes.map((item) => (
+                      {standaloneRoutes.map((item) => (
                         <TableRow
                           key={`${item.route_id}:${item.exposure_id ?? ""}:${item.listener_type}`}
                         >
@@ -789,11 +790,7 @@ function TrafficInboundPage() {
             end={trendQuery.data?.end}
             granularity={granularity}
             isLoading={trendQuery.isLoading}
-            errorMessage={
-              trendQuery.isError
-                ? formatQueryError(trendQuery.error, loadFailedFallback)
-                : null
-            }
+            errorMessage={null}
             emptyText={t("traffic.inbound.noTrendData")}
             labels={{
               bytesIn: t("traffic.inbound.wireBytesIn"),
@@ -814,12 +811,9 @@ function TrafficInboundPage() {
             </CardHeader>
             <CardContent>
               {tunnelsQuery.isError ? (
-                <ErrorNotice
-                  message={formatQueryError(
-                    tunnelsQuery.error,
-                    loadFailedFallback,
-                  )}
-                />
+                <div className="text-center py-8 text-xs text-muted-foreground">
+                  —
+                </div>
               ) : tunnelsQuery.isLoading ? (
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -914,30 +908,17 @@ function TrafficInboundPage() {
                               )}
                             </TableCell>
                             <TableCell className="text-xs">
-                              <div className="flex flex-wrap items-center gap-1">
-                                {isXTCP && (
-                                  <Badge
-                                    variant="outline"
-                                    className="text-[10px] bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40"
-                                    data-testid="xtcp-p2p-badge"
-                                  >
-                                    {t("traffic.inbound.xtcpNotCounted")}
-                                  </Badge>
-                                )}
-                                {item.wire_bytes_note && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="text-[10px]"
-                                  >
-                                    {t("traffic.inbound.wireBytesBadge")}
-                                  </Badge>
-                                )}
-                                {!isXTCP && !item.wire_bytes_note && (
-                                  <span className="text-muted-foreground">
-                                    —
-                                  </span>
-                                )}
-                              </div>
+                              {isXTCP ? (
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40"
+                                  data-testid="xtcp-p2p-badge"
+                                >
+                                  {t("traffic.inbound.xtcpNotCounted")}
+                                </Badge>
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
                             </TableCell>
                           </TableRow>
                         );

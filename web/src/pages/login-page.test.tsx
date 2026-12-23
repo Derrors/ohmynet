@@ -61,7 +61,7 @@ describe("LoginPage branding and auth flow", () => {
 
     const headings = screen.getAllByRole("heading", { level: 1 });
     expect(headings).toHaveLength(1);
-    expect(headings[0]).toHaveTextContent("登录 ohmynet");
+    expect(headings[0]).toHaveTextContent("登录控制台");
     expect(headings[0].querySelector("svg")).toBeNull();
 
     expect(

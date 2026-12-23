@@ -34,6 +34,7 @@ interface TrafficTrendChartProps {
   timeRange?: TrendTimeRange;
   timeRangeOptions?: TrendTimeRange[];
   onTimeRangeChange?: (range: TrendTimeRange) => void;
+  showTotalsSummary?: boolean;
   isLoading?: boolean;
   emptyHint?: string;
 }
@@ -131,6 +132,7 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
   timeRange,
   timeRangeOptions = [],
   onTimeRangeChange,
+  showTotalsSummary = false,
   isLoading = false,
   emptyHint,
 }: TrafficTrendChartProps) {
@@ -284,28 +286,30 @@ export const TrafficTrendChart = React.memo(function TrafficTrendChart({
             )}
           </div>
         </div>
-        <div className="flex items-center justify-between gap-3 pt-1 text-xs tabular-nums flex-wrap">
-          <div className="flex items-center gap-4">
-            <span className="text-muted-foreground">
-              {t("traffic.trend.totalDownload")}:{" "}
-              <span className="font-semibold text-chart-1">
-                {formatBytes(stats.totalDownload)}
+        {showTotalsSummary && mode === "traffic" && (
+          <div className="flex items-center justify-between gap-3 pt-1 text-xs tabular-nums flex-wrap">
+            <div className="flex items-center gap-4">
+              <span className="text-muted-foreground">
+                {t("traffic.trend.totalDownload")}:{" "}
+                <span className="font-semibold text-chart-1">
+                  {formatBytes(stats.totalDownload)}
+                </span>
               </span>
-            </span>
+              <span className="text-muted-foreground">
+                {t("traffic.trend.totalUpload")}:{" "}
+                <span className="font-semibold text-chart-3">
+                  {formatBytes(stats.totalUpload)}
+                </span>
+              </span>
+            </div>
             <span className="text-muted-foreground">
-              {t("traffic.trend.totalUpload")}:{" "}
-              <span className="font-semibold text-chart-3">
-                {formatBytes(stats.totalUpload)}
+              {t("traffic.trend.total")}:{" "}
+              <span className="font-semibold text-foreground">
+                {formatBytes(stats.totalDownload + stats.totalUpload)}
               </span>
             </span>
           </div>
-          <span className="text-muted-foreground">
-            {t("traffic.trend.total")}:{" "}
-            <span className="font-semibold text-foreground">
-              {formatBytes(stats.totalDownload + stats.totalUpload)}
-            </span>
-          </span>
-        </div>
+        )}
       </CardHeader>
 
       <CardContent>

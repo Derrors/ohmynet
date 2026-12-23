@@ -1,5 +1,4 @@
 import * as React from "react";
-import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -10,7 +9,6 @@ import {
   RefreshCw,
   Router,
   Server,
-  Smartphone,
   Sparkles,
   Wifi,
 } from "lucide-react";
@@ -441,26 +439,18 @@ function DeviceTopologyPage() {
         description={t("topologyPage.description")}
         icon={<Network />}
         actions={
-          <>
-            <Button asChild variant="outline" size="sm">
-              <Link to="/devices" className="gap-1.5">
-                <Smartphone className="w-4 h-4" />
-                {t("topologyPage.backToDevices")}
-              </Link>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void topoQuery.refetch()}
-              disabled={topoQuery.isFetching}
-              className="gap-1.5"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${topoQuery.isFetching ? "animate-spin" : ""}`}
-              />
-              {t("common.refresh")}
-            </Button>
-          </>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void topoQuery.refetch()}
+            disabled={topoQuery.isFetching}
+            className="gap-1.5"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${topoQuery.isFetching ? "animate-spin" : ""}`}
+            />
+            {t("common.refresh")}
+          </Button>
         }
       />
 
@@ -1010,9 +1000,10 @@ function DeviceTopologyPage() {
                     </Badge>
                   )}
                 </CardTitle>
-                {selectedNode.subtitle && (
-                  <CardDescription>{selectedNode.subtitle}</CardDescription>
-                )}
+                {selectedNode.subtitle &&
+                  !(selectedNode.ips ?? []).includes(selectedNode.subtitle) && (
+                    <CardDescription>{selectedNode.subtitle}</CardDescription>
+                  )}
               </CardHeader>
               <CardContent className="text-sm space-y-2">
                 {selectedNode.ips && selectedNode.ips.length > 0 && (
@@ -1034,10 +1025,32 @@ function DeviceTopologyPage() {
                     MAC: {selectedNode.mac}
                   </div>
                 )}
-                {selectedNode.meta &&
-                  Object.keys(selectedNode.meta).length > 0 && (
+                {(() => {
+                  const rawMeta = selectedNode.meta;
+                  if (!rawMeta) return null;
+                  const shownIPs = new Set(selectedNode.ips ?? []);
+                  const shownText = `${selectedNode.label} ${selectedNode.subtitle ?? ""}`;
+                  const extraEntries = Object.entries(rawMeta).filter(([k, v]) => {
+                    const str = String(v ?? "").trim();
+                    if (!str) return false;
+                    if (k === "nat_type" || k === "device_count" || k === "cidr") {
+                      return false;
+                    }
+                    if (shownIPs.has(str)) return false;
+                    if (
+                      (k === "interface" ||
+                        k === "upnp_model" ||
+                        k === "public_ipv4") &&
+                      shownText.includes(str)
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  });
+                  if (extraEntries.length === 0) return null;
+                  return (
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-xs">
-                      {Object.entries(selectedNode.meta).map(([k, v]) => (
+                      {extraEntries.map(([k, v]) => (
                         <div
                           key={k}
                           className="rounded-md bg-muted/40 px-2.5 py-1.5"
@@ -1049,7 +1062,8 @@ function DeviceTopologyPage() {
                         </div>
                       ))}
                     </div>
-                  )}
+                  );
+                })()}
               </CardContent>
             </Card>
           )}

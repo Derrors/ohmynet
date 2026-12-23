@@ -177,9 +177,7 @@ export function AboutPage() {
                   className="bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30"
                   data-testid="about-update-badge"
                 >
-                  {t("settings.about.statusBadge.available", {
-                    version: data.latest_version,
-                  })}
+                  {t("settings.about.statusBadge.available")}
                 </Badge>
               ) : data.checked_at ? (
                 <Badge
@@ -233,9 +231,6 @@ export function AboutPage() {
                 {data.check_error}
               </div>
             )}
-            <p className="text-xs text-muted-foreground pt-1">
-              {t("settings.about.readOnlyNotice")}
-            </p>
           </CardContent>
         </Card>
       </div>
