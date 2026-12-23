@@ -23,36 +23,42 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 )
 
+// DefaultLastSeenPersistInterval 为仅 last_seen 推进（无实质属性/IP 变更）时的最小落盘间隔，
+// 避免每分钟邻居表轮询反复全量重写 devices 与 device_observations 造成 SQLite WAL 写放大。
+const DefaultLastSeenPersistInterval = 5 * time.Minute
+
 // ServiceConfig 配置设备服务依赖。
 type ServiceConfig struct {
-	App           core.App
-	Audit         *audit.Service
-	Secrets       SecretManager
-	Notifier      notify.Notifier
-	Logger        *slog.Logger
-	NetMgr        *netx.Manager
-	Reconciler    *reconcile.Executor
-	PortMapper    *upnpigd.Client
-	AdminPort     func() int
-	OUILookup     OUILookupFunc
-	DiscoveryDeps DiscoveryRunnerDeps
-	ONTFactory    ONTAdapterFactory
-	Netdiag       NetdiagTopologyProvider
-	Clock         func() time.Time
+	App                     core.App
+	Audit                   *audit.Service
+	Secrets                 SecretManager
+	Notifier                notify.Notifier
+	Logger                  *slog.Logger
+	NetMgr                  *netx.Manager
+	Reconciler              *reconcile.Executor
+	PortMapper              *upnpigd.Client
+	AdminPort               func() int
+	OUILookup               OUILookupFunc
+	DiscoveryDeps           DiscoveryRunnerDeps
+	ONTFactory              ONTAdapterFactory
+	Netdiag                 NetdiagTopologyProvider
+	Clock                   func() time.Time
+	LastSeenPersistInterval time.Duration // 0 使用 DefaultLastSeenPersistInterval；负值禁用节流
 }
 
 // Service 管理受管设备清单（CRUD、唯一性校验、发现观测合并、待确认与忽略流程、光猫适配器、拓扑、端口映射、调度与审计）。
 type Service struct {
-	app        core.App
-	audit      *audit.Service
-	secrets    SecretManager
-	notifier   notify.Notifier
-	logger     *slog.Logger
-	netMgr     *netx.Manager
-	ouiLookup  OUILookupFunc
-	ontFactory ONTAdapterFactory
-	adminPort  func() int
-	now        func() time.Time
+	app                     core.App
+	audit                   *audit.Service
+	secrets                 SecretManager
+	notifier                notify.Notifier
+	logger                  *slog.Logger
+	netMgr                  *netx.Manager
+	ouiLookup               OUILookupFunc
+	ontFactory              ONTAdapterFactory
+	adminPort               func() int
+	now                     func() time.Time
+	lastSeenPersistInterval time.Duration
 
 	netdiagMu sync.RWMutex
 	netdiag   NetdiagTopologyProvider
@@ -111,29 +117,36 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if notifier == nil {
 		notifier = notify.NewAuditLogNotifier(cfg.Audit, logger)
 	}
+	lastSeenInterval := cfg.LastSeenPersistInterval
+	if lastSeenInterval == 0 {
+		lastSeenInterval = DefaultLastSeenPersistInterval
+	} else if lastSeenInterval < 0 {
+		lastSeenInterval = 0
+	}
 	svc := &Service{
-		app:                cfg.App,
-		audit:              cfg.Audit,
-		secrets:            cfg.Secrets,
-		notifier:           notifier,
-		logger:             logger,
-		netMgr:             cfg.NetMgr,
-		portMapper:         cfg.PortMapper,
-		adminPort:          cfg.AdminPort,
-		ouiLookup:          cfg.OUILookup,
-		ontFactory:         cfg.ONTFactory,
-		netdiag:            cfg.Netdiag,
-		now:                nowFn,
-		discDeps:           cfg.DiscoveryDeps,
-		pmLastObserve:      make(map[string]time.Time),
-		pmLastNotify:       make(map[string]time.Time),
-		pmAppliedMutations: make(map[string]portMappingStepMutation),
-		ontConfigGen:       make(map[string]uint64),
-		ontLastAttempt:     make(map[string]time.Time),
-		ontConfiguring:     make(map[string]int),
-		schedReset:         make(chan struct{}, 1),
-		ontSchedReset:      make(chan struct{}, 1),
-		pmSchedReset:       make(chan struct{}, 1),
+		app:                     cfg.App,
+		audit:                   cfg.Audit,
+		secrets:                 cfg.Secrets,
+		notifier:                notifier,
+		logger:                  logger,
+		netMgr:                  cfg.NetMgr,
+		portMapper:              cfg.PortMapper,
+		adminPort:               cfg.AdminPort,
+		ouiLookup:               cfg.OUILookup,
+		ontFactory:              cfg.ONTFactory,
+		netdiag:                 cfg.Netdiag,
+		now:                     nowFn,
+		lastSeenPersistInterval: lastSeenInterval,
+		discDeps:                cfg.DiscoveryDeps,
+		pmLastObserve:           make(map[string]time.Time),
+		pmLastNotify:            make(map[string]time.Time),
+		pmAppliedMutations:      make(map[string]portMappingStepMutation),
+		ontConfigGen:            make(map[string]uint64),
+		ontLastAttempt:          make(map[string]time.Time),
+		ontConfiguring:          make(map[string]int),
+		schedReset:              make(chan struct{}, 1),
+		ontSchedReset:           make(chan struct{}, 1),
+		pmSchedReset:            make(chan struct{}, 1),
 	}
 	if cfg.Reconciler != nil {
 		if err := cfg.Reconciler.Register(svc.PortMappingModule()); err != nil {
