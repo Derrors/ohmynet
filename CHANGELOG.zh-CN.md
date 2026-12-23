@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-23
+
+线上运行时安全加固、SQLite 写放大优化、内置容器健康检查、概览与业务页面 UI 去重，以及核心依赖升级（PocketBase 0.43.3 与 Vite 8.4.4）。
+
+### 运行时加固与运维
+- **默认关闭 PocketBase `/_/` 管理后台：** 默认禁用 PocketBase 内置 `/_/` 管理界面与首次超管安装链接（`/_/#/pbinstall/...`），对 `/_` 与 `/_/*` 统一返回 `404`；仅在显式配置 `--enable-pb-admin` 或 `OHMYNET_ENABLE_PB_ADMIN=1` 时放行。
+- **内置 `healthcheck` 子命令与容器 `HEALTHCHECK`：** 新增跳过 PocketBase bootstrap 的轻量 `ohmynet healthcheck` 子命令（经 `netx` 探测 `/api/health`、禁止重定向、支持 `--url` 与 `OHMYNET_HEALTHCHECK_URL`），并在 `Dockerfile` 与 `deploy/docker-compose.yml` 中启用 Docker `HEALTHCHECK`。
+- **审计去噪与 90 天留存清理：** 定时 `netdiag.run` 仅在首次巡检、报错或关键网络画像发生状态变更时写入审计（手动触发仍每次必记）；新增每日 90 天过期审计日志自动清理（HTTP API 仍严格禁止修改与删除）。
+- **GeoIP 超时与失败可观测性：** 将流量采集器 `defaultGeoTimeout` 从 `5s` 提升至 `15s`（高于 `8s` 在线查询 HTTP 超时），新增 `online_lookup_failures` / 采集器 `geo_failed` 计数与 5 分钟限频脱敏告警（不记录原始 IP）。
+- **Agent 客户端空响应校验：** `Client.doJSON` 在传入非空 `respDst` 时拒绝空/纯空白的 HTTP `200` 响应体并禁止复用异常连接，避免静默返回零值结构体。
+
+### 存储与性能
+- **`traffic.db` schema v4 索引瘦身：** 移除 `minute_dim_stats` 与 `hourly_dim_stats` 上 8 个被联合主键 `(instance_id, minute/hour, ...)` 前缀覆盖的冗余二级索引，旧库迁移完成后自动执行 `PRAGMA incremental_vacuum` 回收空页（实测缩减约 45% 体积并显著降低写放大）。
+- **设备发现 `last_seen` 落盘节流：** 仅 `last_seen` 推进且无实质属性或 IP 变更时，将 `devices` 与 `device_observations` 的落盘节流至最多每 5 分钟一次（自动受最短 IPv4/IPv6 TTL 的 1/4 约束），降低每分钟轮询的 SQLite WAL 写入量。
+
+### 界面与交互
+- **总览与各页面 UI 去重精简：** 移除全局顶栏常驻版本胶囊；将总览页精简为顶部 5 格 `MetricStrip` 加 2:1「网络环境画像 + 待处理事项」布局；统一清理流量、可达性、代理、设备、诊断与设置页中的重复图表、标题、徽章与空态按钮，并移除 18 个冗余 i18n 键。
+
+### 依赖与工程
+- 升级 Go 依赖：`ganigeorgiev.com/pocketbase/pocketbase` `0.43.1 → 0.43.3`（含 v0.43.2 文件处理安全修复）、`github.com/coder/websocket` `1.8.16 → 1.8.17`、`golang.org/x/crypto` `0.61.0 → 0.62.0`。
+- 升级前端工具链与依赖：`vite` `7.3.8 → 8.4.4`（Rolldown，同步将 `web/vite.config.ts` 中的 `__dirname` 迁移至 `import.meta.dirname` 消除原生配置加载告警）、`react-i18next` `18.0.4`、`@types/node` `26.6.12`、`globals` `17.15.0`、前端小版本依赖及 GitHub Actions 工作流。
+- 加固 `TestAgentTransportPoolPreservesPerOperationDeadlines`：请求取消时使用 `http.ErrAbortHandler` 中止响应，消除 `-race` 下的偶发竞态。
+
 ## [0.1.8] - 2026-12-20
 
 全新「精密仪器 / NOC」视觉体系与总览工作台（M-UI 系列改版），系统性去除模板化 AI 后台观感。
