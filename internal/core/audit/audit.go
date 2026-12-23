@@ -13,6 +13,7 @@ import (
 
 	"github.com/Derrors/ohmynet/internal/core/collections"
 	"github.com/Derrors/ohmynet/internal/core/redact"
+	"github.com/Derrors/ohmynet/internal/core/schedule"
 
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -33,9 +34,14 @@ const (
 	ActionReconcileExecute = "reconcile.execute"
 	ActionSystemUpdate     = "system.update.apply"
 
-	defaultPage    = 1
-	defaultPerPage = 20
-	maxPerPage     = 100
+	// DefaultRetentionDays 为审计日志内部自动清理的默认保留天数（90 天），
+	// HTTP API 仍严格禁止人工修改或删除审计日志。
+	DefaultRetentionDays = 90
+
+	defaultPruneInterval = 24 * time.Hour
+	defaultPage          = 1
+	defaultPerPage       = 20
+	maxPerPage           = 100
 )
 
 // SystemActor 返回系统模块调用者标识（形如 "system:<module>"）。
@@ -142,11 +148,13 @@ func RecordOrWarn(ctx context.Context, rec Recorder, logger *slog.Logger, ev Eve
 	}
 }
 
-// Service 实现审计日志的持久化、不可变保护和查询。
+// Service 实现审计日志的持久化、不可变保护、查询与按保留期自动清理。
 type Service struct {
-	app       core.App
-	logger    *slog.Logger
-	redactKey []byte
+	app         core.App
+	logger      *slog.Logger
+	redactKey   []byte
+	now         func() time.Time
+	pruneRunner schedule.Runner
 }
 
 // NewService 创建审计服务实例。
@@ -158,7 +166,74 @@ func NewService(app core.App, logger *slog.Logger) *Service {
 		app:       app,
 		logger:    logger,
 		redactKey: redact.DefaultHMACKey(),
+		now:       time.Now,
 	}
+}
+
+// SetClock 覆盖当前时间来源（仅供测试使用）。
+func (s *Service) SetClock(fn func() time.Time) {
+	if fn != nil {
+		s.now = fn
+	}
+}
+
+func (s *Service) currentTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// Start 启动每日审计日志留存清理任务（重复调用幂等）。
+func (s *Service) Start(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.pruneRunner.StartLoop(ctx, schedule.LoopOptions{
+		Name:           "audit.prune",
+		Interval:       defaultPruneInterval,
+		RunImmediately: true,
+		Logger:         s.logger,
+	}, func(runCtx context.Context) {
+		deleted, err := s.PruneOldLogs(runCtx, DefaultRetentionDays)
+		if err != nil {
+			s.logger.Warn("failed to prune old audit logs", "error", err)
+			return
+		}
+		if deleted > 0 {
+			s.logger.Info("pruned expired audit logs", "deleted", deleted, "retention_days", DefaultRetentionDays)
+		}
+	})
+}
+
+// Stop 优雅停止审计日志后台清理任务。
+func (s *Service) Stop() {
+	if s == nil {
+		return
+	}
+	s.pruneRunner.Stop()
+}
+
+// PruneOldLogs 按内部保留期删除早于 retentionDays 天的过期审计日志；
+// 该方法仅由控制面内部保留期任务调用，不改变 HTTP API 对审计日志的不可变限制。
+func (s *Service) PruneOldLogs(ctx context.Context, retentionDays int) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if retentionDays <= 0 {
+		retentionDays = DefaultRetentionDays
+	}
+	cutoff := formatPBTime(s.currentTime().UTC().AddDate(0, 0, -retentionDays))
+	res, err := s.app.DB().NewQuery(
+		"DELETE FROM {{" + collections.CollectionAuditLogs + "}} WHERE [[time]] != '' AND [[time]] < {:cutoff}",
+	).Bind(dbx.Params{"cutoff": cutoff}).Execute()
+	if err != nil {
+		return 0, fmt.Errorf("prune old audit logs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // SetRedactKey 注入安装级脱敏 HMAC 密钥（用于审计详情兜底脱敏）。

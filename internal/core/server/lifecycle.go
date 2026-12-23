@@ -180,6 +180,9 @@ func (s *Services) Start(ctx context.Context) error {
 	s.schedCancel = cancel
 	s.schedMu.Unlock()
 
+	if s.Audit != nil {
+		s.Audit.Start(runCtx)
+	}
 	if s.Netdiag != nil {
 		s.Netdiag.Start(runCtx)
 	}
@@ -299,6 +302,9 @@ func (s *Services) Stop() {
 		cancel()
 	}
 	s.auditDrain.Stop()
+	if s.Audit != nil {
+		s.Audit.Stop()
+	}
 
 	// 3. 并发停止连接/入站生产者（Proxy/LogHub/Tunnel/Ingress/Device），
 	//    确保入站计数器在 Traffic 最终刷盘前不再产生新流量。
