@@ -35,14 +35,12 @@ import { cn } from "@/lib/utils";
 
 interface HeaderProps {
   healthStatus: HealthStatus;
-  version?: string;
   userEmail?: string;
   onLogout: () => void;
 }
 
 export function Header({
   healthStatus,
-  version,
   userEmail,
   onLogout,
 }: HeaderProps) {
@@ -124,12 +122,6 @@ export function Header({
 
         {/* Right: Desktop Controls + Mobile Overflow Menu */}
         <div className="flex items-center gap-2">
-          {version && (
-            <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs font-mono text-muted-foreground bg-secondary/60 border border-border/50">
-              {version}
-            </span>
-          )}
-
           <div className="hidden sm:flex items-center gap-1">
             <LanguageSwitcher />
             <ThemeToggle />

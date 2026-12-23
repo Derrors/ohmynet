@@ -13,7 +13,6 @@ import {
   Link2,
   Loader2,
   MoreHorizontal,
-  Network,
   Pencil,
   Plus,
   Radio,
@@ -418,12 +417,6 @@ function DevicesPage() {
         actions={
           <>
             <Button asChild variant="outline" size="sm">
-              <Link to="/devices/topology" className="gap-1.5">
-                <Network className="w-4 h-4" />
-                {t("nav.devicesSub.topology")}
-              </Link>
-            </Button>
-            <Button asChild variant="outline" size="sm">
               <Link to="/traffic/devices" className="gap-1.5">
                 <Activity className="w-4 h-4" />
                 {t("devicesPage.viewTraffic")}
@@ -615,17 +608,16 @@ function DevicesPage() {
       ) : (
         <Card>
           <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4">
-            <div>
-              <CardTitle className="text-base">
-                {activeTab === "pending"
-                  ? `${t("devicesPage.tabs.pending")} (${filteredDevices.length})`
-                  : `${t("devicesPage.title")} (${filteredDevices.length})`}
-              </CardTitle>
-              {activeTab === "pending" && (
+            <div className="min-w-0">
+              {activeTab === "pending" ? (
                 <CardDescription>
                   {t("devicesPage.pending.description")}
                 </CardDescription>
-              )}
+              ) : search.trim() ? (
+                <CardDescription className="tabular-nums">
+                  {filteredDevices.length} / {confirmedDevices.length}
+                </CardDescription>
+              ) : null}
             </div>
             <div className="relative w-full sm:w-72">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
@@ -658,7 +650,7 @@ function DevicesPage() {
                 }
                 description={
                   activeTab === "pending"
-                    ? t("devicesPage.pending.description")
+                    ? undefined
                     : t("devicesPage.emptyHint")
                 }
               />

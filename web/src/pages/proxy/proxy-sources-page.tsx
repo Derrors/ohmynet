@@ -144,20 +144,14 @@ function ProxySourcesPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-lg font-semibold">{t("proxy.sources.title")}</h2>
-          <p className="text-xs text-muted-foreground">
-            {t("proxy.sources.subtitle")}
-          </p>
-        </div>
-        {isAdmin && (
+      {isAdmin && (
+        <div className="flex justify-end">
           <Button size="sm" onClick={openCreate}>
             <Plus className="w-4 h-4 mr-1.5" />
             {t("proxy.sources.add")}
           </Button>
-        )}
-      </div>
+        </div>
+      )}
 
       {lastRefresh && (
         <Card
@@ -202,10 +196,13 @@ function ProxySourcesPage() {
               </p>
             )}
             {(() => {
+              const autoApplyWarnings: Array<WarningItem | string> =
+                (lastRefresh.auto_apply?.warning_codes?.length ?? 0) > 0
+                  ? lastRefresh.auto_apply!.warning_codes!
+                  : (lastRefresh.auto_apply?.warnings ?? []);
               const allWarnings: Array<WarningItem | string> = [
                 ...(lastRefresh.warnings ?? []),
-                ...(lastRefresh.auto_apply?.warning_codes ?? []),
-                ...(lastRefresh.auto_apply?.warnings ?? []),
+                ...autoApplyWarnings,
               ];
               return allWarnings.length > 0 ? (
                 <ul className="list-disc pl-4 text-amber-700 dark:text-amber-300 space-y-0.5">

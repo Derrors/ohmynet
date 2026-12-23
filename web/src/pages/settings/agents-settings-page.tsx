@@ -262,18 +262,6 @@ function AgentsSettingsPage() {
             <p className="text-xs text-muted-foreground">
               {t("agents.emptyHint")}
             </p>
-            {isAdmin && (
-              <div className="pt-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => setPairOpen(true)}
-                >
-                  <Plus className="w-4 h-4 mr-1" />
-                  {t("agents.pairButton")}
-                </Button>
-              </div>
-            )}
           </CardContent>
         </Card>
       ) : (
@@ -305,15 +293,6 @@ function AgentsSettingsPage() {
                           >
                             <AlertTriangle className="w-2.5 h-2.5" />
                             {t("agents.privateProbeWarningBadge")}
-                          </Badge>
-                        )}
-                        {ag.in_container && !ag.self_addr_configured && (
-                          <Badge
-                            variant="outline"
-                            className="gap-1 text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
-                          >
-                            <AlertTriangle className="w-2.5 h-2.5" />
-                            {t("agents.missingSelfAddrBadge")}
                           </Badge>
                         )}
                       </div>

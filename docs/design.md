@@ -472,14 +472,14 @@ Recharts 的 `stroke/fill/stopColor` 作为 SVG presentation attribute 对 CSS `
 ### 6.5 导航与信息架构
 
 - 全局侧栏（`components/layout/navigation.tsx`）是桌面端唯一二级导航。父级激活为 `bg-brand-soft text-brand-700 dark:text-brand-400` + 左侧 3px 橙指示条（非实心药丸）；子级激活为中性 `bg-secondary text-foreground`。
-- 顶栏左侧为面包屑（`buildBreadcrumb`，`components/layout/breadcrumb.ts`），不再渲染与页面重复的模块标题；移动端保留品牌块。
+- 顶栏左侧为面包屑（`buildBreadcrumb`，`components/layout/breadcrumb.ts`），不再渲染与页面重复的模块标题或常驻版本号 pill（版本号只在概览指标条与「设置 → 关于与更新」展示）；移动端保留品牌块。
 - 模块布局里与侧栏同构的 pill 子导航在桌面隐藏（`lg:hidden`，Traffic 范式），仅作移动端子导航；Settings 的分组纵导航在 `xl`(1280) 以上显示，以下回退横滑 pills，避免 1024 双左栏拥挤。
 - 设置（`pages/settings/settings-nav.ts`）分四组：连接与代理（mihomo、VPS Agent）、安全与证书（密钥库、ACME）、观测与自动化（流量与 GeoIP、设备发现、MCP、审计日志）、系统（外观、关于与更新）。
 
 信息架构（路由不变）：
 
 ```text
-概览（/）             MetricStrip + 可达性/设备/流量状态面板 + 网络画像 + 系统版本
+概览（/）             MetricStrip（全局唯一汇总读数）+ 网络环境画像 + 待关注事项
 流量（/traffic/*）    概览 / 域名（含 IP 视图）/ 地区 / 代理 / 规则 / 设备 / 入站
 可达性（/reachability/*） 服务暴露 / 服务 / DDNS / 证书 / 入口 / frp 穿透
 代理（/proxy/*）      实例接管 / 控制台 / 设备订阅（管理员）/ 订阅来源 / 节点 / 分组 / 规则

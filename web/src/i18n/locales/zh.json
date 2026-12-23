@@ -112,7 +112,7 @@
     "setupTokenPlaceholder": "粘贴 setup.token 文件中的一次性令牌",
     "setupTokenHint": "令牌保存在数据目录的 <dir>/setup.token（权限 0600，不输出到日志）。systemd 部署执行 sudo cat /var/lib/ohmynet/setup.token，容器部署读取挂载的 data 目录或执行 docker exec <容器> cat /app/data/setup.token。",
     "setupTokenRequired": "请输入初始化令牌",
-    "loginTitle": "登录 ohmynet",
+    "loginTitle": "登录控制台",
     "loginDescription": "使用账号凭据访问家庭网络控制面",
     "email": "邮箱地址",
     "emailPlaceholder": "admin@example.com",
@@ -143,51 +143,31 @@
       "devices": "设备",
       "reachability": "可达性",
       "traffic24h": "24h 流量",
-      "connections": "连接数"
+      "connections": "连接数",
+      "tunnels": "隧道",
+      "certificates": "证书",
+      "noDevices": "暂无设备",
+      "notConfigured": "尚未配置"
     },
-    "controlPlaneStatus": "系统健康与版本",
     "healthy": "运行正常",
     "unavailable": "连接异常",
     "updateAvailable": "有新版本 {{version}}",
-    "upToDate": "已是最新",
-    "viewAbout": "版本与更新",
     "deployment": {
       "systemd": "systemd 服务",
       "container": "容器部署",
       "unknown": "独立进程"
     },
-    "reachabilityCard": {
-      "title": "可达性",
-      "exposures": "服务暴露",
-      "exposuresActive": "{{active}} / {{total}} 活跃",
-      "exposuresDegraded": "{{count}} 项异常",
-      "tunnels": "frp 隧道",
-      "tunnelsRunning": "{{running}} / {{total}} 运行中",
-      "certificates": "TLS 证书",
-      "certificatesValid": "{{valid}} / {{total}} 有效",
-      "certificatesIssue": "{{count}} 项需关注",
-      "empty": "尚未配置暴露、隧道或证书",
-      "openExposures": "管理暴露",
-      "openFrp": "管理穿透"
-    },
-    "devicesCard": {
-      "title": "局域网设备",
-      "onlineRatio": "{{online}} / {{total}} 在线",
-      "pendingCount": "{{count}} 台待确认",
-      "unmatchedCount": "{{count}} 个未归属流量 IP",
-      "allConfirmed": "已发现设备均已确认",
-      "empty": "暂无受管设备记录",
-      "openDevices": "设备清单"
-    },
-    "trafficProxyCard": {
-      "title": "流量与代理",
-      "instancesActive": "{{enabled}} / {{total}} 实例启用",
-      "recent24h": "近 24 小时流量",
-      "connections": "{{count}} 次连接",
-      "noInstances": "尚未配置 mihomo 实例",
+    "attention": {
+      "title": "待关注事项",
+      "allClear": "当前无待处理事项",
+      "exposuresDegraded": "{{count}} 项服务暴露异常",
+      "certificatesIssue": "{{count}} 张 TLS 证书异常",
+      "pendingDevices": "{{count}} 台新设备待确认",
+      "unmatchedIPs": "{{count}} 个未归属流量 IP",
+      "noMihomo": "尚未配置 mihomo 实例",
       "configureMihomo": "配置 mihomo",
-      "openTraffic": "流量分析",
-      "openProxy": "代理控制"
+      "openProxyConsole": "代理控制台",
+      "openFrp": "frp 穿透"
     },
     "cardError": "数据暂不可用",
     "networkSummary": {
@@ -204,23 +184,11 @@
       "availablePaths": "可用暴露路径",
       "warningsCount": "{{count}} 条待关注项",
       "allClear": "网络基础检查正常"
-    },
-    "quickNav": {
-      "title": "核心功能入口",
-      "description": "快速进入家庭网络三大控制面能力"
-    },
-    "pillars": {
-      "reachability": "可达性",
-      "reachabilityDesc": "DDNS、ACME 证书、frp 穿透、IPv6 直连与统一服务暴露编排",
-      "traffic": "流量分析",
-      "trafficDesc": "实时出站与入站流量观测，按域名、IP、代理、规则、设备与地区多维洞察",
-      "proxy": "代理编排",
-      "proxyDesc": "订阅源抓取、策略组与分流规则管理、设备订阅分发及 mihomo 实时控制台"
     }
   },
   "settings": {
     "title": "设置",
-    "description": "管理密钥库、mihomo 实例、VPS Agent、ACME、设备发现、MCP、审计日志与系统更新",
+    "description": "管理控制面连接、安全凭据、观测策略与系统运行选项",
     "groups": {
       "connect": "连接与代理",
       "security": "安全与证书",
@@ -354,7 +322,6 @@
       "sampleIntervalHintReduceMiss": "500 ms 可减少两次快照间关闭的短连接漏计；",
       "sampleIntervalHintInternalConn": "mihomo 内部连接（pushToManager=false）在 500 ms 下可能使上行读数略高于全局计数；",
       "sampleIntervalHintCompare": "只有选择 1000 ms 时，与 neko-master 的流量对照才有意义。",
-      "hubStatus": "Hub 状态",
       "connected": "已连接",
       "disconnected": "未连接",
       "disabled": "已停用",
@@ -384,7 +351,6 @@
       "requiredFields": "实例名称和 Controller 地址为必填项",
       "refreshStatus": "刷新状态",
       "controllerUrlNoQueryOrFragment": "controller 地址不得包含查询参数（?）或片段（#）",
-      "controllerUrlNeedsResaveBadge": "controller 地址需重新保存",
       "controllerUrlNeedsResaveBanner": "当前保存的 controller 地址包含查询参数或片段，出于安全限制已拒绝所有请求，请重新编辑并保存合法地址。",
       "resaveNow": "立即重新保存",
       "groupConnection": "连接",
@@ -773,7 +739,7 @@
       "checkedAt": "上次检查时间",
       "neverChecked": "尚未检查",
       "statusBadge": {
-        "available": "发现新版本 {{version}}",
+        "available": "有可用更新",
         "upToDate": "已是最新",
         "unchecked": "未检查"
       },
@@ -793,7 +759,6 @@
         "rolled_back": "已自动回滚",
         "error": "失败"
       },
-      "readOnlyNotice": "出于安全边界设计，Web 控制台仅只读展示 update-status.json，不主动联网检查更新，也不提供任何提权或触发更新操作。",
       "loadError": "无法加载版本与更新状态"
     }
   },
@@ -930,7 +895,6 @@
     },
     "details": {
       "egressRouter": "物理出口与路由器（只读 UPnP）",
-      "interface": "出口网卡",
       "gatewayV4": "IPv4 网关",
       "gatewayV6": "IPv6 网关",
       "routerModel": "路由器型号",
@@ -950,7 +914,6 @@
       "directPhysical": "直走物理网卡",
       "echoTitle": "公网 IP 回显明细",
       "ipv6Title": "本机 IPv6 地址与标志（/proc/net/if_inet6 + netlink）",
-      "prefix": "当前前缀",
       "stable": "稳定",
       "temporary": "临时",
       "deprecated": "已弃用",
@@ -1050,7 +1013,6 @@
       "providers": "DNS 服务商"
     },
     "records": {
-      "title": "DDNS 解析记录",
       "description": "定时每 5 分钟检查 IP 变化并仅在变化时自动更新。创建、编辑与删除均会先生成 Plan 预览。",
       "create": "新建记录",
       "empty": "尚未配置任何 DDNS 记录",
@@ -1120,7 +1082,6 @@
       "appliedDelete": "DDNS 记录已删除"
     },
     "sources": {
-      "title": "IP 来源",
       "description": "为 DDNS 记录提供 IPv4/IPv6 地址来源；系统自动拒绝私网、链路本地、ULA 与 fake-ip 地址写入公网记录。",
       "create": "新建 IP 来源",
       "edit": "编辑 IP 来源",
@@ -1156,7 +1117,6 @@
       "inUseError": "无法删除：仍被以下 DDNS 记录引用：{{records}}"
     },
     "providers": {
-      "title": "DNS 服务商",
       "description": "配置 Cloudflare 或阿里云 DNS 服务商；凭据从密钥库选择，明文仅在单次同步期间在后端解密使用。",
       "create": "新建服务商",
       "edit": "编辑服务商",
@@ -1295,7 +1255,6 @@
       "noResults": "未找到域名",
       "noData": "暂无域名数据",
       "topDomainsByTraffic": "按流量排序的热门域名",
-      "mostBandwidthConsuming": "最消耗带宽的域名",
       "domain": "域名",
       "download": "下载",
       "upload": "上传",
@@ -1338,7 +1297,6 @@
     },
     "countries": {
       "details": "地区详情",
-      "distribution": "地区流量分布",
       "noData": "暂无数据",
       "sortByTraffic": "按流量排序",
       "sortByConnections": "按连接数排序"
@@ -1356,6 +1314,7 @@
     },
     "proxies": {
       "title": "代理节点",
+      "distribution": "代理流量分布",
       "total": "总计",
       "download": "下载",
       "upload": "上传",
@@ -1384,7 +1343,8 @@
       "exitFullscreen": "退出全屏"
     },
     "devices": {
-      "title": "设备",
+      "title": "设备列表",
+      "distribution": "设备流量分布",
       "searchPlaceholder": "按设备名或来源 IP 搜索...",
       "noData": "暂无设备数据",
       "noDataHint": "开始采集后，这里会显示按来源 IP 聚合的设备流量明细。",
@@ -1451,12 +1411,11 @@
       "routesTableDesc": "包含手工路由、已删除路由以及未匹配任何路由的探测/扫描请求。",
       "emptyRoutes": "当前时间窗口暂无路由入站流量",
       "tunnelsTableTitle": "按 frp 代理统计",
-      "tunnelsTableDesc": "不同 frp 服务器下的同名代理分别计数；XTCP 明确标注不含 P2P 直连流量。",
+      "tunnelsTableDesc": "不同 frp 服务器下的同名代理分别计数。",
       "emptyTunnels": "当前时间窗口暂无 frp 隧道入站流量",
       "deleted": "已删除",
       "unmatchedLabel": "未匹配 / 扫描",
       "xtcpNotCounted": "不含 P2P 直连流量",
-      "wireBytesBadge": "线缆字节（含加密/压缩）",
       "columns": {
         "exposure": "服务暴露",
         "requests": "请求数",
@@ -1678,7 +1637,6 @@
   "topologyPage": {
     "title": "网络逻辑拓扑",
     "description": "根据光猫只读状态、网络诊断画像与设备清单推理展示「光猫 → 路由器 → 局域网 → 设备」逻辑拓扑。",
-    "backToDevices": "返回设备清单",
     "graphTitle": "逻辑拓扑视图",
     "graphHint": "悬停节点高亮链路，点击查看详情；虚线表示待确认设备或推测上游，灰色表示超过 TTL 离线。",
     "motionOn": "动效已开",
@@ -1716,9 +1674,9 @@
     "title": "设备发现设置",
     "description": "配置被动邻居表、低频一次性 mDNS/SSDP 发现与地址 TTL；默认关闭，所有网络查询绑定物理网卡。",
     "runNow": "立即执行一轮发现",
-    "passiveSafetyNote": "安全说明：默认仅做被动邻居表读取、本机物理网卡自发现与低频一次性 mDNS（临时端口，不占用 5353）/ SSDP（只读私网同源设备描述），不做端口扫描；下方「低频主动子网发现」默认关闭，开启后仅以非特权 UDP 探测当前物理网卡所在私网 IPv4 网段（上限 /24、限速分批、最短 10 分钟间隔）触发内核 ARP 解析，用于补全静默局域网设备与网管交换机。",
+    "passiveSafetyNote": "安全边界：所有网络发现均绑定物理网卡、不做端口扫描，且不占用 mDNS 5353 端口；具体探测方式见下方各来源开关。",
     "switchesCardTitle": "总开关与发现来源",
-    "switchesCardDesc": "总开关默认关闭；开启后才按计划运行。",
+    "switchesCardDesc": "开启总开关后，下方已启用的发现源将按计划运行。",
     "masterSwitch": "启用设备发现",
     "masterSwitchDesc": "关闭时不发起任何后台轮询或主动组播查询。",
     "sources": {
@@ -1862,7 +1820,7 @@
   },
   "ingress": {
     "title": "统一 HTTPS 入口",
-    "description": "配置 direct（IPv6/局域网）与 frp（仅回环 + 强制 PROXY protocol）监听及反向代理路由。",
+    "description": "管理 HTTPS 反向代理入口监听与路由规则。",
     "refresh": "刷新",
     "createRoute": "新建路由",
     "editRoute": "编辑路由",
@@ -1870,7 +1828,7 @@
     "cancel": "取消",
     "save": "保存",
     "listenersTitle": "监听状态与设置",
-    "listenersDesc": "默认不监听端口；direct 不解析 PROXY protocol 头，frp 仅允许回环地址且强制要求 PROXY protocol 头。",
+    "listenersDesc": "默认不监听端口，按需启用 direct 或 frp 入口监听。",
     "directListenerTitle": "Direct 监听（直连 TLS）",
     "directListenerHint": "面向 IPv6 与局域网直连访客；不解析 PROXY 头，直接信任 TCP 对端地址。",
     "frpListenerTitle": "FRP 监听（回环 + PROXY protocol）",
@@ -1879,10 +1837,9 @@
     "notListening": "未监听",
     "listenError": "监听失败",
     "loadedCerts": "已加载有效证书：{{count}} 张",
-    "routeCount": "当前路由数：{{count}} 条",
     "directListenLabel": "Direct 监听地址（逗号或换行分隔，留空关闭）",
     "directListenInputHint": "示例：[::]:8443 或 127.0.0.1:8443，不得与管理界面监听冲突。",
-    "frpListenLabel": "FRP 监听地址（仅限回环地址，留空关闭）",
+    "frpListenLabel": "FRP 监听地址（留空关闭）",
     "frpListenInputHint": "示例：127.0.0.1:18443；非回环地址将被服务端拒绝。",
     "saveSettings": "保存监听设置",
     "settingsSaved": "监听设置已保存并立即生效",
@@ -2164,7 +2121,6 @@
         "24h": "24h",
         "7d": "7d"
       },
-      "wireBytesHint": "按连接数与线缆字节统计",
       "connsUnit": "连接",
       "xtcpNotCounted": "不含 P2P 直连流量",
       "wireBytesBadge": "含加密/压缩线缆字节",
@@ -2254,7 +2210,6 @@
         "unknown": "未知操作者"
       },
       "counts": "{{proxies}} 代理 / {{visitors}} 访问者",
-      "deletedMarker": "删除快照",
       "rollback": "回滚至此快照",
       "rollbackTitle": "确认载入快照配置",
       "rollbackDesc": "将把快照 {{hash}} 的手动配置载入期望状态（不立即生效，不影响受管 Exposure 代理），随后请通过「预览并应用」确认发布。",
@@ -2275,7 +2230,6 @@
       "unknown": "未知"
     },
     "privateProbeWarningBadge": "测试模式：允许私网探测",
-    "missingSelfAddrBadge": "未配置 --self-addr",
     "missingSelfAddrNotice": "该 Agent 运行在容器内且未配置 --self-addr，无法排除宿主机公网 IP。请在启动参数中添加 --self-addr <VPS公网IP>。",
     "spkiMismatchTitle": "SPKI 公钥指纹不匹配，已在 TLS 握手阶段中止连接（未发送配对码）",
     "spkiExpectedLabel": "期望指纹",
@@ -2536,6 +2490,7 @@
     },
     "ownedBadge": {
       "exposure": "由暴露 {{target}} 管理",
+      "exposureShort": "由暴露管理",
       "exposureTooltip": "此对象由服务暴露 {{id}} 自动管理（只读），点击跳转查看暴露详情",
       "generic": "托管对象 ({{owner}})",
       "genericTooltip": "由 {{owner}} 管理的只读对象"
@@ -2700,8 +2655,6 @@
       "roundTripPass": "往返等价校验通过",
       "roundTripFail": "往返等价校验未通过（不可开启 full 模式）",
       "importedAt": "最近导入",
-      "equivalentBadge": "等价通过",
-      "blockedBadge": "存在阻断差异",
       "reimportRequiredAfterChange": "检测到配置文件在最近一次导入后发生了变化，请重新执行导入并通过往返等价校验后再开启 full 模式。",
       "counts": {
         "sources": "订阅/来源",
@@ -3354,7 +3307,7 @@
     },
     "examples": {
       "title": "客户端配置示例",
-      "description": "使用 ohmynet mcp 本地 stdio 协议桥连接当前控制面，不新开监听端口。推荐使用权限为 0600 的令牌文件（--token-file），避免令牌进入 Shell 历史或明文写入客户端配置。",
+      "description": "使用 ohmynet mcp 本地 stdio 协议桥连接当前控制面，不新开监听端口。",
       "tokenFilePrep": "先将令牌写入 ~/.config/ohmynet/mcp-token 并限制权限为仅本人可读（建议用编辑器写入，不要在命令行回显明文）：chmod 600 ~/.config/ohmynet/mcp-token",
       "claudeCode": "Claude Code（推荐：--token-file）",
       "genericJson": "通用 MCP 客户端 JSON（Claude Desktop 等，需使用绝对路径）",

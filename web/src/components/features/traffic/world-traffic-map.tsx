@@ -231,25 +231,6 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
     setTooltipData(null);
   }, []);
 
-  const topCountries = useMemo(() => {
-    if (!data || data.length === 0) return [];
-    return [...data]
-      .filter((c) => {
-        const code = (c.country || "").toUpperCase();
-        return (
-          code !== "" &&
-          code !== "LOCAL" &&
-          code !== "UNKNOWN" &&
-          code !== "XX" &&
-          code !== "PRIVATE"
-        );
-      })
-      .sort(
-        (a, b) => b.totalDownload + b.totalUpload - (a.totalDownload + a.totalUpload),
-      )
-      .slice(0, 5);
-  }, [data]);
-
   return (
     <Card className="border-border/50">
       <CardHeader className="pb-2">
@@ -331,24 +312,6 @@ export function WorldTrafficMap({ data }: WorldTrafficMapProps) {
             </div>
             <span>{t("traffic.map.high")}</span>
           </div>
-
-          {topCountries.length > 0 && (
-            <div className="flex flex-wrap items-center gap-3">
-              {topCountries.map((country) => (
-                <span
-                  key={country.country}
-                  className="inline-flex items-center gap-1 tabular-nums"
-                >
-                  <span className="font-medium text-foreground">
-                    {countryName(country.country)}
-                  </span>
-                  <span>
-                    {formatBytes(country.totalDownload + country.totalUpload)}
-                  </span>
-                </span>
-              ))}
-            </div>
-          )}
         </div>
       </CardContent>
     </Card>

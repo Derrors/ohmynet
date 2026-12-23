@@ -3,6 +3,7 @@ import {
   Link,
   NavLink,
   Outlet,
+  useLocation,
   useSearchParams,
 } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -62,6 +63,7 @@ function ProxyLayout() {
   const { t } = useTranslation();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const instancesQuery = useQuery(mihomoInstancesQueryOptions());
@@ -107,11 +109,46 @@ function ProxyLayout() {
     ? `?instance=${encodeURIComponent(instanceId)}`
     : "";
 
+  const headerMeta = useMemo(() => {
+    const p = location.pathname;
+    if (p.startsWith("/proxy/console")) {
+      return {
+        title: t("nav.proxySub.console"),
+        description: t("proxy.console.runtimeNotice"),
+      };
+    }
+    if (p.startsWith("/proxy/subscriptions")) {
+      return {
+        title: t("proxy.subscriptions.title"),
+        description: t("proxy.subscriptions.desc"),
+      };
+    }
+    if (p.startsWith("/proxy/sources")) {
+      return {
+        title: t("proxy.sources.title"),
+        description: t("proxy.sources.subtitle"),
+      };
+    }
+    if (p.startsWith("/proxy/nodes")) {
+      return { title: t("nav.proxySub.nodes"), description: undefined };
+    }
+    if (p.startsWith("/proxy/groups")) {
+      return {
+        title: t("proxy.groups.title"),
+        description: t("proxy.groups.subtitle"),
+      };
+    }
+    if (p.startsWith("/proxy/rules")) {
+      return { title: t("nav.proxySub.rules"), description: undefined };
+    }
+    return { title: t("proxy.title"), description: t("proxy.subtitle") };
+  }, [location.pathname, t]);
+
   return (
     <div className="space-y-6">
       <PageHeader
-        title={t("proxy.title")}
-        description={t("proxy.subtitle")}
+        title={headerMeta.title}
+        description={headerMeta.description}
         actions={
           <>
             {instances.length > 0 && (

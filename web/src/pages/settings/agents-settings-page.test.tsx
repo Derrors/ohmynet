@@ -223,7 +223,6 @@ describe("AgentsSettingsPage", () => {
       screen.getByText(/agent 的 frps 证书已更换/),
     ).toBeTruthy();
     expect(screen.getByText("测试模式：允许私网探测")).toBeTruthy();
-    expect(screen.getByText("未配置 --self-addr")).toBeTruthy();
     expect(
       screen.getByText(/容器内且未配置 --self-addr/),
     ).toBeTruthy();

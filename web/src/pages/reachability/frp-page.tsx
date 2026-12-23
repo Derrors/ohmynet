@@ -53,15 +53,8 @@ import { FRPProxiesTab } from "./frp-proxies-tab";
 import { FRPVisitorsTab } from "./frp-visitors-tab";
 import { FRPSnapshotsTab } from "./frp-snapshots-tab";
 import { FRPConfirmDialogs } from "./frp-confirm-dialogs";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 function FRPPage() {
@@ -118,6 +111,7 @@ function FRPPage() {
     [servers, selectedServerId],
   );
 
+  const [detailTab, setDetailTab] = React.useState("proxies");
   const [inboundWindow, setInboundWindow] = React.useState<"24h" | "7d">("24h");
   const [retentionHourlyDays, setRetentionHourlyDays] = React.useState<
     number | undefined
@@ -642,11 +636,6 @@ function FRPPage() {
         isAdmin={isAdmin}
         selectedServerId={selectedServerId}
         onSelectServer={setSelectedServerId}
-        onAddServer={() => {
-          setEditingServer(null);
-          setServerDialogOpen(true);
-        }}
-        onImportPodux={() => setImportOpen(true)}
         onStartServer={(id) => startMutation.mutate(id)}
         onStopServer={(id) => stopMutation.mutate(id)}
         onRestartServer={(id) => restartMutation.mutate(id)}
@@ -668,20 +657,9 @@ function FRPPage() {
       {selectedServer && (
         <Card>
           <CardHeader className="pb-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle className="text-base">
-                {selectedServer.name} — {t("tunnel.resourcesTitle")}
-              </CardTitle>
-              {selectedServer.tls_unverified && (
-                <Badge variant="destructive" className="gap-1 text-[11px]">
-                  <AlertTriangle className="w-3 h-3" />
-                  {t("tunnel.tlsUnverifiedBadge")}
-                </Badge>
-              )}
-            </div>
-            <CardDescription className="font-mono text-xs">
-              {selectedServer.server_addr}:{selectedServer.server_port}
-            </CardDescription>
+            <CardTitle className="text-base">
+              {selectedServer.name} — {t("tunnel.resourcesTitle")}
+            </CardTitle>
             {selectedServer.tls_unverified && (
               <div className="mt-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -700,7 +678,11 @@ function FRPPage() {
             )}
           </CardHeader>
           <CardContent>
-            <Tabs defaultValue="proxies" className="space-y-4">
+            <Tabs
+              value={detailTab}
+              onValueChange={setDetailTab}
+              className="space-y-4"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <TabsList>
                   <TabsTrigger value="proxies">
@@ -715,10 +697,7 @@ function FRPPage() {
                   </TabsTrigger>
                 </TabsList>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] text-muted-foreground">
-                    {t("tunnel.inbound.wireBytesHint")}
-                  </span>
+                {detailTab === "proxies" && (
                   <div
                     className="inline-flex items-center rounded-lg bg-muted/70 p-0.5 border border-border/50"
                     role="group"
@@ -757,7 +736,7 @@ function FRPPage() {
                       );
                     })}
                   </div>
-                </div>
+                )}
               </div>
 
               <TabsContent value="proxies" className="space-y-3">

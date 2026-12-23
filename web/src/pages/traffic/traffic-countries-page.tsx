@@ -9,7 +9,6 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { WorldTrafficMap } from "@/components/features/traffic/world-traffic-map";
-import { CountryTrafficChart } from "@/components/features/traffic/country-traffic-chart";
 import { CountryTrafficList } from "@/components/features/traffic/country-traffic-list";
 import { cn } from "@/lib/utils";
 import { useTrafficContext } from "@/lib/traffic-context";
@@ -67,8 +66,6 @@ export default function TrafficCountriesPage() {
           <CountryTrafficList data={countryData} sortBy={sortBy} />
         </CardContent>
       </Card>
-
-      <CountryTrafficChart data={countryData} />
     </div>
   );
 }

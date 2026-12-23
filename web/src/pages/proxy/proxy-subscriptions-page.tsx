@@ -55,7 +55,6 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -326,13 +325,10 @@ function ProxySubscriptionsPage() {
 
       <Card>
         <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3">
-          <div>
-            <CardTitle className="text-base flex items-center gap-2">
-              <QrCode className="w-4 h-4 text-primary" />
-              {t("proxy.subscriptions.title")} ({items.length})
-            </CardTitle>
-            <CardDescription>{t("proxy.subscriptions.desc")}</CardDescription>
-          </div>
+          <CardTitle className="text-base flex items-center gap-2">
+            <QrCode className="w-4 h-4 text-primary" />
+            {t("proxy.subscriptions.title")} ({items.length})
+          </CardTitle>
           <div className="flex items-center gap-2">
             <Button
               size="sm"
