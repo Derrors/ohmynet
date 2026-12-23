@@ -28,8 +28,9 @@ import (
 
 // CurrentSchemaVersion 为当前 traffic.db 的最新 PRAGMA user_version：
 // v2 新增 4 张入站统计表；v3 退役只写不读的 asn_cache、为 rule_proxy_map 增加 last_seen、
-// 将累计统计表与 geoip_cache 时间规整为规范 UTC 并补齐时间清理索引。
-const CurrentSchemaVersion = 3
+// 将累计统计表与 geoip_cache 时间规整为规范 UTC 并补齐时间清理索引；
+// v4 移除 minute_dim_stats / hourly_dim_stats 上 8 个被主键前缀覆盖的冗余二级索引，显著降低写入放大与磁盘占用。
+const CurrentSchemaVersion = 4
 
 const geoIPPruneBatchSize = 5000
 
