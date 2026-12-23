@@ -123,10 +123,17 @@ func (c *Collector) executeGeoJob(job geoPendingJob) {
 	if c.geoCtx.Err() != nil {
 		return
 	}
-	lookupCtx, cancel := context.WithTimeout(c.geoCtx, defaultGeoTimeout)
+	timeout := c.geoTimeout
+	if timeout <= 0 {
+		timeout = defaultGeoTimeout
+	}
+	lookupCtx, cancel := context.WithTimeout(c.geoCtx, timeout)
 	loc, err := c.geoLookup.Lookup(lookupCtx, job.ip)
 	cancel()
 	if err != nil || loc == nil {
+		if c.geoCtx.Err() == nil {
+			c.geoFailed.Add(1)
+		}
 		return
 	}
 

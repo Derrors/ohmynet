@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Derrors/ohmynet/internal/core/schedule"
@@ -159,6 +160,10 @@ type Service struct {
 	onlineMu     sync.Mutex
 	onlineCtx    context.Context
 	onlineCancel context.CancelFunc
+
+	onlineFailCount   atomic.Uint64
+	onlineFailLogMu   sync.Mutex
+	onlineLastFailLog time.Time
 
 	persistMu          sync.Mutex
 	persistPending     map[string]CacheEntry
@@ -474,13 +479,14 @@ func (s *Service) Status() Status {
 
 	safeOnlineURL, _ := MaskUnsafeURL("geoip_online_api_url", cfg.OnlineAPIURL, false)
 	return Status{
-		ConfiguredMode:   cfg.Mode,
-		EffectiveMode:    effective,
-		MMDBDir:          cfg.MMDBDir,
-		LocalMMDBReady:   ready,
-		MissingMMDBFiles: missing,
-		OnlineAPIURL:     safeOnlineURL,
-		AutoDownload:     cfg.AutoDownload,
+		ConfiguredMode:       cfg.Mode,
+		EffectiveMode:        effective,
+		MMDBDir:              cfg.MMDBDir,
+		LocalMMDBReady:       ready,
+		MissingMMDBFiles:     missing,
+		OnlineAPIURL:         safeOnlineURL,
+		AutoDownload:         cfg.AutoDownload,
+		OnlineLookupFailures: s.onlineFailCount.Load(),
 	}
 }
 

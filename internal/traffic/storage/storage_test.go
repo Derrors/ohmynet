@@ -302,9 +302,17 @@ func TestTrafficDBIncrementalAutoVacuumAndOptimizedIndexes(t *testing.T) {
 		"idx_minute_stats_instance_minute",
 		"idx_minute_dim_instance_minute",
 		"idx_minute_dim_instance_minute_domain",
+		"idx_minute_dim_instance_minute_ip",
+		"idx_minute_dim_instance_minute_chain",
+		"idx_minute_dim_instance_minute_rule",
+		"idx_minute_dim_instance_minute_source",
 		"idx_minute_country_instance_minute",
 		"idx_hourly_dim_instance_hour",
 		"idx_hourly_dim_instance_hour_domain",
+		"idx_hourly_dim_instance_hour_ip",
+		"idx_hourly_dim_instance_hour_chain",
+		"idx_hourly_dim_instance_hour_rule",
+		"idx_hourly_dim_instance_hour_source",
 		"idx_hourly_country_instance_hour",
 	} {
 		if gotIdx[dropped] {
@@ -806,5 +814,99 @@ func TestMigrateV3LegacyGoTimeStringAndMultiPageKeysetRollback(t *testing.T) {
 	keysetPlan := explainQueryPlan(t, db.ReadDB(), `EXPLAIN QUERY PLAN SELECT rowid, CAST(last_seen AS TEXT) FROM domain_stats WHERE rowid > 2000 ORDER BY rowid ASC LIMIT 2000`)
 	if !strings.Contains(keysetPlan, "INTEGER PRIMARY KEY") || strings.Contains(keysetPlan, "TEMP B-TREE") {
 		t.Fatalf("keyset migration query must seek INTEGER PRIMARY KEY without temp sort: %s", keysetPlan)
+	}
+}
+
+// TestSchemaV3ToV4DropsRedundantDimIndexesAndReclaimsSpace 验证老库从 v3 升级到 v4 时：
+//  1. 8 个被联合主键前缀覆盖的 minute_dim_stats / hourly_dim_stats 冗余二级索引全部删除；
+//  2. 前导时间索引与表内全部流量行完好保留；
+//  3. 维度范围查询走主键索引且在 INCREMENTAL auto_vacuum 模式下空闲页得到回收。
+func TestSchemaV3ToV4DropsRedundantDimIndexesAndReclaimsSpace(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "traffic-v3.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw v3 db: %v", err)
+	}
+	setup := []string{
+		`PRAGMA auto_vacuum = INCREMENTAL;`,
+		`PRAGMA journal_mode = WAL;`,
+		`CREATE TABLE minute_dim_stats (instance_id TEXT NOT NULL, minute TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', chain TEXT NOT NULL, rule TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, minute, domain, ip, source_ip, chain, rule));`,
+		`CREATE TABLE hourly_dim_stats (instance_id TEXT NOT NULL, hour TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', source_ip TEXT NOT NULL DEFAULT '', chain TEXT NOT NULL, rule TEXT NOT NULL, upload INTEGER DEFAULT 0, download INTEGER DEFAULT 0, connections INTEGER DEFAULT 0, PRIMARY KEY (instance_id, hour, domain, ip, source_ip, chain, rule));`,
+		`CREATE INDEX idx_minute_dim_minute ON minute_dim_stats(minute);`,
+		`CREATE INDEX idx_hourly_dim_hour ON hourly_dim_stats(hour);`,
+		`CREATE INDEX idx_minute_dim_instance_minute_ip ON minute_dim_stats(instance_id, minute, ip);`,
+		`CREATE INDEX idx_minute_dim_instance_minute_chain ON minute_dim_stats(instance_id, minute, chain);`,
+		`CREATE INDEX idx_minute_dim_instance_minute_rule ON minute_dim_stats(instance_id, minute, rule);`,
+		`CREATE INDEX idx_minute_dim_instance_minute_source ON minute_dim_stats(instance_id, minute, source_ip);`,
+		`CREATE INDEX idx_hourly_dim_instance_hour_ip ON hourly_dim_stats(instance_id, hour, ip);`,
+		`CREATE INDEX idx_hourly_dim_instance_hour_chain ON hourly_dim_stats(instance_id, hour, chain);`,
+		`CREATE INDEX idx_hourly_dim_instance_hour_rule ON hourly_dim_stats(instance_id, hour, rule);`,
+		`CREATE INDEX idx_hourly_dim_instance_hour_source ON hourly_dim_stats(instance_id, hour, source_ip);`,
+		`PRAGMA user_version = 3;`,
+	}
+	for _, stmt := range setup {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			rawDB.Close()
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	for i := 0; i < 400; i++ {
+		if _, err := rawDB.Exec(
+			`INSERT INTO minute_dim_stats VALUES ('inst-1', '2026-12-20T10:00:00', ?, ?, '192.168.1.10', 'PROXY', 'Rule', 100, 200, 1)`,
+			fmt.Sprintf("d%03d.example.com", i),
+			fmt.Sprintf("198.51.100.%d", i%250),
+		); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = rawDB.Close()
+
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open upgraded v4 db: %v", err)
+	}
+	defer db.Close()
+
+	ver, err := db.SchemaVersion()
+	if err != nil || ver != storage.CurrentSchemaVersion {
+		t.Fatalf("schema version = %d (err=%v), want %d", ver, err, storage.CurrentSchemaVersion)
+	}
+
+	var cnt int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM minute_dim_stats`).Scan(&cnt); err != nil || cnt != 400 {
+		t.Fatalf("minute_dim_stats count = %d (err=%v), want 400", cnt, err)
+	}
+
+	for _, dropped := range []string{
+		"idx_minute_dim_instance_minute_ip",
+		"idx_minute_dim_instance_minute_chain",
+		"idx_minute_dim_instance_minute_rule",
+		"idx_minute_dim_instance_minute_source",
+		"idx_hourly_dim_instance_hour_ip",
+		"idx_hourly_dim_instance_hour_chain",
+		"idx_hourly_dim_instance_hour_rule",
+		"idx_hourly_dim_instance_hour_source",
+	} {
+		var name string
+		err := db.ReadDB().QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, dropped).Scan(&name)
+		if err != sql.ErrNoRows {
+			t.Fatalf("expected redundant index %q to be dropped, got name=%q err=%v", dropped, name, err)
+		}
+	}
+
+	var freelist int
+	if err := db.ReadDB().QueryRow(`PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		t.Fatalf("read freelist_count: %v", err)
+	}
+	if freelist != 0 {
+		t.Fatalf("expected incremental_vacuum to reclaim freelist after v4 index drop, got freelist_count=%d", freelist)
+	}
+
+	plan := explainQueryPlan(t, db.ReadDB(), `EXPLAIN QUERY PLAN SELECT domain, SUM(upload) FROM minute_dim_stats WHERE instance_id='inst-1' AND minute>='2026-12-20T00:00:00' AND minute<='2026-12-21T00:00:00' AND chain='PROXY' GROUP BY domain`)
+	if !strings.Contains(plan, "sqlite_autoindex_minute_dim_stats_1") {
+		t.Fatalf("expected dim range query to use primary key index, got plan=%s", plan)
 	}
 }

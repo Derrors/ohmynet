@@ -17,16 +17,25 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
 
-// RouteOptions 控制路由注册时的可选行为（如显式开启 CORS、配置可信反向代理）。
+// RouteOptions 控制路由注册时的可选行为（如显式开启 CORS、配置可信反向代理、放行 PocketBase 管理后台）。
 type RouteOptions struct {
 	AllowedOrigins []string
 	TrustedProxies []netip.Prefix
+	EnablePBAdmin  bool
 }
 
 // RegisterRoutesWithOptions 注册路由并根据选项配置 CORS：
-// 先卸载 PocketBase apis.Serve 默认绑定的通配 CORS 中间件，仅在显式配置非空 AllowedOrigins 时启用 CORS。
+// 先卸载 PocketBase apis.Serve 默认绑定的通配 CORS 中间件，仅在显式配置非空 AllowedOrigins 时启用 CORS；
+// 默认阻止 PocketBase 内置 /_/ 管理后台，仅当 opts.EnablePBAdmin=true 时放行。
 func RegisterRoutesWithOptions(se *core.ServeEvent, svcs *Services, webFS fs.FS, opts RouteOptions) {
 	se.Router.Unbind(apis.DefaultCorsMiddlewareId)
+	if !opts.EnablePBAdmin {
+		se.Router.Bind(pbAdminGuardMiddleware())
+		// 显式拦截精确路径 "GET /_"，阻止 Go ServeMux 对 "GET /_/{path...}" 自动返回 307 重定向暴露后台存在。
+		se.Router.GET("/_", func(e *core.RequestEvent) error {
+			return e.NotFoundError("The requested resource wasn't found.", nil)
+		})
+	}
 	if origins := cleanOrigins(opts.AllowedOrigins); len(origins) > 0 {
 		se.Router.Bind(apis.CORS(apis.CORSConfig{
 			AllowOrigins: origins,
@@ -136,6 +145,22 @@ func servesHTML(webFS fs.FS, rawPath string) bool {
 		return true
 	}
 	return false
+}
+
+func pbAdminGuardMiddleware() *hook.Handler[*core.RequestEvent] {
+	return &hook.Handler[*core.RequestEvent]{
+		Id:       "ohmynetPBAdminGuard",
+		Priority: apis.DefaultActivityLoggerMiddlewarePriority + 1,
+		Func: func(e *core.RequestEvent) error {
+			if e.Request != nil {
+				p := e.Request.URL.Path
+				if p == "/_" || strings.HasPrefix(p, "/_/") {
+					return e.NotFoundError("The requested resource wasn't found.", nil)
+				}
+			}
+			return e.Next()
+		},
+	}
 }
 
 func ingressProtoMiddleware(expectedToken string, trustedProxies []netip.Prefix) *hook.Handler[*core.RequestEvent] {

@@ -661,21 +661,27 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 		if profile.Error != "" {
 			res = audit.ResultError
 		}
-		audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
-			Actor:  actor,
-			Action: "netdiag.run",
-			Target: pbRec.Id,
-			Result: res,
-			Detail: map[string]any{
+		if shouldRecord, stateChanged := shouldRecordRunAudit(trigger, profile, prevProfile); shouldRecord {
+			detail := map[string]any{
 				"trigger":         trigger,
 				"nat_type":        profile.NAT.Type,
 				"has_public_ipv4": profile.NAT.HasPublicIPv4,
 				"has_ipv6":        profile.IPv6.Available,
 				"prefix_changed":  profile.IPv6.PrefixChanged,
 				"duration_ms":     profile.DurationMS,
-			},
-			IP: ip,
-		})
+			}
+			if stateChanged {
+				detail["state_changed"] = true
+			}
+			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
+				Actor:  actor,
+				Action: "netdiag.run",
+				Target: pbRec.Id,
+				Result: res,
+				Detail: detail,
+				IP:     ip,
+			})
+		}
 		if profile.IPv6.PrefixChanged {
 			audit.RecordOrWarn(ctx, s.audit, s.logger, audit.Event{
 				Actor:  audit.SystemActor("netdiag"),
@@ -691,6 +697,33 @@ func (s *Service) executeAndStore(ctx context.Context, trigger, actor, ip string
 	}
 
 	return recordToReport(pbRec, true)
+}
+
+// shouldRecordRunAudit 决定本次诊断是否需要写入 netdiag.run 审计事件：
+// 手动触发、巡检出错、首次巡检以及关键网络画像发生状态变更时写入；
+// 例行定时巡检成功且状态稳定无变化时跳过，避免审计日志被重复例行巡检淹没。
+func shouldRecordRunAudit(trigger string, cur, prev *Profile) (record bool, stateChanged bool) {
+	if trigger != TriggerScheduled {
+		return true, false
+	}
+	if cur == nil || cur.Error != "" || prev == nil {
+		return true, false
+	}
+	changed := cur.NAT.Type != prev.NAT.Type ||
+		cur.NAT.HasPublicIPv4 != prev.NAT.HasPublicIPv4 ||
+		cur.IPv6.Available != prev.IPv6.Available ||
+		cur.IPv6.PrefixChanged ||
+		cur.PublicIPv4.Status != prev.PublicIPv4.Status ||
+		cur.PublicIPv4.IP != prev.PublicIPv4.IP ||
+		cur.Router.Discovered != prev.Router.Discovered ||
+		cur.Router.ConnectionStatus != prev.Router.ConnectionStatus ||
+		cur.TUN.Present != prev.TUN.Present ||
+		cur.DNS.SystemStatus != prev.DNS.SystemStatus ||
+		cur.DNS.CustomHealthy != prev.DNS.CustomHealthy
+	if changed {
+		return true, true
+	}
+	return false, false
 }
 
 func (s *Service) pruneOldReports() error {

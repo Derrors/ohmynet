@@ -79,5 +79,8 @@ USER 1000:1000
 EXPOSE 8787
 VOLUME ["/app/data"]
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/ohmynet", "healthcheck"]
+
 ENTRYPOINT ["/usr/local/bin/ohmynet"]
 CMD ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]

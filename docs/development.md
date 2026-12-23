@@ -191,7 +191,7 @@ ohmynet 严格隔离两套认证身份：
    - 所有写操作（如密钥的创建、更新、删除）均要求 `admin` 角色；
    - 原生 PocketBase `users` 密码登录接口已关闭，统一通过 `/api/auth/login`（带原子账号/IP 限流与审计）登录；
    - 令牌有效期 24 小时；调用 `/api/auth/logout` 时会轮换该用户的 `tokenKey`，因此会**使该用户在所有设备上的全部现有会话同时失效**（不仅限于当前请求携带的令牌）。
-2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。日常使用无需创建 superuser；由于管理子命令与 `ohmynet serve` 共享数据目录独占锁，**执行 `superuser` 等管理命令前必须先停止运行中的服务**：
+2. **PocketBase Superuser（`_superusers` 集合）**：仅用于运维调试访问 PocketBase 内置管理后台 `/_/`，**不可调用 ohmynet 业务 API**（返回 403）。生产与常规运行默认关闭 `/_/` 路由与首次超管安装链接（需显式传入 `--enable-pb-admin` 或 `OHMYNET_ENABLE_PB_ADMIN=1` 才放行）。日常使用无需创建 superuser；由于管理子命令与 `ohmynet serve` 共享数据目录独占锁，**执行 `superuser` 等管理命令前必须先停止运行中的服务**：
 
 ```bash
 # 本地开发部署：先停服务，再执行维护命令

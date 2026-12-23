@@ -138,13 +138,14 @@ func NormalizeConfig(c Config, defaultMMDBDir string) Config {
 
 // Status 描述当前 GeoIP 子系统的就绪与运行状态（无副作用只读返回）。
 type Status struct {
-	ConfiguredMode   string   `json:"configured_mode"`
-	EffectiveMode    string   `json:"effective_mode"`
-	MMDBDir          string   `json:"mmdb_dir"`
-	LocalMMDBReady   bool     `json:"local_mmdb_ready"`
-	MissingMMDBFiles []string `json:"missing_mmdb_files"`
-	OnlineAPIURL     string   `json:"online_api_url"`
-	AutoDownload     bool     `json:"auto_download"`
+	ConfiguredMode       string   `json:"configured_mode"`
+	EffectiveMode        string   `json:"effective_mode"`
+	MMDBDir              string   `json:"mmdb_dir"`
+	LocalMMDBReady       bool     `json:"local_mmdb_ready"`
+	MissingMMDBFiles     []string `json:"missing_mmdb_files"`
+	OnlineAPIURL         string   `json:"online_api_url"`
+	AutoDownload         bool     `json:"auto_download"`
+	OnlineLookupFailures uint64   `json:"online_lookup_failures,omitempty"`
 }
 
 // CacheFutureSkewTolerance 为 GeoIP 缓存时间戳相对参考时钟允许的正向漂移容差；

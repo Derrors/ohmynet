@@ -45,6 +45,7 @@ type observationMergeRound struct {
 	now                 time.Time
 	ipv4TTL             time.Duration
 	ipv6TTL             time.Duration
+	lastSeenThrottle    time.Duration
 	ignoredSet          map[string]bool
 	gatewayIPSet        map[string]bool
 	devByID             map[string]*core.Record
@@ -63,6 +64,20 @@ type observationMergeRound struct {
 	moveLogs            []ipMoveLogEvent
 	firstObsErr         error
 	totalObsWrite       int
+}
+
+func (s *Service) effectiveLastSeenThrottle(ipv4TTL, ipv6TTL time.Duration) time.Duration {
+	interval := s.lastSeenPersistInterval
+	if interval <= 0 {
+		return 0
+	}
+	// 节流窗口绝不超过最短 TTL 的 1/4，确保活跃 IP 与在线状态不会因节流而被误判过期。
+	for _, ttl := range []time.Duration{ipv4TTL, ipv6TTL} {
+		if ttl > 0 && interval > ttl/4 {
+			interval = ttl / 4
+		}
+	}
+	return interval
 }
 
 // ApplyObservations 将一轮发现观测按规则原子合并到设备清单与观测表（整轮单事务，中途出错整轮回滚）：
@@ -156,6 +171,7 @@ func (s *Service) loadObservationMergeRound(
 		now:                 now,
 		ipv4TTL:             ipv4TTL,
 		ipv6TTL:             ipv6TTL,
+		lastSeenThrottle:    s.effectiveLastSeenThrottle(ipv4TTL, ipv6TTL),
 		ignoredSet:          ignoredSet,
 		gatewayIPSet:        make(map[string]bool, len(gatewayIPs)),
 		devByID:             make(map[string]*core.Record, len(allDevs)),
@@ -329,11 +345,11 @@ func (r *observationMergeRound) applyTrafficObservation(item ObservationInput, o
 		return
 	}
 	r.queueObservation(target.GetString("mac"), ipNorm, ObsSourceTraffic, "", item.Detail, item.Interface, obsAt)
-	if advanceLastSeen(target, obsAt) {
+	if advanceLastSeenThrottled(target, obsAt, r.lastSeenThrottle, r.dirtyIDs[target.Id]) {
 		r.dirtyIDs[target.Id] = true
 	}
 	if _, isManual := r.manualIPOwner[ipNorm]; !isManual {
-		updated, changed := upsertDiscoveredIP(r.discIPsByID[target.Id], ipNorm, fam, ObsSourceTraffic, obsAt)
+		updated, changed := upsertDiscoveredIPThrottled(r.discIPsByID[target.Id], ipNorm, fam, ObsSourceTraffic, obsAt, r.lastSeenThrottle)
 		if changed {
 			r.discIPsByID[target.Id] = updated
 			r.dirtyIDs[target.Id] = true
@@ -574,7 +590,7 @@ func (r *observationMergeRound) updateExistingDevice(
 		rec.Set("first_seen", obsAt)
 		r.dirtyIDs[rec.Id] = true
 	}
-	if advanceLastSeen(rec, obsAt) {
+	if advanceLastSeenThrottled(rec, obsAt, r.lastSeenThrottle, r.dirtyIDs[rec.Id]) {
 		r.dirtyIDs[rec.Id] = true
 	}
 }
@@ -611,7 +627,7 @@ func (r *observationMergeRound) assignDiscoveredIP(rec *core.Record, mac, ipNorm
 			})
 		}
 	}
-	updated, changed := upsertDiscoveredIP(r.discIPsByID[rec.Id], ipNorm, fam, src, obsAt)
+	updated, changed := upsertDiscoveredIPThrottled(r.discIPsByID[rec.Id], ipNorm, fam, src, obsAt, r.lastSeenThrottle)
 	if changed {
 		r.discIPsByID[rec.Id] = updated
 		r.discIPOwner[ipNorm] = rec.Id
@@ -644,14 +660,16 @@ func (r *observationMergeRound) persistRoundChanges(txApp core.App) error {
 		}
 		for _, key := range r.pendingObsOrder {
 			entry := r.pendingObs[key]
-			if err := r.svc.savePendingObservationTx(txApp, r.obsCol, existingObs[key], entry); err != nil {
+			wrote, err := r.svc.savePendingObservationTx(txApp, r.obsCol, existingObs[key], entry, r.lastSeenThrottle)
+			if err != nil {
 				r.res.ObservationUpsertErrors++
 				if r.firstObsErr == nil {
 					r.firstObsErr = err
 				}
+			} else if wrote {
+				r.totalObsWrite++
 			}
 		}
-		r.totalObsWrite = len(r.pendingObsOrder)
 	}
 
 	dirtyList := make([]string, 0, len(r.dirtyIDs))
@@ -824,29 +842,42 @@ func (s *Service) savePendingObservationTx(
 	obsCol *core.Collection,
 	existing *core.Record,
 	entry *pendingObservation,
-) error {
+	lastSeenThrottle time.Duration,
+) (bool, error) {
 	var rec *core.Record
 	if existing != nil {
 		rec = existing
-		if entry.hostname != "" {
+		changed := false
+		if entry.hostname != "" && entry.hostname != rec.GetString("hostname") {
 			rec.Set("hostname", entry.hostname)
+			changed = true
 		}
 		if entry.iface != "" {
-			rec.Set("interface", truncateRunes(entry.iface, 64))
+			ifaceNorm := truncateRunes(entry.iface, 64)
+			if ifaceNorm != rec.GetString("interface") {
+				rec.Set("interface", ifaceNorm)
+				changed = true
+			}
 		}
 		if len(entry.detail) > 0 {
-			merged := decodeMapField(rec, "detail")
-			if merged == nil {
-				merged = map[string]any{}
+			existingDetail := decodeMapField(rec, "detail")
+			if detailMapChanges(existingDetail, entry.detail) {
+				merged := make(map[string]any, len(existingDetail)+len(entry.detail))
+				maps.Copy(merged, existingDetail)
+				maps.Copy(merged, entry.detail)
+				rec.Set("detail", boundDetailMap(merged))
+				changed = true
 			}
-			maps.Copy(merged, entry.detail)
-			rec.Set("detail", boundDetailMap(merged))
 		}
 		if prev := rec.GetDateTime("first_seen").Time(); prev.IsZero() || entry.firstSeen.Before(prev) {
 			rec.Set("first_seen", entry.firstSeen)
+			changed = true
 		}
-		if prev := rec.GetDateTime("last_seen").Time(); prev.IsZero() || entry.lastSeen.After(prev) {
-			rec.Set("last_seen", entry.lastSeen)
+		if advanceLastSeenThrottled(rec, entry.lastSeen, lastSeenThrottle, changed) {
+			changed = true
+		}
+		if !changed {
+			return false, nil
 		}
 	} else {
 		rec = core.NewRecord(obsCol)
@@ -861,7 +892,10 @@ func (s *Service) savePendingObservationTx(
 		rec.Set("first_seen", entry.firstSeen)
 		rec.Set("last_seen", entry.lastSeen)
 	}
-	return txApp.Save(rec)
+	if err := txApp.Save(rec); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) loadIgnoredMACSetLocked(app core.App) (map[string]bool, error) {

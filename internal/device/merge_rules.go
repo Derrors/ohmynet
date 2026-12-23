@@ -1,6 +1,7 @@
 package device
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"net/url"
@@ -18,6 +19,10 @@ import (
 )
 
 func upsertDiscoveredIP(list []DiscoveredIP, ip string, family int, source string, seenAt time.Time) ([]DiscoveredIP, bool) {
+	return upsertDiscoveredIPThrottled(list, ip, family, source, seenAt, 0)
+}
+
+func upsertDiscoveredIPThrottled(list []DiscoveredIP, ip string, family int, source string, seenAt time.Time, lastSeenThrottle time.Duration) ([]DiscoveredIP, bool) {
 	seenStr := seenAt.UTC().Format(time.RFC3339)
 	out := make([]DiscoveredIP, len(list))
 	copy(out, list)
@@ -29,14 +34,14 @@ func upsertDiscoveredIP(list []DiscoveredIP, ip string, family int, source strin
 				out[i].Family = family
 				changed = true
 			}
-			prevTime, _ := time.Parse(time.RFC3339, out[i].LastSeen)
-			if prevTime.IsZero() || seenAt.After(prevTime) {
-				out[i].LastSeen = seenStr
-				changed = true
-			}
 			if source != "" && !slices.Contains(out[i].Sources, source) {
 				out[i].Sources = append(out[i].Sources, source)
 				sort.Strings(out[i].Sources)
+				changed = true
+			}
+			prevTime, _ := time.Parse(time.RFC3339, out[i].LastSeen)
+			if prevTime.IsZero() || (seenAt.After(prevTime) && (changed || lastSeenThrottle <= 0 || seenAt.Sub(prevTime) >= lastSeenThrottle)) {
+				out[i].LastSeen = seenStr
 				changed = true
 			}
 			return out, changed
@@ -620,15 +625,44 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 func advanceLastSeen(rec *core.Record, t time.Time) bool {
+	return advanceLastSeenThrottled(rec, t, 0, true)
+}
+
+func advanceLastSeenThrottled(rec *core.Record, t time.Time, throttle time.Duration, forceIfAfter bool) bool {
 	if t.IsZero() {
 		return false
 	}
 	prev := rec.GetDateTime("last_seen").Time()
-	if prev.IsZero() || t.After(prev) {
+	if prev.IsZero() {
 		rec.Set("last_seen", t)
 		return true
 	}
-	return false
+	if !t.After(prev) {
+		return false
+	}
+	if !forceIfAfter && throttle > 0 && t.Sub(prev) < throttle {
+		return false
+	}
+	rec.Set("last_seen", t)
+	return true
+}
+
+func detailMapChanges(existing, incoming map[string]any) bool {
+	if len(incoming) == 0 {
+		return false
+	}
+	if len(existing) == 0 {
+		return true
+	}
+	merged := make(map[string]any, len(existing)+len(incoming))
+	maps.Copy(merged, existing)
+	maps.Copy(merged, incoming)
+	oldB, err1 := json.Marshal(boundDetailMap(existing))
+	newB, err2 := json.Marshal(boundDetailMap(merged))
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return !bytes.Equal(oldB, newB)
 }
 
 func cloneDetailMap(in map[string]any) map[string]any {

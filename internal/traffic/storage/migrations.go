@@ -37,6 +37,13 @@ var migrations = []schemaMigration{
 		name:    "cumulative_retention_and_geoip_cache_consolidation",
 		up:      migrateV3,
 	},
+	{
+		version: 4,
+		name:    "drop_redundant_dim_secondary_indexes",
+		up: func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
+			return migrateV4(ctx, tx)
+		},
+	},
 }
 
 func (d *DB) migrate() error {
@@ -51,6 +58,7 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("traffic.db schema version %d is newer than supported %d", curVer, CurrentSchemaVersion)
 		}
 
+		appliedV4OnExisting := curVer > 0 && curVer < 4
 		for _, m := range migrations {
 			if m.version <= curVer {
 				continue
@@ -71,6 +79,15 @@ func (d *DB) migrate() error {
 				return fmt.Errorf("commit migration v%d (%s): %w", m.version, m.name, err)
 			}
 			curVer = m.version
+		}
+
+		// 若在已有库上应用了 v4 删除冗余索引，且数据库启用了 INCREMENTAL auto_vacuum，
+		// 在事务外回收释放的空闲页，立即缩减文件体积。
+		if appliedV4OnExisting {
+			var autoVac int
+			if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&autoVac); err == nil && autoVac == 2 {
+				_, _ = db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
+			}
 		}
 		return nil
 	})
@@ -307,17 +324,9 @@ func migrateV1(ctx context.Context, tx *sql.Tx) error {
 			PRIMARY KEY (instance_id, rule, ip)
 		);`,
 
-		// 非主键前缀的查询索引（移除 19 个已被 PRIMARY KEY 前缀完全覆盖的冗余二级索引，显著降低写入放大与磁盘占用）。
+		// 非主键前缀的查询索引（移除已被 PRIMARY KEY 前缀覆盖的冗余二级索引，显著降低写入放大与磁盘占用）。
 		`CREATE INDEX IF NOT EXISTS idx_domain_proxy_chain ON domain_proxy_stats(instance_id, chain);`,
 		`CREATE INDEX IF NOT EXISTS idx_ip_proxy_chain ON ip_proxy_stats(instance_id, chain);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_ip ON minute_dim_stats(instance_id, minute, ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_chain ON minute_dim_stats(instance_id, minute, chain);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_rule ON minute_dim_stats(instance_id, minute, rule);`,
-		`CREATE INDEX IF NOT EXISTS idx_minute_dim_instance_minute_source ON minute_dim_stats(instance_id, minute, source_ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_ip ON hourly_dim_stats(instance_id, hour, ip);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_chain ON hourly_dim_stats(instance_id, hour, chain);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_rule ON hourly_dim_stats(instance_id, hour, rule);`,
-		`CREATE INDEX IF NOT EXISTS idx_hourly_dim_instance_hour_source ON hourly_dim_stats(instance_id, hour, source_ip);`,
 
 		// 前导时间索引：使 retention 跨实例按 minute < ? / hour < ? 批量删除走索引范围扫描而非全表扫描。
 		`CREATE INDEX IF NOT EXISTS idx_minute_stats_minute ON minute_stats(minute);`,
@@ -506,6 +515,27 @@ func migrateV3(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		}
 	}
 
+	return nil
+}
+
+// migrateV4 删除 minute_dim_stats 与 hourly_dim_stats 上 8 个被联合主键 (instance_id, minute/hour, domain, ip, source_ip, chain, rule)
+// 前缀覆盖的冗余二级索引：这些索引在时间范围过滤下无法跳过回表，反而误导优化器放弃主键内全维度预过滤并制造显著 B-Tree 写放大。
+func migrateV4(ctx context.Context, tx *sql.Tx) error {
+	stmts := []string{
+		`DROP INDEX IF EXISTS idx_minute_dim_instance_minute_ip;`,
+		`DROP INDEX IF EXISTS idx_minute_dim_instance_minute_chain;`,
+		`DROP INDEX IF EXISTS idx_minute_dim_instance_minute_rule;`,
+		`DROP INDEX IF EXISTS idx_minute_dim_instance_minute_source;`,
+		`DROP INDEX IF EXISTS idx_hourly_dim_instance_hour_ip;`,
+		`DROP INDEX IF EXISTS idx_hourly_dim_instance_hour_chain;`,
+		`DROP INDEX IF EXISTS idx_hourly_dim_instance_hour_rule;`,
+		`DROP INDEX IF EXISTS idx_hourly_dim_instance_hour_source;`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("drop redundant dim index: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -195,6 +195,7 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	lookupURL, err := buildOnlineLookupURL(cfg.OnlineAPIURL, ip)
 	if err != nil {
 		s.markFailed(ip)
+		s.recordOnlineFailure("invalid_url", 0)
 		return nil
 	}
 
@@ -204,6 +205,7 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, lookupURL, nil)
 	if err != nil {
 		s.markFailed(ip)
+		s.recordOnlineFailure("build_request", 0)
 		return nil
 	}
 	req.Header.Set("Accept", "application/json")
@@ -211,6 +213,7 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	parsedLookup, err := url.Parse(lookupURL)
 	if err != nil {
 		s.markFailed(ip)
+		s.recordOnlineFailure("parse_url", 0)
 		return nil
 	}
 	httpClient := s.netMgr.NewHTTPClient(netx.HTTPClientOptions{
@@ -221,9 +224,10 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 	})
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		// 若因切到 local 模式被主动取消，不写入失败冷却表。
-		if s.Config().Mode != ModeLocal {
+		// 若因切到 local 模式或服务关闭被主动取消，不写入失败冷却表也不计入线上失败。
+		if s.Config().Mode != ModeLocal && s.workerCtx.Err() == nil {
 			s.markFailed(ip)
+			s.recordOnlineFailure("request_error", 0)
 		}
 		return nil
 	}
@@ -231,18 +235,21 @@ func (s *Service) fetchOnline(ctx context.Context, ip string) *Location {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		s.markFailed(ip)
+		s.recordOnlineFailure("http_status", resp.StatusCode)
 		return nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOnlineRespBytes))
 	if err != nil {
 		s.markFailed(ip)
+		s.recordOnlineFailure("read_body", resp.StatusCode)
 		return nil
 	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		s.markFailed(ip)
+		s.recordOnlineFailure("decode_json", resp.StatusCode)
 		return nil
 	}
 
@@ -303,4 +310,33 @@ func anyToString(v any, fallback string) string {
 		return strconv.Itoa(x)
 	}
 	return fallback
+}
+
+const onlineFailLogInterval = 5 * time.Minute
+
+// recordOnlineFailure 累计在线 GeoIP 查询失败次数并以 5 分钟节流窗口输出脱敏汇总告警（不记录原始 IP）。
+func (s *Service) recordOnlineFailure(reason string, statusCode int) {
+	total := s.onlineFailCount.Add(1)
+	now := s.now()
+	s.onlineFailLogMu.Lock()
+	shouldLog := s.onlineLastFailLog.IsZero() || now.Sub(s.onlineLastFailLog) >= onlineFailLogInterval
+	if shouldLog {
+		s.onlineLastFailLog = now
+	}
+	s.onlineFailLogMu.Unlock()
+	if !shouldLog || s.logger == nil {
+		return
+	}
+	if statusCode > 0 {
+		s.logger.Warn("geoip online lookup failed",
+			"reason", reason,
+			"http_status", statusCode,
+			"total_failures", total,
+		)
+		return
+	}
+	s.logger.Warn("geoip online lookup failed",
+		"reason", reason,
+		"total_failures", total,
+	)
 }
