@@ -798,7 +798,14 @@ func (c *Client) doJSON(
 		}
 	}
 
-	if respDst != nil && len(rawResp) > 0 {
+	if respDst != nil {
+		if len(bytes.TrimSpace(rawResp)) == 0 {
+			canCache = false
+			if ctxErr := reqCtx.Err(); ctxErr != nil {
+				return fmt.Errorf("%w: %w", ErrUnreachable, ctxErr)
+			}
+			return fmt.Errorf("decode agent response: empty response body (HTTP %d)", resp.StatusCode)
+		}
 		if err := json.Unmarshal(rawResp, respDst); err != nil {
 			return fmt.Errorf("decode agent response: %w", err)
 		}

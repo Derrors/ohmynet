@@ -840,7 +840,8 @@ func TestAgentTransportPoolPreservesPerOperationDeadlines(t *testing.T) {
 			select {
 			case <-timer.C:
 			case <-r.Context().Done():
-				return true
+				// 中止当前响应而不回写隐式 HTTP 200 Content-Length: 0，避免与客户端超时关连接发生竞态。
+				panic(http.ErrAbortHandler)
 			}
 		}
 		return false
@@ -900,6 +901,36 @@ func TestAgentTransportPoolPreservesPerOperationDeadlines(t *testing.T) {
 	newConns, reqs := srv.snapshot()
 	if newConns != 1 || len(reqs) != 3 {
 		t.Fatalf("expected 1 TLS connection reused across GetInfo/PutFRPSConfig/Probe, got conns=%d reqs=%d", newConns, len(reqs))
+	}
+}
+
+func TestAgentDoJSONRejectsEmptySuccessBodyWhenResponseExpected(t *testing.T) {
+	ctx := context.Background()
+	const tok = "fake-empty-body-token"
+	srv := newFakeLoopbackAgentServer(t, "pair-empty-body", tok)
+	srv.mu.Lock()
+	srv.onRequestHook = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+	srv.mu.Unlock()
+
+	netMgr := netx.NewManager(netx.Config{
+		OverrideSourceV4: netip.MustParseAddr("127.0.0.1"),
+		DNSUpstreams:     []string{"127.0.0.1:1"},
+	})
+	client := NewClient(netMgr)
+	t.Cleanup(client.Close)
+	agCtx := WithAgentID(ctx, "ag-empty-body")
+
+	var info agentproto.InfoResponse
+	err := client.doJSON(agCtx, http.MethodGet, srv.srv.URL, srv.spki, agentproto.PathInfo, tok, "", nil, &info, 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "empty response body") {
+		t.Fatalf("expected empty response body decode error when respDst!=nil, got %v", err)
+	}
+
+	if err := client.doJSON(agCtx, http.MethodGet, srv.srv.URL, srv.spki, agentproto.PathInfo, tok, "", nil, nil, 2*time.Second); err != nil {
+		t.Fatalf("expected nil respDst to accept empty 200 body, got %v", err)
 	}
 }
 

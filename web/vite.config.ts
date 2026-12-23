@@ -12,7 +12,7 @@ import { defineConfig } from "vitest/config";
  */
 function countryFlagsAssetsPlugin(): Plugin {
   const srcDir = path.resolve(
-    __dirname,
+    import.meta.dirname,
     "node_modules/country-flag-icons/3x2",
   );
   return {
@@ -37,7 +37,7 @@ function countryFlagsAssetsPlugin(): Plugin {
     writeBundle(options) {
       const outDir = options.dir
         ? path.resolve(options.dir, "flags")
-        : path.resolve(__dirname, "dist/flags");
+        : path.resolve(import.meta.dirname, "dist/flags");
       fs.mkdirSync(outDir, { recursive: true });
       for (const name of fs.readdirSync(srcDir)) {
         if (!name.endsWith(".svg")) continue;
@@ -53,7 +53,7 @@ function countryFlagsAssetsPlugin(): Plugin {
  */
 function bundleGraphReportPlugin(): Plugin {
   const reportPath = path.resolve(
-    __dirname,
+    import.meta.dirname,
     "node_modules/.vite/bundle-graph.json",
   );
   return {
@@ -174,7 +174,7 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
   build: {
