@@ -41,8 +41,9 @@ const (
 
 	defaultGeoWorkers    = 4
 	defaultMaxGeoPending = 2048
-	defaultGeoTimeout    = 5 * time.Second
-	defaultGeoDrainWait  = 2 * time.Second
+	// defaultGeoTimeout 必须大于 geoip 单次在线 HTTP 超时（8s）并保留排队余量，避免正常在线查询被外层提前取消。
+	defaultGeoTimeout   = 15 * time.Second
+	defaultGeoDrainWait = 2 * time.Second
 )
 
 // Subscription 抽象来自 mihomo Hub 的单实例 /connections 快照订阅接口。
@@ -77,6 +78,7 @@ type Options struct {
 	MaxActiveConnections int
 	GeoWorkers           int
 	MaxGeoPending        int
+	GeoTimeout           time.Duration
 }
 
 // Status 描述单个实例采集器的运行时状态与关键指标。
@@ -87,6 +89,8 @@ type Status struct {
 	BufferSize           int       `json:"buffer_size"`
 	BufferDropped        int64     `json:"buffer_dropped"`
 	GeoBufferSize        int       `json:"geo_buffer_size"`
+	GeoDropped           int64     `json:"geo_dropped,omitempty"`
+	GeoFailed            int64     `json:"geo_failed,omitempty"`
 	DroppedSnapshots     int64     `json:"dropped_snapshots"`
 	CounterResets        int64     `json:"counter_resets"`
 	BaselinedConnections int64     `json:"baselined_connections"`
@@ -213,6 +217,7 @@ type Collector struct {
 	// 有界固定 GeoIP 工作池与去重合并队列，替代每 IP 无界启动 goroutine。
 	geoWorkers        int
 	maxGeoPending     int
+	geoTimeout        time.Duration
 	geoCtx            context.Context
 	geoCancel         context.CancelFunc
 	geoQueueMu        sync.Mutex
@@ -224,6 +229,7 @@ type Collector struct {
 	geoWorkersStarted bool
 	geoClosed         bool
 	geoDropped        atomic.Int64
+	geoFailed         atomic.Int64
 	geoWorkerWG       sync.WaitGroup
 }
 
@@ -264,6 +270,10 @@ func New(opts Options) *Collector {
 	maxGeoPending := opts.MaxGeoPending
 	if maxGeoPending <= 0 {
 		maxGeoPending = defaultMaxGeoPending
+	}
+	geoTimeout := opts.GeoTimeout
+	if geoTimeout <= 0 {
+		geoTimeout = defaultGeoTimeout
 	}
 
 	backoffInit := opts.FlushBackoffInitial
@@ -341,6 +351,7 @@ func New(opts Options) *Collector {
 		flushTrigger:         make(chan struct{}, 1),
 		geoWorkers:           geoWorkers,
 		maxGeoPending:        maxGeoPending,
+		geoTimeout:           geoTimeout,
 		geoCtx:               geoCtx,
 		geoCancel:            geoCancel,
 		geoPending:           make(map[string]*geoPendingJob),
@@ -481,6 +492,11 @@ func (c *Collector) Stop(ctx context.Context) buffer.FlushOutcome {
 // GeoDropped 返回因 GeoIP 待查队列达到硬上限而被丢弃的新增 IP 查询次数。
 func (c *Collector) GeoDropped() int64 {
 	return c.geoDropped.Load()
+}
+
+// GeoFailed 返回异步 GeoIP 查询返回错误或空结果的累计次数。
+func (c *Collector) GeoFailed() int64 {
+	return c.geoFailed.Load()
 }
 
 // WaitGeo 等待所有已派发的异步 GeoIP 查询（队列 + 在途）完成或 ctx 超时。
@@ -645,6 +661,8 @@ func (c *Collector) Status() Status {
 		BufferSize:           c.batchBuffer.Size(),
 		BufferDropped:        c.batchBuffer.TrafficDropped(),
 		GeoBufferSize:        c.batchBuffer.GeoSize(),
+		GeoDropped:           c.geoDropped.Load(),
+		GeoFailed:            c.geoFailed.Load(),
 		DroppedSnapshots:     dropped,
 		CounterResets:        c.counterResets.Load(),
 		BaselinedConnections: c.baselined.Load(),
