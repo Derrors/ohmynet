@@ -48,6 +48,8 @@ const (
 	EnvACMEAuthDNS = "OHMYNET_ACME_AUTH_DNS"
 	// EnvTrustedProxies 为可信外部反向代理的 IP/CIDR 列表（逗号分隔），仅命中该白名单的直连对端可采信 X-Forwarded-Proto。
 	EnvTrustedProxies = "OHMYNET_TRUSTED_PROXIES"
+	// EnvEnablePBAdmin 控制是否开启 PocketBase 内置 /_/ 管理后台与首次超管安装器（默认关闭，仅调试按需开启）。
+	EnvEnablePBAdmin = "OHMYNET_ENABLE_PB_ADMIN"
 )
 
 // Runtime 封装 ohmynet 应用实例与命令行入口。
@@ -136,6 +138,7 @@ func NewRuntime(args []string, webFS fs.FS) *Runtime {
 
 	rootCmd.AddCommand(pbcmd.NewSuperuserCommand(app))
 	rootCmd.AddCommand(rt.newServeCommand())
+	rootCmd.AddCommand(rt.newHealthcheckCommand())
 	rootCmd.AddCommand(rt.newTrafficCommand())
 	rootCmd.AddCommand(stdio.NewCommand(logger))
 	rootCmd.AddCommand(update.NewCommand(func(_ *cobra.Command) string {
@@ -226,6 +229,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 		allowedOrigins []string
 		trustedProxies []string
 		httpAddr       string
+		enablePBAdmin  bool
 	)
 
 	cmd := &cobra.Command{
@@ -236,6 +240,11 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if httpAddr == "" {
 				httpAddr = DefaultHTTPAddr
+			}
+
+			pbAdminEnabled := enablePBAdmin
+			if !cmd.Flags().Changed("enable-pb-admin") && envTruthy(EnvEnablePBAdmin) {
+				pbAdminEnabled = true
 			}
 
 			var trustedProxyRaw []string
@@ -319,9 +328,14 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 			})
 
 			rt.App.OnServe().BindFunc(func(se *core.ServeEvent) error {
+				if !pbAdminEnabled {
+					// 禁用 PocketBase 默认的首次超管安装链接（/_/#/pbinstall/...），避免每次启动打印临时 JWT。
+					se.InstallerFunc = nil
+				}
 				RegisterRoutesWithOptions(se, svcs, rt.webFS, RouteOptions{
 					AllowedOrigins: allowedOrigins,
 					TrustedProxies: parsedTrustedProxies,
+					EnablePBAdmin:  pbAdminEnabled,
 				})
 				if err := svcs.Start(schedCtx); err != nil {
 					return fmt.Errorf("start services: %w", err)
@@ -332,6 +346,7 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 					"pb_data", rt.App.DataDir(),
 					"cors_enabled", len(cleanOrigins(allowedOrigins)) > 0,
 					"trusted_proxies_count", len(parsedTrustedProxies),
+					"pb_admin_enabled", pbAdminEnabled,
 					"fake_dns_enabled", enableFakeDNS,
 					"net_trace_enabled", netx.TraceEnabledFromEnv(),
 					"version", version.Version,
@@ -385,6 +400,12 @@ func (rt *Runtime) newServeCommand() *cobra.Command {
 		"http",
 		DefaultHTTPAddr,
 		"TCP address to listen for the HTTP server",
+	)
+	cmd.Flags().BoolVar(
+		&enablePBAdmin,
+		"enable-pb-admin",
+		false,
+		"enable the built-in PocketBase /_/ admin UI and installer (disabled by default; or set OHMYNET_ENABLE_PB_ADMIN=1)",
 	)
 
 	return cmd
@@ -465,7 +486,7 @@ func (rt *Runtime) skipBootstrap(args []string) bool {
 	if err != nil {
 		return true
 	}
-	if cmd != nil && (cmd.Name() == "serve" || cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp" || cmd.Name() == "update" || (cmd.Parent() != nil && cmd.Parent().Name() == "update")) {
+	if cmd != nil && (cmd.Name() == "serve" || cmd.Name() == "healthcheck" || cmd.Name() == "traffic" || (cmd.Parent() != nil && cmd.Parent().Name() == "traffic") || cmd.Name() == "mcp" || cmd.Name() == "update" || (cmd.Parent() != nil && cmd.Parent().Name() == "update")) {
 		return true
 	}
 	for _, arg := range args {

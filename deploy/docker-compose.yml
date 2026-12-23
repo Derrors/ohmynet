@@ -27,5 +27,13 @@ services:
     environment:
       - OHMYNET_MASTER_KEY_FILE=/app/data/master.key
       # 若经由外部 HTTPS 反向代理访问控制面，取消注释并填入反代直连来源 IP 或 CIDR（禁止 0.0.0.0/0 / ::/0）：
-      # - OHMYNET_TRUSTED_PROXIES=127.0.0.1,::1
+      # - OHMYNET_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+      # 若更改了下方 --http 监听端口，同步设置 OHMYNET_HEALTHCHECK_URL：
+      # - OHMYNET_HEALTHCHECK_URL=http://127.0.0.1:8787/api/health
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ohmynet", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: ["serve", "--http", "127.0.0.1:8787", "--dir", "/app/data"]
