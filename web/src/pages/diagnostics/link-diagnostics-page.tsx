@@ -608,10 +608,27 @@ function LinkDiagnosticsPage() {
               <span>{t("linkDiag.loading")}</span>
             </div>
           ) : targets.length === 0 ? (
-            <div className="py-10 text-center">
+            <div className="py-10 text-center space-y-3">
               <p className="text-sm text-muted-foreground">
                 {t("linkDiag.table.empty")}
               </p>
+              {isAdmin && (
+                <div className="flex items-center justify-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => applyRecommendedMutation.mutate()}
+                    disabled={applyRecommendedMutation.isPending}
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>{t("linkDiag.actions.recommended")}</span>
+                  </Button>
+                  <Button size="sm" onClick={openCreateDialog}>
+                    <Plus className="w-4 h-4" />
+                    <span>{t("linkDiag.actions.addTarget")}</span>
+                  </Button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">

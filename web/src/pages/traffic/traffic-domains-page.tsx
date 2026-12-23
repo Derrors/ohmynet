@@ -561,6 +561,145 @@ export default function TrafficDomainsPage() {
 
   return (
     <div className="space-y-6">
+      {topChartData.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div>
+                <CardTitle className="text-lg font-semibold flex items-center gap-2">
+                  <BarChart3 className="h-5 w-5 text-primary" />
+                  {t("traffic.domains.topDomainsByTraffic")}
+                </CardTitle>
+                <p className="text-sm text-muted-foreground mt-1">
+                  {t("traffic.domains.mostBandwidthConsuming")}
+                </p>
+              </div>
+              <Tabs
+                value={String(chartLimit)}
+                onValueChange={(v) =>
+                  setChartLimit(Number(v) as 10 | 20 | 50 | 100)
+                }
+              >
+                <TabsList className="h-8">
+                  {([10, 20, 50, 100] as const).map((limit) => (
+                    <TabsTrigger
+                      key={limit}
+                      value={String(limit)}
+                      className="text-xs px-3"
+                    >
+                      Top {limit}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div
+              className="w-full min-w-0 overflow-hidden sm:overflow-visible transition-all duration-500 ease-in-out"
+              style={{ height: `${chartConfig.height}px` }}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={topChartData}
+                  layout="vertical"
+                  margin={DOMAINS_BAR_MARGIN}
+                >
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke={palette.grid}
+                    horizontal={false}
+                  />
+                  <XAxis
+                    type="number"
+                    tickFormatter={(value) => formatBytes(Number(value), 0)}
+                    tick={xAxisTick}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="name"
+                    width={180}
+                    tick={DOMAINS_Y_TICK}
+                    tickLine={false}
+                    axisLine={false}
+                    interval={0}
+                  />
+                  <RechartsTooltip
+                    cursor={DOMAINS_TOOLTIP_CURSOR}
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const item = payload[0].payload as (typeof topChartData)[number];
+                      return (
+                        <div className="bg-background border border-border p-3 rounded-lg shadow-lg min-w-[200px]">
+                          <div className="flex items-center gap-2 mb-2 pb-2 border-b border-border/50">
+                            <Favicon domain={item.fullDomain} size="sm" />
+                            <span className="font-medium text-sm truncate max-w-[200px]">
+                              {item.fullDomain}
+                            </span>
+                          </div>
+                          <div className="space-y-1 text-xs tabular-nums">
+                            <div className="flex justify-between gap-4">
+                              <span className="text-muted-foreground">
+                                {t("traffic.domains.total")}:
+                              </span>
+                              <span className="font-semibold">
+                                {formatBytes(item.total)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                              <span className="text-chart-1">
+                                {t("traffic.domains.download")}:
+                              </span>
+                              <span>{formatBytes(item.download)}</span>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                              <span className="text-chart-3">
+                                {t("traffic.domains.upload")}:
+                              </span>
+                              <span>{formatBytes(item.upload)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Bar
+                    dataKey="download"
+                    stackId="traffic"
+                    radius={[0, 0, 0, 0]}
+                    maxBarSize={chartConfig.barSize}
+                    isAnimationActive={false}
+                  >
+                    {topChartData.map((entry, idx) => (
+                      <Cell
+                        key={`dl-${entry.fullDomain}-${idx}`}
+                        fill={withAlpha(entry.baseColor, 0.75)}
+                      />
+                    ))}
+                  </Bar>
+                  <Bar
+                    dataKey="upload"
+                    stackId="traffic"
+                    radius={[0, 4, 4, 0]}
+                    maxBarSize={chartConfig.barSize}
+                    isAnimationActive={false}
+                  >
+                    {topChartData.map((entry, idx) => (
+                      <Cell
+                        key={`ul-${entry.fullDomain}-${idx}`}
+                        fill={entry.baseColor}
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       <Tabs
         value={tab}
         onValueChange={(next) => {
@@ -577,140 +716,7 @@ export default function TrafficDomainsPage() {
           </TabsTrigger>
           <TabsTrigger value="ips">{t("traffic.domains.ipList")}</TabsTrigger>
         </TabsList>
-        <TabsContent value="domains" className="mt-4 space-y-6">
-          {topChartData.length > 0 && (
-            <Card>
-              <CardHeader className="pb-2">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                  <CardTitle className="text-lg font-semibold flex items-center gap-2">
-                    <BarChart3 className="h-5 w-5 text-primary" />
-                    {t("traffic.domains.topDomainsByTraffic")}
-                  </CardTitle>
-                  <Tabs
-                    value={String(chartLimit)}
-                    onValueChange={(v) =>
-                      setChartLimit(Number(v) as 10 | 20 | 50 | 100)
-                    }
-                  >
-                    <TabsList className="h-8">
-                      {([10, 20, 50, 100] as const).map((limit) => (
-                        <TabsTrigger
-                          key={limit}
-                          value={String(limit)}
-                          className="text-xs px-3"
-                        >
-                          Top {limit}
-                        </TabsTrigger>
-                      ))}
-                    </TabsList>
-                  </Tabs>
-                </div>
-              </CardHeader>
-              <CardContent>
-                <div
-                  className="w-full min-w-0 overflow-hidden sm:overflow-visible transition-all duration-500 ease-in-out"
-                  style={{ height: `${chartConfig.height}px` }}
-                >
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={topChartData}
-                      layout="vertical"
-                      margin={DOMAINS_BAR_MARGIN}
-                    >
-                      <CartesianGrid
-                        strokeDasharray="3 3"
-                        stroke={palette.grid}
-                        horizontal={false}
-                      />
-                      <XAxis
-                        type="number"
-                        tickFormatter={(value) => formatBytes(Number(value), 0)}
-                        tick={xAxisTick}
-                        tickLine={false}
-                        axisLine={false}
-                      />
-                      <YAxis
-                        type="category"
-                        dataKey="name"
-                        width={180}
-                        tick={DOMAINS_Y_TICK}
-                        tickLine={false}
-                        axisLine={false}
-                        interval={0}
-                      />
-                      <RechartsTooltip
-                        cursor={DOMAINS_TOOLTIP_CURSOR}
-                        content={({ active, payload }) => {
-                          if (!active || !payload?.length) return null;
-                          const item = payload[0].payload as (typeof topChartData)[number];
-                          return (
-                            <div className="bg-background border border-border p-3 rounded-lg shadow-lg min-w-[200px]">
-                              <div className="flex items-center gap-2 mb-2 pb-2 border-b border-border/50">
-                                <Favicon domain={item.fullDomain} size="sm" />
-                                <span className="font-medium text-sm truncate max-w-[200px]">
-                                  {item.fullDomain}
-                                </span>
-                              </div>
-                              <div className="space-y-1 text-xs tabular-nums">
-                                <div className="flex justify-between gap-4">
-                                  <span className="text-muted-foreground">
-                                    {t("traffic.domains.total")}:
-                                  </span>
-                                  <span className="font-semibold">
-                                    {formatBytes(item.total)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between gap-4">
-                                  <span className="text-chart-1">
-                                    {t("traffic.domains.download")}:
-                                  </span>
-                                  <span>{formatBytes(item.download)}</span>
-                                </div>
-                                <div className="flex justify-between gap-4">
-                                  <span className="text-chart-3">
-                                    {t("traffic.domains.upload")}:
-                                  </span>
-                                  <span>{formatBytes(item.upload)}</span>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        }}
-                      />
-                      <Bar
-                        dataKey="download"
-                        stackId="traffic"
-                        radius={[0, 0, 0, 0]}
-                        maxBarSize={chartConfig.barSize}
-                        isAnimationActive={false}
-                      >
-                        {topChartData.map((entry, idx) => (
-                          <Cell
-                            key={`dl-${entry.fullDomain}-${idx}`}
-                            fill={withAlpha(entry.baseColor, 0.75)}
-                          />
-                        ))}
-                      </Bar>
-                      <Bar
-                        dataKey="upload"
-                        stackId="traffic"
-                        radius={[0, 4, 4, 0]}
-                        maxBarSize={chartConfig.barSize}
-                        isAnimationActive={false}
-                      >
-                        {topChartData.map((entry, idx) => (
-                          <Cell
-                            key={`ul-${entry.fullDomain}-${idx}`}
-                            fill={entry.baseColor}
-                          />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </CardContent>
-            </Card>
-          )}
+        <TabsContent value="domains" className="mt-4">
           <RemoteDomainsTable
             activeInstanceId={activeInstanceId}
             timeRange={timeRange}

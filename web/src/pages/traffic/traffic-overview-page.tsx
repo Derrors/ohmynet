@@ -365,7 +365,6 @@ export default function TrafficOverviewPage() {
         onTimeRangeChange={
           canUseTrendSelector ? handleTrendTimeRangeChange : undefined
         }
-        showTotalsSummary={canUseTrendSelector && trendTimeRange !== timePreset}
         isLoading={
           isLoading || (trendQuery.isLoading && trendData.length === 0)
         }

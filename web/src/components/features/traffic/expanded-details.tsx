@@ -10,6 +10,7 @@ import {
   Globe,
   Link2,
   Loader2,
+  MapPin,
   Network,
   Server,
   Smartphone,
@@ -426,6 +427,7 @@ export function DomainExpandedDetails({
 
 export function IPExpandedDetails({
   ip,
+  deviceIPMap,
   richExpand = false,
   proxyStats,
   proxyStatsLoading = false,
@@ -437,7 +439,11 @@ export function IPExpandedDetails({
   showIPLookupDetails = false,
 }: IPExpandedDetailsProps) {
   const { t } = useTranslation();
+  const countryName = useCountryName();
   const geo = normalizeGeoIP(ip.geoIP);
+  const matchedDev = deviceIPMap
+    ? resolveDeviceByIP(ip.ip, deviceIPMap)
+    : undefined;
   const grandTotal = Math.max(ip.totalDownload + ip.totalUpload, 1);
 
   const exportableDomains =
@@ -447,8 +453,29 @@ export function IPExpandedDetails({
 
   return (
     <div className="space-y-4">
-      {showIPLookupDetails && (geo?.city || ip.asn || geo?.asOrganization) && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+      {(showIPLookupDetails || matchedDev) && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+          {matchedDev && (
+            <div className="rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2">
+              <p className="inline-flex items-center gap-1 text-[10px] uppercase text-primary font-medium">
+                <Smartphone className="h-3 w-3" />
+                {t("devicesPage.name")}
+              </p>
+              <p className="mt-1 font-medium truncate">{matchedDev.name}</p>
+            </div>
+          )}
+          {geo?.countryCode && (
+            <div className="rounded-md border border-border/50 bg-card px-2.5 py-2">
+              <p className="inline-flex items-center gap-1 text-[10px] uppercase text-muted-foreground">
+                <MapPin className="h-3 w-3" />
+                {t("traffic.ips.location")}
+              </p>
+              <p className="mt-1 flex items-center gap-1.5 font-medium truncate">
+                <CountryFlag country={geo.countryCode} className="h-3.5 w-5" />
+                <span className="truncate">{countryName(geo.countryCode)}</span>
+              </p>
+            </div>
+          )}
           {geo?.city && (
             <div className="rounded-md border border-border/50 bg-card px-2.5 py-2">
               <p className="inline-flex items-center gap-1 text-[10px] uppercase text-muted-foreground">

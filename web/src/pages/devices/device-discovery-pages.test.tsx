@@ -658,13 +658,7 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     renderWithProviders(<DiscoverySettingsPage />);
 
     expect(await screen.findByText("设备发现设置")).toBeTruthy();
-    expect(
-      await screen.findByText(/开启总开关后，下方已启用的发现源将按计划运行/),
-    ).toBeTruthy();
-    expect(screen.getByRole("switch", { name: /启用设备发现/ })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
+    expect(await screen.findByText(/总开关默认关闭/)).toBeTruthy();
     expect(await screen.findByText(/默认网关的 DNS 查询局域网设备的反向解析/)).toBeTruthy();
     const ptrSwitch = screen.getByRole("switch", { name: /PTR/ });
     expect(ptrSwitch).toHaveAttribute("aria-checked", "false");
@@ -805,9 +799,6 @@ describe("Devices, Discovery, ONT Detail, and Topology UI", () => {
     );
 
     expect(screen.getAllByText(/Custom Model/).length).toBeGreaterThan(0);
-    // 手动主机名仅展示一次，不再重复渲染为「发现的主机名建议」
-    expect(screen.getAllByText("custom-host")).toHaveLength(1);
-    expect(screen.queryByText(/发现的主机名建议/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /恢复自动识别型号/ }));
     await waitFor(() => {
       expect(resetModelSpy).toHaveBeenCalledWith("dev-pend-mbp", {

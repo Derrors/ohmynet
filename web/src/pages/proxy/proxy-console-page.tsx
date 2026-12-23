@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import {
   Activity,
   AlertTriangle,
+  Info,
   Layers,
   Loader2,
   Rss,
@@ -130,96 +131,89 @@ function ProxyConsolePage() {
         </div>
       )}
 
-      {/* 测速参数栏（仅在与测速相关的分组 / Providers 标签展示） */}
-      {(!isAdmin || activeTab === "groups" || activeTab === "providers") && (
-        <Card>
-          <CardContent className="py-3.5 space-y-3">
+      {/* 运行时说明与测速参数栏 */}
+      <Card>
+        <CardContent className="py-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 text-primary shrink-0" />
+              <span>{t("proxy.console.runtimeNotice")}</span>
+            </div>
             {!isAdmin && (
-              <div className="flex items-center justify-end">
-                <Badge variant="secondary">
-                  {t("proxy.console.readOnlyBadge")}
-                </Badge>
-              </div>
+              <Badge variant="secondary">
+                {t("proxy.console.readOnlyBadge")}
+              </Badge>
             )}
+          </div>
 
-            {(activeTab === "groups" || activeTab === "providers") && (
-              <div className="flex flex-col gap-2.5 lg:flex-row lg:items-end lg:justify-between">
-                <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
-                  <div className="flex-1 min-w-[220px] space-y-1">
-                    <Label htmlFor="console-speedtest-url" className="text-xs">
-                      {t("proxy.console.speedtestUrlLabel")}
-                    </Label>
-                    <div className="flex gap-1.5">
-                      <Input
-                        id="console-speedtest-url"
-                        value={currentSpeedtestUrlInput}
-                        onChange={(e) => setSpeedtestUrlDraft(e.target.value)}
-                        placeholder={
-                          effectiveSpeedtestUrl ||
-                          t("proxy.console.speedtestUrlPlaceholder")
-                        }
-                        disabled={!isAdmin}
-                        className="h-8 text-xs font-mono"
-                      />
-                      {isAdmin && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-8 px-2.5 text-xs shrink-0 gap-1"
-                          disabled={
-                            speedtestUrlDraft === null ||
-                            saveSpeedtestUrlMut.isPending
-                          }
-                          onClick={() =>
-                            saveSpeedtestUrlMut.mutate(currentSpeedtestUrlInput)
-                          }
-                        >
-                          {saveSpeedtestUrlMut.isPending ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Save className="w-3.5 h-3.5" />
-                          )}
-                          {t("common.save")}
-                        </Button>
+          <div className="flex flex-col gap-2.5 lg:flex-row lg:items-end lg:justify-between border-t border-border/50 pt-3">
+            <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
+              <div className="flex-1 min-w-[220px] space-y-1">
+                <Label htmlFor="console-speedtest-url" className="text-xs">
+                  {t("proxy.console.speedtestUrlLabel")}
+                </Label>
+                <div className="flex gap-1.5">
+                  <Input
+                    id="console-speedtest-url"
+                    value={currentSpeedtestUrlInput}
+                    onChange={(e) => setSpeedtestUrlDraft(e.target.value)}
+                    placeholder={
+                      effectiveSpeedtestUrl ||
+                      t("proxy.console.speedtestUrlPlaceholder")
+                    }
+                    disabled={!isAdmin}
+                    className="h-8 text-xs font-mono"
+                  />
+                  {isAdmin && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8 px-2.5 text-xs shrink-0 gap-1"
+                      disabled={
+                        speedtestUrlDraft === null ||
+                        saveSpeedtestUrlMut.isPending
+                      }
+                      onClick={() =>
+                        saveSpeedtestUrlMut.mutate(currentSpeedtestUrlInput)
+                      }
+                    >
+                      {saveSpeedtestUrlMut.isPending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
                       )}
-                    </div>
-                  </div>
-
-                  {activeTab === "groups" && (
-                    <div className="w-full sm:w-36 space-y-1">
-                      <Label
-                        htmlFor="console-speedtest-timeout"
-                        className="text-xs"
-                      >
-                        {t("proxy.console.speedtestTimeoutLabel")}
-                      </Label>
-                      <Input
-                        id="console-speedtest-timeout"
-                        type="number"
-                        min={1000}
-                        max={10000}
-                        step={500}
-                        value={speedtestTimeout}
-                        onChange={(e) => setSpeedtestTimeout(e.target.value)}
-                        className="h-8 text-xs tabular-nums"
-                      />
-                    </div>
+                      {t("common.save")}
+                    </Button>
                   )}
                 </div>
+              </div>
 
-                {effectiveSpeedtestUrl &&
-                  speedtestUrlDraft !== null &&
-                  speedtestUrlDraft.trim() !== effectiveSpeedtestUrl && (
-                    <div className="text-[11px] text-muted-foreground font-mono truncate max-w-full lg:max-w-xs">
-                      {t("proxy.console.effectiveSpeedtestUrl")}:{" "}
-                      {effectiveSpeedtestUrl}
-                    </div>
-                  )}
+              <div className="w-full sm:w-36 space-y-1">
+                <Label htmlFor="console-speedtest-timeout" className="text-xs">
+                  {t("proxy.console.speedtestTimeoutLabel")}
+                </Label>
+                <Input
+                  id="console-speedtest-timeout"
+                  type="number"
+                  min={1000}
+                  max={10000}
+                  step={500}
+                  value={speedtestTimeout}
+                  onChange={(e) => setSpeedtestTimeout(e.target.value)}
+                  className="h-8 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+
+            {effectiveSpeedtestUrl && (
+              <div className="text-[11px] text-muted-foreground font-mono truncate max-w-full lg:max-w-xs">
+                {t("proxy.console.effectiveSpeedtestUrl")}:{" "}
+                {effectiveSpeedtestUrl}
               </div>
             )}
-          </CardContent>
-        </Card>
-      )}
+          </div>
+        </CardContent>
+      </Card>
 
       <Tabs
         value={activeTab}

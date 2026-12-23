@@ -456,6 +456,12 @@ function MihomoSettingsPage() {
                             })}
                           </Badge>
                         )}
+                        {inst.controller_url_needs_resave && (
+                          <Badge variant="destructive" className="gap-1 text-xs">
+                            <AlertTriangle className="w-3 h-3" />
+                            {t("settings.mihomo.controllerUrlNeedsResaveBadge")}
+                          </Badge>
+                        )}
                       </div>
                       <CardDescription className="font-mono text-xs break-all">
                         {inst.controller_url}
@@ -556,7 +562,17 @@ function MihomoSettingsPage() {
 
                 <CardContent className="space-y-3 pt-0">
                   {/* Hub Runtime Status */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl bg-muted/40 border border-border/50 p-3 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl bg-muted/40 border border-border/50 p-3 text-xs">
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("settings.mihomo.hubStatus")}
+                      </div>
+                      <div className="font-medium mt-0.5">
+                        {st?.connected
+                          ? t("settings.mihomo.connected")
+                          : t("settings.mihomo.disconnected")}
+                      </div>
+                    </div>
                     <div>
                       <div className="text-muted-foreground">
                         {t("settings.mihomo.lastMessage")}
@@ -954,7 +970,9 @@ function MihomoSettingsPage() {
                   }
                 }}
               >
-                {t("common.delete")}
+                {deleteTraffic
+                  ? t("settings.mihomo.deleteConfirmWithData")
+                  : t("settings.mihomo.deleteConfirmKeepData")}
               </AlertDialogAction>
             )}
           </AlertDialogFooter>

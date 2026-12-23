@@ -288,24 +288,20 @@ describe("OverviewPage", () => {
     renderOverview();
 
     await waitFor(() => {
-      expect(screen.getByText("v1.0.0 · systemd 服务")).toBeInTheDocument();
+      expect(screen.getByText("v1.0.0")).toBeInTheDocument();
       expect(screen.getByTestId("overview-update-badge")).toHaveTextContent(
         "有新版本 v1.1.0",
       );
-      expect(screen.getByText("1 / 2")).toBeInTheDocument();
-      expect(screen.getByText("隧道 1/1 · 证书 1/1")).toBeInTheDocument();
-      expect(screen.getByText("1 / 1")).toBeInTheDocument();
-      expect(screen.getByText("1 项服务暴露异常")).toBeInTheDocument();
-      expect(screen.getByText("1 台新设备待确认")).toBeInTheDocument();
-      expect(screen.getByText("router-mihomo · 1/1")).toBeInTheDocument();
+      expect(screen.getByText("systemd 服务")).toBeInTheDocument();
+      expect(screen.getByText("1 / 2 活跃")).toBeInTheDocument();
+      expect(screen.getByText("1 / 1 运行中")).toBeInTheDocument();
+      expect(screen.getByText("1 / 1 有效")).toBeInTheDocument();
+      expect(screen.getByText("1 / 1 在线")).toBeInTheDocument();
+      expect(screen.getByText("1 台待确认")).toBeInTheDocument();
+      expect(screen.getByText("1 / 1 实例启用")).toBeInTheDocument();
       expect(screen.getByText("eth0")).toBeInTheDocument();
       expect(screen.getByText("2001:db8:1::/64")).toBeInTheDocument();
     });
-
-    // 版本号与运行状态在同屏只出现一次（无重复的「系统健康与版本」和三张复读卡片）
-    expect(screen.getAllByText(/v1\.0\.0/)).toHaveLength(1);
-    expect(screen.getAllByText("运行正常")).toHaveLength(1);
-    expect(screen.queryByText("系统健康与版本")).not.toBeInTheDocument();
 
     // 确认无陈旧阶段标签
     expect(screen.queryByText(/M1|M2|M3|M4|开发中/)).not.toBeInTheDocument();
@@ -350,8 +346,9 @@ describe("OverviewPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText("只读视图")).toBeInTheDocument();
-      expect(screen.getByText("v1.0.0 · 容器部署")).toBeInTheDocument();
-      expect(screen.getByText("暂无设备")).toBeInTheDocument();
+      expect(screen.getByText("容器部署")).toBeInTheDocument();
+      expect(screen.getByText("尚未配置暴露、隧道或证书")).toBeInTheDocument();
+      expect(screen.getByText("暂无受管设备记录")).toBeInTheDocument();
       expect(screen.getByText("尚未配置 mihomo 实例")).toBeInTheDocument();
       expect(screen.getByText("尚未执行网络环境诊断")).toBeInTheDocument();
     });
@@ -440,14 +437,14 @@ describe("OverviewPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText("系统 DNS 检测失败")).toBeInTheDocument();
-      expect(
-        screen.getByText("可达性 / 设备 / 24h 流量 · 数据暂不可用"),
-      ).toBeInTheDocument();
+      expect(screen.getAllByText("数据暂不可用").length).toBeGreaterThanOrEqual(
+        3,
+      );
     });
     expect(screen.queryByText("系统 DNS 正常")).not.toBeInTheDocument();
   });
 
-  it("renders the 5-cell workbench MetricStrip without redundant summary panels", async () => {
+  it("renders the 5-cell workbench MetricStrip and removes the duplicate quick-nav pillar card", async () => {
     mockRole("admin");
     vi.spyOn(systemApi, "health").mockResolvedValue({
       code: 200,
@@ -488,10 +485,9 @@ describe("OverviewPage", () => {
       const strip = container.querySelector('[data-slot="metric-strip"]');
       expect(strip).not.toBeNull();
       expect(strip?.children).toHaveLength(5);
-      expect(screen.getByText("v1.0.0 · systemd 服务")).toBeInTheDocument();
+      expect(screen.getByText("v1.0.0")).toBeInTheDocument();
     });
 
     expect(screen.queryByText("核心功能入口")).not.toBeInTheDocument();
-    expect(screen.queryByText("系统健康与版本")).not.toBeInTheDocument();
   });
 });

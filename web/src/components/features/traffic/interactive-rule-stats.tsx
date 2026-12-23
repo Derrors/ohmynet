@@ -10,6 +10,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bar,
   BarChart,
+  CartesianGrid,
   Cell,
   LabelList,
   Pie,
@@ -106,6 +107,10 @@ export function InteractiveRuleStats({
 }: InteractiveRuleStatsProps) {
   const { t } = useTranslation();
   const palette = resolveChartPalette(useOptionalResolvedTheme());
+  const ruleXAxisTick = useMemo(
+    () => ({ fill: palette.axis, fontSize: 10 }),
+    [palette.axis],
+  );
   const queryClient = useQueryClient();
   const stableTimeRange = useStableTimeRange(timeRange, {
     roundToMinute: true,
@@ -380,6 +385,11 @@ export function InteractiveRuleStats({
     [ruleDomains, palette.series],
   );
 
+  const topRules = useMemo(
+    () => [...trafficChartItems].sort((a, b) => b.value - a.value).slice(0, 4),
+    [trafficChartItems],
+  );
+
   if (listLoading) {
     return <InsightThreePanelSkeleton />;
   }
@@ -405,15 +415,15 @@ export function InteractiveRuleStats({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-6">
-        {/* Left: Rule Traffic Donut */}
+        {/* Left: Rule Traffic Donut (matches neko-master interactive-rule-stats.tsx) */}
         <Card className="min-w-0 md:col-span-1 xl:col-span-3">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
               {t("traffic.rules.distribution")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="pt-2 pb-4 flex items-center justify-center">
-            <div className="h-[240px] w-full">
+          <CardContent className="pt-2 pb-4">
+            <div className="h-[165px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -422,8 +432,8 @@ export function InteractiveRuleStats({
                     nameKey="name"
                     cx="50%"
                     cy="50%"
-                    innerRadius={58}
-                    outerRadius={90}
+                    innerRadius={50}
+                    outerRadius={80}
                     paddingAngle={2}
                     isAnimationActive={false}
                     onClick={(_entry, index) => {
@@ -456,10 +466,53 @@ export function InteractiveRuleStats({
                 </PieChart>
               </ResponsiveContainer>
             </div>
+
+            {topRules.length > 0 && (
+              <div className="mt-2">
+                <p className="text-[10px] text-muted-foreground uppercase tracking-wider text-center">
+                  Top 4
+                </p>
+                <div className="mt-1 space-y-1.5">
+                  {topRules.map((item, idx) => {
+                    const rankBadgeClass =
+                      idx === 0
+                        ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                        : idx === 1
+                          ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : idx === 2
+                            ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+                            : "bg-muted text-muted-foreground";
+                    return (
+                      <div
+                        key={item.rawName}
+                        title={item.name}
+                        className="flex items-center gap-1.5 min-w-0 cursor-pointer"
+                        onClick={() => setSelectedRule(item.rawName)}
+                      >
+                        <span
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            rankBadgeClass,
+                          )}
+                        >
+                          {idx + 1}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium text-white/90 truncate min-w-0"
+                          style={{ backgroundColor: item.color }}
+                        >
+                          {item.name}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
 
-        {/* Middle: Rule List */}
+        {/* Middle: Rule List (matches neko-master interactive-rule-stats.tsx) */}
         <Card className="min-w-0 md:col-span-1 xl:col-span-4">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
@@ -509,13 +562,6 @@ export function InteractiveRuleStats({
                         >
                           {noTraffic ? "–" : item.rank + 1}
                         </span>
-                        {!noTraffic && (
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: item.color }}
-                            aria-hidden="true"
-                          />
-                        )}
                         <span
                           className="flex-1 text-sm font-medium truncate min-w-0"
                           title={item.name}
@@ -609,7 +655,18 @@ export function InteractiveRuleStats({
                     layout="vertical"
                     margin={RULE_BAR_MARGIN}
                   >
-                    <XAxis type="number" hide />
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      stroke={palette.grid}
+                      horizontal={false}
+                    />
+                    <XAxis
+                      type="number"
+                      tickFormatter={(value) => formatBytes(Number(value), 0)}
+                      tick={ruleXAxisTick}
+                      tickLine={false}
+                      axisLine={false}
+                    />
                     <YAxis
                       type="category"
                       dataKey="name"

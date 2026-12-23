@@ -204,7 +204,6 @@ export function DiagnosticsPage() {
               profile={selectedReport.profile}
               locale={locale}
               isAdmin={false}
-              hideGeneratedMeta
             />
           )}
         </DialogContent>

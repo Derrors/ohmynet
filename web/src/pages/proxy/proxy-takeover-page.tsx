@@ -195,10 +195,10 @@ function ProxyTakeoverPage() {
           : (res.reconcile_result?.steps ?? []).flatMap(
               (s) => s.warning_codes ?? [],
             );
-      const warns: Array<WarningItem | string> =
-        structuredWarnings.length > 0
-          ? structuredWarnings
-          : (res.warnings ?? []);
+      const warns: Array<WarningItem | string> = [
+        ...structuredWarnings,
+        ...(res.warnings ?? []),
+      ];
       setApplyWarnings(warns);
       invalidateAll();
       if (warns.length > 0) {
@@ -216,12 +216,10 @@ function ProxyTakeoverPage() {
   const manageEnabled = Boolean(status?.manage_config);
   const isFullMode = status?.proxy_mode === "full";
   const persistedWarnings = status?.last_apply_warnings ?? [];
-  const showPersistedWarnings =
-    persistedWarnings.length > 0 && applyWarnings.length === 0;
 
   return (
     <div className="space-y-6">
-      {showPersistedWarnings && (
+      {persistedWarnings.length > 0 && (
         <Card
           role="alert"
           data-testid="proxy-persisted-apply-warnings"
@@ -257,7 +255,7 @@ function ProxyTakeoverPage() {
                     ? t("proxy.takeover.persistedWarningsHint")
                     : t("proxy.takeover.persistedWarningsHintOffMode")}
               </p>
-              {manageEnabled && !isFullMode && (
+              {(!manageEnabled || !isFullMode) && (
                 <Button asChild size="sm" variant="outline" className="h-7 text-xs">
                   <Link to="/settings/mihomo">{t("proxy.goMihomoSettings")}</Link>
                 </Button>
@@ -377,6 +375,15 @@ function ProxyTakeoverPage() {
                     </p>
                   </div>
                 </div>
+                <Badge
+                  variant={
+                    latestImport.round_trip_ok ? "default" : "destructive"
+                  }
+                >
+                  {latestImport.round_trip_ok
+                    ? t("proxy.takeover.equivalentBadge")
+                    : t("proxy.takeover.blockedBadge")}
+                </Badge>
               </div>
 
               {latestImport.round_trip_ok && !status?.can_enable_full && !isFullMode && (
