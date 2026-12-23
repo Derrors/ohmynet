@@ -6,6 +6,29 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-23
+
+Runtime hardening, SQLite write-amplification reduction, built-in container healthchecks, overview/page UI deduplication, and dependency updates (PocketBase 0.43.3 & Vite 8.4.4).
+
+### Runtime Hardening & Operations
+- **PocketBase `/_/` admin UI disabled by default:** Disabled the built-in PocketBase `/_/` admin UI and first-run superuser installer (`/_/#/pbinstall/...`) by default, returning `404` for `/_` and `/_/*` unless explicitly enabled via `--enable-pb-admin` or `OHMYNET_ENABLE_PB_ADMIN=1`.
+- **Built-in `healthcheck` subcommand & Docker `HEALTHCHECK`:** Added `ohmynet healthcheck` (skips PocketBase bootstrap, probes `/api/health` via `netx` without following redirects, supports `--url` and `OHMYNET_HEALTHCHECK_URL`) and wired `HEALTHCHECK` in `Dockerfile` and `deploy/docker-compose.yml`.
+- **Audit noise reduction & 90-day retention:** Scheduled `netdiag.run` audit entries are now recorded only on first run, errors, or key network-profile state changes (manual runs remain audited); added daily 90-day retention pruning for `audit_logs` while keeping HTTP update/delete strictly forbidden.
+- **GeoIP timeout & failure observability:** Raised traffic collector `defaultGeoTimeout` from `5s` to `15s` (above the `8s` online lookup HTTP timeout) and added `online_lookup_failures` / collector `geo_failed` counters plus 5-minute rate-limited redacted warnings without logging raw IPs.
+- **Agent client response validation:** `Client.doJSON` now rejects empty/whitespace-only HTTP `200` bodies when a JSON response destination is provided (avoiding silent zero-value success and connection reuse on teardown races).
+
+### Storage & Performance
+- **`traffic.db` schema v4 index cleanup:** Dropped 8 redundant secondary indexes on `minute_dim_stats` and `hourly_dim_stats` whose leading `(instance_id, minute/hour)` prefix is already covered by the composite primary key, and automatically runs `PRAGMA incremental_vacuum` when upgrading existing databases (reclaiming ~45% database size and cutting B-tree write amplification).
+- **Device discovery `last_seen` persistence throttling:** Pure `last_seen` refreshes without substantive field or IP changes are now persisted at most once every 5 minutes (bounded to 1/4 of configured IPv4/IPv6 TTLs), reducing per-minute SQLite WAL churn on `devices` and `device_observations`.
+
+### UI / UX
+- **Streamlined overview & deduplicated page chrome:** Removed the persistent header version pill, streamlined `OverviewPage` into a single 5-cell `MetricStrip` paired with a 2:1 Network Environment Profile + Needs Attention row, removed duplicated charts/headers/badges/CTAs across Traffic, Reachability, Proxy, Devices, Diagnostics, and Settings, and pruned 18 orphaned i18n keys.
+
+### Dependencies & Engineering
+- Upgraded Go dependencies: `ganigeorgiev.com/pocketbase/pocketbase` `0.43.1 → 0.43.3` (including v0.43.2 file-handling security fix), `github.com/coder/websocket` `1.8.16 → 1.8.17`, and `golang.org/x/crypto` `0.61.0 → 0.62.0`.
+- Upgraded frontend toolchain & dependencies: `vite` `7.3.8 → 8.4.4` (Rolldown, migrated `vite.config.ts` from `__dirname` to `import.meta.dirname`), `react-i18next` `18.0.4`, `@types/node` `26.6.12`, `globals` `17.15.0`, minor/patch web dependencies, and GitHub Actions workflows.
+- Hardened `TestAgentTransportPoolPreservesPerOperationDeadlines` to abort canceled test requests cleanly with `http.ErrAbortHandler`.
+
 ## [0.1.8] - 2026-12-20
 
 A new "precision instrument / NOC" visual system and an overview workbench (the M-UI redesign series), systematically removing the generic AI-admin template look.
