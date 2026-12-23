@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	ganigeorgiev.com/pocketbase/dbx v1.14.0
-	ganigeorgiev.com/pocketbase/pocketbase v0.43.1
-	github.com/coder/websocket v1.8.16
+	ganigeorgiev.com/pocketbase/pocketbase v0.43.3
+	github.com/coder/websocket v1.8.17
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/fatedier/frp v0.72.1
 	github.com/fatedier/golib v0.8.2
@@ -17,7 +17,7 @@ require (
 	github.com/pires/go-proxyproto v0.16.0
 	github.com/spf13/cobra v1.10.2
 	github.com/vishvananda/netlink v1.3.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
@@ -73,7 +73,7 @@ require (
 	github.com/xtaci/kcp-go/v5 v5.6.73 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
-	golang.org/x/image v0.48.0 // indirect
+	golang.org/x/image v0.49.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
