@@ -6,6 +6,14 @@ All notable changes to `ohmynet` are documented in this file. This project follo
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-23
+
+Restore the full overview workbench layout density while keeping the persistent topbar version pill removed.
+
+### UI / UX
+- **Restore pre-#55 overview and sub-page layout:** Reverted PR #55 across the overview page, sub-pages, and locale files so the overview retains its operational panels (Reachability, LAN Devices, Traffic & Proxy, and System Health & Version) alongside the 5-cell `MetricStrip` and Network Environment Profile.
+- **Keep clean topbar header:** Retained the removal of the persistent version pill in the global topbar (`Header` / `AppShell`) so the version is no longer duplicated across every page.
+
 ## [0.1.9] - 2026-12-23
 
 Runtime hardening, SQLite write-amplification reduction, built-in container healthchecks, overview/page UI deduplication, and dependency updates (PocketBase 0.43.3 & Vite 8.4.4).
