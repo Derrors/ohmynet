@@ -40,7 +40,7 @@
     "react": "^19.2.0",
     "react-day-picker": "^10.0.3",
     "react-dom": "^19.2.0",
-    "react-i18next": "^17.1.13",
+    "react-i18next": "^18.0.4",
     "react-router-dom": "^7.18.8",
     "react-simple-maps": "^5.1.0",
     "recharts": "^3.11.3",
