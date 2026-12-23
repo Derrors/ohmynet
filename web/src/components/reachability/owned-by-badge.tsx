@@ -28,10 +28,7 @@ export function OwnedByBadge({
 
   const exposureId = parseExposureOwnerId(trimmed);
   if (exposureId) {
-    const target = targetLabel?.trim();
-    const label = target
-      ? t("exposure.ownedBadge.exposure", { target })
-      : t("exposure.ownedBadge.exposureShort");
+    const target = targetLabel?.trim() || exposureId;
     return (
       <Link
         to={`/reachability/exposures?id=${encodeURIComponent(exposureId)}`}
@@ -45,7 +42,7 @@ export function OwnedByBadge({
           className="text-[11px] gap-1 hover:bg-secondary/80 transition-colors cursor-pointer"
         >
           <Lock className="w-3 h-3 shrink-0" />
-          <span>{label}</span>
+          <span>{t("exposure.ownedBadge.exposure", { target })}</span>
           <ExternalLink className="w-3 h-3 shrink-0 opacity-75" />
         </Badge>
       </Link>

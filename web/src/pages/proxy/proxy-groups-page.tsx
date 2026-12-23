@@ -305,14 +305,20 @@ function ProxyGroupsPage() {
 
   return (
     <div className="space-y-4">
-      {isAdmin && (
-        <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-lg font-semibold">{t("proxy.groups.title")}</h2>
+          <p className="text-xs text-muted-foreground">
+            {t("proxy.groups.subtitle")}
+          </p>
+        </div>
+        {isAdmin && (
           <Button size="sm" onClick={openCreate}>
             <Plus className="w-4 h-4 mr-1.5" />
             {t("proxy.groups.add")}
           </Button>
-        </div>
-      )}
+        )}
+      </div>
 
       {groupsQuery.isLoading ? (
         <div className="flex justify-center py-10">

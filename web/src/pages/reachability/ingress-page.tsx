@@ -469,6 +469,9 @@ function IngressPage() {
             <span>
               {t("ingress.loadedCerts", { count: status?.loaded_certs ?? 0 })}
             </span>
+            <span>
+              {t("ingress.routeCount", { count: status?.route_count ?? 0 })}
+            </span>
           </div>
 
           {routes.some((r) => r.enabled && r.access === "lan_only") && (
@@ -598,7 +601,10 @@ function IngressPage() {
                               {route.hostname}
                             </span>
                             {isReadOnly && (
-                              <OwnedByBadge ownedBy={route.owned_by} />
+                              <OwnedByBadge
+                                ownedBy={route.owned_by}
+                                targetLabel={route.hostname}
+                              />
                             )}
                             {route.allow_admin_ui && (
                               <Badge

@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   Cloud,
   Download,
+  FileUp,
   Globe,
   Loader2,
   Pencil,
   Play,
+  Plus,
   RotateCw,
   ScrollText,
   Square,
@@ -86,6 +88,8 @@ interface FRPServersListProps {
   isAdmin: boolean;
   selectedServerId: string;
   onSelectServer: (id: string) => void;
+  onAddServer: () => void;
+  onImportPodux: () => void;
   onStartServer: (id: string) => void;
   onStopServer: (id: string) => void;
   onRestartServer: (id: string) => void;
@@ -106,6 +110,8 @@ export function FRPServersList({
   isAdmin,
   selectedServerId,
   onSelectServer,
+  onAddServer,
+  onImportPodux,
   onStartServer,
   onStopServer,
   onRestartServer,
@@ -132,10 +138,27 @@ export function FRPServersList({
   if (servers.length === 0) {
     return (
       <Card>
-        <CardContent className="py-10 text-center">
+        <CardContent className="py-10 text-center space-y-2">
           <p className="text-sm text-muted-foreground">
             {t("tunnel.noServers")}
           </p>
+          {isAdmin && (
+            <div className="flex justify-center gap-2 pt-2">
+              <Button type="button" size="sm" onClick={onAddServer}>
+                <Plus className="w-4 h-4 mr-1" />
+                {t("tunnel.addServer")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onImportPodux}
+              >
+                <FileUp className="w-4 h-4 mr-1" />
+                {t("tunnel.importPodux")}
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
     );

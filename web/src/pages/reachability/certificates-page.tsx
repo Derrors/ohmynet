@@ -531,7 +531,10 @@ function CertificatesPage() {
                                 </Badge>
                               ))}
                               {isReadOnly && (
-                                <OwnedByBadge ownedBy={cert.owned_by} />
+                                <OwnedByBadge
+                                  ownedBy={cert.owned_by}
+                                  targetLabel={(cert.domains ?? [])[0]}
+                                />
                               )}
                             </div>
                             {cert.last_error && (

@@ -34,12 +34,10 @@ export function DiagnosticsProfileView({
   profile,
   locale,
   isAdmin,
-  hideGeneratedMeta = false,
 }: {
   profile: NetdiagProfile;
   locale: string;
   isAdmin: boolean;
-  hideGeneratedMeta?: boolean;
 }) {
   const { t } = useTranslation();
   const dnsStatus = getSystemDNSStatus(profile.dns);
@@ -270,14 +268,17 @@ export function DiagnosticsProfileView({
             <CardTitle className="text-base">
               {t("diagnostics.details.egressRouter")}
             </CardTitle>
-            {!hideGeneratedMeta && (
-              <CardDescription className="font-mono text-xs">
-                {formatTimestamp(profile.generated_at, locale)} ·{" "}
-                {profile.duration_ms} ms
-              </CardDescription>
-            )}
+            <CardDescription className="font-mono text-xs">
+              {formatTimestamp(profile.generated_at, locale)} ·{" "}
+              {profile.duration_ms} ms
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2.5 text-sm">
+            <DetailRow
+              label={t("diagnostics.details.interface")}
+              value={`${profile.egress.interface || "-"} (${profile.egress.ipv4 || "-"})`}
+              mono
+            />
             <DetailRow
               label={t("diagnostics.details.gatewayV4")}
               value={profile.egress.gateway_v4 || "-"}
@@ -505,6 +506,11 @@ export function DiagnosticsProfileView({
                 </Badge>
               )}
             </div>
+            {profile.ipv6.prefix && (
+              <CardDescription className="font-mono text-xs">
+                {t("diagnostics.details.prefix")}: {profile.ipv6.prefix}
+              </CardDescription>
+            )}
           </CardHeader>
           <CardContent className="space-y-2">
             {(profile.ipv6.addresses ?? []).length === 0 ? (

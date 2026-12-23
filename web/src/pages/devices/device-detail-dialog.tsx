@@ -445,8 +445,8 @@ export function DeviceDetailDialog({
             </div>
           )}
 
-          {/* 主机名建议与一键采用（仅自动发现主机名，手动维护主机名已在上方展示） */}
-          {device.hostname && device.hostname_source !== "manual" && (
+          {/* 主机名建议与一键采用 */}
+          {device.hostname && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2">
               <div className="text-xs">
                 <span className="text-muted-foreground">
@@ -668,21 +668,20 @@ export function DeviceDetailDialog({
                         {ontStatus.last_read_at.slice(0, 19).replace("T", " ")}
                       </span>
                     )}
-                    {ontStatus.error_category &&
-                      (ontStatus.error_category !== ontStatus.state ||
-                        Boolean(ontStatus.error_message)) && (
-                        <span
-                          className={
-                            ontStatus.error_category === "session_expired"
-                              ? "text-amber-700 dark:text-amber-300"
-                              : "text-destructive"
-                          }
-                        >
-                          {ontStatus.error_category !== ontStatus.state
-                            ? `${ontStateLabel(ontStatus.error_category, t)}${ontStatus.error_message ? ` (${ontStatus.error_message})` : ""}`
-                            : ontStatus.error_message}
-                        </span>
-                      )}
+                    {ontStatus.error_category && (
+                      <span
+                        className={
+                          ontStatus.error_category === "session_expired"
+                            ? "text-amber-700 dark:text-amber-300"
+                            : "text-destructive"
+                        }
+                      >
+                        {ontStateLabel(ontStatus.error_category, t)}
+                        {ontStatus.error_message
+                          ? ` (${ontStatus.error_message})`
+                          : ""}
+                      </span>
+                    )}
                   </div>
                 </div>
               )}

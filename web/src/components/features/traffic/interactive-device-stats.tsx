@@ -346,6 +346,11 @@ export function InteractiveDeviceStats({
     [deviceDomains, palette.series],
   );
 
+  const topDevices = useMemo(
+    () => [...chartData].sort((a, b) => b.value - a.value).slice(0, 4),
+    [chartData],
+  );
+
   if (chartData.length === 0) {
     return (
       <Card className="border-dashed border-border/60">
@@ -375,15 +380,15 @@ export function InteractiveDeviceStats({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-6">
-        {/* Left: Donut Distribution */}
+        {/* Left: Donut Distribution (matches neko-master interactive-device-stats.tsx) */}
         <Card className="min-w-0 md:col-span-1 xl:col-span-3">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
-              {t("traffic.devices.distribution")}
+              {t("traffic.devices.title")}
             </CardTitle>
           </CardHeader>
-          <CardContent className="pt-2 pb-4 flex items-center justify-center">
-            <div className="h-[240px] w-full">
+          <CardContent className="pt-2 pb-4">
+            <div className="h-[165px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -392,8 +397,8 @@ export function InteractiveDeviceStats({
                     nameKey="name"
                     cx="50%"
                     cy="50%"
-                    innerRadius={58}
-                    outerRadius={90}
+                    innerRadius={50}
+                    outerRadius={80}
                     paddingAngle={2}
                     isAnimationActive={false}
                     onClick={(_entry, index) => {
@@ -426,6 +431,53 @@ export function InteractiveDeviceStats({
                 </PieChart>
               </ResponsiveContainer>
             </div>
+
+            {topDevices.length > 0 && (
+              <div className="mt-2">
+                <p className="text-[10px] text-muted-foreground uppercase tracking-wider text-center">
+                  Top 4
+                </p>
+                <div className="mt-1 space-y-1.5">
+                  {topDevices.map((item, idx) => {
+                    const rankBadgeClass =
+                      idx === 0
+                        ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                        : idx === 1
+                          ? "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : idx === 2
+                            ? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+                            : "bg-muted text-muted-foreground";
+                    return (
+                      <div
+                        key={item.rawIP}
+                        title={
+                          item.device
+                            ? `${item.device.name} (${item.rawIP})`
+                            : item.rawIP
+                        }
+                        className="flex items-center gap-1.5 min-w-0 cursor-pointer"
+                        onClick={() => setSelectedDeviceIP(item.rawIP)}
+                      >
+                        <span
+                          className={cn(
+                            "w-5 h-5 rounded-md text-[10px] font-bold flex items-center justify-center shrink-0",
+                            rankBadgeClass,
+                          )}
+                        >
+                          {idx + 1}
+                        </span>
+                        <div
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium text-white/90 truncate min-w-0 max-w-[140px] flex items-center gap-1"
+                          style={{ backgroundColor: item.color }}
+                        >
+                          <span className="truncate">{item.name}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
 
@@ -512,11 +564,6 @@ export function InteractiveDeviceStats({
                           >
                             {item.rank + 1}
                           </span>
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: item.color }}
-                            aria-hidden="true"
-                          />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-sm font-medium truncate">

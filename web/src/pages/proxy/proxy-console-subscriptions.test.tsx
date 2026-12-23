@@ -708,7 +708,6 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
           params: { error: "database is locked" },
         },
       ],
-      warnings: ["raw duplicate warning should not render alongside warning_codes"],
     });
 
     renderM4bProxyRoute("/proxy/takeover");
@@ -725,9 +724,6 @@ describe("Console, Device Subscriptions, and Apply Warnings UI", () => {
     expect(
       screen.getByText(/保存代理已部署状态失败（database is locked）/),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText("raw duplicate warning should not render alongside warning_codes"),
-    ).not.toBeInTheDocument();
     expect(
       screen.getByText(/重新生成预览并执行一次应用以刷新基线/),
     ).toBeInTheDocument();

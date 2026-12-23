@@ -98,6 +98,7 @@ describe("MihomoSettingsPage controller_url_needs_resave notice", () => {
     );
 
     await screen.findByText("legacy-nas");
+    expect(screen.getByText("controller 地址需重新保存")).toBeInTheDocument();
     expect(
       screen.getByText(/当前保存的 controller 地址包含查询参数或片段/),
     ).toBeInTheDocument();

@@ -112,7 +112,7 @@
     "setupTokenPlaceholder": "Paste the one-time token from setup.token",
     "setupTokenHint": "The token is written to <dir>/setup.token (mode 0600, never logged). On systemd run sudo cat /var/lib/ohmynet/setup.token; in Docker read your mounted data directory or run docker exec <container> cat /app/data/setup.token.",
     "setupTokenRequired": "Setup token is required",
-    "loginTitle": "Sign in",
+    "loginTitle": "Sign in to ohmynet",
     "loginDescription": "Sign in with your account credentials to access the control plane",
     "email": "Email",
     "emailPlaceholder": "admin@example.com",
@@ -143,31 +143,51 @@
       "devices": "Devices",
       "reachability": "Reachability",
       "traffic24h": "24h traffic",
-      "connections": "Connections",
-      "tunnels": "Tunnels",
-      "certificates": "Certs",
-      "noDevices": "No devices yet",
-      "notConfigured": "Not configured"
+      "connections": "Connections"
     },
+    "controlPlaneStatus": "System Health & Version",
     "healthy": "Healthy",
     "unavailable": "Unavailable",
     "updateAvailable": "Update {{version}}",
+    "upToDate": "Up to date",
+    "viewAbout": "Version & Updates",
     "deployment": {
       "systemd": "systemd service",
       "container": "Container",
       "unknown": "Standalone"
     },
-    "attention": {
-      "title": "Needs Attention",
-      "allClear": "All clear, nothing needs attention",
-      "exposuresDegraded": "{{count}} degraded exposures",
-      "certificatesIssue": "{{count}} TLS certificates need attention",
-      "pendingDevices": "{{count}} devices pending confirmation",
-      "unmatchedIPs": "{{count}} unmatched traffic IPs",
-      "noMihomo": "No mihomo instances configured",
-      "configureMihomo": "Configure",
-      "openProxyConsole": "Proxy Console",
+    "reachabilityCard": {
+      "title": "Reachability",
+      "exposures": "Exposures",
+      "exposuresActive": "{{active}} / {{total}} active",
+      "exposuresDegraded": "{{count}} degraded",
+      "tunnels": "frp Tunnels",
+      "tunnelsRunning": "{{running}} / {{total}} running",
+      "certificates": "TLS Certificates",
+      "certificatesValid": "{{valid}} / {{total}} valid",
+      "certificatesIssue": "{{count}} need attention",
+      "empty": "No exposures, tunnels, or certificates yet",
+      "openExposures": "Exposures",
       "openFrp": "frp Tunnels"
+    },
+    "devicesCard": {
+      "title": "LAN Devices",
+      "onlineRatio": "{{online}} / {{total}} online",
+      "pendingCount": "{{count}} pending confirmation",
+      "unmatchedCount": "{{count}} unmatched traffic IPs",
+      "allConfirmed": "All discovered devices confirmed",
+      "empty": "No managed devices recorded yet",
+      "openDevices": "Device Inventory"
+    },
+    "trafficProxyCard": {
+      "title": "Traffic & Proxy",
+      "instancesActive": "{{enabled}} / {{total}} instances enabled",
+      "recent24h": "Last 24h Traffic",
+      "connections": "{{count}} connections",
+      "noInstances": "No mihomo instances configured",
+      "configureMihomo": "Configure mihomo",
+      "openTraffic": "Traffic",
+      "openProxy": "Proxy"
     },
     "cardError": "Summary temporarily unavailable",
     "networkSummary": {
@@ -184,11 +204,23 @@
       "availablePaths": "Exposure Paths",
       "warningsCount": "{{count}} items need attention",
       "allClear": "Core network checks healthy"
+    },
+    "quickNav": {
+      "title": "Core Capabilities",
+      "description": "Jump directly into the three control plane pillars"
+    },
+    "pillars": {
+      "reachability": "Reachability",
+      "reachabilityDesc": "DDNS, ACME TLS certificates, frp tunneling, IPv6 direct access, and unified Exposure orchestration",
+      "traffic": "Traffic Analytics",
+      "trafficDesc": "Real-time outbound and inbound traffic breakdowns by domain, IP, proxy, rule, device, and region",
+      "proxy": "Proxy Orchestration",
+      "proxyDesc": "Subscriptions, policy groups, rule compilation, per-device feeds, and live mihomo console"
     }
   },
   "settings": {
     "title": "Settings",
-    "description": "Configure control plane integrations, credentials, observability, and system preferences",
+    "description": "Manage secrets, mihomo instances, VPS agents, ACME, discovery, MCP, audit logs, and system updates",
     "groups": {
       "connect": "Connections & Proxy",
       "security": "Security & Certificates",
@@ -322,6 +354,7 @@
       "sampleIntervalHintReduceMiss": "500 ms reduces missed bytes from short-lived connections;",
       "sampleIntervalHintInternalConn": "mihomo internal connections (pushToManager=false) may cause upload totals to slightly exceed global counters at 500 ms;",
       "sampleIntervalHintCompare": "Only 1000 ms is directly comparable with neko-master.",
+      "hubStatus": "Hub Status",
       "connected": "Connected",
       "disconnected": "Disconnected",
       "disabled": "Disabled",
@@ -351,6 +384,7 @@
       "requiredFields": "Instance name and controller URL are required",
       "refreshStatus": "Refresh Status",
       "controllerUrlNoQueryOrFragment": "Controller URL must not contain query string (?) or fragment (#)",
+      "controllerUrlNeedsResaveBadge": "Controller URL needs re-save",
       "controllerUrlNeedsResaveBanner": "The saved controller URL contains a query string or fragment and all requests are blocked. Please edit and re-save a valid address.",
       "resaveNow": "Re-save now",
       "groupConnection": "Connection",
@@ -739,7 +773,7 @@
       "checkedAt": "Last Checked",
       "neverChecked": "Not checked yet",
       "statusBadge": {
-        "available": "Update available",
+        "available": "Update available: {{version}}",
         "upToDate": "Up to date",
         "unchecked": "Not checked"
       },
@@ -759,6 +793,7 @@
         "rolled_back": "Rolled Back",
         "error": "Failed"
       },
+      "readOnlyNotice": "By design, the Web UI only reads update-status.json and never performs outbound update checks, privilege escalation, or update triggers.",
       "loadError": "Failed to load version and update status"
     }
   },
@@ -895,6 +930,7 @@
     },
     "details": {
       "egressRouter": "Physical Egress & Router (Read-only UPnP)",
+      "interface": "Interface",
       "gatewayV4": "IPv4 Gateway",
       "gatewayV6": "IPv6 Gateway",
       "routerModel": "Router Model",
@@ -914,6 +950,7 @@
       "directPhysical": "Direct physical NIC",
       "echoTitle": "Public IP Echo Breakdown",
       "ipv6Title": "Local IPv6 Addresses & Flags (/proc/net/if_inet6 + netlink)",
+      "prefix": "Active Prefix",
       "stable": "Stable",
       "temporary": "Temporary",
       "deprecated": "Deprecated",
@@ -1013,6 +1050,7 @@
       "providers": "Providers"
     },
     "records": {
+      "title": "DDNS Records",
       "description": "Checks IP changes every 5 minutes and updates only on change. Create, edit, and delete operations preview a Reconciler Plan first.",
       "create": "New Record",
       "empty": "No DDNS records configured yet",
@@ -1082,6 +1120,7 @@
       "appliedDelete": "DDNS record deleted"
     },
     "sources": {
+      "title": "IP Sources",
       "description": "Select how IPv4/IPv6 addresses are resolved. Private, link-local, ULA, CGNAT, and fake-ip addresses are rejected for public DNS.",
       "create": "New IP Source",
       "edit": "Edit IP Source",
@@ -1117,6 +1156,7 @@
       "inUseError": "Cannot delete: referenced by records {{records}}"
     },
     "providers": {
+      "title": "DNS Providers",
       "description": "Configure Cloudflare or Aliyun DNS providers. Credentials are selected from the Secret Vault and decrypted only for each sync call.",
       "create": "New Provider",
       "edit": "Edit Provider",
@@ -1255,6 +1295,7 @@
       "noResults": "No domains found",
       "noData": "No domain data available",
       "topDomainsByTraffic": "Top Domains by Traffic",
+      "mostBandwidthConsuming": "Most bandwidth consuming domains",
       "domain": "Domain",
       "download": "Download",
       "upload": "Upload",
@@ -1297,6 +1338,7 @@
     },
     "countries": {
       "details": "Region Details",
+      "distribution": "Regional Traffic Distribution",
       "noData": "No data",
       "sortByTraffic": "Sort by traffic",
       "sortByConnections": "Sort by connections"
@@ -1314,7 +1356,6 @@
     },
     "proxies": {
       "title": "Proxies",
-      "distribution": "Proxy Distribution",
       "total": "Total",
       "download": "Download",
       "upload": "Upload",
@@ -1343,8 +1384,7 @@
       "exitFullscreen": "Exit fullscreen"
     },
     "devices": {
-      "title": "Device List",
-      "distribution": "Device Distribution",
+      "title": "Devices",
       "searchPlaceholder": "Search by device name or source IP...",
       "noData": "No device data available",
       "noDataHint": "Per-device traffic grouped by source IP will appear after collection starts.",
@@ -1411,11 +1451,12 @@
       "routesTableDesc": "Includes manual routes, deleted routes, and unmatched scanner/404 traffic.",
       "emptyRoutes": "No route inbound traffic recorded in this time window",
       "tunnelsTableTitle": "By frp Proxy",
-      "tunnelsTableDesc": "Same-named proxies on different frp servers are counted separately.",
+      "tunnelsTableDesc": "Same-named proxies on different frp servers are counted separately; XTCP proxies are marked as P2P not counted.",
       "emptyTunnels": "No frp tunnel inbound traffic recorded in this time window",
       "deleted": "Deleted",
       "unmatchedLabel": "Unmatched / Scan",
       "xtcpNotCounted": "P2P direct traffic not counted",
+      "wireBytesBadge": "Wire bytes (incl. encryption/compression)",
       "columns": {
         "exposure": "Exposure",
         "requests": "Requests",
@@ -1637,6 +1678,7 @@
   "topologyPage": {
     "title": "Logical Network Topology",
     "description": "Inferred logical topology (ONT -> Router -> LAN -> Devices) from ONT status, netdiag profile, and device inventory.",
+    "backToDevices": "Back to Devices",
     "graphTitle": "Logical Topology View",
     "graphHint": "Hover a node to trace its link path, or click to inspect details. Dashed lines indicate pending devices or inferred upstream; gray indicates offline past TTL.",
     "motionOn": "Motion On",
@@ -1674,9 +1716,9 @@
     "title": "Device Discovery Settings",
     "description": "Configure passive neighbor table reads, low-frequency one-shot mDNS/SSDP queries, and IP TTLs. Disabled by default; bound to physical NIC.",
     "runNow": "Run Discovery Now",
-    "passiveSafetyNote": "Safety boundary: all discovery probes bind to the physical NIC without port scanning and never bind mDNS port 5353; see individual source switches below for details.",
+    "passiveSafetyNote": "Safety: By default, discovery reads kernel neighbor tables, self-discovers the local physical NIC, and sends low-frequency one-shot mDNS (ephemeral port, never 5353) and SSDP (private same-origin XML only) with no port scanning. Optional low-frequency active subnet discovery (disabled by default, max /24, paced batches, min 10 min interval) sends unprivileged UDP probes on the local private IPv4 subnet to trigger kernel ARP resolution for silent LAN devices and managed switches.",
     "switchesCardTitle": "Master Switch & Sources",
-    "switchesCardDesc": "When the master switch is on, enabled sources below run on schedule.",
+    "switchesCardDesc": "Master switch defaults to off; scheduled queries run only when enabled.",
     "masterSwitch": "Enable Device Discovery",
     "masterSwitchDesc": "When off, no scheduled polling or active multicast queries are sent.",
     "sources": {
@@ -1820,7 +1862,7 @@
   },
   "ingress": {
     "title": "Unified HTTPS Ingress",
-    "description": "Manage HTTPS ingress listeners and reverse proxy routes.",
+    "description": "Configure direct (IPv6/LAN) and frp (loopback-only + mandatory PROXY protocol) listeners and HTTPS reverse proxy routes.",
     "refresh": "Refresh",
     "createRoute": "New Route",
     "editRoute": "Edit Route",
@@ -1828,7 +1870,7 @@
     "cancel": "Cancel",
     "save": "Save",
     "listenersTitle": "Listener Status & Settings",
-    "listenersDesc": "Disabled by default; enable direct or frp listeners as needed.",
+    "listenersDesc": "Disabled by default; direct ignores PROXY protocol headers while frp binds loopback-only and strictly requires PROXY protocol v1/v2.",
     "directListenerTitle": "Direct Listener (TLS)",
     "directListenerHint": "For IPv6 and LAN direct clients; never parses PROXY protocol headers and uses TCP peer IP.",
     "frpListenerTitle": "FRP Listener (Loopback + PROXY Protocol)",
@@ -1837,9 +1879,10 @@
     "notListening": "Stopped",
     "listenError": "Error",
     "loadedCerts": "Loaded valid certificates: {{count}}",
+    "routeCount": "Active routes: {{count}}",
     "directListenLabel": "Direct Listen Addresses (comma/newline separated, empty to disable)",
     "directListenInputHint": "e.g. [::]:8443 or 127.0.0.1:8443; must not conflict with Admin UI listen address.",
-    "frpListenLabel": "FRP Listen Address (empty to disable)",
+    "frpListenLabel": "FRP Listen Address (loopback only, empty to disable)",
     "frpListenInputHint": "e.g. 127.0.0.1:18443; non-loopback addresses are rejected by the server.",
     "saveSettings": "Save Listener Settings",
     "settingsSaved": "Ingress listener settings saved and applied",
@@ -2121,6 +2164,7 @@
         "24h": "24h",
         "7d": "7d"
       },
+      "wireBytesHint": "Connections & wire-level bytes",
       "connsUnit": "conns",
       "xtcpNotCounted": "P2P direct traffic not counted",
       "wireBytesBadge": "Wire bytes (enc/comp)",
@@ -2210,6 +2254,7 @@
         "unknown": "Unknown actor"
       },
       "counts": "{{proxies}} proxies / {{visitors}} visitors",
+      "deletedMarker": "Deletion snapshot",
       "rollback": "Rollback to Snapshot",
       "rollbackTitle": "Load Snapshot into Desired State",
       "rollbackDesc": "Load manual configuration from snapshot {{hash}} into desired state without affecting managed Exposure proxies. Review and apply the plan afterward to publish.",
@@ -2230,6 +2275,7 @@
       "unknown": "Unknown"
     },
     "privateProbeWarningBadge": "Test Mode: Private Probes Enabled",
+    "missingSelfAddrBadge": "Missing --self-addr",
     "missingSelfAddrNotice": "This containerized agent has no --self-addr configured and cannot exclude host public IPs from probes. Pass --self-addr <VPS_PUBLIC_IP> on startup.",
     "spkiMismatchTitle": "SPKI public key fingerprint mismatch; connection aborted during TLS handshake (pair code was not sent)",
     "spkiExpectedLabel": "Expected SPKI",
@@ -2490,7 +2536,6 @@
     },
     "ownedBadge": {
       "exposure": "Managed by exposure {{target}}",
-      "exposureShort": "Managed by exposure",
       "exposureTooltip": "Managed read-only by exposure {{id}}; click to view exposure details",
       "generic": "Managed ({{owner}})",
       "genericTooltip": "Read-only object managed by {{owner}}"
@@ -2655,6 +2700,8 @@
       "roundTripPass": "Round-Trip Equivalence Passed",
       "roundTripFail": "Round-Trip Equivalence Failed (cannot enable full mode)",
       "importedAt": "Last imported",
+      "equivalentBadge": "Equivalent",
+      "blockedBadge": "Blocked Diffs",
       "reimportRequiredAfterChange": "config.yaml has changed since the last import. Re-import and pass round-trip verification before enabling full mode.",
       "counts": {
         "sources": "Sources",
@@ -3307,7 +3354,7 @@
     },
     "examples": {
       "title": "Client Configuration Examples",
-      "description": "Connect local AI clients via the ohmynet mcp stdio bridge without opening extra ports.",
+      "description": "Connect local AI clients via the ohmynet mcp stdio bridge without opening extra ports. Using a 0600 token file (--token-file) is recommended so the token stays out of shell history and client config files.",
       "tokenFilePrep": "First save the token to ~/.config/ohmynet/mcp-token (e.g. via an editor, without passing plaintext on the command line) and restrict permissions: chmod 600 ~/.config/ohmynet/mcp-token",
       "claudeCode": "Claude Code (Recommended: --token-file)",
       "genericJson": "Generic MCP Client JSON (Claude Desktop, etc. — use an absolute path)",

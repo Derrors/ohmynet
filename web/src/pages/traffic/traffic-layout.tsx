@@ -11,7 +11,6 @@ import {
   Activity,
   ArrowDownToLine,
   Globe,
-  MapPin,
   Pause,
   Play,
   RefreshCw,
@@ -69,7 +68,7 @@ import {
 const MOBILE_TRAFFIC_TABS = [
   { id: "overview", to: "/traffic", end: true, icon: Activity },
   { id: "domains", to: "/traffic/domains", icon: Globe },
-  { id: "countries", to: "/traffic/countries", icon: MapPin },
+  { id: "countries", to: "/traffic/countries", icon: Globe },
   { id: "proxies", to: "/traffic/proxies", icon: Waypoints },
   { id: "rules", to: "/traffic/rules", icon: Route },
   { id: "devices", to: "/traffic/devices", icon: Smartphone },
@@ -358,8 +357,8 @@ export function TrafficLayout() {
   return (
     <TrafficContext.Provider value={contextValue}>
       <div className="space-y-5">
-        {/* Traffic toolbar: hidden on /traffic/inbound and when no mihomo instance is configured */}
-        {!isInboundPage && (instancesQuery.isLoading || instances.length > 0) && (
+        {/* Traffic toolbar: hidden on /traffic/inbound (inbound is independent of mihomo outbound) */}
+        {!isInboundPage && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
             {instances.length > 0 && (

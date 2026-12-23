@@ -195,6 +195,7 @@ export function FRPProxiesTab({
                       {p.owned_by && (
                         <OwnedByBadge
                           ownedBy={p.owned_by}
+                          targetLabel={p.custom_domains?.[0] || p.name}
                           className="mt-0.5"
                         />
                       )}
