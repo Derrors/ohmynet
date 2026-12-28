@@ -8,7 +8,7 @@ require (
 	github.com/coder/websocket v1.8.17
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/fatedier/frp v0.72.1
-	github.com/fatedier/golib v0.8.2
+	github.com/fatedier/golib v0.8.5
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/miekg/dns v1.1.74
 	github.com/modelcontextprotocol/go-sdk v1.9.1
